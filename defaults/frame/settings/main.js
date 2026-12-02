@@ -110,10 +110,13 @@ export default class Settings extends View {
     this.remoteNotice = null;
     this.remoteProblem = null;
     this.remoteBusy = {};
-    this.remoteLoading = false;
+    this.remoteLoading = null; // the load in flight, so a second caller waits for it
     this.pairing = null; // {code, expires_ms}
     this.webLink = null; // {url, pair}
     this.webQr = null; // {text, size, rows}
+    this.pairView = false; // the "Pair phone" view of the web panel is open
+    this.pairCode = null; // {link, qr, endsAt}: the newest code from `bridge pair --link` (endsAt in ms, or 0)
+    this.pairOld = false; // the core predates `bridge pair --link`
     this.reach = "lan"; // "lan" | "tailscale" | "tunnel" | "vps"
     this.via = "";
     this.publicHost = InputState.new({ placeholder: "Public host, like vps.example.com" });
@@ -996,6 +999,7 @@ export default class Settings extends View {
         .child(div().id("st-m-qr").p(8).rounded(10).bg("#ffffff").child(svg(I("android-qr")).size(140).text_color("#000000")))
         .child(div().text_size(12.5).text_color(t.dim).child("Scan to download the Android app (APK)"))
         .child(this.button(t, "st-m-apk", "Download APK", open, "arrow-up-right"))
+        .child(!account().current ? this.disabledButton(t, "st-m-pair-phone", "Pair phone") : this.button(t, "st-m-pair-phone", "Pair phone", (_e, cx) => this.openPair(cx), undefined, "primary"))
         .child(h_flex().gap(8).child(soon("st-m-play", "Google Play: coming soon")).child(soon("st-m-store", "App Store: coming soon"))));
   }
 
@@ -1018,8 +1022,11 @@ export default class Settings extends View {
   }
 
   async loadRemote() {
-    if (this.remoteLoading) return;
-    this.remoteLoading = true;
+    if (!this.remoteLoading) this.remoteLoading = this.loadRemoteOnce().finally(() => { this.remoteLoading = null; });
+    return this.remoteLoading;
+  }
+
+  async loadRemoteOnce() {
     try {
       const ls = await this.coreJson(["bridge", "ls", "--json"]);
       if (!Array.isArray(ls?.identities)) throw new Error("Couldn't read remote control.");
@@ -1033,6 +1040,7 @@ export default class Settings extends View {
       if (!this.termRunning("h0x-bridge-web")) {
         this.webLink = null;
         this.webQr = null;
+        this.pairCode = null;
       } else if (!this.webLink) {
         const r = await core(["read", "h0x-bridge-web"]);
         for (const line of String(r.stdout ?? "").split("\n")) {
@@ -1048,8 +1056,6 @@ export default class Settings extends View {
       }
     } catch (e) {
       this.remoteError = e.message ?? String(e);
-    } finally {
-      this.remoteLoading = false;
     }
   }
 
@@ -1103,6 +1109,83 @@ export default class Settings extends View {
       this.webQr = null;
       await this.coreJson(this.startArgs("h0x-bridge-web", "h0x-bridge=web", ["bridge", "web", "--json", ...options]));
     }, cx);
+  }
+
+  openPair(cx) {
+    this.pairView = true;
+    this.pairCode = null;
+    this.pairOld = false;
+    this.remoteProblem = null;
+    if (!["lan", "tailscale", "tunnel"].includes(this.reach)) this.reach = "lan";
+    this.openSection("remote", cx);
+    // Read the remote state first, so a running panel always gets a fresh code.
+    cx.spawn(async (cx) => {
+      await this.loadRemote();
+      if (this.termRunning("h0x-bridge-web")) this.newCode(cx);
+      cx.notify();
+    });
+  }
+
+  // A fresh one-time code on the running panel, no restart. An older core has no --link: keep the ready-line code.
+  newCode(cx) {
+    this.remoteAction("newcode", async () => {
+      try {
+        const r = await this.coreJson(["bridge", "pair", "--transport", "web", "--link", "--json"]);
+        const rows = r?.qr?.rows;
+        const ok = typeof r?.link === "string" && r.link !== "" && Array.isArray(rows) && rows.every((x) => typeof x === "string" && /^[01]+$/.test(x)) && Number.isFinite(r.qr.size) && (rows.length === 0 || r.qr.size > 0);
+        if (!ok) throw new Error("Couldn't make a new code.");
+        this.pairCode = { link: r.link, qr: r.qr, endsAt: Number(r.expires_ms) || 0 }; // expires_ms is an absolute epoch time
+        this.pairOld = false;
+      } catch (e) {
+        if (!/unexpected argument|unknown argument|unrecogni[sz]ed|Update h0x-core/i.test(e.message ?? "")) throw e;
+        this.pairOld = true;
+      }
+    }, cx);
+  }
+
+  // The pairing view: path, start if needed, a big QR, the link, a one-time countdown and "New code".
+  pairPanel(t, choice) {
+    if (!["lan", "tailscale", "tunnel"].includes(this.reach)) this.reach = "lan"; // the pairing view offers three paths only
+    const on = this.termRunning("h0x-bridge-web");
+    const code = this.pairCode;
+    const link = code?.link ?? this.webLink?.pair ?? this.webLink?.url ?? "";
+    const rows = code ? code.qr.rows : this.webQr?.rows;
+    const size = code ? code.qr.size : this.webQr?.size;
+    const endsAt = code ? code.endsAt : Number(this.webLink?.expires_ms) || 0; // the ready line may not carry it: then no countdown
+    const left = endsAt ? Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)) : null;
+    const expired = left === 0;
+    const copy = (text) => () => {
+      const why = copyText(text);
+      notify(why ? { title: "Couldn't copy", body: why, level: "error" } : { title: "Copied", level: "success" });
+    };
+    return v_flex().w_full()
+      .child(this.heading(t, "Pair phone"))
+      .child(div().pb(4).text_size(12.5).line_height("18px").text_color(t.dim).child("Pair phone: scan the code once with your phone."))
+      .child(v_flex().w_full().py(8).gap(2)
+        .child(choice("lan", "Same Wi-Fi", "st-r-pair-reach-"))
+        .child(choice("tailscale", "Through Tailscale", "st-r-pair-reach-"))
+        .child(choice("tunnel", "From anywhere (Cloudflare)", "st-r-pair-reach-")))
+      .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
+      .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
+      .when(!on, (el) => el.child(h_flex().py(8).child(!account().current ? this.disabledButton(t, "st-r-pair-start", "Start and show QR")
+        : this.button(t, "st-r-pair-start", this.remoteBusy.web ? "…" : "Start and show QR", (_e, cx) => this.startWeb(cx), undefined, "primary"))))
+      .when(on && !this.webLink, (el) => el.child(div().py(10).text_size(12.5).text_color(t.dim).child("Starting…")))
+      .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
+        .when(Array.isArray(rows) && rows.length > 0, (e) => e.child(div().id("st-r-pair-qr").opacity(expired ? 0.25 : 1).child(this.qrGrid({ size, rows }))))
+        .when(!Array.isArray(rows) || rows.length === 0, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))
+        .child(div().text_size(12.5).text_color(expired ? t.blocked : t.muted).child(left === null ? "Scan with your phone" : expired ? "Expired" : `works once · expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`))
+        .when(typeof this.webLink?.warning === "string" && this.webLink.warning !== "", (e) => e.child(div().id("st-r-warning").text_size(12.5).line_height("18px").text_color(t.ansi3).child(this.webLink.warning)))
+        .child(h_flex().gap(8).items_center()
+          .child(div().id("st-r-link").flex_1().min_w(0).text_size(12).text_color(t.dim).child(link))
+          .child(div().flex_none().child(this.button(t, "st-r-pair-link-copy", "Copy", copy(link)))))
+        .child(h_flex().gap(8)
+          .child(!account().current ? this.disabledButton(t, "st-r-newcode", "New code")
+            : this.button(t, "st-r-newcode", this.remoteBusy.newcode ? "…" : "New code", (_e, cx) => this.newCode(cx), undefined, expired ? "primary" : undefined)))
+        .when(this.pairOld, (e) => e.child(div().id("st-r-pair-old").text_size(12.5).line_height("18px").text_color(t.ansi3).child("Update HyperOx core for new codes without restarting")))))
+      .child(h_flex().gap(8).items_center()
+        .child(div().text_size(12).text_color(t.dim).child("Or run `h0x --pair` in a terminal"))
+        .child(this.button(t, "st-r-pair-cmd-copy", "Copy", copy("h0x --pair"))))
+      .child(h_flex().pt(10).child(this.button(t, "st-r-pair-back", "Back", (_e, cx) => { this.pairView = false; cx.notify(); })));
   }
 
   remoteButton(t, id, label, work) {
@@ -1191,13 +1274,15 @@ export default class Settings extends View {
 
   remoteWeb(t) {
     const on = this.termRunning("h0x-bridge-web");
-    const choice = (value, label) => h_flex().id(`st-r-reach-${value}`).gap(8).py(4).items_center().cursor_pointer()
+    const choice = (value, label, prefix = "st-r-reach-") => h_flex().id(`${prefix}${value}`).gap(8).py(4).items_center().cursor_pointer()
       .on_click((_e, cx) => { this.reach = value; cx.notify(); })
       .child(div().text_color(this.reach === value ? t.accent : t.muted).child(this.reach === value ? "◉" : "○"))
       .child(div().text_size(13.5).text_color(t.foreground).child(label));
     const machines = (this.machineList ?? []).map((m) => this.button(t, `st-r-via-${m.name}`, `${this.via === m.name ? "◉ " : "○ "}${m.name}`, (_e, cx) => { this.via = m.name; cx.notify(); }));
+    if (this.pairView) return this.pairPanel(t, choice);
     return v_flex().w_full()
       .child(this.heading(t, "Phone / web panel"))
+      .child(h_flex().pb(4).child(!account().current ? this.disabledButton(t, "st-r-pair-phone", "Pair phone") : this.button(t, "st-r-pair-phone", "Pair phone", (_e, cx) => this.openPair(cx), undefined, "primary")))
       .child(v_flex().w_full().py(8).gap(2)
         .child(choice("lan", "Same Wi-Fi"))
         .child(choice("tailscale", "Through Tailscale"))
