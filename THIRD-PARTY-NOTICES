@@ -2,7 +2,7 @@ HyperOx third-party notices
 =========================
 Regenerate with just notices. See licenses/README.md.
 
-Input-SHA256: c4a8511a0763a7bb74a00541258e6704f696ced8c5fdb7f547778d8ccce2b0be Cargo.lock
+Input-SHA256: aac80d065a2e99039c993af86ba50092e403485c1e2831821fe7900c503cd7a4 Cargo.lock
 Input-SHA256: 33e5f157281bcd7ab9fd2bb2cf9ea02698b7065ecc2e05ab08112840c6e89617 Cargo.toml
 Input-SHA256: c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 LICENSE
 Input-SHA256: e58cb0de2dde300bcda769ca993fde2737f42c0274082f038621ab22975a49e2 about.toml
@@ -13124,7 +13124,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ----------------------------------------------------------------------
 BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License (BSD-3-Clause)
-  curve25519-dalek 5.0.0 — https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
+  curve25519-dalek 5.1.0 — https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
