@@ -1145,6 +1145,7 @@ export default class Settings extends View {
 
   // The pairing view: path, start if needed, a big QR, the link, a one-time countdown and "New code".
   pairPanel(t, choice) {
+    if (!["lan", "tailscale", "tunnel"].includes(this.reach)) this.reach = "lan"; // the pairing view offers three paths only
     const on = this.termRunning("h0x-bridge-web");
     const code = this.pairCode;
     const link = code?.link ?? this.webLink?.pair ?? this.webLink?.url ?? "";
