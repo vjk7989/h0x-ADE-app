@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-02
+
+Per-terminal auto-resume, HyperOx Worktrees in the Worktree dialog, live tokens saved, and a privacy fix for usage. Bundles h0x-core 0.1.23.
+
+### Added
+
+- A per-terminal auto-resume toggle, and an option to start HyperOx at login.
+- The Worktree dialog now uses HyperOx Worktrees: create, switch, merge and remove.
+- Tokens saved update live, with a Refresh button in 0x Modes and Profile.
+
+### Changed
+
+- Visual polish across the app.
+- Every Claude launch records its session through the core, and Token Saver and your other settings now apply to every claude in a HyperOx terminal, including one you type yourself.
+- The "across N big outputs" text is gone from the tokens saved display.
+
+### Fixed
+
+- Usage only covers sessions HyperOx started.
+- Several stability fixes across terminals and windows.
+
 ## [0.1.40] - 2026-11-24
 
 Privacy and stability fixes, updates that go through on Windows, and less CPU in the background. Bundles h0x-core 0.1.21.
