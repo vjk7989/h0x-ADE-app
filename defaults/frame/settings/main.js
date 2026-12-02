@@ -110,7 +110,7 @@ export default class Settings extends View {
     this.remoteNotice = null;
     this.remoteProblem = null;
     this.remoteBusy = {};
-    this.remoteLoading = false;
+    this.remoteLoading = null; // the load in flight, so a second caller waits for it
     this.pairing = null; // {code, expires_ms}
     this.webLink = null; // {url, pair}
     this.webQr = null; // {text, size, rows}
@@ -1022,8 +1022,11 @@ export default class Settings extends View {
   }
 
   async loadRemote() {
-    if (this.remoteLoading) return;
-    this.remoteLoading = true;
+    if (!this.remoteLoading) this.remoteLoading = this.loadRemoteOnce().finally(() => { this.remoteLoading = null; });
+    return this.remoteLoading;
+  }
+
+  async loadRemoteOnce() {
     try {
       const ls = await this.coreJson(["bridge", "ls", "--json"]);
       if (!Array.isArray(ls?.identities)) throw new Error("Couldn't read remote control.");
@@ -1053,8 +1056,6 @@ export default class Settings extends View {
       }
     } catch (e) {
       this.remoteError = e.message ?? String(e);
-    } finally {
-      this.remoteLoading = false;
     }
   }
 
@@ -1131,7 +1132,7 @@ export default class Settings extends View {
       try {
         const r = await this.coreJson(["bridge", "pair", "--transport", "web", "--link", "--json"]);
         const rows = r?.qr?.rows;
-        const ok = typeof r?.link === "string" && r.link !== "" && Array.isArray(rows) && rows.every((x) => typeof x === "string" && /^[01]+$/.test(x)) && r.qr.size > 0 && Number.isFinite(r.qr.size);
+        const ok = typeof r?.link === "string" && r.link !== "" && Array.isArray(rows) && rows.every((x) => typeof x === "string" && /^[01]+$/.test(x)) && Number.isFinite(r.qr.size) && (rows.length === 0 || r.qr.size > 0);
         if (!ok) throw new Error("Couldn't make a new code.");
         this.pairCode = { link: r.link, qr: r.qr, endsAt: Number(r.expires_ms) || 0 }; // expires_ms is an absolute epoch time
         this.pairOld = false;
@@ -1158,6 +1159,7 @@ export default class Settings extends View {
     };
     return v_flex().w_full()
       .child(this.heading(t, "Pair phone"))
+      .child(div().pb(4).text_size(12.5).line_height("18px").text_color(t.dim).child("Pair phone: scan the code once with your phone."))
       .child(v_flex().w_full().py(8).gap(2)
         .child(choice("lan", "Same Wi-Fi", "st-r-pair-reach-"))
         .child(choice("tailscale", "Through Tailscale", "st-r-pair-reach-"))
