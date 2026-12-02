@@ -5119,6 +5119,471 @@ fn settings_remote_stopping_a_bridge_that_is_gone_shows_why(cx: &mut TestAppCont
     assert!(tree.contains("fixture not_found") && tree.contains("Remote control: Unlocked") && tree.contains("st-r-web-stop"), "{tree}");
 }
 
+// EP-A1: the "Pair phone" view. The running panel's ready line carries PAIR_READY (a 1-module QR, 45 px wide);
+// `bridge pair --transport web --link --json` answers with PAIR_FRESH (a 3-module QR, 55 px wide).
+const PAIR_READY: &str = "http://10.0.0.2:7000/#t=ready";
+const PAIR_FRESH: &str = "http://10.0.0.2:7000/#t=fresh";
+const PAIR_LINK_ARGS: [&str; 6] = ["bridge", "pair", "--transport", "web", "--link", "--json"];
+
+// The Remote page's replies with the web panel running (its ready line `ready`) or stopped; `pair` answers `--link`.
+fn pair_replies_with(running: bool, ready: &str, pair: Option<Value>) -> Vec<(&'static str, Value)> {
+    let mut replies = if running { web_replies(ready) } else { remote_replies(bridge_ls(json!([]), false, "set"), json!([])) };
+    replies.push(("bridge qr", core_ok(json!({"size":1, "rows":["1"]}))));
+    replies.push(("run", core_ok(json!({}))));
+    if let Some(reply) = pair {
+        replies.push(("bridge pair --transport web --link --json", reply));
+    }
+    replies
+}
+
+fn pair_replies(running: bool, pair: Option<Value>) -> Vec<(&'static str, Value)> {
+    pair_replies_with(running, &format!("{{\"url\":\"http://10.0.0.2:7000\",\"pair\":\"{PAIR_READY}\"}}\n"), pair)
+}
+
+// A fresh one-time code as `bridge pair --link --json` answers it, expiring at `expires` (epoch ms).
+fn fresh_code(expires: Value) -> Value {
+    core_ok(json!({"link":PAIR_FRESH, "qr":{"size":3, "rows":["101", "010", "111"]}, "expires_ms":expires}))
+}
+
+fn signed_in() -> Value {
+    account_value(&[("u1", "google.com", "vijay")], Some("u1"))
+}
+
+// Presses each button of `ids` once, in order, as clicks would; `double` presses each twice in one frame (a double-click).
+fn press_each(ids: &[&str], double: bool) -> String {
+    let press = if double { "(e, cx) => { onClick(e, cx); onClick(e, cx); }" } else { "onClick" };
+    format!(
+        "const realButton = this.button.bind(this); const want = {}; \
+        this.button = (t, id, label, onClick, ...rest) => {{ if (id === want[0] && !this.press) {{ want.shift(); this.press = {press}; }} return realButton(t, id, label, onClick, ...rest); }};",
+        json!(ids)
+    )
+}
+
+// Settings → `section` as `account`, with `setup` and the presses it arranges; the descriptions before and after each press.
+fn describe_pair(
+    cx: &mut TestAppContext,
+    staged: &Staged,
+    section: &str,
+    account: Value,
+    replies: &[(&str, Value)],
+    setup: &str,
+    presses: usize,
+) -> (String, Rc<RefCell<Calls>>) {
+    let mut p = props();
+    p["section"] = json!(section);
+    let mut values = fixture(true, p, updates("current", "current"));
+    values.insert("account".into(), account);
+    let (trees, calls) = describe_pressing_replying(cx, staged, "frame/settings", values, None, &[], replies, setup, presses);
+    (trees.last().unwrap().clone(), calls)
+}
+
+// Every `bridge pair` call; each one must be the web `--link` form.
+fn link_calls(calls: &Rc<RefCell<Calls>>) -> usize {
+    let c = calls.borrow();
+    let pairs: Vec<&Vec<String>> = c.cores.iter().filter(|a| a.get(..2) == Some(&["bridge".to_string(), "pair".to_string()][..])).collect();
+    assert!(pairs.iter().all(|a| **a == PAIR_LINK_ARGS), "{pairs:?}");
+    pairs.len()
+}
+
+fn kills(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
+    calls.borrow().cores.iter().filter(|a| a.first().map(String::as_str) == Some("kill")).cloned().collect()
+}
+
+fn id_line<'a>(tree: &'a str, id: &str) -> &'a str {
+    let quoted = format!("\"{id}\"");
+    tree.lines().find(|l| l.contains(&quoted)).unwrap_or_else(|| panic!("no {id}: {tree}"))
+}
+
+// The QR box of the pairing view and the grid under it.
+fn pair_qr(tree: &str) -> (&str, &str) {
+    let lines: Vec<&str> = tree.lines().collect();
+    let at = lines.iter().position(|l| l.contains("\"st-r-pair-qr\"")).unwrap_or_else(|| panic!("no QR: {tree}"));
+    let grid = *lines[at + 1..].iter().find(|l| l.contains(".w[Number(")).unwrap_or_else(|| panic!("no grid: {tree}"));
+    (lines[at], grid)
+}
+
+// The lines of the pairing view, from its heading to Back.
+fn pair_view_lines(tree: &str) -> Vec<&str> {
+    let lines: Vec<&str> = tree.lines().collect();
+    let lan = lines.iter().position(|l| l.contains("\"st-r-pair-reach-lan\"")).unwrap_or_else(|| panic!("{tree}"));
+    let start = lines[..lan].iter().rposition(|l| l.contains("Pair phone")).unwrap_or_else(|| panic!("{tree}"));
+    let back = lines.iter().position(|l| l.contains("\"st-r-pair-back\"")).unwrap_or_else(|| panic!("{tree}"));
+    lines[start.saturating_sub(2)..=(back + 1).min(lines.len() - 1)].to_vec()
+}
+
+fn solid_bg() -> String {
+    format!(".bg[Str({})]", fixture(true, props(), updates("current", "current"))["theme"]["solid"])
+}
+
+#[gpui::test]
+fn pair_phone_on_the_remote_page_opens_the_pairing_view_with_a_fresh_code_and_never_restarts(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = pair_replies(true, Some(fresh_code(json!(now_ms() + 65_500))));
+    // Before: the normal view offers a live Pair phone.
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &replies, "", 0);
+    assert!(tree.contains("Phone / web panel") && id_line(&tree, "st-r-pair-phone").contains(":on_click(fn)"), "{tree}");
+    assert!(!tree.contains("st-r-pair-back"), "the pairing view is closed until asked: {tree}");
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &press_each(&["st-r-pair-phone"], false), 1);
+    for want in ["Pair phone", "Same Wi-Fi", "Through Tailscale", "From anywhere (Cloudflare)", "st-r-pair-reach-lan", "st-r-pair-reach-tailscale", "st-r-pair-reach-tunnel", "st-r-pair-link-copy", "st-r-newcode", "New code", "st-r-pair-back"] {
+        assert!(tree.contains(want), "the pairing view lacks {want:?}: {tree}");
+    }
+    assert!(!tree.contains("Through my VPS") && !tree.contains("st-r-pair-reach-vps"), "three paths only: {tree}");
+    assert!(!tree.contains("Phone / web panel") && !tree.contains("st-r-pair-start"), "a running panel needs no start: {tree}");
+    assert!(tree.contains(PAIR_FRESH) && !tree.contains(PAIR_READY), "the fresh code replaces the ready line's: {tree}");
+    assert!(tree.contains("works once · expires in 1:0"), "a padded m:ss countdown from the absolute expires_ms: {tree}");
+    let (qr, grid) = pair_qr(&tree);
+    assert!(qr.contains(".opacity[Number(1.0)]") && grid.contains(".w[Number(55.0)]"), "the fresh QR, not dimmed: {qr} / {grid}");
+    assert!(id_line(&tree, "st-r-newcode").contains(":on_click(fn)"), "{tree}");
+    assert_eq!(link_calls(&calls), 1, "opening on a running panel asks for one fresh code: {:?}", calls.borrow().cores);
+    assert!(starts(&calls).is_empty() && kills(&calls).is_empty(), "the panel is never restarted: {:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
+fn pair_new_code_redraws_the_qr_without_restarting_the_panel(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = pair_replies(true, Some(fresh_code(json!(now_ms() + 600_000))));
+    // Open without a press: the ready line's code is shown.
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, "this.pairView = true;", 0);
+    assert!(tree.contains(PAIR_READY) && pair_qr(&tree).1.contains(".w[Number(45.0)]"), "{tree}");
+    assert_eq!(link_calls(&calls), 0, "{:?}", calls.borrow().cores);
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert!(tree.contains(PAIR_FRESH) && !tree.contains(PAIR_READY), "{tree}");
+    assert!(pair_qr(&tree).1.contains(".w[Number(55.0)]"), "the QR is redrawn from the new code: {tree}");
+    assert!(tree.contains("works once · expires in 10:0") || tree.contains("works once · expires in 9:5"), "{tree}");
+    assert_eq!(link_calls(&calls), 1, "{:?}", calls.borrow().cores);
+    assert!(starts(&calls).is_empty() && kills(&calls).is_empty(), "no restart: {:?}", calls.borrow().cores);
+    assert!(!tree.contains("Couldn't make a new code.") && !tree.contains("st-r-pair-old"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_expired_code_is_dimmed_says_expired_and_makes_new_code_primary(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let solid = solid_bg();
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    for (label, expires) in [("a second ago", json!(now_ms() - 1000)), ("exactly now", json!(now_ms())), ("a day ago", json!(now_ms() - 86_400_000)), ("negative", json!(-5))] {
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(fresh_code(expires))), &setup, 1);
+        assert!(tree.contains("Expired") && !tree.contains("works once"), "{label}: {tree}");
+        let (qr, _) = pair_qr(&tree);
+        assert!(qr.contains(".opacity[Number(0.25)]"), "{label}: the QR is dimmed: {qr}");
+        let new_code = id_line(&tree, "st-r-newcode");
+        assert!(new_code.contains(&solid) && new_code.contains(":on_click(fn)"), "{label}: New code is the primary action: {new_code}");
+    }
+    // A live code: not dimmed, New code is not primary.
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(fresh_code(json!(now_ms() + 300_000)))), &setup, 1);
+    assert!(!tree.contains("Expired") && pair_qr(&tree).0.contains(".opacity[Number(1.0)]"), "{tree}");
+    assert!(!id_line(&tree, "st-r-newcode").contains(&solid), "{tree}");
+    // The ready line's own expires_ms in the past: the ready code is expired too.
+    let ready = format!("{{\"url\":\"http://10.0.0.2:7000\",\"pair\":\"{PAIR_READY}\",\"expires_ms\":{}}}\n", now_ms() - 1000);
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies_with(true, &ready, None), "this.pairView = true;", 0);
+    assert!(tree.contains(PAIR_READY) && tree.contains("Expired") && pair_qr(&tree).0.contains(".opacity[Number(0.25)]"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_countdown_without_a_usable_expiry_shows_no_countdown_and_never_nan(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    let qr = json!({"size":3, "rows":["101", "010", "111"]});
+    for (label, reply) in [
+        ("missing", core_ok(json!({"link":PAIR_FRESH, "qr":qr}))),
+        ("null", fresh_code(Value::Null)),
+        ("a word", fresh_code(json!("soon"))),
+        ("zero", fresh_code(json!(0))),
+    ] {
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(reply)), &setup, 1);
+        assert!(tree.contains(PAIR_FRESH) && tree.contains("Scan with your phone"), "{label}: {tree}");
+        assert!(!tree.contains("works once") && !tree.contains("Expired") && !tree.contains("NaN"), "{label}: no countdown: {tree}");
+        assert!(pair_qr(&tree).0.contains(".opacity[Number(1.0)]"), "{label}: {tree}");
+    }
+    // Ten years away: a large count, never NaN or Infinity.
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(fresh_code(json!(now_ms() + 10 * 365 * 86_400_000)))), &setup, 1);
+    assert!(tree.contains("works once · expires in ") && !tree.contains("NaN") && !tree.contains("Infinity"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_new_code_with_a_malformed_answer_keeps_the_ready_code_and_says_why(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    let far = now_ms() + 600_000;
+    for (label, reply) in [
+        ("not JSON", json!({"code":0, "stdout":"<html>oops", "stderr":""})),
+        ("empty", json!({"code":0, "stdout":"", "stderr":""})),
+        ("null", core_ok(Value::Null)),
+        ("link not a string", core_ok(json!({"link":7, "qr":{"size":1, "rows":["1"]}, "expires_ms":far}))),
+        ("qr missing", core_ok(json!({"link":PAIR_FRESH, "expires_ms":far}))),
+        ("rows missing", core_ok(json!({"link":PAIR_FRESH, "qr":{"size":3}, "expires_ms":far}))),
+        ("rows not a list", core_ok(json!({"link":PAIR_FRESH, "qr":{"size":3, "rows":"101"}, "expires_ms":far}))),
+        ("size missing", core_ok(json!({"link":PAIR_FRESH, "qr":{"rows":["1"]}, "expires_ms":far}))),
+    ] {
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(reply)), &setup, 1);
+        assert_eq!(link_calls(&calls), 1, "{label}");
+        assert!(tree.contains("Couldn't make a new code."), "{label}: the problem banner says so: {tree}");
+        assert!(tree.contains(PAIR_READY) && !tree.contains(PAIR_FRESH), "{label}: the ready code stays: {tree}");
+        assert!(pair_qr(&tree).1.contains(".w[Number(45.0)]"), "{label}: the ready QR stays: {tree}");
+        assert!(!tree.contains("st-r-pair-old") && !tree.contains("NaN"), "{label}: {tree}");
+        assert!(starts(&calls).is_empty() && kills(&calls).is_empty(), "{label}: {:?}", calls.borrow().cores);
+    }
+}
+
+#[gpui::test]
+fn pair_new_code_with_empty_qr_rows_still_shows_the_link_and_copy(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    let reply = core_ok(json!({"link":PAIR_FRESH, "qr":{"size":0, "rows":[]}, "expires_ms":now_ms() + 600_000}));
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(reply)), &setup, 1);
+    assert!(tree.contains(PAIR_FRESH) && tree.contains("st-r-pair-link-copy") && tree.contains("works once"), "{tree}");
+    assert!(!tree.contains("NaN"), "{tree}");
+}
+
+// Suspected bug: newCode accepts any array as rows (loadRemote checks every row is a string); qrGrid then calls
+// `row.match` on a number and the render throws. A non-string row should fall back like the ready-line QR does.
+#[gpui::test]
+fn pair_new_code_with_non_string_qr_rows_falls_back_to_the_link(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    let reply = core_ok(json!({"link":PAIR_FRESH, "qr":{"size":2, "rows":[1, 0]}, "expires_ms":now_ms() + 600_000}));
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(reply)), &setup, 1);
+    assert!(tree.contains("Cannot draw the QR code; use the link below.") || tree.contains("Couldn't make a new code."), "{tree}");
+    assert!(tree.contains("st-r-pair-link-copy"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_with_a_core_that_rejects_link_keeps_the_ready_code_and_says_to_update(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    for (label, stderr) in [
+        ("unexpected argument", "error: unexpected argument '--link' found\n\nUsage: h0x-core bridge pair --transport <TRANSPORT> --json\n\nFor more information, try '--help'.\n"),
+        ("unrecognized", "error: unrecognized option '--link'\n"),
+        ("Unknown argument", "Unknown argument: --link\n"),
+    ] {
+        let old = json!({"code":2, "stdout":"", "stderr":stderr});
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(old)), &setup, 1);
+        assert_eq!(link_calls(&calls), 1, "{label}");
+        assert!(tree.contains("st-r-pair-old") && tree.contains("Update HyperOx core for new codes without restarting"), "{label}: {tree}");
+        assert!(tree.contains(PAIR_READY) && pair_qr(&tree).1.contains(".w[Number(45.0)]"), "{label}: the ready-line QR stays: {tree}");
+        assert!(!tree.contains("--link") && !tree.contains("Update h0x-core to use remote control."), "{label}: the raw refusal is not a problem banner: {tree}");
+        assert!(starts(&calls).is_empty() && kills(&calls).is_empty(), "{label}: {:?}", calls.borrow().cores);
+        assert!(id_line(&tree, "st-r-newcode").contains(":on_click(fn)"), "{label}: New code stays pressable: {tree}");
+    }
+}
+
+#[gpui::test]
+fn pair_new_code_when_no_panel_is_running_shows_the_core_error_in_the_banner(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    let message = "No phone panel is running. Start it from Settings → Remote.";
+    let refusal = json!({"code":1, "stdout":"", "stderr":json!({"error":{"kind":"not_running", "message":message, "hint":""}}).to_string()});
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(refusal)), &setup, 1);
+    assert_eq!(link_calls(&calls), 1);
+    assert!(tree.contains(message), "{tree}");
+    assert!(!tree.contains("st-r-pair-old") && !tree.contains("Update HyperOx core"), "not mistaken for an old core: {tree}");
+    assert!(tree.contains(PAIR_READY), "{tree}");
+    assert!(starts(&calls).is_empty() && kills(&calls).is_empty(), "no silent restart: {:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
+fn pair_new_code_double_click_or_while_busy_makes_at_most_one_call(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = pair_replies(true, Some(fresh_code(json!(now_ms() + 600_000))));
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], true));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert_eq!(link_calls(&calls), 1, "a double-click asks once: {:?}", calls.borrow().cores);
+    assert!(tree.contains(PAIR_FRESH), "{tree}");
+    // A call still running: the button shows it is busy and a press asks nothing.
+    let setup = format!("this.pairView = true; this.remoteBusy.newcode = true; {}", press_each(&["st-r-newcode"], false));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert_eq!(link_calls(&calls), 0, "{:?}", calls.borrow().cores);
+    let lines: Vec<&str> = tree.lines().collect();
+    let at = lines.iter().position(|l| l.contains("\"st-r-newcode\"")).unwrap_or_else(|| panic!("{tree}"));
+    assert!(lines[at..(at + 3).min(lines.len())].iter().any(|l| l.contains('…')), "busy label: {tree}");
+    assert!(tree.contains(PAIR_READY), "{tree}");
+}
+
+// The choice rows' handler is not a button, so the press does what their on_click does: set the path and redraw.
+#[gpui::test]
+fn pair_switching_the_path_while_running_never_restarts_the_panel(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = pair_replies(true, Some(fresh_code(json!(now_ms() + 600_000))));
+    let setup = "this.pairView = true; this.press = (_e, cx) => { this.reach = 'tunnel'; cx.notify(); };";
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, setup, 1);
+    assert!(id_line(&tree, "st-r-pair-reach-tunnel").contains(":on_click(fn)"), "{tree}");
+    let lines: Vec<&str> = tree.lines().collect();
+    let tunnel = lines.iter().position(|l| l.contains("\"st-r-pair-reach-tunnel\"")).unwrap();
+    assert!(lines[tunnel..(tunnel + 3).min(lines.len())].iter().any(|l| l.contains('◉')), "the new path is chosen: {tree}");
+    assert!(tree.contains("Traffic passes through Cloudflare."), "{tree}");
+    assert!(starts(&calls).is_empty() && kills(&calls).is_empty() && link_calls(&calls) == 0, "no silent restart or new code: {:?}", calls.borrow().cores);
+    assert!(tree.contains(PAIR_READY) && pair_qr(&tree).1.contains(".w[Number(45.0)]"), "the running panel's code stays: {tree}");
+}
+
+// Suspected bug: a path chosen earlier on the normal view ("Through my VPS") is not one of the pairing view's
+// three, so no path shows as chosen and "Start and show QR" would start the VPS path the view never offered.
+#[gpui::test]
+fn pair_view_always_shows_one_of_its_three_paths_chosen(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for reach in ["lan", "tailscale", "tunnel", "vps"] {
+        let setup = format!("this.reach = '{reach}'; this.pairView = true;");
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), &setup, 0);
+        let region = pair_view_lines(&tree);
+        assert_eq!(region.iter().filter(|l| l.contains('◉')).count(), 1, "{reach}: one path is chosen: {tree}");
+    }
+}
+
+#[gpui::test]
+fn pair_back_returns_to_the_normal_view(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = pair_replies(true, Some(fresh_code(json!(now_ms() + 600_000))));
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-pair-back"], false));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert!(tree.contains("Phone / web panel") && tree.contains("st-r-pair-phone") && tree.contains("st-r-web-stop"), "{tree}");
+    assert!(!tree.contains("st-r-pair-back") && !tree.contains("st-r-newcode") && !tree.contains("Or run `h0x --pair`"), "{tree}");
+    assert!(starts(&calls).is_empty() && kills(&calls).is_empty() && link_calls(&calls) == 0, "{:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
+fn pair_buttons_are_disabled_signed_out_and_live_signed_in(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let signed_out = account_value(&[], None);
+    // (section, running, setup, the button)
+    let cases = [
+        ("remote", false, "", "st-r-pair-phone"),
+        ("machines", false, "", "st-m-pair-phone"),
+        ("remote", false, "this.pairView = true;", "st-r-pair-start"),
+        ("remote", true, "this.pairView = true;", "st-r-newcode"),
+    ];
+    for (section, running, setup, id) in cases {
+        let (tree, calls) = describe_pair(cx, &staged, section, signed_out.clone(), &pair_replies(running, None), setup, 0);
+        let line = id_line(&tree, id);
+        assert!(!line.contains(":on_click(fn)") && !line.contains(".cursor_pointer") && !line.contains(".opacity["), "signed out, {id} is disabled: {line}");
+        assert!(link_calls(&calls) == 0 && starts(&calls).is_empty(), "{id}: {:?}", calls.borrow().cores);
+        if setup.contains("pairView") {
+            assert!(tree.contains("Or run `h0x --pair` in a terminal") && tree.contains("st-r-pair-cmd-copy"), "the terminal hint stays signed out: {tree}");
+        }
+        // Then signed in: the same button is live.
+        let (tree, _) = describe_pair(cx, &staged, section, signed_in(), &pair_replies(running, None), setup, 0);
+        assert!(id_line(&tree, id).contains(":on_click(fn)"), "signed in, {id} is live: {tree}");
+    }
+}
+
+#[gpui::test]
+fn pair_phone_on_the_machines_page_switches_to_the_remote_pairing_view(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (tree, _) = describe_pair(cx, &staged, "machines", signed_in(), &pair_replies(false, None), "", 0);
+    let line = id_line(&tree, "st-m-pair-phone");
+    assert!(line.contains(":on_click(fn)") && line.contains(&solid_bg()), "a live primary button under Mobile app: {line}");
+    assert!(tree.find("st-m-apk").unwrap() < tree.find("st-m-pair-phone").unwrap(), "{tree}");
+    let (tree, calls) = describe_pair(cx, &staged, "machines", signed_in(), &pair_replies(false, None), &press_each(&["st-m-pair-phone"], false), 1);
+    assert!(tree.contains("Control your terminals from your phone") && !tree.contains("st-m-apk"), "the Remote section is shown: {tree}");
+    assert!(tree.contains("st-r-pair-back") && tree.contains("st-r-pair-start") && tree.contains("Start and show QR"), "in its pairing view: {tree}");
+    assert!(starts(&calls).is_empty() && link_calls(&calls) == 0, "opening starts nothing: {:?}", calls.borrow().cores);
+}
+
+// Suspected bug: openPair checks termRunning() before the Remote page has loaded, so from the Machines page a
+// running panel never gets the fresh code the Remote page's entry asks for; the ready line's (maybe used) code shows.
+#[gpui::test]
+fn pair_phone_on_the_machines_page_asks_a_running_panel_for_a_fresh_code_too(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = pair_replies(true, Some(fresh_code(json!(now_ms() + 600_000))));
+    let (tree, calls) = describe_pair(cx, &staged, "machines", signed_in(), &replies, &press_each(&["st-m-pair-phone"], false), 1);
+    assert!(tree.contains("st-r-pair-back"), "{tree}");
+    assert_eq!(link_calls(&calls), 1, "as from the Remote page: {:?}", calls.borrow().cores);
+    assert!(tree.contains(PAIR_FRESH), "{tree}");
+}
+
+#[gpui::test]
+fn pair_start_and_show_qr_runs_the_existing_start_once_with_the_chosen_path(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), &press_each(&["st-r-pair-phone"], false), 1);
+    let line = id_line(&tree, "st-r-pair-start");
+    assert!(line.contains(":on_click(fn)") && line.contains(&solid_bg()) && tree.contains("Start and show QR"), "{tree}");
+    assert!(!tree.contains("st-r-pair-qr") && !tree.contains("st-r-newcode"), "nothing to scan before it runs: {tree}");
+    for (reach, tail) in [("lan", vec!["--lan"]), ("tailscale", vec!["--tailscale"]), ("tunnel", vec!["--tunnel", "--yes"])] {
+        let setup = format!("this.reach = '{reach}'; {}", press_each(&["st-r-pair-phone", "st-r-pair-start"], true));
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), &setup, 2);
+        let runs = starts(&calls);
+        assert_eq!(runs.len(), 1, "{reach}: a double-click starts once: {runs:?}");
+        let mut want = vec!["run", "--bg", "--keep", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web", "--", "h0x-core", "bridge", "web", "--json"];
+        want.extend(tail);
+        assert_eq!(runs[0], want, "{reach}");
+        assert_eq!(link_calls(&calls), 0, "{reach}: no code is asked of a stopped panel: {:?}", calls.borrow().cores);
+    }
+}
+
+#[gpui::test]
+fn pair_copy_buttons_copy_the_link_and_the_terminal_command(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = pair_replies(true, Some(fresh_code(json!(now_ms() + 600_000))));
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-pair-link-copy", "st-r-pair-cmd-copy"], false));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 2);
+    assert!(tree.contains("Or run `h0x --pair` in a terminal"), "{tree}");
+    let c = calls.borrow();
+    let copies: Vec<&Vec<Value>> = c.effects.iter().filter(|(n, _)| n == "copyText").map(|(_, a)| a).collect();
+    assert_eq!(copies, [&vec![json!(PAIR_READY)], &vec![json!("h0x --pair")]], "{:?}", c.effects);
+    let toasts: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "notify").map(|(_, a)| &a[0]).collect();
+    assert!(toasts.iter().all(|t| t["title"] == "Copied"), "{:?}", c.effects);
+    // The terminal hint is shown on a stopped panel too.
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), "this.pairView = true;", 0);
+    assert!(tree.contains("Or run `h0x --pair` in a terminal") && tree.contains("st-r-pair-cmd-copy"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_a_very_long_link_may_shrink_and_keeps_its_copy_button(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = format!("http://10.0.0.2:7000/#t={}", "a".repeat(600));
+    let reply = core_ok(json!({"link":long, "qr":{"size":1, "rows":["1"]}, "expires_ms":now_ms() + 600_000}));
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(reply)), &setup, 1);
+    assert!(tree.contains(&long), "the whole link is there to copy: {tree}");
+    let lines: Vec<&str> = tree.lines().collect();
+    let at = lines.iter().position(|l| l.contains("\"st-r-link\"")).unwrap_or_else(|| panic!("{tree}"));
+    assert!(lines[at].contains(".flex_1") && lines[at].contains(".min_w[Number(0.0)]"), "the link may shrink: {}", lines[at]);
+    assert!(lines[at..].iter().any(|l| l.contains("\"st-r-pair-link-copy\"")), "Copy follows the link: {tree}");
+}
+
+#[gpui::test]
+fn pair_view_uses_only_theme_colours_besides_the_qr(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let theme = fixture(true, props(), updates("current", "current"))["theme"].clone();
+    let mut allowed: BTreeSet<String> = theme.as_object().unwrap().values().filter_map(Value::as_str).map(str::to_lowercase).collect();
+    allowed.extend(["#000000".to_string(), "#ffffff".to_string()]); // the QR's modules: black on white in every theme
+    let press = format!("this.pairView = true; {}", press_each(&["st-r-newcode"], false));
+    let old = json!({"code":2, "stdout":"", "stderr":"error: unexpected argument '--link' found\n"});
+    let cases: [(&str, bool, Option<Value>, &str, usize); 4] = [
+        ("stopped", false, None, "this.pairView = true;", 0),
+        ("live", true, Some(fresh_code(json!(now_ms() + 600_000))), &press, 1),
+        ("expired", true, Some(fresh_code(json!(now_ms() - 1000))), &press, 1),
+        ("old core", true, Some(old), &press, 1),
+    ];
+    for (label, running, reply, setup, presses) in cases {
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(running, reply), setup, presses);
+        for line in pair_view_lines(&tree) {
+            for part in line.split("Str(\"#").skip(1) {
+                let hex = format!("#{}", part.split('"').next().unwrap()).to_lowercase();
+                assert!(allowed.contains(&hex), "{label}: {hex} is not a theme colour: {line}");
+            }
+        }
+    }
+}
+
 #[gpui::test]
 fn settings_remote_activity_keeps_the_newest_twenty_newest_first(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
