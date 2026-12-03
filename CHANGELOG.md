@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 0x Modes explains what Token Saver counts while it shows 0 tokens saved.
+
 ## [0.1.41] - 2026-12-02
 
 Per-terminal auto-resume, HyperOx Worktrees in the Worktree dialog, live tokens saved, and a privacy fix for usage. Bundles h0x-core 0.1.23.
