@@ -292,11 +292,13 @@ mod keychain {
             quote(value),
             quote(keychain)
         );
-        run(SECURITY, &["-i"], cmd.as_bytes(), i32::MAX)?;
-        if verified(value, get(keychain, name).ok().flatten()) {
+        let written = run(SECURITY, &["-i"], cmd.as_bytes(), i32::MAX);
+        if written.is_ok() && verified(value, get(keychain, name).ok().flatten()) {
             Ok(())
         } else {
             tracing::warn!("the keychain did not keep the secret; falling back to the owner-only file");
+            // `get` reads the keychain first: a wrong or stale item must not shadow the file.
+            let _ = del(keychain, name);
             Err(io::Error::other("the keychain did not keep the secret"))
         }
     }
