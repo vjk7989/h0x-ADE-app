@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.42] - 2026-12-05
+
+Pair your phone in one step, a macOS sign-in fix, and a clearer Token Saver. Bundles h0x-core 0.1.24.
+
+### Added
+
+- Pair phone: Settings > Remote shows a QR code and link to pair the HyperOx phone app, over the same Wi-Fi, Tailscale, Cloudflare or your VPS.
+
 ### Changed
 
 - 0x Modes explains what Token Saver counts while it shows 0 tokens saved.
