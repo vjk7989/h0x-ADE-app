@@ -78,6 +78,12 @@ pub fn del(dir: &Path, name: &str) -> io::Result<()> {
     stored
 }
 
+/// Whether the keychain read-back proves the write: it must be exactly what was written.
+#[cfg(any(target_os = "macos", test))]
+fn verified(written: &str, read_back: Option<String>) -> bool {
+    read_back.as_deref() == Some(written)
+}
+
 /// The owner-only file used when the OS store is unusable.
 #[cfg(unix)]
 fn put_file(dir: &Path, name: &str, value: &str) -> io::Result<()> {
@@ -92,17 +98,17 @@ fn put_file(dir: &Path, name: &str, value: &str) -> io::Result<()> {
 }
 
 /// How long a `security` / `secret-tool` call may take before it counts as unusable.
-#[cfg(all(unix, not(test)))]
+#[cfg(any(target_os = "macos", all(unix, not(test))))]
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Runs `program` with `input` on stdin; its stdout when it exits 0, `Ok(None)` for exit
 /// code `not_found`. Errors never carry the output. A tool that outlives [`TIMEOUT`] is killed.
-#[cfg(all(unix, not(test)))]
+#[cfg(any(target_os = "macos", all(unix, not(test))))]
 fn run(program: &str, args: &[&str], input: &[u8], not_found: i32) -> io::Result<Option<Vec<u8>>> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     let mut child =
-        Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let _ = stdin.write_all(input); // a tool that exits early is judged by its status
     drop(stdin);
@@ -110,6 +116,12 @@ fn run(program: &str, args: &[&str], input: &[u8], not_found: i32) -> io::Result
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
         let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let err_reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stderr.read_to_end(&mut out);
         out
     });
     let deadline = std::time::Instant::now() + TIMEOUT;
@@ -125,14 +137,23 @@ fn run(program: &str, args: &[&str], input: &[u8], not_found: i32) -> io::Result
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     let stdout = reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
     match status.code() {
+        // `security -i` exits 0 even when the command it ran failed: it says so on stderr.
+        Some(0) if args == ["-i"] && !stderr.iter().all(u8::is_ascii_whitespace) => {
+            // Only `security:` lines are logged: they name the failure, not the command.
+            let text = String::from_utf8_lossy(&stderr);
+            let first = text.lines().next().filter(|l| l.starts_with("security:")).unwrap_or("(no detail)");
+            tracing::warn!("{program} -i reported an error: {first}");
+            Err(io::Error::other(format!("{program} -i reported an error")))
+        }
         Some(0) => Ok(Some(stdout)),
         Some(code) if code == not_found => Ok(None),
         code => Err(io::Error::other(format!("{program} failed ({code:?})"))),
     }
 }
 
-#[cfg(all(unix, not(test)))]
+#[cfg(any(target_os = "macos", all(unix, not(test))))]
 fn text(out: Vec<u8>) -> String {
     String::from_utf8_lossy(&out).trim().to_string()
 }
@@ -229,8 +250,9 @@ mod imp {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
-mod imp {
+/// The login keychain through `security`; every call names the keychain file.
+#[cfg(target_os = "macos")]
+mod keychain {
     use super::*;
 
     const SECURITY: &str = "/usr/bin/security";
@@ -245,7 +267,7 @@ mod imp {
 
     /// The user's login keychain, named on every call so `security` never asks which
     /// one to use. Without the file `security` would wait on a dialog, so that is "unusable".
-    fn keychain() -> io::Result<String> {
+    pub fn login() -> io::Result<String> {
         let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("no HOME"))?;
         let path = Path::new(&home).join("Library/Keychains/login.keychain-db");
         if !path.is_file() {
@@ -254,31 +276,56 @@ mod imp {
         Ok(path.to_string_lossy().into_owned())
     }
 
-    pub fn get(_: &Path, name: &str) -> io::Result<Option<String>> {
-        let args = ["find-generic-password", "-s", SERVICE, "-a", name, "-w", &keychain()?];
-        match run(SECURITY, &args, b"", NOT_FOUND) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None), // no keychain: nothing was stored
-            found => Ok(found?.map(text)),
-        }
+    pub fn get(keychain: &str, name: &str) -> io::Result<Option<String>> {
+        let args = ["find-generic-password", "-s", SERVICE, "-a", name, "-w", keychain];
+        run(SECURITY, &args, b"", NOT_FOUND).map(|found| found.map(text))
     }
 
-    pub fn put(_: &Path, name: &str, value: &str) -> io::Result<()> {
+    /// Writes, then reads back: `security -i` can fail yet exit 0, and a secret that is
+    /// not provably in the keychain must go to the file instead.
+    pub fn put(keychain: &str, name: &str, value: &str) -> io::Result<()> {
         // The command, with the secret in it, goes over stdin, never argv.
         let cmd = format!(
             "add-generic-password -U -s {} -a {} -w {} {}\n",
             quote(SERVICE),
             quote(name),
             quote(value),
-            quote(&keychain()?)
+            quote(keychain)
         );
-        run(SECURITY, &["-i"], cmd.as_bytes(), i32::MAX).map(|_| ())
+        run(SECURITY, &["-i"], cmd.as_bytes(), i32::MAX)?;
+        if verified(value, get(keychain, name).ok().flatten()) {
+            Ok(())
+        } else {
+            tracing::warn!("the keychain did not keep the secret; falling back to the owner-only file");
+            Err(io::Error::other("the keychain did not keep the secret"))
+        }
+    }
+
+    pub fn del(keychain: &str, name: &str) -> io::Result<()> {
+        let args = ["delete-generic-password", "-s", SERVICE, "-a", name, keychain];
+        run(SECURITY, &args, b"", NOT_FOUND).map(|_| ())
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+mod imp {
+    use super::*;
+
+    pub fn get(_: &Path, name: &str) -> io::Result<Option<String>> {
+        match keychain::login().and_then(|kc| keychain::get(&kc, name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None), // no keychain: nothing was stored
+            found => found,
+        }
+    }
+
+    pub fn put(_: &Path, name: &str, value: &str) -> io::Result<()> {
+        keychain::put(&keychain::login()?, name, value)
     }
 
     pub fn del(_: &Path, name: &str) -> io::Result<()> {
-        let args = ["delete-generic-password", "-s", SERVICE, "-a", name, &keychain()?];
-        match run(SECURITY, &args, b"", NOT_FOUND) {
+        match keychain::login().and_then(|kc| keychain::del(&kc, name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            done => done.map(|_| ()),
+            done => done,
         }
     }
 }
@@ -364,5 +411,44 @@ mod tests {
             assert_eq!(std::fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_counts_only_when_the_read_back_is_identical() {
+        assert!(verified("tok", Some("tok".into())));
+        assert!(!verified("tok", Some("tok2".into())));
+        assert!(!verified("tok", Some(String::new())));
+        assert!(!verified("tok", None));
+        assert!(verified("", Some(String::new())));
+        assert!(!verified("", None));
+    }
+
+    /// The real `security` tool against a throwaway keychain (never the login one).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_keychain_round_trips_and_a_refused_write_is_an_error() {
+        use std::process::Command;
+        let dir = scratch("keychain");
+        std::fs::create_dir_all(&dir).unwrap();
+        let kc = dir.join("t.keychain-db");
+        let kc = kc.to_str().unwrap();
+        let sec = |args: &[&str]| Command::new("/usr/bin/security").args(args).status().unwrap().success();
+        assert!(sec(&["create-keychain", "-p", "pw", kc]));
+        assert!(sec(&["unlock-keychain", "-p", "pw", kc]));
+
+        let value = r#"a b "quoted" back\slash 'x'"#;
+        let result = (|| {
+            keychain::put(kc, "account.t1", value)?;
+            assert_eq!(keychain::get(kc, "account.t1")?.as_deref(), Some(value));
+            keychain::del(kc, "account.t1")?;
+            assert_eq!(keychain::get(kc, "account.t1")?, None);
+            io::Result::Ok(())
+        })();
+        let missing = dir.join("none.keychain-db");
+        let refused = keychain::put(missing.to_str().unwrap(), "account.t2", "v");
+        sec(&["delete-keychain", kc]);
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+        assert!(refused.is_err(), "a write the keychain refused must not count as stored");
     }
 }
