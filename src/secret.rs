@@ -628,9 +628,10 @@ mod tests {
         let refused = keychain::put(&kc.path, "account.l", "after-lock-secret");
         assert!(refused.is_err(), "a write to a locked keychain must not count as stored");
         assert!(!refused.unwrap_err().to_string().contains("after-lock-secret"));
-        // Unlocked again, the old value is still there: the refused write changed nothing.
+        // Unlocked again, no stale item is left: `secret::get` reads the keychain first, so the old
+        // value would shadow the new one that `secret::put` keeps in the file (ADR-143).
         assert!(kc.sec(&["unlock-keychain", "-p", "pw", &kc.path]));
-        assert_eq!(keychain::get(&kc.path, "account.l").unwrap().as_deref(), Some("before-lock"));
+        assert_eq!(keychain::get(&kc.path, "account.l").unwrap(), None);
     }
 
     #[cfg(target_os = "macos")]
@@ -638,11 +639,15 @@ mod tests {
     fn security_i_with_anything_on_stderr_is_an_error_and_never_echoes_the_secret() {
         // An unknown command: `security -i` says so on stderr and still exits 0.
         assert!(run("/usr/bin/security", &["-i"], b"no-such-command\n", i32::MAX).is_err());
-        // A write to a keychain that does not exist, the secret in the command.
+        // A write to a keychain that does not exist: `security -i` exits 0 with nothing on stderr
+        // (seen on macos-15 CI), the original bug. The read-back in `put` is what refuses it.
         let dir = scratch("kc-stderr");
         let missing = dir.join("none.keychain-db");
         let cmd = format!("add-generic-password -U -s h0x-ade -a account.s -w s3cret-marker \"{}\"\n", missing.display());
-        let err = run("/usr/bin/security", &["-i"], cmd.as_bytes(), i32::MAX).unwrap_err();
+        if let Err(e) = run("/usr/bin/security", &["-i"], cmd.as_bytes(), i32::MAX) {
+            assert!(!e.to_string().contains("s3cret-marker"));
+        }
+        let err = keychain::put(&missing.display().to_string(), "account.s", "s3cret-marker").unwrap_err();
         assert!(!err.to_string().contains("s3cret-marker"));
         // Empty input: no command ran, nothing on stderr, so success with no output.
         assert!(run("/usr/bin/security", &["-i"], b"", i32::MAX).is_ok());
