@@ -3490,6 +3490,21 @@ fn settings_0x_modes_tokens_saved_line_comes_from_one_gate_stats_call_made_when_
     }
 }
 
+#[gpui::test]
+fn settings_0x_modes_zero_hint_shows_only_with_token_saver_on_and_no_tokens_saved(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let zero = r#"{"tokens_saved":0,"outputs":0,"bytes_in":0,"bytes_shown":0}"#;
+    let five = r#"{"tokens_saved":5,"outputs":1,"bytes_in":9,"bytes_shown":1}"#;
+    let off = Some(r#"{"token_saver": false}"#);
+    for (stats, file, shown) in [(zero, None, true), (five, None, false), (zero, off, false), ("not json", None, false)] {
+        let replies = [("gate stats --json", gate_stats_reply(0, stats))];
+        let (trees, _calls) = describe_pressing_replying(cx, &staged, "frame/settings", info_values(), file, &[], &replies, OPEN_MODES, 1);
+        assert_eq!(trees[1].contains("st-modes-zero-hint"), shown, "{stats} {file:?}: {}", trees[1]);
+        assert_eq!(trees[1].contains("big enough to shrink."), shown, "{stats} {file:?}: {}", trees[1]);
+    }
+}
+
 // Refresh runs the stats call again, as the button does; a second press while one is in flight asks nothing more.
 #[gpui::test]
 fn settings_0x_modes_refresh_asks_the_core_again_and_shows_the_new_total(cx: &mut TestAppContext) {

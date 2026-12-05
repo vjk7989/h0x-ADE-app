@@ -1412,6 +1412,9 @@ export default class Settings extends View {
       .child(h_flex().pt(8).pb(4).gap(10).items_center().text_size(12.5).text_color(t.muted)
         .child(div().child(`Tokens saved: ${this.savedText()}`))
         .child(this.button(t, "st-modes-refresh", this.savedLoading ? "Refreshing…" : "Refresh", (_e, cx) => this.refreshSaved(cx))))
+      .when(on && this.saved !== null && typeof this.saved === "object" && !(Number(this.saved.tokens_saved) > 0), (el) =>
+        el.child(div().id("st-modes-zero-hint").pb(4).text_size(12.5).line_height("18px").text_color(t.dim)
+          .child("Counts Claude Code started in a HyperOx tab, when a Bash, Read or Grep output is big enough to shrink.")))
       .child(soon("Security"))
       .child(soon("ZK Proofs"))
       .child(soon("Observability"));
