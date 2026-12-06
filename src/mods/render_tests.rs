@@ -7423,8 +7423,8 @@ fn files_panel_opens_any_new_file_in_the_editor_but_a_later_click_on_a_picture_g
     assert_eq!(disk.borrow().opens.len(), 1);
 }
 
-// A click decides by the last extension only: `.ENV` in capitals is text, but `.env.local`, `.env.example` and
-// `.envrc` end in another extension and go to the system (current behaviour, the same as links.rs).
+// A click reads `.env` files as text: by the last extension (`.ENV` in capitals) or a name starting `.env`
+// (`.env.local`, `.envrc`). `a.env.example` and `x.envrc` end in another extension and go to the system.
 #[gpui::test]
 fn files_panel_reads_env_names_by_their_last_extension_only(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
@@ -7432,17 +7432,19 @@ fn files_panel_reads_env_names_by_their_last_extension_only(cx: &mut TestAppCont
     let disk = files_disk(&[
         ("/fixture/project/UPPER.ENV", "A=1\n"),
         ("/fixture/project/Mixed.Env", "A=1\n"),
+        ("/fixture/project/.env", "A=1\n"),
         ("/fixture/project/.env.local", "A=1\n"),
+        ("/fixture/project/.envrc", "A=1\n"),
         ("/fixture/project/a.env.example", "A=1\n"),
         ("/fixture/project/x.envrc", "A=1\n"),
     ]);
     let opens = |disk: &Rc<RefCell<FilesDisk>>| disk.borrow().opens.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
-    for name in ["UPPER.ENV", "Mixed.Env"] {
+    for name in ["UPPER.ENV", "Mixed.Env", ".env", ".env.local", ".envrc"] {
         let tree = describe_files(cx, &staged, files_values(idle_agent()), &disk, &format!("this.show({}, cx);", serde_json::to_string(name).unwrap()));
         assert!(opens(&disk).is_empty(), "{name} is read, not handed over: {tree}");
         assert!(!tree.contains("Opened in its default app"), "{name}: {tree}");
     }
-    for name in [".env.local", "a.env.example", "x.envrc"] {
+    for name in ["a.env.example", "x.envrc"] {
         let tree = describe_files(cx, &staged, files_values(idle_agent()), &disk, &format!("this.show({}, cx);", serde_json::to_string(name).unwrap()));
         assert_eq!(opens(&disk).last(), Some(&format!("/fixture/project/{name}")), "{name}: {tree}");
         assert!(tree.contains("Opened in its default app"), "{name}: {tree}");

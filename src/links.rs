@@ -412,6 +412,10 @@ pub enum Kind {
 
 pub fn kind(path: &Path) -> Kind {
     fn by_extension(path: &Path) -> Kind {
+        // `.env`, `.env.local`, `.envrc`: environment files, named by their start (the JS panel's nonText agrees).
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with(".env")) {
+            return Kind::Text;
+        }
         if path.extension().is_none() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| TEXT_NAMES.contains(&n)) {
             return Kind::Text;
         }
@@ -1440,10 +1444,12 @@ mod tests {
         for name in ["UPPER.ENV", "Mixed.Env", "my project.env"] {
             assert_eq!(kind(&touch(name)), Kind::Text, "{name}");
         }
-        for name in [".env.local", "a.env.example", "x.envrc", "a.env2x"] {
+        for name in [".env", ".env.local", ".ENV.example", ".envrc"] {
+            assert_eq!(kind(&touch(name)), Kind::Text, "{name}");
+        }
+        for name in ["a.env.example", "x.envrc", "a.env2x"] {
             assert_eq!(kind(&touch(name)), Kind::System, "{name}");
         }
-        assert_eq!(kind(&touch(".env")), Kind::Reveal);
         // Gone, or named with a trailing dot: never text.
         assert_eq!(kind(&dir.join("gone.env")), Kind::Reveal);
         assert_eq!(kind(&dir.join("a.env.")), Kind::Reveal);

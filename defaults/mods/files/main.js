@@ -31,6 +31,8 @@ const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", 
 const TEXT_EXT = new Set(["txt", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "rs", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "go", "java", "kt", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "fish", "html", "htm", "css", "scss", "xml", "csv", "log", "ini", "cfg", "conf", "env"]);
 const nonText = path => {
   const name = path.split("/").pop(), dot = name.lastIndexOf("."), ext = dot > 0 ? name.slice(dot + 1) : "";
+  // `.env`, `.env.local`, `.envrc`: environment files, named by their start (links.rs kind agrees).
+  if (name.toLowerCase().startsWith(".env")) return false;
   return /^[A-Za-z0-9]+$/.test(ext) && !TEXT_EXT.has(ext.toLowerCase());
 };
 // What the card says about a file the system was handed (anything else is an error string).
@@ -272,20 +274,18 @@ export default class Files extends View {
       try {
         await create(c.kind, full, this.on);
         if (!this.current(context)) return;
-        if (this.creating === c) this.creating = null;
         await this.loadFolder(c.dir, context);
         if (!this.current(context)) return;
-        this.sel = { path, dir: c.kind === "folder" };
-        if (c.kind === "file") {
-          // Windows: the listing must show the new name, or the create did not land where it was asked to.
-          const list = this.entries.get(c.dir);
-          if (!this.on && window()?.platform === "windows" && list && !this.limited && !list.some(e => e.name.toLowerCase() === value.toLowerCase())) {
-            this.creating = c; this.sel = null;
-            c.error = `HyperOx could not create ${value} in ${c.dir ? `${this.root}/${c.dir}` : this.root}`;
-            return;
-          }
-          this.show(path, cx, false, false, true);
+        const list = this.entries.get(c.dir);
+        // Windows: the listing must show the new name, or the create did not land where it was asked to.
+        if (c.kind === "file" && !this.on && window()?.platform === "windows" && list && !this.limited && !list.some(e => e.name.toLowerCase() === value.toLowerCase())) {
+          const message = `HyperOx could not create ${value} in ${c.dir ? `${this.root}/${c.dir}` : this.root}`;
+          if (this.creating === c) c.error = message; else this.error = message;
+          return;
         }
+        if (this.creating === c) this.creating = null;
+        this.sel = { path, dir: c.kind === "folder" };
+        if (c.kind === "file") this.show(path, cx, false, false, true);
       } catch (e) {
         if (this.creating === c) c.error = reason(e); else this.error = String(e);
       } finally { c.busy = false; cx.notify(); }
