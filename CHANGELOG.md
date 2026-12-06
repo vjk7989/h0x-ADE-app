@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.43] - 2026-12-06
+
+Pairing QR code, new file and update fixes. Bundles h0x-core 0.1.24.
+
 ### Fixed
 
 - New files in the Files panel open in the editor right away, including .env files.
