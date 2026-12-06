@@ -121,6 +121,7 @@ export default class Settings extends View {
     this.via = "";
     this.publicHost = InputState.new({ placeholder: "Public host, like vps.example.com" });
     this.tick = 0;
+    this.webWaitAt = 0; // when the phone panel started waiting for its link
     agentsInit(this);
     // The agent activity graph is a nested view of its own (see activity.js), kept for as long as this page is open.
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
@@ -1018,7 +1019,16 @@ export default class Settings extends View {
   }
 
   termRunning(name) {
-    return this.remoteTerms.some((t) => t.name === name && t.state !== "finished");
+    return this.remoteTerms.some((t) => t.name === name && t.state !== "finished" && this.isBridge(t));
+  }
+
+  // A restart can leave a plain shell under the bridge's name; only a program running `bridge` counts.
+  isBridge(t) {
+    return !Array.isArray(t.argv) || t.argv.includes("bridge");
+  }
+
+  staleTerm(name) {
+    return this.remoteTerms.some((t) => t.name === name && t.state !== "finished" && !this.isBridge(t));
   }
 
   async loadRemote() {
@@ -1041,12 +1051,14 @@ export default class Settings extends View {
         this.webLink = null;
         this.webQr = null;
         this.pairCode = null;
+        this.webWaitAt = 0;
       } else if (!this.webLink) {
+        if (!this.webWaitAt) this.webWaitAt = Date.now();
         const r = await core(["read", "h0x-bridge-web"]);
         for (const line of String(r.stdout ?? "").split("\n")) {
           let found = null;
           try { found = JSON.parse(line.trim()); } catch {}
-          if (found && (found.url || found.pair)) { this.webLink = found; break; }
+          if (found && (found.url || found.pair)) { this.webLink = found; this.webWaitAt = 0; break; }
         }
       }
       if (this.webLink?.pair && this.webQr?.text !== this.webLink.pair) {
@@ -1097,18 +1109,32 @@ export default class Settings extends View {
   }
 
   startArgs(name, label, command) {
-    return ["run", "--bg", "--keep", "--no-parent", "--outlive-parent", "--name", name, "--label", label, "--", "h0x-core", ...command];
+    return ["run", "--bg", "--no-parent", "--outlive-parent", "--name", name, "--label", label, "--", "h0x-core", ...command];
   }
 
-  startWeb(cx) {
+  startWeb(cx, retry = false) {
     const host = this.publicHost.value().trim();
     const options = this.reach === "tailscale" ? ["--tailscale"] : this.reach === "tunnel" ? ["--tunnel", "--yes"] : this.reach === "vps" ? ["--via", this.via, "--public-host", host] : ["--lan"];
     this.remoteAction("web", async () => {
       if (this.reach === "vps" && (!this.via || !host)) throw new Error("Pick a machine and type its public host.");
       this.webLink = null;
       this.webQr = null;
+      this.webWaitAt = Date.now();
+      if (retry || this.staleTerm("h0x-bridge-web")) {
+        await this.coreJson(["kill", "h0x-bridge-web"]).catch(() => {});
+        await this.coreJson(["rm", "h0x-bridge-web"]).catch(() => {});
+      }
       await this.coreJson(this.startArgs("h0x-bridge-web", "h0x-bridge=web", ["bridge", "web", "--json", ...options]));
     }, cx);
+  }
+
+  // Where the QR will be: a box of its size, or, after 30 s without a link, a way to try again.
+  qrWait(t) {
+    const failed = this.webWaitAt > 0 && Date.now() - this.webWaitAt > 30000;
+    const box = v_flex().id("st-r-qr-wait").w(205).h(205).flex_none().items_center().justify_center().gap(8).text_size(12.5).text_color(t.dim);
+    if (!failed) return box.child("Generating QR code…");
+    return box.child("Couldn't start the phone panel.")
+      .child(this.button(t, "st-r-qr-retry", this.remoteBusy.web ? "…" : "Try again", (_e, cx) => this.startWeb(cx, true)));
   }
 
   openPair(cx) {
@@ -1169,7 +1195,7 @@ export default class Settings extends View {
       .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
       .when(!on, (el) => el.child(h_flex().py(8).child(!account().current ? this.disabledButton(t, "st-r-pair-start", "Start and show QR")
         : this.button(t, "st-r-pair-start", this.remoteBusy.web ? "…" : "Start and show QR", (_e, cx) => this.startWeb(cx), undefined, "primary"))))
-      .when(on && !this.webLink, (el) => el.child(div().py(10).text_size(12.5).text_color(t.dim).child("Starting…")))
+      .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
       .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
         .when(Array.isArray(rows) && rows.length > 0, (e) => e.child(div().id("st-r-pair-qr").opacity(expired ? 0.25 : 1).child(this.qrGrid({ size, rows }))))
         .when(!Array.isArray(rows) || rows.length === 0, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))
@@ -1299,7 +1325,7 @@ export default class Settings extends View {
         ? this.remoteButton(t, "st-r-web-stop", "Stop", () => this.coreJson(["kill", "h0x-bridge-web"]))
         : !account().current ? this.disabledButton(t, "st-r-web-start", "Start")
         : this.button(t, "st-r-web-start", this.remoteBusy.web ? "…" : "Start", (_e, cx) => this.startWeb(cx))))
-      .when(on && !this.webLink, (el) => el.child(div().py(10).text_size(12.5).text_color(t.dim).child("Starting…")))
+      .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
       .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
         .when(Boolean(this.webQr?.rows), (e) => e.child(this.qrGrid(this.webQr)))
         .when(Boolean(this.webQr) && !this.webQr.rows, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))

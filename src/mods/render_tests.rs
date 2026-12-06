@@ -5113,7 +5113,7 @@ fn settings_remote_web_starts_once_with_the_chosen_reach(cx: &mut TestAppContext
         let (_, calls) = describe_remote(cx, &staged, &replies, &setup);
         let runs = starts(&calls);
         assert_eq!(runs.len(), 1, "{reach}: a second Start while busy is ignored: {runs:?}");
-        let mut want = vec!["run", "--bg", "--keep", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web"];
+        let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web"];
         want.extend(["--", "h0x-core", "bridge", "web", "--json"]);
         want.extend(tail);
         assert_eq!(runs[0], want, "{reach}");
@@ -5533,11 +5533,69 @@ fn pair_start_and_show_qr_runs_the_existing_start_once_with_the_chosen_path(cx: 
         let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), &setup, 2);
         let runs = starts(&calls);
         assert_eq!(runs.len(), 1, "{reach}: a double-click starts once: {runs:?}");
-        let mut want = vec!["run", "--bg", "--keep", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web", "--", "h0x-core", "bridge", "web", "--json"];
+        let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web", "--", "h0x-core", "bridge", "web", "--json"];
         want.extend(tail);
         assert_eq!(runs[0], want, "{reach}");
         assert_eq!(link_calls(&calls), 0, "{reach}: no code is asked of a stopped panel: {:?}", calls.borrow().cores);
     }
+}
+
+fn stale_shell_replies() -> Vec<(&'static str, Value)> {
+    let shell = json!([{"name":"h0x-bridge-web", "state":"live", "argv":["powershell.exe", "-NoLogo"]}]);
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), shell);
+    replies.push(("kill", core_ok(json!({}))));
+    replies.push(("rm", core_ok(json!({}))));
+    replies.push(("run", core_ok(json!({}))));
+    replies
+}
+
+fn core_verbs(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
+    calls.borrow().cores.iter().filter_map(|a| a.first().cloned()).filter(|v| ["kill", "rm", "run"].contains(&v.as_str())).collect()
+}
+
+#[gpui::test]
+fn pair_shows_a_qr_sized_placeholder_until_the_link_arrives(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let waiting = pair_replies_with(true, "", None);
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &waiting, "this.pairView = true;", 0);
+    assert!(tree.contains("st-r-qr-wait") && tree.contains("Generating QR code…"), "{tree}");
+    assert!(!tree.contains("Starting…") && !tree.contains("st-r-pair-qr") && !tree.contains("st-r-qr-retry"), "{tree}");
+    let (tree, _) = describe_remote(cx, &staged, &web_replies(""), "");
+    assert!(tree.contains("st-r-qr-wait") && tree.contains("Generating QR code…") && !tree.contains("Starting…"), "{tree}");
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, None), "this.pairView = true;", 0);
+    assert!(tree.contains("st-r-pair-qr") && !tree.contains("st-r-qr-wait") && !tree.contains("Generating"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_a_same_named_shell_is_a_stopped_panel_and_start_replaces_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &stale_shell_replies(), "this.pairView = true;", 0);
+    assert!(tree.contains("st-r-pair-start") && !tree.contains("Generating") && !tree.contains("st-r-qr-wait"), "{tree}");
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-pair-start"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &stale_shell_replies(), &setup, 1);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+    assert!(!starts(&calls)[0].iter().any(|a| a == "--keep"), "{:?}", starts(&calls));
+    let (tree, _) = describe_remote(cx, &staged, &stale_shell_replies(), "");
+    assert!(tree.contains("st-r-web-start") && !tree.contains("st-r-web-stop"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_gives_up_after_thirty_seconds_and_try_again_replaces_the_panel(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = pair_replies_with(true, "", None);
+    replies.push(("kill", core_ok(json!({}))));
+    replies.push(("rm", core_ok(json!({}))));
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &replies, "this.pairView = true; this.webWaitAt = Date.now() - 20000;", 0);
+    assert!(tree.contains("Generating QR code…") && !tree.contains("st-r-qr-retry"), "still within 30 s: {tree}");
+    let late = "this.pairView = true; this.webWaitAt = Date.now() - 31000;";
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &replies, late, 0);
+    assert!(tree.contains("Couldn't start the phone panel.") && tree.contains("st-r-qr-retry") && !tree.contains("Generating"), "{tree}");
+    let setup = format!("{late} {}", press_each(&["st-r-qr-retry"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
 }
 
 #[gpui::test]
