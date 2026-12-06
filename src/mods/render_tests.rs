@@ -6456,6 +6456,8 @@ struct FilesDisk {
     listing: BTreeMap<String, Vec<(char, String)>>,
     /// What the next create calls answer, in order: `Ok((code, stderr))`, or `Err` to reject; none left is success.
     create_results: std::collections::VecDeque<Result<(i64, String), String>>,
+    /// Windows said OK to a PowerShell create but no file appeared: the listing never gains the new name.
+    lose_creates: bool,
 }
 
 const FILES_SCENARIO: &str = r#"
@@ -6542,8 +6544,19 @@ fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<FilesDisk>>) -
             found.iter().map(|(kind, name)| format!("{kind}\0{name}\0")).collect::<String>()
         } else {
             let create = (program == "sh" && args.get(1).is_some_and(|script| script.contains("mkdir"))) || program == "powershell";
+            // What a PowerShell New-Item makes: the folder it lands in and the entry (kind, name), as a listing shows it.
+            let made = args.last().filter(|script| program == "powershell" && script.contains("New-Item")).and_then(|script| {
+                let full = script.rsplit("} '").next()?.trim_end_matches('\'').replace("''", "'");
+                let (folder, name) = full.rsplit_once('/')?;
+                Some((folder.to_owned(), (if script.contains("-ItemType Directory") { 'd' } else { 'f' }, name.to_owned())))
+            });
             disk.execs.push((program, args, options));
             let answer = if create { disk.create_results.pop_front() } else { None };
+            if let (Some((folder, entry)), None | Some(Ok((0, _)))) = (made, &answer) {
+                if !disk.lose_creates {
+                    disk.listing.entry(folder).or_default().push(entry);
+                }
+            }
             match answer {
                 Some(Err(message)) => return Ok(std::future::ready(Err(HostError::new(message)))),
                 Some(Ok((code, stderr))) => return Ok(std::future::ready(Ok(to_host(&json!({"code":code,"stdout":"","stderr":stderr}))))),
@@ -7124,7 +7137,6 @@ fn files_panel_creates_in_a_windows_folder_with_spaces_and_on_a_remote_machine(c
         assert!(files_state(&mut visual, &disk)["creating"]["error"].as_str().unwrap().contains("space or dot"), "{name:?}");
     }
     assert!(files_creates(&disk).is_empty());
-    disk.borrow_mut().listing.insert(root.into(), vec![('f', "new file.txt".into())]);
     files_step(&mut visual, &disk, "submit new file.txt");
     let creates = files_creates(&disk);
     assert_eq!(creates.len(), 1, "{creates:?}");
@@ -7375,6 +7387,7 @@ fn files_panel_reports_a_windows_create_that_the_listing_does_not_show(cx: &mut 
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let disk = files_disk(&[]);
+    disk.borrow_mut().lose_creates = true;
     let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values_in("C:/proj", true), &disk);
     files_step(&mut visual, &disk, "newfile");
     files_step(&mut visual, &disk, "submit superbase.env");
@@ -7458,6 +7471,7 @@ fn files_panel_windows_create_check_ignores_case_and_checks_the_subfolder(cx: &m
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let disk = files_disk(&[("C:/proj/Foo.env", ""), ("C:/proj/src/x.env", "")]);
+    disk.borrow_mut().lose_creates = true;
     disk.borrow_mut().listing.insert("C:/proj".into(), vec![('d', "src".into())]);
     let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values_in("C:/proj", true), &disk);
     // Listed after the panel loaded, so the name is not refused as taken before the create runs.
@@ -7475,7 +7489,7 @@ fn files_panel_windows_create_check_ignores_case_and_checks_the_subfolder(cx: &m
     let state = files_state(&mut visual, &disk);
     assert_eq!(state["creating"]["error"], json!("HyperOx could not create x.env in C:/proj/src"), "{state}");
     assert_eq!(state["creating"]["dir"], json!("src"), "{state}");
-    assert_eq!((state["file"].clone(), state["sel"].clone()), (json!("Foo.env"), Value::Null), "x.env is not opened; the last file stays: {state}");
+    assert_eq!((state["file"].clone(), state["sel"].clone()), (json!("Foo.env"), json!({"path":"src","dir":true})), "x.env is not opened; the last file stays; the folder stays selected: {state}");
     assert!(disk.borrow().opens.is_empty());
     disk.borrow_mut().listing.insert("C:/proj/src".into(), vec![('f', "X.ENV".into())]);
     files_step(&mut visual, &disk, "submit x.env");
@@ -7494,6 +7508,7 @@ fn files_panel_windows_create_check_trusts_only_a_whole_listing(cx: &mut TestApp
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let disk = files_disk(&[("C:/proj/new.env", "")]);
+    disk.borrow_mut().lose_creates = true;
     let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values_in("C:/proj", true), &disk);
     let many = |n: usize| (0..n).map(|i| ('f', format!("f{i:04}.txt"))).collect::<Vec<_>>();
     disk.borrow_mut().listing.insert("C:/proj".into(), many(500));
