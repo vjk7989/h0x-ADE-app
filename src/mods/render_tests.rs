@@ -5938,6 +5938,154 @@ fn qr_wait_kill_and_rm_errors_do_not_block_the_fresh_start(cx: &mut TestAppConte
     assert!(tree.contains("fixture name_taken"), "{tree}");
 }
 
+// TUNNEL-DAY: a tunnel start asks the core for its longest life: exactly one `--for 1440` (the core accepts 1..=1440), before `--yes`.
+fn assert_tunnel_for_a_day(argv: &[String], what: &str) {
+    let fors: Vec<usize> = argv.iter().enumerate().filter(|(_, a)| *a == "--for").map(|(i, _)| i).collect();
+    assert_eq!(fors.len(), 1, "{what}: exactly one --for: {argv:?}");
+    let at = fors[0];
+    assert_eq!(argv.get(at + 1).map(String::as_str), Some("1440"), "{what}: --for is followed by 1440: {argv:?}");
+    let minutes: u32 = argv[at + 1].parse().unwrap_or(0);
+    assert!((1..=1440).contains(&minutes), "{what}: within the core's range: {argv:?}");
+    let tunnel = argv.iter().position(|a| a == "--tunnel").unwrap_or_else(|| panic!("{what}: no --tunnel: {argv:?}"));
+    let yes = argv.iter().position(|a| a == "--yes").unwrap_or_else(|| panic!("{what}: no --yes: {argv:?}"));
+    assert!(tunnel < at && at + 1 < yes, "{what}: --tunnel, --for 1440, then --yes: {argv:?}");
+    assert!(argv.ends_with(&["--tunnel", "--for", "1440", "--yes"].map(String::from)), "{what}: {argv:?}");
+    assert_eq!(argv.iter().filter(|a| *a == "--yes").count(), 1, "{what}: {argv:?}");
+    assert!(!argv.iter().any(|a| a == "--lan" || a == "--tailscale" || a == "--via"), "{what}: one reach only: {argv:?}");
+}
+
+fn assert_no_for(argv: &[String], what: &str) {
+    assert!(!argv.iter().any(|a| a == "--for" || a == "1440"), "{what}: only a tunnel start carries --for: {argv:?}");
+}
+
+#[gpui::test]
+fn tunnel_day_the_remote_page_start_button_passes_for_1440(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = format!("this.reach = 'tunnel'; {}", press_each(&["st-r-web-start"], true));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(json!([])), &setup, 1);
+    let runs = starts(&calls);
+    assert_eq!(runs.len(), 1, "a double-click starts once: {:?}", calls.borrow().cores);
+    assert_eq!(core_verbs(&calls), ["run"], "nothing in the way, nothing cleared: {:?}", calls.borrow().cores);
+    assert_tunnel_for_a_day(&runs[0], "Remote page Start");
+}
+
+#[gpui::test]
+fn tunnel_day_pair_start_and_show_qr_passes_for_1440(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Through Pair phone (openPair keeps a tunnel path) and with the pairing view already open.
+    for (label, setup) in [
+        ("from Pair phone", format!("this.reach = 'tunnel'; {}", press_each(&["st-r-pair-phone", "st-r-pair-start"], false))),
+        ("pairing view open", format!("this.pairView = true; this.reach = 'tunnel'; {}", press_each(&["st-r-pair-start"], false))),
+    ] {
+        let presses = if label == "from Pair phone" { 2 } else { 1 };
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), &setup, presses);
+        let runs = starts(&calls);
+        assert_eq!(runs.len(), 1, "{label}: {:?}", calls.borrow().cores);
+        assert_tunnel_for_a_day(&runs[0], label);
+    }
+}
+
+#[gpui::test]
+fn tunnel_day_try_again_after_couldnt_start_passes_for_1440(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = pair_replies_with(true, "", None);
+    replies.push(("kill", core_ok(json!({}))));
+    replies.push(("rm", core_ok(json!({}))));
+    for pair_view in [true, false] {
+        let late = format!("this.pairView = {pair_view}; this.reach = 'tunnel'; this.webWaitAt = Date.now() - 31000;");
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &late, 0);
+        assert!(tree.contains("Couldn't start the phone panel.") && tree.contains("st-r-qr-retry"), "pair view {pair_view}: {tree}");
+        let setup = format!("{late} {}", press_each(&["st-r-qr-retry"], true));
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+        assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "pair view {pair_view}: a forced restart, once: {:?}", calls.borrow().cores);
+        assert_tunnel_for_a_day(&starts(&calls)[0], &format!("Try again, pair view {pair_view}"));
+    }
+}
+
+#[gpui::test]
+fn tunnel_day_restarting_a_stale_or_leftover_panel_passes_for_1440(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // A same-named shell is killed and removed, then the tunnel panel runs; from the Remote page and the pairing view.
+    for (label, setup, presses) in [
+        ("Remote page Start", format!("this.reach = 'tunnel'; {}", press_each(&["st-r-web-start"], false)), 1),
+        ("Start and show QR", format!("this.pairView = true; this.reach = 'tunnel'; {}", press_each(&["st-r-pair-start"], false)), 1),
+    ] {
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &stale_shell_replies(), &setup, presses);
+        assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{label}: {:?}", calls.borrow().cores);
+        assert_eq!(kills(&calls), [["kill", "h0x-bridge-web"]], "{label}");
+        assert_tunnel_for_a_day(&starts(&calls)[0], label);
+    }
+    // A finished leftover panel is removed (not killed), then the tunnel panel runs.
+    let finished = json!([{"name":"h0x-bridge-web", "state":"finished", "agent":"h0x-core", "cwd":"/x", "address":"t1", "turn":0}]);
+    let setup = format!("this.reach = 'tunnel'; {}", press_each(&["st-r-web-start"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(finished), &setup, 1);
+    assert_eq!(core_verbs(&calls), ["rm", "run"], "{:?}", calls.borrow().cores);
+    assert_tunnel_for_a_day(&starts(&calls)[0], "finished leftover");
+}
+
+#[gpui::test]
+fn tunnel_day_switching_from_tunnel_to_lan_then_starting_has_no_for(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // The path is clicked to Same Wi-Fi (as the choice's handler does) before Start is pressed.
+    let switch = "this.reach = 'tunnel'; this.press = (_e, cx) => { this.reach = 'lan'; cx.notify(); };";
+    for (label, view, start) in [("Remote page", "", "st-r-web-start"), ("pairing view", "this.pairView = true;", "st-r-pair-start")] {
+        let setup = format!("{view} {switch} {}", press_each(&[start], false));
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(json!([])), &setup, 2);
+        let runs = starts(&calls);
+        assert_eq!(runs.len(), 1, "{label}: {:?}", calls.borrow().cores);
+        assert!(runs[0].ends_with(&["bridge", "web", "--json", "--lan"].map(String::from)), "{label}: {runs:?}");
+        assert_no_for(&runs[0], label);
+    }
+    // A tunnel start, then Same Wi-Fi, then a second start: only the first carries --for.
+    let setup = "this.reach = 'tunnel'; this.press = (_e, cx) => { this.startWeb(cx); \
+        this.press = (_e, cx) => { this.reach = 'lan'; cx.notify(); this.press = (_e, cx) => this.startWeb(cx); }; };";
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(json!([])), setup, 3);
+    let runs = starts(&calls);
+    assert_eq!(runs.len(), 2, "{:?}", calls.borrow().cores);
+    assert_tunnel_for_a_day(&runs[0], "first, tunnel");
+    assert!(runs[1].ends_with(&["--json", "--lan"].map(String::from)), "{runs:?}");
+    assert_no_for(&runs[1], "second, lan");
+}
+
+#[gpui::test]
+fn tunnel_day_lan_tailscale_and_vps_starts_never_pass_for(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    for (reach, extra) in [("lan", ""), ("tailscale", ""), ("vps", "this.via = 'remote'; this.publicHost.set_value('vps.example.com');"), ("", ""), ("TUNNEL", "")] {
+        let setup = format!("this.reach = '{reach}'; {extra} this.startWeb(cx);");
+        let (_, calls) = describe_remote(cx, &staged, &replies, &setup);
+        let runs = starts(&calls);
+        assert_eq!(runs.len(), 1, "{reach:?}: {:?}", calls.borrow().cores);
+        assert_no_for(&runs[0], reach);
+        assert!(!runs[0].iter().any(|a| a == "--tunnel" || a == "--yes"), "{reach:?}: {runs:?}");
+    }
+    // A forced restart (Try again) of a VPS panel carries no --for either.
+    let mut replies = pair_replies_with(true, "", None);
+    replies.push(("kill", core_ok(json!({}))));
+    replies.push(("rm", core_ok(json!({}))));
+    let setup = "this.reach = 'vps'; this.via = 'remote'; this.publicHost.set_value('vps.example.com'); this.startWeb(cx, true);";
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, setup, 0);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+    assert!(starts(&calls)[0].ends_with(&["--via", "remote", "--public-host", "vps.example.com"].map(String::from)), "{:?}", starts(&calls));
+    assert_no_for(&starts(&calls)[0], "VPS Try again");
+}
+
+#[gpui::test]
+fn tunnel_day_start_bot_is_unchanged_and_never_passes_for(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = format!("this.reach = 'tunnel'; {}", press_each(&["st-r-bot-start"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(json!([])), &setup, 1);
+    let want = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-telegram", "--label", "h0x-bridge=telegram", "--", "h0x-core", "bridge", "run"];
+    assert_eq!(starts(&calls), [want], "the bot ignores the panel's path: {:?}", calls.borrow().cores);
+}
+
 #[gpui::test]
 fn qr_wait_the_telegram_bot_row_uses_the_same_rule(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
