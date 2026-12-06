@@ -49,6 +49,7 @@ const APPEARANCES = [
 const TOKEN_SHAPE = /^\d+:[A-Za-z0-9_-]{20,}$/; // the core's rule for a bot token
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
+const TUNNEL_MINUTES = 1440; // the core's maximum; the ADR keeps an auto-stop timer
 
 const PROVIDERS = { "google.com": "Google", "github.com": "GitHub", password: "Email" };
 const accountName = (a) => a.name || a.email || "Account";
@@ -1130,7 +1131,7 @@ export default class Settings extends View {
 
   startWeb(cx, retry = false) {
     const host = this.publicHost.value().trim();
-    const options = this.reach === "tailscale" ? ["--tailscale"] : this.reach === "tunnel" ? ["--tunnel", "--yes"] : this.reach === "vps" ? ["--via", this.via, "--public-host", host] : ["--lan"];
+    const options = this.reach === "tailscale" ? ["--tailscale"] : this.reach === "tunnel" ? ["--tunnel", "--for", String(TUNNEL_MINUTES), "--yes"] : this.reach === "vps" ? ["--via", this.via, "--public-host", host] : ["--lan"];
     this.remoteAction("web", async () => {
       if (this.reach === "vps" && (!this.via || !host)) throw new Error("Pick a machine and type its public host.");
       this.webLink = null;

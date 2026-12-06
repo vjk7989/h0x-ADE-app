@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The phone panel's Cloudflare link stays up for 24 hours instead of 1.
+
 ## [0.1.44] - 2026-12-06
 
 Phone pairing QR fixes. Bundles h0x-core 0.1.24.
