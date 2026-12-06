@@ -1108,13 +1108,13 @@ pub(crate) fn inside_install(path: &Path) -> bool {
 }
 
 fn within(path: &Path, install: &Path) -> bool {
-    /// Drops the verbatim prefix (`\?\C:\x` is `C:\x`, `\?\UNC\s\x` is `\s\x`);
+    /// Drops the verbatim prefix (`\\?\C:\x` is `C:\x`, `\\?\UNC\s\x` is `\\s\x`);
     /// true when the result is a network path.
     fn unverbatim(p: &Path) -> (String, bool) {
         let s = p.to_string_lossy();
-        let s = match s.strip_prefix(r"\?\UNC\") {
-            Some(rest) => format!(r"\{rest}"),
-            None => s.strip_prefix(r"\?\").unwrap_or(&s).to_owned(),
+        let s = match s.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => format!(r"\\{rest}"),
+            None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned(),
         };
         let unc = cfg!(windows) && (s.starts_with(r"\\") || s.starts_with("//"));
         (s, unc)
