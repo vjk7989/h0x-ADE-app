@@ -2429,6 +2429,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // `.env` files are text whatever their case; a missing one names its path exactly as it was given
+    // (spaces, forward slashes on Windows); an empty path is refused, never "not there".
+    #[test]
+    fn open_file_reads_env_files_as_text_and_names_a_missing_path_as_given() {
+        let dir = open_scratch("env");
+        let sub = dir.join("my project");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in ["superbase.env", "UPPER.ENV", "a.config.env"] {
+            let path = sub.join(name);
+            std::fs::write(&path, "A=1\n").unwrap();
+            assert_eq!(open_file(path.to_str().unwrap(), false), "text", "{name}");
+        }
+        let missing = sub.join("gone.env");
+        let given = missing.to_str().unwrap();
+        assert_eq!(open_file(given, false), format!("the file is not there: {given}"));
+        let forward = given.replace('\\', "/");
+        assert_eq!(open_file(&forward, false), format!("the file is not there: {forward}"));
+        // `reveal` does not change the answer for a missing file.
+        assert_eq!(open_file(given, true), format!("the file is not there: {given}"));
+        assert_eq!(open_file("", false), "needs a full path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn open_file_refuses_relative_drive_relative_device_and_nul_paths_and_handles_very_long_ones() {
         for bad in ["~/clip.mp4", "clip.mp4", "../clip.mp4", " ", "\0", "/tmp/a\0.mp4", "C:\\a\0.mp4"] {

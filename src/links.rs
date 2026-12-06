@@ -1426,6 +1426,45 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // `.env` is text in any case; only the last extension counts, so `.env.local`, `.env.example` and `.envrc`
+    // go to the system, and a bare `.env` (a dotfile, no extension) is only revealed.
+    #[test]
+    fn env_files_are_text_by_their_last_extension_only() {
+        let dir = std::env::temp_dir().join(format!("h0x-kind-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let touch = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "A=1\n").unwrap();
+            path
+        };
+        for name in ["UPPER.ENV", "Mixed.Env", "my project.env"] {
+            assert_eq!(kind(&touch(name)), Kind::Text, "{name}");
+        }
+        for name in [".env.local", "a.env.example", "x.envrc", "a.env2x"] {
+            assert_eq!(kind(&touch(name)), Kind::System, "{name}");
+        }
+        assert_eq!(kind(&touch(".env")), Kind::Reveal);
+        // Gone, or named with a trailing dot: never text.
+        assert_eq!(kind(&dir.join("gone.env")), Kind::Reveal);
+        assert_eq!(kind(&dir.join("a.env.")), Kind::Reveal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The Files panel's TEXT_EXT (defaults/mods/files/main.js) is this TEXT list, item for item.
+    #[test]
+    fn text_matches_the_files_panel_text_ext_list() {
+        let js = include_str!("../defaults/mods/files/main.js");
+        let line = js.lines().find(|l| l.trim_start().starts_with("const TEXT_EXT = new Set([")).expect("TEXT_EXT in main.js");
+        let inner = line.split_once('[').and_then(|(_, rest)| rest.split_once(']')).map(|(inside, _)| inside).expect("one array literal");
+        let ext: Vec<&str> = inner.split(',').map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect();
+        assert_eq!(ext, TEXT, "main.js TEXT_EXT and links.rs TEXT differ");
+        let mut unique = TEXT.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), TEXT.len(), "no extension twice");
+        assert!(TEXT.iter().all(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())), "lower-case letters and digits only");
+    }
+
     #[test]
     fn a_link_named_like_a_document_that_leads_to_a_program_is_only_revealed() {
         let dir = std::env::temp_dir().join(format!("h0x-kind-link-{}", std::process::id()));
