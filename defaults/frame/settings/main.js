@@ -1022,9 +1022,11 @@ export default class Settings extends View {
     return this.remoteTerms.some((t) => t.name === name && t.state !== "finished" && this.isBridge(t));
   }
 
-  // A restart can leave a plain shell under the bridge's name; only `h0x-core bridge ...` counts (an older core sends no argv).
+  // A restart can leave a plain shell under the bridge's name; only `h0x-core bridge ...` counts. The core's `ls --json` sends no argv, only `agent`; neither field means an older shape.
   isBridge(t) {
-    return !Array.isArray(t.argv) || t.argv[1] === "bridge";
+    if (Array.isArray(t.argv)) return t.argv[1] === "bridge";
+    if (typeof t.agent === "string" && t.agent) return t.agent === "h0x-core";
+    return true;
   }
 
   async loadRemote() {

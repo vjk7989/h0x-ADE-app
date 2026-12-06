@@ -5736,6 +5736,33 @@ fn qr_wait_only_an_argv_word_bridge_is_the_panel(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn qr_wait_the_real_ls_shape_has_agent_and_no_argv(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // The core's `ls --json` carries `agent`, never `argv`: only `h0x-core` is a bridge.
+    for (name, start, stop) in [("h0x-bridge-web", "st-r-web-start", "st-r-web-stop"), ("h0x-bridge-telegram", "st-r-bot-start", "st-r-bot-stop")] {
+        let row = |agent: &str| json!([{"name":name, "state":"live", "agent":agent, "cwd":"/x", "address":"t1", "turn":0}]);
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row("h0x-core")), "", 0);
+        assert!(tree.contains(stop) && !tree.contains(start), "{name}: {tree}");
+        for agent in ["powershell", "pwsh", "cmd", "bash"] {
+            let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row(agent)), "", 0);
+            assert!(tree.contains(start) && !tree.contains(stop), "{name} {agent}: {tree}");
+            let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row(agent)), &press_each(&[start], false), 1);
+            assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{name} {agent}: {:?}", calls.borrow().cores);
+            assert_eq!(kills(&calls), [["kill", name]], "{name} {agent}");
+        }
+    }
+    // Web: a running bridge by agent shows the Generating box and reads its screen; a stale shell never does.
+    let web = |agent: &str| json!([{"name":"h0x-bridge-web", "state":"live", "agent":agent}]);
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(web("h0x-core")), "", 0);
+    assert!(tree.contains("st-r-qr-wait"), "{tree}");
+    assert!(calls.borrow().cores.iter().any(|a| *a == ["read", "h0x-bridge-web"]), "{:?}", calls.borrow().cores);
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(web("powershell")), "", 0);
+    assert!(!tree.contains("st-r-qr-wait"), "{tree}");
+    assert!(calls.borrow().cores.iter().all(|a| a.first().map(String::as_str) != Some("read")), "{:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
 fn qr_wait_a_finished_panel_is_stopped_and_starts_without_a_kill(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
