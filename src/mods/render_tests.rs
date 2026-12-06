@@ -5762,6 +5762,116 @@ fn qr_wait_the_real_ls_shape_has_agent_and_no_argv(cx: &mut TestAppContext) {
     assert!(calls.borrow().cores.iter().all(|a| a.first().map(String::as_str) != Some("read")), "{:?}", calls.borrow().cores);
 }
 
+// An empty, null or missing agent (and no argv) is the "neither" shape: the name alone is the panel.
+#[gpui::test]
+fn qr_wait_an_empty_or_null_agent_without_argv_keeps_the_name_rule(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for agent in [json!(""), Value::Null] {
+        for (name, start, stop) in [("h0x-bridge-web", "st-r-web-start", "st-r-web-stop"), ("h0x-bridge-telegram", "st-r-bot-start", "st-r-bot-stop")] {
+            let terms = json!([{"name":name, "state":"live", "agent":agent, "cwd":"/x", "address":"t1", "turn":0}]);
+            let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms), "", 0);
+            assert!(tree.contains(stop) && !tree.contains(start), "{name} {agent}: {tree}");
+        }
+        let terms = json!([{"name":"h0x-bridge-web", "state":"live", "agent":agent, "argv":null}]);
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms), "", 0);
+        assert!(tree.contains("st-r-web-stop") && tree.contains("st-r-qr-wait"), "{agent}: {tree}");
+        assert!(calls.borrow().cores.iter().any(|a| *a == ["read", "h0x-bridge-web"]), "{agent}: {:?}", calls.borrow().cores);
+    }
+}
+
+// Only the exact `h0x-core` agent is the bridge: the core strips `.exe` itself, and case or spaces make another program.
+#[gpui::test]
+fn qr_wait_an_agent_must_be_exactly_h0x_core(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for agent in ["H0X-CORE", "H0x-Core", "h0x-core.exe", "h0x-core.EXE", " h0x-core", "h0x-core ", "h0x", "h0x-core-bridge"] {
+        let terms = json!([{"name":"h0x-bridge-web", "state":"live", "agent":agent, "cwd":"/x", "address":"t1", "turn":0}]);
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms.clone()), "", 0);
+        assert!(tree.contains("st-r-web-start") && !tree.contains("st-r-web-stop") && !tree.contains("st-r-qr-wait"), "{agent}: {tree}");
+        assert!(calls.borrow().cores.iter().all(|a| a.first().map(String::as_str) != Some("read")), "{agent}: {:?}", calls.borrow().cores);
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms), &press_each(&["st-r-web-start"], false), 1);
+        assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{agent}: {:?}", calls.borrow().cores);
+        assert_eq!(kills(&calls), [["kill", "h0x-bridge-web"]], "{agent}");
+    }
+}
+
+// With both fields present and disagreeing, argv decides; a null argv falls through to the agent.
+#[gpui::test]
+fn qr_wait_argv_wins_over_a_disagreeing_agent(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let running = [
+        json!({"argv":["h0x-core", "bridge", "web", "--json"], "agent":"powershell"}),
+        json!({"argv":[r"C:\Program Files\HyperOx\h0x-core.exe", "bridge", "web"], "agent":""}),
+        json!({"argv":null, "agent":"h0x-core"}),
+    ];
+    let stale = [
+        json!({"argv":["powershell.exe", "-NoLogo"], "agent":"h0x-core"}),
+        json!({"argv":[], "agent":"h0x-core"}),
+        json!({"argv":["h0x-core", "ls"], "agent":"h0x-core"}),
+        json!({"argv":null, "agent":"powershell"}),
+    ];
+    let row = |fields: &Value| {
+        let mut t = json!({"name":"h0x-bridge-web", "state":"live", "cwd":"/x", "address":"t1", "turn":0});
+        t.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        json!([t])
+    };
+    for fields in &running {
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row(fields)), "", 0);
+        assert!(tree.contains("st-r-web-stop") && !tree.contains("st-r-web-start"), "{fields}: {tree}");
+    }
+    for fields in &stale {
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row(fields)), "", 0);
+        assert!(tree.contains("st-r-web-start") && !tree.contains("st-r-web-stop"), "{fields}: {tree}");
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row(fields)), &press_each(&["st-r-web-start"], false), 1);
+        assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{fields}: {:?}", calls.borrow().cores);
+    }
+}
+
+// A finished terminal is stopped even when its agent is h0x-core: Start removes it without a kill.
+#[gpui::test]
+fn qr_wait_a_finished_h0x_core_agent_is_stopped(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (name, start, stop) in [("h0x-bridge-web", "st-r-web-start", "st-r-web-stop"), ("h0x-bridge-telegram", "st-r-bot-start", "st-r-bot-stop")] {
+        let terms = json!([{"name":name, "state":"finished", "agent":"h0x-core", "cwd":"/x", "address":"t1", "turn":0}]);
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms.clone()), "", 0);
+        assert!(tree.contains(start) && !tree.contains(stop) && !tree.contains("st-r-qr-wait"), "{name}: {tree}");
+        assert!(calls.borrow().cores.iter().all(|a| a.first().map(String::as_str) != Some("read")), "{name}: {:?}", calls.borrow().cores);
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms), &press_each(&[start], false), 1);
+        assert_eq!(core_verbs(&calls), ["rm", "run"], "a finished terminal is not killed: {name}: {:?}", calls.borrow().cores);
+    }
+}
+
+// The Pair phone view reads the real `ls --json` shape too: a shell under the name offers Start and replaces it.
+#[gpui::test]
+fn pair_the_real_ls_shape_with_a_shell_agent_offers_start_and_replaces_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let row = |agent: &str| json!([{"name":"h0x-bridge-web", "state":"live", "agent":agent, "cwd":"/x", "address":"t1", "turn":0}]);
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row("powershell")), "this.pairView = true;", 0);
+    assert!(tree.contains("st-r-pair-start") && tree.contains("Start and show QR"), "{tree}");
+    assert!(!tree.contains("st-r-qr-wait") && !tree.contains("Generating") && !tree.contains("st-r-newcode"), "{tree}");
+    assert_eq!(link_calls(&calls), 0, "{:?}", calls.borrow().cores);
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-pair-start"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row("powershell")), &setup, 1);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+    assert_eq!(kills(&calls), [["kill", "h0x-bridge-web"]]);
+    assert!(calls.borrow().cores.iter().any(|a| *a == ["rm", "h0x-bridge-web"]), "{:?}", calls.borrow().cores);
+    assert_eq!(starts(&calls).len(), 1, "{:?}", calls.borrow().cores);
+    // Entered through the Pair phone button: a shell asks no code of itself; the real bridge does.
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row("powershell")), &press_each(&["st-r-pair-phone"], false), 1);
+    assert!(tree.contains("st-r-pair-back") && tree.contains("st-r-pair-start"), "{tree}");
+    assert_eq!(link_calls(&calls), 0, "{:?}", calls.borrow().cores);
+    let mut replies = terminal_replies(row("h0x-core"));
+    replies.push(("bridge pair", fresh_code(json!(now_ms() + 600_000))));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &press_each(&["st-r-pair-phone"], false), 1);
+    assert!(tree.contains("st-r-pair-back") && !tree.contains("st-r-pair-start") && tree.contains(PAIR_FRESH), "{tree}");
+    assert_eq!(link_calls(&calls), 1, "{:?}", calls.borrow().cores);
+    assert!(core_verbs(&calls).is_empty(), "a running bridge is never restarted: {:?}", calls.borrow().cores);
+}
+
 #[gpui::test]
 fn qr_wait_a_finished_panel_is_stopped_and_starts_without_a_kill(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
