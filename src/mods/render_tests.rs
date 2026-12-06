@@ -6456,6 +6456,8 @@ struct FilesDisk {
     listing: BTreeMap<String, Vec<(char, String)>>,
     /// What the next create calls answer, in order: `Ok((code, stderr))`, or `Err` to reject; none left is success.
     create_results: std::collections::VecDeque<Result<(i64, String), String>>,
+    /// Windows said OK to a PowerShell create but no file appeared: the listing never gains the new name.
+    lose_creates: bool,
 }
 
 const FILES_SCENARIO: &str = r#"
@@ -6532,13 +6534,29 @@ fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<FilesDisk>>) -
         let args: Vec<String> = a.get(1).map(from_host).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let options = a.get(2).map(from_host).unwrap_or(Value::Null);
         let mut disk = execs.borrow_mut();
-        let stdout = if program == "sh" && args.get(1).is_some_and(|script| script.starts_with("n=0;")) {
+        let windows_listing = program == "powershell" && args.last().is_some_and(|script| script.contains("Get-ChildItem"));
+        let stdout = if windows_listing {
+            let folder = args.last().and_then(|script| script.rsplit("} '").next()).unwrap_or_default().trim_end_matches('\'').to_owned();
+            let found = disk.listing.get(&folder).cloned().unwrap_or_default();
+            serde_json::to_string(&found.iter().map(|(kind, name)| json!({"name": name, "dir": *kind == 'd'})).collect::<Vec<_>>()).unwrap()
+        } else if program == "sh" && args.get(1).is_some_and(|script| script.starts_with("n=0;")) {
             let found = disk.listing.get(&args[3]).cloned().unwrap_or_default();
             found.iter().map(|(kind, name)| format!("{kind}\0{name}\0")).collect::<String>()
         } else {
             let create = (program == "sh" && args.get(1).is_some_and(|script| script.contains("mkdir"))) || program == "powershell";
+            // What a PowerShell New-Item makes: the folder it lands in and the entry (kind, name), as a listing shows it.
+            let made = args.last().filter(|script| program == "powershell" && script.contains("New-Item")).and_then(|script| {
+                let full = script.rsplit("} '").next()?.trim_end_matches('\'').replace("''", "'");
+                let (folder, name) = full.rsplit_once('/')?;
+                Some((folder.to_owned(), (if script.contains("-ItemType Directory") { 'd' } else { 'f' }, name.to_owned())))
+            });
             disk.execs.push((program, args, options));
             let answer = if create { disk.create_results.pop_front() } else { None };
+            if let (Some((folder, entry)), None | Some(Ok((0, _)))) = (made, &answer) {
+                if !disk.lose_creates {
+                    disk.listing.entry(folder).or_default().push(entry);
+                }
+            }
             match answer {
                 Some(Err(message)) => return Ok(std::future::ready(Err(HostError::new(message)))),
                 Some(Ok((code, stderr))) => return Ok(std::future::ready(Ok(to_host(&json!({"code":code,"stdout":"","stderr":stderr}))))),
@@ -7347,6 +7365,190 @@ fn files_panel_shows_a_failed_create_in_the_row_and_keeps_it_open(cx: &mut TestA
     let state = files_state(&mut visual, &disk);
     assert_eq!((state["creating"].clone(), state["file"].clone()), (Value::Null, json!("new.txt")), "{state}");
     assert_eq!(files_creates(&disk).len(), 5);
+}
+
+// A new file is text, whatever its name: it opens in the editor, never handed to the system.
+#[gpui::test]
+fn files_panel_opens_a_new_env_file_in_the_editor(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[("/fixture/project/superbase.env", "")]);
+    let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values(idle_agent()), &disk);
+    files_step(&mut visual, &disk, "newfile");
+    files_step(&mut visual, &disk, "submit superbase.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!((state["file"].clone(), state["opened"].clone(), state["editable"].clone()), (json!("superbase.env"), Value::Null, json!(true)), "{state}");
+    assert!(disk.borrow().opens.is_empty(), "no system open: {:?}", disk.borrow().opens);
+}
+
+// Windows: a create whose folder listing does not show the new name says so and does not open the editor.
+#[gpui::test]
+fn files_panel_reports_a_windows_create_that_the_listing_does_not_show(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[]);
+    disk.borrow_mut().lose_creates = true;
+    let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values_in("C:/proj", true), &disk);
+    files_step(&mut visual, &disk, "newfile");
+    files_step(&mut visual, &disk, "submit superbase.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!(state["creating"]["error"], json!("HyperOx could not create superbase.env in C:/proj"), "{state}");
+    assert_eq!((state["file"].clone(), state["sel"].clone()), (Value::Null, Value::Null), "{state}");
+    assert!(disk.borrow().opens.is_empty());
+    disk.borrow_mut().listing.insert("C:/proj".into(), vec![('f', "Superbase.env".into())]);
+    files_step(&mut visual, &disk, "submit superbase.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!((state["creating"].clone(), state["file"].clone()), (Value::Null, json!("superbase.env")), "{state}");
+}
+
+// A new file opens in the editor whatever its extension (a picture, `.env.local`, `.envrc`): it is empty and
+// made here. The same file clicked later is decided by its extension again, so a picture goes to the system.
+#[gpui::test]
+fn files_panel_opens_any_new_file_in_the_editor_but_a_later_click_on_a_picture_goes_to_the_system(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let names = ["new.png", ".env.local", "a.env.example", "x.envrc", "UPPER.ENV"];
+    let seeded: Vec<(String, &str)> = names.iter().map(|n| (format!("/fixture/project/{n}"), "")).collect();
+    let disk = files_disk(&seeded.iter().map(|(p, t)| (p.as_str(), *t)).collect::<Vec<_>>());
+    let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values(idle_agent()), &disk);
+    for (i, name) in names.iter().enumerate() {
+        files_step(&mut visual, &disk, "collapse");
+        files_step(&mut visual, &disk, "newfile");
+        files_step(&mut visual, &disk, &format!("submit {name}"));
+        assert_eq!(files_creates(&disk).len(), i + 1, "{name}");
+        let state = files_state(&mut visual, &disk);
+        assert_eq!(
+            (state["creating"].clone(), state["file"].clone(), state["opened"].clone(), state["editable"].clone()),
+            (Value::Null, json!(name), Value::Null, json!(true)),
+            "{name} opens in the editor: {state}"
+        );
+        assert!(disk.borrow().opens.is_empty(), "{name}: no system open: {:?}", disk.borrow().opens);
+    }
+    // A later click on the picture: the system opens it, the editor does not.
+    files_step(&mut visual, &disk, "open new.png");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!(state["opened"], json!({"full":"/fixture/project/new.png","how":"opened"}), "{state}");
+    assert_eq!(disk.borrow().opens.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), ["/fixture/project/new.png"]);
+    // A later click on UPPER.ENV is still text.
+    files_step(&mut visual, &disk, "open UPPER.ENV");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!((state["opened"].clone(), state["editable"].clone()), (Value::Null, json!(true)), "{state}");
+    assert_eq!(disk.borrow().opens.len(), 1);
+}
+
+// A click reads `.env` files as text: by the last extension (`.ENV` in capitals) or a name starting `.env`
+// (`.env.local`, `.envrc`). `a.env.example` and `x.envrc` end in another extension and go to the system.
+#[gpui::test]
+fn files_panel_reads_env_names_by_their_last_extension_only(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[
+        ("/fixture/project/UPPER.ENV", "A=1\n"),
+        ("/fixture/project/Mixed.Env", "A=1\n"),
+        ("/fixture/project/.env", "A=1\n"),
+        ("/fixture/project/.env.local", "A=1\n"),
+        ("/fixture/project/.envrc", "A=1\n"),
+        ("/fixture/project/a.env.example", "A=1\n"),
+        ("/fixture/project/x.envrc", "A=1\n"),
+    ]);
+    let opens = |disk: &Rc<RefCell<FilesDisk>>| disk.borrow().opens.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+    for name in ["UPPER.ENV", "Mixed.Env", ".env", ".env.local", ".envrc"] {
+        let tree = describe_files(cx, &staged, files_values(idle_agent()), &disk, &format!("this.show({}, cx);", serde_json::to_string(name).unwrap()));
+        assert!(opens(&disk).is_empty(), "{name} is read, not handed over: {tree}");
+        assert!(!tree.contains("Opened in its default app"), "{name}: {tree}");
+    }
+    for name in ["a.env.example", "x.envrc"] {
+        let tree = describe_files(cx, &staged, files_values(idle_agent()), &disk, &format!("this.show({}, cx);", serde_json::to_string(name).unwrap()));
+        assert_eq!(opens(&disk).last(), Some(&format!("/fixture/project/{name}")), "{name}: {tree}");
+        assert!(tree.contains("Opened in its default app"), "{name}: {tree}");
+    }
+}
+
+// Windows: the listing check ignores case (NTFS does), and a create inside a subfolder is checked against that
+// subfolder's listing and names it in the error.
+#[gpui::test]
+fn files_panel_windows_create_check_ignores_case_and_checks_the_subfolder(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[("C:/proj/Foo.env", ""), ("C:/proj/src/x.env", "")]);
+    disk.borrow_mut().lose_creates = true;
+    disk.borrow_mut().listing.insert("C:/proj".into(), vec![('d', "src".into())]);
+    let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values_in("C:/proj", true), &disk);
+    // Listed after the panel loaded, so the name is not refused as taken before the create runs.
+    disk.borrow_mut().listing.insert("C:/proj".into(), vec![('d', "src".into()), ('f', "foo.env".into())]);
+    files_step(&mut visual, &disk, "newfile");
+    files_step(&mut visual, &disk, "submit Foo.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!((state["creating"].clone(), state["file"].clone(), state["editable"].clone()), (Value::Null, json!("Foo.env"), json!(true)), "{state}");
+
+    files_step(&mut visual, &disk, "select src d");
+    files_step(&mut visual, &disk, "newfile");
+    files_step(&mut visual, &disk, "submit x.env");
+    let creates = files_creates(&disk);
+    assert!(creates.last().unwrap().1.last().unwrap().ends_with("'C:/proj/src/x.env'"), "{creates:?}");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!(state["creating"]["error"], json!("HyperOx could not create x.env in C:/proj/src"), "{state}");
+    assert_eq!(state["creating"]["dir"], json!("src"), "{state}");
+    assert_eq!((state["file"].clone(), state["sel"].clone()), (json!("Foo.env"), json!({"path":"src","dir":true})), "x.env is not opened; the last file stays; the folder stays selected: {state}");
+    assert!(disk.borrow().opens.is_empty());
+    disk.borrow_mut().listing.insert("C:/proj/src".into(), vec![('f', "X.ENV".into())]);
+    files_step(&mut visual, &disk, "submit x.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!(
+        (state["creating"].clone(), state["file"].clone(), state["sel"].clone()),
+        (Value::Null, json!("src/x.env"), json!({"path":"src/x.env","dir":false})),
+        "{state}"
+    );
+}
+
+// Windows: a listing of exactly 500 names is whole, so a missing name is an error; one of 501 is cut
+// (`limited`), so a name it does not show is not called a failed create.
+#[gpui::test]
+fn files_panel_windows_create_check_trusts_only_a_whole_listing(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[("C:/proj/new.env", "")]);
+    disk.borrow_mut().lose_creates = true;
+    let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values_in("C:/proj", true), &disk);
+    let many = |n: usize| (0..n).map(|i| ('f', format!("f{i:04}.txt"))).collect::<Vec<_>>();
+    disk.borrow_mut().listing.insert("C:/proj".into(), many(500));
+    files_step(&mut visual, &disk, "newfile");
+    files_step(&mut visual, &disk, "submit new.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!(state["creating"]["error"], json!("HyperOx could not create new.env in C:/proj"), "500 is not cut: {state}");
+    assert_eq!(state["file"], Value::Null, "{state}");
+    disk.borrow_mut().listing.insert("C:/proj".into(), many(501));
+    files_step(&mut visual, &disk, "submit new.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!((state["creating"].clone(), state["file"].clone()), (Value::Null, json!("new.env")), "a cut listing proves nothing: {state}");
+    assert_eq!(files_creates(&disk).len(), 2);
+}
+
+// A remote machine from a Windows window: no listing check (its listing never shows the name here), the new
+// file opens read-only, and a picture made there is never handed to this machine's system.
+#[gpui::test]
+fn files_panel_remote_create_from_a_windows_window_opens_without_the_listing_check(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = files_values_in("/fixture/project", true);
+    values.get_mut("spaces").unwrap()[0]["machine"] = json!("remote");
+    let disk = files_disk(&[("/fixture/project/r.env", ""), ("/fixture/project/r.png", "")]);
+    let (mut visual, _runtime, _root) = mount_files(cx, &staged, values, &disk);
+    for (i, name) in ["r.env", "r.png"].iter().enumerate() {
+        files_step(&mut visual, &disk, "collapse");
+        files_step(&mut visual, &disk, "newfile");
+        files_step(&mut visual, &disk, &format!("submit {name}"));
+        let creates = files_creates(&disk);
+        assert_eq!(creates.len(), i + 1, "{creates:?}");
+        assert_eq!((creates[i].0.as_str(), creates[i].2.clone()), ("sh", json!({"on":"remote"})), "{creates:?}");
+        let state = files_state(&mut visual, &disk);
+        assert_eq!(
+            (state["creating"].clone(), state["file"].clone(), state["opened"].clone(), state["hint"].clone()),
+            (Value::Null, json!(name), Value::Null, json!("read-only: remote machine")),
+            "{name}: {state}"
+        );
+    }
+    assert!(disk.borrow().opens.is_empty(), "{:?}", disk.borrow().opens);
 }
 
 // A remote machine gets `sh` there even from a Windows window; one with no `sh` (a Windows machine) gets
@@ -13537,6 +13739,8 @@ fn files_panel_decides_by_extension_whatever_its_case_and_never_hands_dotfiles_o
         ("/fixture/project/README.MD", "# hi\n"),
         ("/fixture/project/.mp4", "dot\n"),
         ("/fixture/project/.env", "A=1\n"),
+        ("/fixture/project/superbase.env", "A=1\n"),
+        ("/fixture/project/a.config.env", "A=1\n"),
         ("/fixture/project/Makefile", "all:\n"),
         ("/fixture/project/blob", "a\0b"),
         ("/fixture/project/odd.t-x", "text\n"),
@@ -13548,7 +13752,7 @@ fn files_panel_decides_by_extension_whatever_its_case_and_never_hands_dotfiles_o
         assert!(tree.contains("Opened in its default app"), "{name}: {tree}");
     }
     let handed = opens(&disk).len();
-    for name in ["README.MD", ".mp4", ".env", "Makefile", "odd.t-x"] {
+    for name in ["README.MD", ".mp4", ".env", "Makefile", "odd.t-x", "superbase.env", "a.config.env"] {
         let tree = describe_files(cx, &staged, files_values(idle_agent()), &disk, &format!("this.show({}, cx);", serde_json::to_string(name).unwrap()));
         assert_eq!(opens(&disk).len(), handed, "{name} is read, not handed over: {tree}");
         assert!(!tree.contains("Opened in its default app"), "{name}: {tree}");

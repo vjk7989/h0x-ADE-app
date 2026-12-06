@@ -384,7 +384,7 @@ fn web_or_mail(url: &str) -> bool {
 /// Extensions that open in HyperOx's editor (scripts too: they are read, never run).
 const TEXT: &[&str] = &[
     "txt", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "rs", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "go", "java", "kt", "c", "h", "cpp",
-    "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "fish", "html", "htm", "css", "scss", "xml", "csv", "log", "ini", "cfg", "conf",
+    "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "fish", "html", "htm", "css", "scss", "xml", "csv", "log", "ini", "cfg", "conf", "env",
 ];
 
 /// Well-known text files without an extension (exact names) that open in HyperOx's editor too.
@@ -412,6 +412,10 @@ pub enum Kind {
 
 pub fn kind(path: &Path) -> Kind {
     fn by_extension(path: &Path) -> Kind {
+        // `.env`, `.env.local`, `.envrc`: environment files, named by their start (the JS panel's nonText agrees).
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with(".env")) {
+            return Kind::Text;
+        }
         if path.extension().is_none() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| TEXT_NAMES.contains(&n)) {
             return Kind::Text;
         }
@@ -1386,7 +1390,7 @@ mod tests {
         for name in [
             "a.txt", "a.md", "a.markdown", "a.json", "a.jsonc", "Cargo.toml", "a.yaml", "a.yml", "a.rs", "a.js", "a.mjs", "a.cjs", "a.ts", "a.tsx", "a.jsx", "a.py",
             "a.go", "a.java", "a.kt", "a.c", "a.h", "a.cpp", "a.hpp", "a.cs", "a.rb", "a.php", "a.sh", "a.bash", "a.zsh", "a.fish", "a.html", "a.htm", "a.css",
-            "a.scss", "a.xml", "a.csv", "a.log", "a.ini", "a.cfg", "a.conf", "UPPER.TXT", "Mixed.Md", "release.notes.rs", "a b.txt",
+            "a.scss", "a.xml", "a.csv", "a.log", "a.ini", "a.cfg", "a.conf", "a.env", "superbase.env", "a.config.env", "UPPER.TXT", "Mixed.Md", "release.notes.rs", "a b.txt",
         ] {
             assert_eq!(kind(&touch(name)), Kind::Text, "{name}");
         }
@@ -1424,6 +1428,47 @@ mod tests {
         assert_eq!(kind(&dir.join("gone.txt")), Kind::Reveal);
         assert_eq!(kind(Path::new("")), Kind::Reveal);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // `.env` is text in any case; only the last extension counts, so `.env.local`, `.env.example` and `.envrc`
+    // go to the system, and a bare `.env` (a dotfile, no extension) is only revealed.
+    #[test]
+    fn env_files_are_text_by_their_last_extension_only() {
+        let dir = std::env::temp_dir().join(format!("h0x-kind-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let touch = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "A=1\n").unwrap();
+            path
+        };
+        for name in ["UPPER.ENV", "Mixed.Env", "my project.env"] {
+            assert_eq!(kind(&touch(name)), Kind::Text, "{name}");
+        }
+        for name in [".env", ".env.local", ".ENV.example", ".envrc"] {
+            assert_eq!(kind(&touch(name)), Kind::Text, "{name}");
+        }
+        for name in ["a.env.example", "x.envrc", "a.env2x"] {
+            assert_eq!(kind(&touch(name)), Kind::System, "{name}");
+        }
+        // Gone, or named with a trailing dot: never text.
+        assert_eq!(kind(&dir.join("gone.env")), Kind::Reveal);
+        assert_eq!(kind(&dir.join("a.env.")), Kind::Reveal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The Files panel's TEXT_EXT (defaults/mods/files/main.js) is this TEXT list, item for item.
+    #[test]
+    fn text_matches_the_files_panel_text_ext_list() {
+        let js = include_str!("../defaults/mods/files/main.js");
+        let line = js.lines().find(|l| l.trim_start().starts_with("const TEXT_EXT = new Set([")).expect("TEXT_EXT in main.js");
+        let inner = line.split_once('[').and_then(|(_, rest)| rest.split_once(']')).map(|(inside, _)| inside).expect("one array literal");
+        let ext: Vec<&str> = inner.split(',').map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect();
+        assert_eq!(ext, TEXT, "main.js TEXT_EXT and links.rs TEXT differ");
+        let mut unique = TEXT.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), TEXT.len(), "no extension twice");
+        assert!(TEXT.iter().all(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())), "lower-case letters and digits only");
     }
 
     #[test]

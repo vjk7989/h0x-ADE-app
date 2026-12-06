@@ -1117,7 +1117,7 @@ fn local_full_path(path: &str) -> Result<PathBuf, String> {
 fn open_file(path: &str, reveal: bool) -> String {
     let p = match local_full_path(path) {
         Ok(p) if p.exists() => p,
-        Ok(_) => return "the file is not there".into(),
+        Ok(_) => return format!("the file is not there: {path}"),
         Err(why) => return why,
     };
     match open_plan(crate::links::kind(&p), reveal) {
@@ -2354,7 +2354,7 @@ mod tests {
                 assert_eq!(err.message(), OPEN_FILE_REFUSED, "{name:?}");
             }
             let host = module(Instance { name: "files".into(), props: Value::Null }, 2);
-            assert_eq!(host.call("openFile", &args()), Ok(HostValue::Str("the file is not there".into())));
+            assert_eq!(host.call("openFile", &args()), Ok(HostValue::Str(format!("the file is not there: {missing}"))));
             assert!(host.call("openFile", &HostArguments::default()).is_err(), "no argument");
         })
         .join()
@@ -2404,7 +2404,7 @@ mod tests {
         let dotted = sub.join("..").join("sub folder").join("notes with spaces.txt");
         assert_eq!(open_file(dotted.to_str().unwrap(), false), "text");
         let gone = sub.join("..").join("nowhere").join("..").join("missing.mp4");
-        assert_eq!(open_file(gone.to_str().unwrap(), false), "the file is not there");
+        assert_eq!(open_file(gone.to_str().unwrap(), false), format!("the file is not there: {}", gone.to_str().unwrap()));
         // Forward slashes on Windows, too.
         let forward = sub.join("UPPER.TXT").to_str().unwrap().replace('\\', "/");
         assert_eq!(open_file(&forward, false), "text");
@@ -2429,6 +2429,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // `.env` files are text whatever their case; a missing one names its path exactly as it was given
+    // (spaces, forward slashes on Windows); an empty path is refused, never "not there".
+    #[test]
+    fn open_file_reads_env_files_as_text_and_names_a_missing_path_as_given() {
+        let dir = open_scratch("env");
+        let sub = dir.join("my project");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in ["superbase.env", "UPPER.ENV", "a.config.env"] {
+            let path = sub.join(name);
+            std::fs::write(&path, "A=1\n").unwrap();
+            assert_eq!(open_file(path.to_str().unwrap(), false), "text", "{name}");
+        }
+        let missing = sub.join("gone.env");
+        let given = missing.to_str().unwrap();
+        assert_eq!(open_file(given, false), format!("the file is not there: {given}"));
+        let forward = given.replace('\\', "/");
+        assert_eq!(open_file(&forward, false), format!("the file is not there: {forward}"));
+        // `reveal` does not change the answer for a missing file.
+        assert_eq!(open_file(given, true), format!("the file is not there: {given}"));
+        assert_eq!(open_file("", false), "needs a full path");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn open_file_refuses_relative_drive_relative_device_and_nul_paths_and_handles_very_long_ones() {
         for bad in ["~/clip.mp4", "clip.mp4", "../clip.mp4", " ", "\0", "/tmp/a\0.mp4", "C:\\a\0.mp4"] {
@@ -2449,9 +2472,9 @@ mod tests {
         // Far past MAX_PATH and PATH_MAX: an answer, never a panic.
         let root = if cfg!(windows) { "C:\\" } else { "/" };
         let long = format!("{root}{}", vec!["a".repeat(200); 40].join(if cfg!(windows) { "\\" } else { "/" })) + ".mp4";
-        assert_eq!(open_file(&long, false), "the file is not there");
+        assert_eq!(open_file(&long, false), format!("the file is not there: {long}"));
         let long_name = format!("{root}{}.mp4", "\u{e9}".repeat(5000));
-        assert_eq!(open_file(&long_name, false), "the file is not there");
+        assert_eq!(open_file(&long_name, false), format!("the file is not there: {long_name}"));
     }
 
     #[test]
@@ -2483,7 +2506,8 @@ mod tests {
         #[cfg(unix)]
         {
             if std::os::unix::fs::symlink(dir.join("gone.exe"), dir.join("dangling.mp4")).is_ok() {
-                assert_eq!(open_file(dir.join("dangling.mp4").to_str().unwrap(), false), "the file is not there");
+                let dangling = dir.join("dangling.mp4");
+                assert_eq!(open_file(dangling.to_str().unwrap(), false), format!("the file is not there: {}", dangling.to_str().unwrap()));
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
