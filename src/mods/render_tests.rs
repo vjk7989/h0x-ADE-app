@@ -5875,7 +5875,9 @@ fn pair_the_real_ls_shape_with_a_shell_agent_offers_start_and_replaces_it(cx: &m
     replies.push(("bridge pair", fresh_code(json!(now_ms() + 600_000))));
     let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &press_each(&["st-r-pair-phone"], false), 1);
     assert!(tree.contains("st-r-pair-back") && !tree.contains("st-r-pair-start") && tree.contains(PAIR_FRESH), "{tree}");
-    assert_eq!(link_calls(&calls), 1, "{:?}", calls.borrow().cores);
+    // Two codes, both intended: the Remote page's first load finds no ready line on the panel's screen and asks for one
+    // to draw a QR; pressing Pair phone then always asks the running panel for a fresh one.
+    assert_eq!(link_calls(&calls), 2, "{:?}", calls.borrow().cores);
     assert!(core_verbs(&calls).is_empty(), "a running bridge is never restarted: {:?}", calls.borrow().cores);
 }
 
