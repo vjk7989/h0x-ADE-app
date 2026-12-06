@@ -1108,13 +1108,41 @@ pub(crate) fn inside_install(path: &Path) -> bool {
 }
 
 fn within(path: &Path, install: &Path) -> bool {
-    fn plain(p: &Path) -> PathBuf {
-        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    /// Drops the verbatim prefix (`\?\C:\x` is `C:\x`, `\?\UNC\s\x` is `\s\x`);
+    /// true when the result is a network path.
+    fn unverbatim(p: &Path) -> (String, bool) {
         let s = p.to_string_lossy();
-        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        PathBuf::from(if cfg!(windows) { s.to_lowercase() } else { s.to_owned() })
+        let s = match s.strip_prefix(r"\?\UNC\") {
+            Some(rest) => format!(r"\{rest}"),
+            None => s.strip_prefix(r"\?\").unwrap_or(&s).to_owned(),
+        };
+        let unc = cfg!(windows) && (s.starts_with(r"\\") || s.starts_with("//"));
+        (s, unc)
     }
-    !path.as_os_str().is_empty() && plain(path).starts_with(plain(install))
+    /// The nearest existing ancestor resolved, the rest appended as written.
+    fn resolved(p: &Path) -> PathBuf {
+        let mut tail = Vec::new();
+        let mut cur = p;
+        loop {
+            if let Ok(done) = cur.canonicalize() {
+                return tail.iter().rev().fold(done, |acc, name| acc.join(name));
+            }
+            match (cur.parent(), cur.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name);
+                    cur = parent;
+                }
+                _ => return p.to_path_buf(),
+            }
+        }
+    }
+    fn plain(p: &Path) -> PathBuf {
+        let (s, unc) = unverbatim(p);
+        // A network path is compared as written: resolving it can stall on a dead share.
+        let s = if unc { s } else { unverbatim(&resolved(Path::new(&s))).0 };
+        PathBuf::from(if cfg!(windows) { s.to_lowercase() } else { s })
+    }
+    !path.as_os_str().is_empty() && !install.as_os_str().is_empty() && plain(path).starts_with(plain(install))
 }
 
 /// Windows can't rename a folder that is a process's working directory, and a
