@@ -5913,6 +5913,49 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_update_names_every_blocking_tab_in_order() {
+        let two = [
+            ("2".to_owned(), r"G:\HyperOx\bin".to_owned()),
+            ("build \"main\" ✓ 日本".to_owned(), r"G:\HyperOx\bin\sub dir".to_owned()),
+        ];
+        let said = super::update_failure("Access is denied. (os error 5)", true, &two);
+        assert!(said.starts_with("Couldn't replace HyperOx's files: Access is denied. (os error 5)."), "{said}");
+        assert!(said.contains(r#""2" (G:\HyperOx\bin), "build "main" ✓ 日本" (G:\HyperOx\bin\sub dir)"#), "{said}");
+        assert!(said.contains("cd ~") && said.contains("close"), "{said}");
+    }
+
+    #[test]
+    fn a_failed_update_with_an_empty_error_keeps_the_old_text() {
+        assert_eq!(super::update_failure("", true, &[]), "Close HyperOx's terminals (or restart Windows) and try again. Couldn't replace HyperOx's files: .");
+        assert_eq!(super::update_failure("", false, &[]), "Couldn't replace HyperOx's files: .");
+        let one = [("1".to_owned(), r"G:\HyperOx\bin".to_owned())];
+        let said = super::update_failure("", true, &one);
+        assert!(said.starts_with("Couldn't replace HyperOx's files: ."), "{said}");
+        assert!(said.contains(r#""1" (G:\HyperOx\bin)"#) && said.contains("cd ~"), "{said}");
+    }
+
+    #[test]
+    fn a_new_terminal_folder_is_moved_only_when_inside_the_install_folder() {
+        // Under cargo test the install folder is this exe's own folder.
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(super::outside_install(exe.to_string_lossy().into_owned()), super::home(), "below it");
+        assert_eq!(super::outside_install(format!("{dir}{}", std::path::MAIN_SEPARATOR)), super::home(), "trailing separator");
+        if cfg!(windows) {
+            assert_eq!(super::outside_install(dir.to_uppercase()), super::home(), "other case");
+            assert_eq!(super::outside_install(dir.replace('\\', "/")), super::home(), "forward slashes");
+            if !dir.starts_with(r"\\") {
+                assert_eq!(super::outside_install(format!(r"\\?\{dir}")), super::home(), "verbatim prefix");
+            }
+        }
+        // Everything else is kept exactly as given.
+        let parent = exe.parent().unwrap().parent().unwrap().to_string_lossy().into_owned();
+        for kept in [parent, format!("{dir}2"), format!("{dir}.new"), format!("{dir}.old"), "relative/folder".to_owned(), "~".to_owned(), String::new()] {
+            assert_eq!(super::outside_install(kept.clone()), kept);
+        }
+    }
+
+    #[test]
     fn core_error_dismissal_survives_failed_retries_but_resets_after_recovery() {
         let mut dismissed = Some("connection closed".to_owned());
         let mut core = crate::update::CoreInfo { updating: true, ..Default::default() };
