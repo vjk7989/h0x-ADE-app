@@ -1160,7 +1160,8 @@ export default class Settings extends View {
     // Read the remote state first, so a running panel always gets a fresh code.
     cx.spawn(async (cx) => {
       await this.loadRemote();
-      if (this.termRunning("h0x-bridge-web")) this.newCode(cx);
+      // loadRemote may already have asked the running panel for a fresh code (its ready line was gone): one is enough.
+      if (this.termRunning("h0x-bridge-web") && !this.pairCode) this.newCode(cx);
       cx.notify();
     });
   }
