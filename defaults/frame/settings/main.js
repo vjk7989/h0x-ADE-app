@@ -1025,7 +1025,8 @@ export default class Settings extends View {
   // A restart can leave a plain shell under the bridge's name; only `h0x-core bridge ...` counts. The core's `ls --json` sends no argv, only `agent`; neither field means an older shape.
   isBridge(t) {
     if (Array.isArray(t.argv)) return t.argv[1] === "bridge";
-    if (typeof t.agent === "string" && t.agent) return t.agent === "h0x-core";
+    // An empty agent is a terminal with no program name: never the bridge, which always runs h0x-core.
+    if (typeof t.agent === "string") return t.agent === "h0x-core";
     return true;
   }
 
@@ -1234,8 +1235,10 @@ export default class Settings extends View {
     return this.button(t, id, this.remoteBusy[id] ? "…" : label, (_e, cx) => this.remoteAction(id, work, cx));
   }
 
+  // Module size is a multiple of 4 so every module lands on whole screen pixels at 100/125/150/175/200% scaling:
+  // 5 (6.25 px at 125%) rounded each run differently and skewed the grid until phones could not read it.
   qrGrid(q) {
-    const px = 5, quiet = 4, pad = (q.size + quiet * 2) * px;
+    const quiet = 4, px = (q.size + quiet * 2) * 8 <= 400 ? 8 : 4, pad = (q.size + quiet * 2) * px;
     const grid = v_flex().w(pad).h(pad).flex_none().bg("#ffffff").p(quiet * px);
     for (const row of q.rows) {
       const line = h_flex().h(px).flex_none();

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The pairing QR code is drawn on whole screen pixels, so phones can read it at 125% and other display scalings.
 - Pair phone recognises a phone panel that a restart left as a plain shell, and starts a fresh one.
 
 ## [0.1.43] - 2026-12-06
