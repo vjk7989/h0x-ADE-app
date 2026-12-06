@@ -1100,6 +1100,23 @@ fn startup_target<'a>(running: &str, staged: Option<&'a str>, relaunched: Option
     staged.filter(|version| newer(version, running))
 }
 
+/// Whether `path` is the folder the updater swaps or inside it (that folder is
+/// `root()`, else this exe's own folder). A shell there blocks the swap on Windows.
+pub(crate) fn inside_install(path: &Path) -> bool {
+    let install = root().or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_path_buf));
+    install.is_some_and(|install| within(path, &install))
+}
+
+fn within(path: &Path, install: &Path) -> bool {
+    fn plain(p: &Path) -> PathBuf {
+        let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let s = p.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(if cfg!(windows) { s.to_lowercase() } else { s.to_owned() })
+    }
+    !path.as_os_str().is_empty() && plain(path).starts_with(plain(install))
+}
+
 /// Windows can't rename a folder that is a process's working directory, and a
 /// launcher or shortcut may start the app in its own folder. Leave it before
 /// the core and terminals inherit it, or no update could ever be put in place.
@@ -1107,8 +1124,8 @@ pub fn leave_install_folder() {
     if !cfg!(windows) {
         return;
     }
-    let (Some(root), Ok(cwd)) = (root(), std::env::current_dir()) else { return };
-    if cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(&root))
+    let Ok(cwd) = std::env::current_dir() else { return };
+    if inside_install(&cwd)
         && let Some(home) = std::env::home_dir()
         && let Err(e) = std::env::set_current_dir(&home)
     {
@@ -1672,6 +1689,38 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inside_install_means_the_folder_itself_or_below_it() {
+        let root = Path::new("G:/HyperOx/bin");
+        assert!(within(root, root));
+        assert!(within(Path::new("G:/HyperOx/bin/sub/deeper"), root));
+        assert!(!within(Path::new("G:/HyperOx/bin2"), root), "same prefix, other folder");
+        assert!(!within(Path::new("G:/HyperOx"), root), "the parent");
+        assert!(!within(Path::new("G:/elsewhere"), root));
+        assert!(!within(Path::new(""), root));
+    }
+
+    #[test]
+    fn inside_install_sees_an_existing_folder_through_its_canonical_form() {
+        let dir = std::env::temp_dir().join(format!("h0x-inside-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(within(&sub, &dir));
+        assert!(within(&dir.join("not-made-yet"), &dir.canonicalize().unwrap()));
+        assert!(!within(&dir, &sub));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inside_install_ignores_case_and_the_verbatim_prefix_on_windows() {
+        let root = Path::new(r"G:\HyperOx\bin");
+        assert!(within(Path::new(r"g:\hyperox\BIN\Sub"), root));
+        assert!(within(Path::new(r"\\?\G:\HyperOx\bin"), root));
+        assert!(within(Path::new(r"G:\HyperOx\bin\x"), Path::new(r"\\?\g:\hyperox\bin")));
+        assert!(!within(Path::new(r"\\?\G:\HyperOx\bin2"), root));
+    }
 
     #[cfg(unix)]
     #[test]
