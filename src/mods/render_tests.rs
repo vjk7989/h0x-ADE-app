@@ -5108,7 +5108,7 @@ fn settings_remote_web_starts_once_with_the_chosen_reach(cx: &mut TestAppContext
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
-    for (reach, tail) in [("lan", vec!["--lan"]), ("tailscale", vec!["--tailscale"]), ("tunnel", vec!["--tunnel", "--yes"]), ("bogus", vec!["--lan"])] {
+    for (reach, tail) in [("lan", vec!["--lan"]), ("tailscale", vec!["--tailscale"]), ("tunnel", vec!["--tunnel", "--for", "1440", "--yes"]), ("bogus", vec!["--lan"])] {
         let setup = format!("this.reach = '{reach}'; this.startWeb(cx); this.startWeb(cx);");
         let (_, calls) = describe_remote(cx, &staged, &replies, &setup);
         let runs = starts(&calls);
@@ -5117,6 +5117,7 @@ fn settings_remote_web_starts_once_with_the_chosen_reach(cx: &mut TestAppContext
         want.extend(["--", "h0x-core", "bridge", "web", "--json"]);
         want.extend(tail);
         assert_eq!(runs[0], want, "{reach}");
+        assert_eq!(runs[0].iter().any(|a| a == "--for"), reach == "tunnel", "{reach}: only the tunnel start carries --for");
     }
     let (tree, _) = describe_remote(cx, &staged, &web_replies(""), "");
     assert!(tree.contains("st-r-web-stop") && !tree.contains("st-r-web-start"), "a running panel offers only Stop: {tree}");
@@ -5528,7 +5529,7 @@ fn pair_start_and_show_qr_runs_the_existing_start_once_with_the_chosen_path(cx: 
     let line = id_line(&tree, "st-r-pair-start");
     assert!(line.contains(":on_click(fn)") && line.contains(&solid_bg()) && tree.contains("Start and show QR"), "{tree}");
     assert!(!tree.contains("st-r-pair-qr") && !tree.contains("st-r-newcode"), "nothing to scan before it runs: {tree}");
-    for (reach, tail) in [("lan", vec!["--lan"]), ("tailscale", vec!["--tailscale"]), ("tunnel", vec!["--tunnel", "--yes"])] {
+    for (reach, tail) in [("lan", vec!["--lan"]), ("tailscale", vec!["--tailscale"]), ("tunnel", vec!["--tunnel", "--for", "1440", "--yes"])] {
         let setup = format!("this.reach = '{reach}'; {}", press_each(&["st-r-pair-phone", "st-r-pair-start"], true));
         let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), &setup, 2);
         let runs = starts(&calls);
