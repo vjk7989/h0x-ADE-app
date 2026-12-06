@@ -5113,7 +5113,7 @@ fn settings_remote_web_starts_once_with_the_chosen_reach(cx: &mut TestAppContext
         let (_, calls) = describe_remote(cx, &staged, &replies, &setup);
         let runs = starts(&calls);
         assert_eq!(runs.len(), 1, "{reach}: a second Start while busy is ignored: {runs:?}");
-        let mut want = vec!["run", "--bg", "--keep", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web"];
+        let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web"];
         want.extend(["--", "h0x-core", "bridge", "web", "--json"]);
         want.extend(tail);
         assert_eq!(runs[0], want, "{reach}");
@@ -5533,11 +5533,320 @@ fn pair_start_and_show_qr_runs_the_existing_start_once_with_the_chosen_path(cx: 
         let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), &setup, 2);
         let runs = starts(&calls);
         assert_eq!(runs.len(), 1, "{reach}: a double-click starts once: {runs:?}");
-        let mut want = vec!["run", "--bg", "--keep", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web", "--", "h0x-core", "bridge", "web", "--json"];
+        let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web", "--", "h0x-core", "bridge", "web", "--json"];
         want.extend(tail);
         assert_eq!(runs[0], want, "{reach}");
         assert_eq!(link_calls(&calls), 0, "{reach}: no code is asked of a stopped panel: {:?}", calls.borrow().cores);
     }
+}
+
+fn stale_shell_replies() -> Vec<(&'static str, Value)> {
+    let shell = json!([{"name":"h0x-bridge-web", "state":"live", "argv":["powershell.exe", "-NoLogo"]}]);
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), shell);
+    replies.push(("kill", core_ok(json!({}))));
+    replies.push(("rm", core_ok(json!({}))));
+    replies.push(("run", core_ok(json!({}))));
+    replies
+}
+
+fn core_verbs(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
+    calls.borrow().cores.iter().filter_map(|a| a.first().cloned()).filter(|v| ["kill", "rm", "run"].contains(&v.as_str())).collect()
+}
+
+#[gpui::test]
+fn pair_shows_a_qr_sized_placeholder_until_the_link_arrives(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let waiting = pair_replies_with(true, "", None);
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &waiting, "this.pairView = true;", 0);
+    assert!(tree.contains("st-r-qr-wait") && tree.contains("Generating QR code…"), "{tree}");
+    assert!(!tree.contains("Starting…") && !tree.contains("st-r-pair-qr") && !tree.contains("st-r-qr-retry"), "{tree}");
+    let (tree, _) = describe_remote(cx, &staged, &web_replies(""), "");
+    assert!(tree.contains("st-r-qr-wait") && tree.contains("Generating QR code…") && !tree.contains("Starting…"), "{tree}");
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, None), "this.pairView = true;", 0);
+    assert!(tree.contains("st-r-pair-qr") && !tree.contains("st-r-qr-wait") && !tree.contains("Generating"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_a_same_named_shell_is_a_stopped_panel_and_start_replaces_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &stale_shell_replies(), "this.pairView = true;", 0);
+    assert!(tree.contains("st-r-pair-start") && !tree.contains("Generating") && !tree.contains("st-r-qr-wait"), "{tree}");
+    let setup = format!("this.pairView = true; {}", press_each(&["st-r-pair-start"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &stale_shell_replies(), &setup, 1);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+    assert!(!starts(&calls)[0].iter().any(|a| a == "--keep"), "{:?}", starts(&calls));
+    let (tree, _) = describe_remote(cx, &staged, &stale_shell_replies(), "");
+    assert!(tree.contains("st-r-web-start") && !tree.contains("st-r-web-stop"), "{tree}");
+}
+
+#[gpui::test]
+fn pair_gives_up_after_thirty_seconds_and_try_again_replaces_the_panel(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = pair_replies_with(true, "", None);
+    replies.push(("kill", core_ok(json!({}))));
+    replies.push(("rm", core_ok(json!({}))));
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &replies, "this.pairView = true; this.webWaitAt = Date.now() - 20000;", 0);
+    assert!(tree.contains("Generating QR code…") && !tree.contains("st-r-qr-retry"), "still within 30 s: {tree}");
+    let late = "this.pairView = true; this.webWaitAt = Date.now() - 31000;";
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &replies, late, 0);
+    assert!(tree.contains("Couldn't start the phone panel.") && tree.contains("st-r-qr-retry") && !tree.contains("Generating"), "{tree}");
+    let setup = format!("{late} {}", press_each(&["st-r-qr-retry"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+}
+
+// QR-WAIT edge cases. The (upper-cased) heading of the Phone / web panel section says whether the wait clock is unset ("none"),
+// the one the scenario recorded in `this.firstWait` ("kept"), or a newer one ("new").
+const WAIT_SHOWN: &str = "const realHeading = this.heading.bind(this); \
+    this.heading = (t, text) => realHeading(t, text === 'Phone / web panel' ? `${text} [wait ${this.webWaitAt === 0 ? 'none' : this.webWaitAt === this.firstWait ? 'kept' : 'new'}]` : text);";
+
+// The Remote page, signed in, kept open: its timers run as the test advances the clock.
+fn remote_live(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str) -> (gpui::WindowHandle<Empty>, DescriptionSession, Rc<RefCell<Calls>>) {
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls.borrow_mut().replies = replies.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+    let mut p = props();
+    p["section"] = json!("remote");
+    let mut values = fixture(true, p, updates("current", "current"));
+    values.insert("account".into(), signed_in());
+    let policy = Policy::new()
+        .with_capabilities(Capabilities::new().read_roots([staged.0.clone()]))
+        .with_host_module(module(values, calls.clone()))
+        .unwrap();
+    let root = staged.wrapper("frame/settings", setup);
+    let window = cx.add_window(|_, _| Empty);
+    let session = window
+        .update(cx, |_, window, cx| DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx))
+        .unwrap()
+        .unwrap();
+    cx.run_until_parked();
+    (window, session, calls)
+}
+
+fn live_tree(cx: &mut TestAppContext, window: gpui::WindowHandle<Empty>, session: &mut DescriptionSession) -> String {
+    window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap()
+}
+
+// The panel's ready line, as `core read h0x-bridge-web` prints it once the link is there.
+fn ready_read() -> Value {
+    json!({"code":0, "stdout":format!("{{\"url\":\"http://10.0.0.2:7000\",\"pair\":\"{PAIR_READY}\"}}\n"), "stderr":""})
+}
+
+// The Remote page's replies with `terminals` listed and every start, kill and rm answered.
+fn terminal_replies(terminals: Value) -> Vec<(&'static str, Value)> {
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), terminals);
+    replies.push(("read h0x-bridge-web", json!({"code":0, "stdout":"", "stderr":""})));
+    replies.push(("kill", core_ok(json!({}))));
+    replies.push(("rm", core_ok(json!({}))));
+    replies.push(("run", core_ok(json!({}))));
+    replies
+}
+
+#[gpui::test]
+fn qr_wait_a_link_at_29_seconds_shows_the_qr_never_the_error_and_clears_the_clock(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Already there when the page reads the panel at 29 s.
+    let setup = format!("{WAIT_SHOWN} this.webWaitAt = Date.now() - 29000; this.firstWait = this.webWaitAt;");
+    let (tree, _) = describe_remote(cx, &staged, &pair_replies(true, None), &setup);
+    assert!(tree.contains("Scan with your phone") && tree.contains(PAIR_READY) && tree.contains("[WAIT NONE]"), "{tree}");
+    assert!(!tree.contains("st-r-qr-wait") && !tree.contains("st-r-qr-retry") && !tree.contains("Couldn't start the phone panel."), "{tree}");
+    let pair = format!("this.pairView = true; {setup}");
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, None), &pair, 0);
+    assert!(tree.contains("st-r-pair-qr") && !tree.contains("st-r-qr-wait") && !tree.contains("Couldn't start"), "{tree}");
+    // Arriving on a later read, still inside the 30 s: the placeholder turns into the QR with no error between.
+    let setup = format!("{WAIT_SHOWN} this.webWaitAt = Date.now() - 24000; this.firstWait = this.webWaitAt;");
+    let (window, mut session, calls) = remote_live(cx, &staged, &pair_replies_with(true, "", None), &setup);
+    let tree = live_tree(cx, window, &mut session);
+    assert!(tree.contains("Generating QR code…") && tree.contains("[WAIT KEPT]") && !tree.contains("st-r-qr-retry"), "{tree}");
+    calls.borrow_mut().replies.insert("read h0x-bridge-web".into(), ready_read());
+    advance(cx, 3100); // the page reads the panel every third second
+    let tree = live_tree(cx, window, &mut session);
+    assert!(tree.contains("Scan with your phone") && tree.contains(PAIR_READY) && tree.contains("[WAIT NONE]"), "{tree}");
+    assert!(!tree.contains("st-r-qr-wait") && !tree.contains("Couldn't start") && !tree.contains("st-r-qr-retry"), "{tree}");
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+}
+
+#[gpui::test]
+fn qr_wait_a_link_after_the_error_replaces_it_with_the_qr(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for pair_view in [false, true] {
+        let setup = format!("{} {WAIT_SHOWN} this.webWaitAt = Date.now() - 31000; this.firstWait = this.webWaitAt;", if pair_view { "this.pairView = true;" } else { "" });
+        let (window, mut session, calls) = remote_live(cx, &staged, &pair_replies_with(true, "", None), &setup);
+        let tree = live_tree(cx, window, &mut session);
+        assert!(tree.contains("Couldn't start the phone panel.") && tree.contains("st-r-qr-retry") && !tree.contains("Generating"), "pair view {pair_view}: {tree}");
+        calls.borrow_mut().replies.insert("read h0x-bridge-web".into(), ready_read());
+        advance(cx, 3100);
+        let tree = live_tree(cx, window, &mut session);
+        let qr = if pair_view { "st-r-pair-qr" } else { "Scan with your phone" };
+        assert!(tree.contains(qr) && tree.contains(PAIR_READY), "pair view {pair_view}: {tree}");
+        assert!(!tree.contains("Couldn't start") && !tree.contains("st-r-qr-retry") && !tree.contains("st-r-qr-wait"), "pair view {pair_view}: {tree}");
+        if !pair_view {
+            assert!(tree.contains("[WAIT NONE]"), "the clock is cleared once the link is there: {tree}");
+        }
+        // Nothing was restarted by the link arriving.
+        assert!(starts(&calls).is_empty() && kills(&calls).is_empty(), "{:?}", calls.borrow().cores);
+        window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+fn qr_wait_only_an_argv_word_bridge_is_the_panel(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let running = [
+        json!(["h0x-core", "bridge", "web", "--json", "--lan"]),
+        json!([r"C:\Program Files\HyperOx\h0x-core.exe", "bridge", "web", "--json"]),
+        json!(["/home/ana/.local/bin/h0x-core", "bridge", "web"]),
+    ];
+    // Not the bridge: the word inside another argument, a path, another word, another case, nothing.
+    let stale = [
+        json!(["powershell.exe", "-Command", "echo bridge"]),
+        json!(["/usr/local/bin/bridge", "web"]),
+        json!([r"C:\tools\bridge.exe", "web"]),
+        json!(["h0x-core", "bridges", "web"]),
+        json!(["h0x-core", "Bridge", "web"]),
+        json!(["h0x-core", " bridge"]),
+        json!([]),
+    ];
+    for argv in &running {
+        let terms = json!([{"name":"h0x-bridge-web", "state":"live", "argv":argv}]);
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms), "", 0);
+        assert!(tree.contains("st-r-web-stop") && tree.contains("st-r-qr-wait") && !tree.contains("st-r-web-start"), "{argv}: {tree}");
+        assert!(calls.borrow().cores.iter().any(|a| *a == ["read", "h0x-bridge-web"]), "{argv}: {:?}", calls.borrow().cores);
+    }
+    for argv in &stale {
+        let terms = json!([{"name":"h0x-bridge-web", "state":"live", "argv":argv}]);
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms.clone()), "", 0);
+        assert!(tree.contains("st-r-web-start") && !tree.contains("st-r-web-stop") && !tree.contains("st-r-qr-wait"), "{argv}: {tree}");
+        assert!(calls.borrow().cores.iter().all(|a| a.first().map(String::as_str) != Some("read")), "a shell's screen is never read: {argv}: {:?}", calls.borrow().cores);
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms), &press_each(&["st-r-web-start"], false), 1);
+        assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{argv}: {:?}", calls.borrow().cores);
+        assert_eq!(kills(&calls), [["kill", "h0x-bridge-web"]], "{argv}");
+        assert!(calls.borrow().cores.iter().any(|a| *a == ["rm", "h0x-bridge-web"]), "{argv}: {:?}", calls.borrow().cores);
+    }
+    // A core that lists no argv at all keeps the old rule: the name alone is the panel.
+    for terms in [json!([{"name":"h0x-bridge-web", "state":"live"}]), json!([{"name":"h0x-bridge-web", "state":"live", "argv":null}])] {
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms.clone()), "", 0);
+        assert!(tree.contains("st-r-web-stop") && !tree.contains("st-r-web-start"), "{terms}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn qr_wait_a_finished_panel_is_stopped_and_starts_without_a_kill(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for argv in [json!(["h0x-core", "bridge", "web", "--json"]), json!(["powershell.exe", "-NoLogo"])] {
+        let terms = json!([{"name":"h0x-bridge-web", "state":"finished", "argv":argv}]);
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms.clone()), "", 0);
+        assert!(tree.contains("st-r-web-start") && !tree.contains("st-r-web-stop") && !tree.contains("st-r-qr-wait"), "{argv}: {tree}");
+        assert!(calls.borrow().cores.iter().all(|a| a.first().map(String::as_str) != Some("read")), "{argv}: {:?}", calls.borrow().cores);
+        let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms), &press_each(&["st-r-web-start"], false), 1);
+        assert!(kills(&calls).is_empty(), "a finished terminal is not killed: {argv}: {:?}", calls.borrow().cores);
+        assert_eq!(starts(&calls).len(), 1, "{argv}: {:?}", calls.borrow().cores);
+        assert!(!starts(&calls)[0].iter().any(|a| a == "--keep"), "{:?}", starts(&calls));
+    }
+}
+
+#[gpui::test]
+fn qr_wait_stop_kills_the_running_panel_only(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let terms = json!([{"name":"h0x-bridge-web", "state":"live", "argv":["h0x-core", "bridge", "web", "--json", "--lan"]}]);
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(terms), &press_each(&["st-r-web-stop"], false), 1);
+    assert_eq!(core_verbs(&calls), ["kill"], "Stop neither removes nor restarts: {:?}", calls.borrow().cores);
+    assert_eq!(kills(&calls), [["kill", "h0x-bridge-web"]]);
+    assert!(!tree.contains("Couldn't start"), "{tree}");
+}
+
+#[gpui::test]
+fn qr_wait_kill_and_rm_errors_do_not_block_the_fresh_start(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let shell = json!([{"name":"h0x-bridge-web", "state":"live", "argv":["powershell.exe", "-NoLogo"]}]);
+    let mut replies = terminal_replies(shell);
+    replies.push(("kill", core_error("not_found")));
+    replies.push(("rm", core_error("busy")));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &press_each(&["st-r-web-start"], false), 1);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+    assert!(!tree.contains("fixture not_found") && !tree.contains("fixture busy"), "a failed clean-up is not the start's problem: {tree}");
+    // The same from Try again, and a double-click restarts once.
+    let mut replies = pair_replies_with(true, "", None);
+    replies.push(("kill", core_error("not_found")));
+    replies.push(("rm", core_error("busy")));
+    let setup = format!("this.pairView = true; this.webWaitAt = Date.now() - 31000; {}", press_each(&["st-r-qr-retry"], true));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+    assert!(!tree.contains("fixture not_found") && !tree.contains("fixture busy"), "{tree}");
+    // A failing start itself is still shown.
+    let mut replies = pair_replies_with(true, "", None);
+    replies.push(("kill", core_ok(json!({}))));
+    replies.push(("rm", core_ok(json!({}))));
+    replies.push(("run", core_error("name_taken")));
+    let setup = format!("this.pairView = true; this.webWaitAt = Date.now() - 31000; {}", press_each(&["st-r-qr-retry"], false));
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert!(tree.contains("fixture name_taken"), "{tree}");
+}
+
+#[gpui::test]
+fn qr_wait_the_telegram_bot_row_uses_the_same_rule(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let row = |argv: Value, state: &str| json!([{"name":"h0x-bridge-telegram", "state":state, "argv":argv}]);
+    let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row(json!(["h0x-core", "bridge", "run"]), "live")), "", 0);
+    assert!(tree.contains("st-r-bot-stop") && !tree.contains("st-r-bot-start"), "{tree}");
+    for (argv, state) in [(json!(["powershell.exe", "-NoLogo"]), "live"), (json!(["bash", "-c", "echo bridge"]), "live"), (json!(["h0x-core", "bridge", "run"]), "finished")] {
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(row(argv.clone(), state)), "", 0);
+        assert!(tree.contains("st-r-bot-start") && !tree.contains("st-r-bot-stop"), "{argv} {state}: {tree}");
+    }
+    // Start bot runs without --keep.
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(json!([])), &press_each(&["st-r-bot-start"], false), 1);
+    let want = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-telegram", "--label", "h0x-bridge=telegram", "--", "h0x-core", "bridge", "run"];
+    assert_eq!(starts(&calls), [want], "{:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
+fn qr_wait_start_bot_replaces_a_same_named_shell(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // AC: a same-named terminal that is not the bridge is killed and removed before a fresh start, for the bot too.
+    let shell = json!([{"name":"h0x-bridge-telegram", "state":"live", "argv":["powershell.exe", "-NoLogo"]}]);
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(shell), &press_each(&["st-r-bot-start"], false), 1);
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+    assert_eq!(kills(&calls), [["kill", "h0x-bridge-telegram"]]);
+}
+
+#[gpui::test]
+fn qr_wait_leaving_the_page_and_coming_back_keeps_the_clock(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Away at the first second, back at the second; away again at the third and back at the fourth, 15 s (of the wall clock) later.
+    let steps = "let step = 0; cx.timer.every(1000, (cx) => { step += 1; \
+        if (step === 1 || step === 3) this.openSection('look', cx); \
+        if (step === 2) this.openSection('remote', cx); \
+        if (step === 4) { this.webWaitAt -= 15000; this.firstWait = this.webWaitAt; this.openSection('remote', cx); } cx.notify(); });";
+    let setup = format!("{WAIT_SHOWN} this.webWaitAt = Date.now() - 20000; this.firstWait = this.webWaitAt; {steps}");
+    let (window, mut session, calls) = remote_live(cx, &staged, &pair_replies_with(true, "", None), &setup);
+    let tree = live_tree(cx, window, &mut session);
+    assert!(tree.contains("Generating QR code…") && tree.contains("[WAIT KEPT]"), "{tree}");
+    advance(cx, 1000);
+    let tree = live_tree(cx, window, &mut session);
+    assert!(!tree.contains("st-r-qr-wait") && !tree.contains("Couldn't start"), "another page shows no wait box: {tree}");
+    advance(cx, 1000);
+    let tree = live_tree(cx, window, &mut session);
+    assert!(tree.contains("Generating QR code…") && tree.contains("[WAIT KEPT]"), "back again: the same clock, not a fresh one: {tree}");
+    advance(cx, 2000);
+    let tree = live_tree(cx, window, &mut session);
+    assert!(tree.contains("[WAIT KEPT]") && tree.contains("Couldn't start the phone panel.") && tree.contains("st-r-qr-retry"), "35 s in all: {tree}");
+    // The link arriving while the page shows the error clears it.
+    calls.borrow_mut().replies.insert("read h0x-bridge-web".into(), ready_read());
+    advance(cx, 3100);
+    let tree = live_tree(cx, window, &mut session);
+    assert!(tree.contains("[WAIT NONE]") && tree.contains(PAIR_READY) && !tree.contains("Couldn't start"), "{tree}");
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
 }
 
 #[gpui::test]
