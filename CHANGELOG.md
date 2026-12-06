@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.44] - 2026-12-06
+
+Phone pairing QR fixes. Bundles h0x-core 0.1.24.
+
 ### Fixed
 
 - The pairing QR code is drawn on whole screen pixels, so phones can read it at 125% and other display scalings.
