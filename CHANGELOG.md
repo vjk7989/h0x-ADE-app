@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.45] - 2026-12-06
+
+The phone panel's Cloudflare link stays up longer. Bundles h0x-core 0.1.24.
+
 ### Fixed
 
 - The phone panel's Cloudflare link stays up for 24 hours instead of 1.
