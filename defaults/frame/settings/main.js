@@ -1022,13 +1022,9 @@ export default class Settings extends View {
     return this.remoteTerms.some((t) => t.name === name && t.state !== "finished" && this.isBridge(t));
   }
 
-  // A restart can leave a plain shell under the bridge's name; only a program running `bridge` counts.
+  // A restart can leave a plain shell under the bridge's name; only `h0x-core bridge ...` counts (an older core sends no argv).
   isBridge(t) {
-    return !Array.isArray(t.argv) || t.argv.includes("bridge");
-  }
-
-  staleTerm(name) {
-    return this.remoteTerms.some((t) => t.name === name && t.state !== "finished" && !this.isBridge(t));
+    return !Array.isArray(t.argv) || t.argv[1] === "bridge";
   }
 
   async loadRemote() {
@@ -1052,14 +1048,21 @@ export default class Settings extends View {
         this.webQr = null;
         this.pairCode = null;
         this.webWaitAt = 0;
+        this.linkAsked = false;
       } else if (!this.webLink) {
-        if (!this.webWaitAt) this.webWaitAt = Date.now();
         const r = await core(["read", "h0x-bridge-web"]);
         for (const line of String(r.stdout ?? "").split("\n")) {
           let found = null;
           try { found = JSON.parse(line.trim()); } catch {}
           if (found && (found.url || found.pair)) { this.webLink = found; this.webWaitAt = 0; break; }
         }
+        // The ready line is gone from the screen: ask the running panel for a fresh link, once.
+        if (!this.webLink && !this.linkAsked) {
+          this.linkAsked = true;
+          const code = await this.fetchCode().catch(() => null);
+          if (code) { this.pairCode = code; this.webLink = { pair: code.link, expires_ms: code.endsAt }; this.webWaitAt = 0; }
+        }
+        if (!this.webLink && !this.webWaitAt) this.webWaitAt = Date.now();
       }
       if (this.webLink?.pair && this.webQr?.text !== this.webLink.pair) {
         const q = await this.coreJson(["bridge", "qr", this.webLink.pair, "--json"]).catch((e) => { this.remoteError = e.message ?? String(e); return null; });
@@ -1112,6 +1115,16 @@ export default class Settings extends View {
     return ["run", "--bg", "--no-parent", "--outlive-parent", "--name", name, "--label", label, "--", "h0x-core", ...command];
   }
 
+  // Clears what is in the way of `name`: leftovers that are not a live bridge (all of them when `force`), then runs `args`.
+  async startBridge(name, args, force = false) {
+    const same = this.remoteTerms.filter((t) => t.name === name);
+    if (force || same.some((t) => t.state === "finished" || !this.isBridge(t))) {
+      if (force || same.some((t) => t.state !== "finished")) await this.coreJson(["kill", name]).catch(() => {});
+      await this.coreJson(["rm", name]).catch(() => {});
+    }
+    await this.coreJson(args);
+  }
+
   startWeb(cx, retry = false) {
     const host = this.publicHost.value().trim();
     const options = this.reach === "tailscale" ? ["--tailscale"] : this.reach === "tunnel" ? ["--tunnel", "--yes"] : this.reach === "vps" ? ["--via", this.via, "--public-host", host] : ["--lan"];
@@ -1120,11 +1133,8 @@ export default class Settings extends View {
       this.webLink = null;
       this.webQr = null;
       this.webWaitAt = Date.now();
-      if (retry || this.staleTerm("h0x-bridge-web")) {
-        await this.coreJson(["kill", "h0x-bridge-web"]).catch(() => {});
-        await this.coreJson(["rm", "h0x-bridge-web"]).catch(() => {});
-      }
-      await this.coreJson(this.startArgs("h0x-bridge-web", "h0x-bridge=web", ["bridge", "web", "--json", ...options]));
+      this.linkAsked = false;
+      await this.startBridge("h0x-bridge-web", this.startArgs("h0x-bridge-web", "h0x-bridge=web", ["bridge", "web", "--json", ...options]), retry);
     }, cx);
   }
 
@@ -1153,14 +1163,18 @@ export default class Settings extends View {
   }
 
   // A fresh one-time code on the running panel, no restart. An older core has no --link: keep the ready-line code.
+  async fetchCode() {
+    const r = await this.coreJson(["bridge", "pair", "--transport", "web", "--link", "--json"]);
+    const rows = r?.qr?.rows;
+    const ok = typeof r?.link === "string" && r.link !== "" && Array.isArray(rows) && rows.every((x) => typeof x === "string" && /^[01]+$/.test(x)) && Number.isFinite(r.qr.size) && (rows.length === 0 || r.qr.size > 0);
+    if (!ok) throw new Error("Couldn't make a new code.");
+    return { link: r.link, qr: r.qr, endsAt: Number(r.expires_ms) || 0 }; // expires_ms is an absolute epoch time
+  }
+
   newCode(cx) {
     this.remoteAction("newcode", async () => {
       try {
-        const r = await this.coreJson(["bridge", "pair", "--transport", "web", "--link", "--json"]);
-        const rows = r?.qr?.rows;
-        const ok = typeof r?.link === "string" && r.link !== "" && Array.isArray(rows) && rows.every((x) => typeof x === "string" && /^[01]+$/.test(x)) && Number.isFinite(r.qr.size) && (rows.length === 0 || r.qr.size > 0);
-        if (!ok) throw new Error("Couldn't make a new code.");
-        this.pairCode = { link: r.link, qr: r.qr, endsAt: Number(r.expires_ms) || 0 }; // expires_ms is an absolute epoch time
+        this.pairCode = await this.fetchCode();
         this.pairOld = false;
       } catch (e) {
         if (!/unexpected argument|unknown argument|unrecogni[sz]ed|Update h0x-core/i.test(e.message ?? "")) throw e;
@@ -1290,7 +1304,7 @@ export default class Settings extends View {
       .when(!live, (el) => el.child(div().py(6).text_size(12.5).text_color(t.dim).child("Press Pair my Telegram for a one-time code, then send it to your bot.")))
       .child(this.row(t, "Bot", on ? "Running" : "Stopped", on
         ? this.remoteButton(t, "st-r-bot-stop", "Stop bot", () => this.coreJson(["kill", "h0x-bridge-telegram"]))
-        : this.remoteButton(t, "st-r-bot-start", "Start bot", () => this.coreJson(this.startArgs("h0x-bridge-telegram", "h0x-bridge=telegram", ["bridge", "run"])))))
+        : this.remoteButton(t, "st-r-bot-start", "Start bot", () => this.startBridge("h0x-bridge-telegram", this.startArgs("h0x-bridge-telegram", "h0x-bridge=telegram", ["bridge", "run"])))))
       .child(div().pt(8).pb(14).child(this.button(t, "st-r-help", this.showHelp ? "Hide how to use" : "How to use", (_e, cx) => { this.showHelp = !this.showHelp; cx.notify(); })))
       .when(this.showHelp, (el) => el.child(v_flex().w_full().py(8).gap(4)
         .children(commands.map(([name, what]) => h_flex().gap(10)
