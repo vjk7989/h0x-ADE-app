@@ -2581,7 +2581,27 @@ impl AppWindow {
     fn folder_for(&self, space: &str) -> String {
         let p = self.model.space(space);
         let here = p.and_then(|p| p.active_tab()).and_then(|c| c.focused_pane()).and_then(|f| self.model.address_of(&f)).and_then(|a| self.cwds.get(&a).cloned());
-        here.or_else(|| p.map(|p| p.folder.clone())).unwrap_or_else(home)
+        let folder = here.or_else(|| p.map(|p| p.folder.clone())).unwrap_or_else(home);
+        if p.is_some_and(|p| p.machine.is_some()) { folder } else { outside_install(folder) }
+    }
+
+    /// Local terminals sitting in HyperOx's own folder, as (tab name, folder):
+    /// on Windows they keep an update from replacing it.
+    fn tabs_in_install_folder(&self) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for p in self.model.spaces.iter().filter(|p| p.machine.is_none()) {
+            for c in &p.tabs {
+                let folder = c.root.terminals().into_iter().filter_map(|n| n.terminal()).find_map(|addr| {
+                    let rec = self.live.get(addr);
+                    let cwd = self.cwds.get(addr).map(String::as_str).or_else(|| rec.and_then(|r| r.get("foreground").and_then(|f| f.get("cwd")).or_else(|| r.get("cwd"))).and_then(Value::as_str));
+                    cwd.filter(|d| crate::update::inside_install(std::path::Path::new(d))).map(str::to_owned)
+                });
+                if let Some(folder) = folder {
+                    found.push((Model::tab_name(p, c), folder));
+                }
+            }
+        }
+        found
     }
 
     /// The machine a space's terminals run on, None for this one.
@@ -2694,6 +2714,7 @@ impl AppWindow {
             .filter(|a| a.split_once('/').map(|(m, _)| m) == on)
             .and_then(|a| self.cwds.get(&a).cloned());
         let folder = folder.or_else(here).unwrap_or_else(|| if on.is_some() { String::new() } else { home() });
+        let folder = if follow && on.is_none() { outside_install(folder) } else { folder };
         let (space, ctx, pane) = (self.model.fresh_id_on("sp", on), self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
         let size = self.initial_size(&Tab::new(&ctx, "", &pane, "").root, &pane, window);
         let argv = session_argv(argv, on);
@@ -3759,8 +3780,8 @@ impl AppWindow {
                     Ok(true) => {}
                     Ok(false) => return self.fail("no update is ready yet"),
                     Err(error) => {
-                        let reason = format!("Couldn't replace HyperOx's files: {error}.");
-                        return self.fail(if cfg!(windows) { format!("Close HyperOx's terminals (or restart Windows) and try again. {reason}") } else { reason });
+                        let blocking = if cfg!(windows) { self.tabs_in_install_folder() } else { Vec::new() };
+                        return self.fail(update_failure(&error.to_string(), cfg!(windows), &blocking));
                     }
                 }
                 self.drain_documents(window, cx);
@@ -5449,6 +5470,23 @@ fn home() -> String {
     mods::home().to_string_lossy().into_owned()
 }
 
+/// A shell in HyperOx's own folder blocks the updater's folder swap on Windows:
+/// a new local terminal that would start there starts in home instead.
+fn outside_install(folder: String) -> String {
+    if crate::update::inside_install(std::path::Path::new(&folder)) { home() } else { folder }
+}
+
+/// What the person sees when replacing HyperOx's files failed, naming the
+/// (tab name, folder) terminals that stand in the way.
+fn update_failure(error: &str, windows: bool, blocking: &[(String, String)]) -> String {
+    let reason = format!("Couldn't replace HyperOx's files: {error}.");
+    if blocking.is_empty() {
+        return if windows { format!("Close HyperOx's terminals (or restart Windows) and try again. {reason}") } else { reason };
+    }
+    let tabs = blocking.iter().map(|(name, folder)| format!("\"{name}\" ({folder})")).collect::<Vec<_>>().join(", ");
+    format!("{reason} These tabs are inside HyperOx's folder: {tabs}. Run cd ~ in them or close them, then press Restart again.")
+}
+
 fn mod_overlay(dir: &std::path::Path) -> Value {
     let meta: Value = std::fs::read_to_string(dir.join("mod.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     meta.get("overlay").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}))
@@ -5853,6 +5891,69 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 mod tests {
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn a_failed_update_names_the_tabs_still_in_the_install_folder() {
+        let one = [("2".to_owned(), r"G:\HyperOx\bin".to_owned())];
+        let said = super::update_failure("os error 32", true, &one);
+        assert!(said.starts_with("Couldn't replace HyperOx's files: os error 32."), "{said}");
+        assert!(said.contains(r#""2" (G:\HyperOx\bin)"#) && said.contains("cd ~"), "{said}");
+        assert_eq!(super::update_failure("e", true, &[]), "Close HyperOx's terminals (or restart Windows) and try again. Couldn't replace HyperOx's files: e.");
+        assert_eq!(super::update_failure("e", false, &[]), "Couldn't replace HyperOx's files: e.");
+    }
+
+    #[test]
+    fn a_new_terminal_never_starts_in_the_install_folder() {
+        // Under cargo test the install folder is this exe's own folder.
+        let here = std::env::current_exe().unwrap().parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(super::outside_install(here), super::home());
+        assert_eq!(super::outside_install(String::new()), "");
+        let elsewhere = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(super::outside_install(elsewhere.clone()), elsewhere);
+    }
+
+    #[test]
+    fn a_failed_update_names_every_blocking_tab_in_order() {
+        let two = [
+            ("2".to_owned(), r"G:\HyperOx\bin".to_owned()),
+            ("build \"main\" ✓ 日本".to_owned(), r"G:\HyperOx\bin\sub dir".to_owned()),
+        ];
+        let said = super::update_failure("Access is denied. (os error 5)", true, &two);
+        assert!(said.starts_with("Couldn't replace HyperOx's files: Access is denied. (os error 5)."), "{said}");
+        assert!(said.contains(r#""2" (G:\HyperOx\bin), "build "main" ✓ 日本" (G:\HyperOx\bin\sub dir)"#), "{said}");
+        assert!(said.contains("cd ~") && said.contains("close"), "{said}");
+    }
+
+    #[test]
+    fn a_failed_update_with_an_empty_error_keeps_the_old_text() {
+        assert_eq!(super::update_failure("", true, &[]), "Close HyperOx's terminals (or restart Windows) and try again. Couldn't replace HyperOx's files: .");
+        assert_eq!(super::update_failure("", false, &[]), "Couldn't replace HyperOx's files: .");
+        let one = [("1".to_owned(), r"G:\HyperOx\bin".to_owned())];
+        let said = super::update_failure("", true, &one);
+        assert!(said.starts_with("Couldn't replace HyperOx's files: ."), "{said}");
+        assert!(said.contains(r#""1" (G:\HyperOx\bin)"#) && said.contains("cd ~"), "{said}");
+    }
+
+    #[test]
+    fn a_new_terminal_folder_is_moved_only_when_inside_the_install_folder() {
+        // Under cargo test the install folder is this exe's own folder.
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(super::outside_install(exe.to_string_lossy().into_owned()), super::home(), "below it");
+        assert_eq!(super::outside_install(format!("{dir}{}", std::path::MAIN_SEPARATOR)), super::home(), "trailing separator");
+        if cfg!(windows) {
+            assert_eq!(super::outside_install(dir.to_uppercase()), super::home(), "other case");
+            assert_eq!(super::outside_install(dir.replace('\\', "/")), super::home(), "forward slashes");
+            if !dir.starts_with(r"\\") {
+                assert_eq!(super::outside_install(format!(r"\\?\{dir}")), super::home(), "verbatim prefix");
+            }
+        }
+        // Everything else is kept exactly as given.
+        let parent = exe.parent().unwrap().parent().unwrap().to_string_lossy().into_owned();
+        for kept in [parent, format!("{dir}2"), format!("{dir}.new"), format!("{dir}.old"), "relative/folder".to_owned(), "~".to_owned(), String::new()] {
+            assert_eq!(super::outside_install(kept.clone()), kept);
+        }
+    }
 
     #[test]
     fn core_error_dismissal_survives_failed_retries_but_resets_after_recovery() {

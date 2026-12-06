@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- New tabs no longer open inside HyperOx's own install folder, and a failed update names any tab that is still there.
+
 ## [0.1.42] - 2026-12-05
 
 Pair your phone in one step, a macOS sign-in fix, and a clearer Token Saver. Bundles h0x-core 0.1.24.

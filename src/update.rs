@@ -1100,6 +1100,51 @@ fn startup_target<'a>(running: &str, staged: Option<&'a str>, relaunched: Option
     staged.filter(|version| newer(version, running))
 }
 
+/// Whether `path` is the folder the updater swaps or inside it (that folder is
+/// `root()`, else this exe's own folder). A shell there blocks the swap on Windows.
+pub(crate) fn inside_install(path: &Path) -> bool {
+    let install = root().or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_path_buf));
+    install.is_some_and(|install| within(path, &install))
+}
+
+fn within(path: &Path, install: &Path) -> bool {
+    /// Drops the verbatim prefix (`\\?\C:\x` is `C:\x`, `\\?\UNC\s\x` is `\\s\x`);
+    /// true when the result is a network path.
+    fn unverbatim(p: &Path) -> (String, bool) {
+        let s = p.to_string_lossy();
+        let s = match s.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => format!(r"\\{rest}"),
+            None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned(),
+        };
+        let unc = cfg!(windows) && (s.starts_with(r"\\") || s.starts_with("//"));
+        (s, unc)
+    }
+    /// The nearest existing ancestor resolved, the rest appended as written.
+    fn resolved(p: &Path) -> PathBuf {
+        let mut tail = Vec::new();
+        let mut cur = p;
+        loop {
+            if let Ok(done) = cur.canonicalize() {
+                return tail.iter().rev().fold(done, |acc, name| acc.join(name));
+            }
+            match (cur.parent(), cur.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name);
+                    cur = parent;
+                }
+                _ => return p.to_path_buf(),
+            }
+        }
+    }
+    fn plain(p: &Path) -> PathBuf {
+        let (s, unc) = unverbatim(p);
+        // A network path is compared as written: resolving it can stall on a dead share.
+        let s = if unc { s } else { unverbatim(&resolved(Path::new(&s))).0 };
+        PathBuf::from(if cfg!(windows) { s.to_lowercase() } else { s })
+    }
+    !path.as_os_str().is_empty() && !install.as_os_str().is_empty() && plain(path).starts_with(plain(install))
+}
+
 /// Windows can't rename a folder that is a process's working directory, and a
 /// launcher or shortcut may start the app in its own folder. Leave it before
 /// the core and terminals inherit it, or no update could ever be put in place.
@@ -1107,8 +1152,8 @@ pub fn leave_install_folder() {
     if !cfg!(windows) {
         return;
     }
-    let (Some(root), Ok(cwd)) = (root(), std::env::current_dir()) else { return };
-    if cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(&root))
+    let Ok(cwd) = std::env::current_dir() else { return };
+    if inside_install(&cwd)
         && let Some(home) = std::env::home_dir()
         && let Err(e) = std::env::set_current_dir(&home)
     {
@@ -1672,6 +1717,141 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inside_install_means_the_folder_itself_or_below_it() {
+        let root = Path::new("G:/HyperOx/bin");
+        assert!(within(root, root));
+        assert!(within(Path::new("G:/HyperOx/bin/sub/deeper"), root));
+        assert!(!within(Path::new("G:/HyperOx/bin2"), root), "same prefix, other folder");
+        assert!(!within(Path::new("G:/HyperOx"), root), "the parent");
+        assert!(!within(Path::new("G:/elsewhere"), root));
+        assert!(!within(Path::new(""), root));
+    }
+
+    #[test]
+    fn inside_install_sees_an_existing_folder_through_its_canonical_form() {
+        let dir = std::env::temp_dir().join(format!("h0x-inside-{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(within(&sub, &dir));
+        assert!(within(&dir.join("not-made-yet"), &dir.canonicalize().unwrap()));
+        assert!(!within(&dir, &sub));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inside_install_ignores_case_and_the_verbatim_prefix_on_windows() {
+        let root = Path::new(r"G:\HyperOx\bin");
+        assert!(within(Path::new(r"g:\hyperox\BIN\Sub"), root));
+        assert!(within(Path::new(r"\\?\G:\HyperOx\bin"), root));
+        assert!(within(Path::new(r"G:\HyperOx\bin\x"), Path::new(r"\\?\g:\hyperox\bin")));
+        assert!(!within(Path::new(r"\\?\G:\HyperOx\bin2"), root));
+    }
+
+    #[test]
+    fn inside_install_rejects_siblings_parents_relative_and_empty_paths() {
+        let root = Path::new("G:/HyperOx/bin");
+        for other in [
+            "G:/HyperOx/bin2",
+            "G:/HyperOx/bin.new",
+            "G:/HyperOx/bin.old",
+            "G:/HyperOx/bin.old/sub",
+            "G:/HyperOx/bi",
+            "G:/HyperOx/bin2/bin",
+            "G:/HyperOx",
+            "G:/HyperOx/",
+            "HyperOx/bin",
+            "bin",
+            "bin/sub",
+            ".",
+            "",
+        ] {
+            assert!(!within(Path::new(other), root), "{other:?} is not inside {root:?}");
+        }
+        assert!(within(Path::new("G:/HyperOx/bin/"), root), "a trailing separator is the same folder");
+        assert!(within(Path::new("G:/HyperOx/bin/sub/"), Path::new("G:/HyperOx/bin/")), "a trailing separator on the install folder");
+    }
+
+    #[test]
+    fn inside_install_tells_real_sibling_folders_apart() {
+        let made = std::env::temp_dir().join(format!("h0x-siblings-{}", std::process::id()));
+        let bin = made.join("bin");
+        std::fs::create_dir_all(bin.join("sub")).unwrap();
+        for sibling in ["bin2", "bin.new", "bin.old"] {
+            std::fs::create_dir_all(made.join(sibling)).unwrap();
+        }
+        // Canonical base: temp may be a symlink (macOS /var) or an 8.3 short name (Windows CI).
+        let base = made.canonicalize().unwrap();
+        let bin = base.join("bin");
+        assert!(within(&bin, &bin));
+        assert!(within(&bin.join("sub"), &bin));
+        assert!(within(&bin.join("not-made-yet"), &bin));
+        let trailing = PathBuf::from(format!("{}{}", bin.display(), std::path::MAIN_SEPARATOR));
+        assert!(within(&trailing, &bin), "{trailing:?}");
+        assert!(within(&bin.join("sub"), &trailing), "{trailing:?}");
+        for sibling in ["bin2", "bin.new", "bin.old"] {
+            assert!(!within(&base.join(sibling), &bin), "{sibling}");
+            assert!(!within(&bin, &base.join(sibling)), "{sibling}");
+        }
+        assert!(!within(&base, &bin), "the parent install root");
+        let _ = std::fs::remove_dir_all(&made);
+    }
+
+    #[test]
+    fn inside_install_falls_back_to_the_exe_folder_without_an_install_root() {
+        assert_eq!(root(), None, "cargo's target folder has no h0x-ade.svg");
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        assert!(inside_install(dir));
+        assert!(inside_install(&exe), "a path below the exe's folder");
+        assert!(!inside_install(dir.parent().unwrap()), "the folder above it");
+        assert!(!inside_install(Path::new("")));
+        assert!(!inside_install(&std::env::temp_dir()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inside_install_on_windows_handles_case_slashes_verbatim_and_unc() {
+        let root = Path::new(r"G:\HyperOx\bin");
+        for inside in [
+            r"G:\HYPEROX\Bin",
+            r"g:/hyperox/bin/sub",
+            r"G:/HyperOx\bin/sub\deeper",
+            r"G:\HyperOx\bin\",
+            r"G:/HyperOx/bin/",
+            r"\\?\G:\HyperOx\bin\",
+            r"\\?\g:\HYPEROX\bin\sub",
+        ] {
+            assert!(within(Path::new(inside), root), "{inside:?}");
+        }
+        assert!(within(Path::new(r"G:\HyperOx\bin\sub"), Path::new(r"g:/hyperox/BIN/")), "install folder spelled another way");
+        assert!(within(Path::new(r"c:\users\ZOË\hyperox\BIN"), Path::new(r"C:\Users\Zoë\HyperOx\bin")), "non-ASCII case");
+        for outside in [
+            r"\\server\share",
+            r"\\server\share\HyperOx\bin",
+            r"\\?\UNC\server\share\HyperOx\bin",
+            r"G:\HyperOx",
+            r"G:\HyperOx\",
+            r"\\?\G:\HyperOx",
+            r"G:\HyperOx\BIN2",
+            r"g:\hyperox\Bin.New",
+            r"G:\HyperOx\bin.old\sub",
+            r"H:\HyperOx\bin",
+            r"HyperOx\bin",
+            r"bin",
+            "",
+        ] {
+            assert!(!within(Path::new(outside), root), "{outside:?}");
+        }
+        // An install on a share: its own server/share root and other shares stay outside.
+        let shared = Path::new(r"\\server\share\HyperOx\bin");
+        assert!(within(Path::new(r"\\server\share\HyperOx\bin\sub"), shared));
+        assert!(!within(Path::new(r"\\server\share"), shared));
+        assert!(!within(Path::new(r"\\server\share\HyperOx\bin2"), shared));
+        assert!(!within(Path::new(r"\\server\other\HyperOx\bin"), shared));
+    }
 
     #[cfg(unix)]
     #[test]
