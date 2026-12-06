@@ -2633,6 +2633,8 @@ mod tests {
             a("bridge web --json --lan"),
             run("bridge web --json --tunnel --yes"),
             run("bridge pair"),
+            // The start the settings page sends now, without --keep (QR-WAIT).
+            a("run --bg --no-parent --outlive-parent --name h0x-bridge-web --label h0x-bridge=web -- h0x-core bridge web --json --lan"),
         ] {
             let why = pairing_gate(&args, false).expect_err(&args.join(" "));
             assert_eq!(why.message(), "Sign in to pair a phone or Telegram.", "{args:?}");
