@@ -6532,7 +6532,12 @@ fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<FilesDisk>>) -
         let args: Vec<String> = a.get(1).map(from_host).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let options = a.get(2).map(from_host).unwrap_or(Value::Null);
         let mut disk = execs.borrow_mut();
-        let stdout = if program == "sh" && args.get(1).is_some_and(|script| script.starts_with("n=0;")) {
+        let windows_listing = program == "powershell" && args.last().is_some_and(|script| script.contains("Get-ChildItem"));
+        let stdout = if windows_listing {
+            let folder = args.last().and_then(|script| script.rsplit("} '").next()).unwrap_or_default().trim_end_matches('\'').to_owned();
+            let found = disk.listing.get(&folder).cloned().unwrap_or_default();
+            serde_json::to_string(&found.iter().map(|(kind, name)| json!({"name": name, "dir": *kind == 'd'})).collect::<Vec<_>>()).unwrap()
+        } else if program == "sh" && args.get(1).is_some_and(|script| script.starts_with("n=0;")) {
             let found = disk.listing.get(&args[3]).cloned().unwrap_or_default();
             found.iter().map(|(kind, name)| format!("{kind}\0{name}\0")).collect::<String>()
         } else {
@@ -7119,6 +7124,7 @@ fn files_panel_creates_in_a_windows_folder_with_spaces_and_on_a_remote_machine(c
         assert!(files_state(&mut visual, &disk)["creating"]["error"].as_str().unwrap().contains("space or dot"), "{name:?}");
     }
     assert!(files_creates(&disk).is_empty());
+    disk.borrow_mut().listing.insert(root.into(), vec![('f', "new file.txt".into())]);
     files_step(&mut visual, &disk, "submit new file.txt");
     let creates = files_creates(&disk);
     assert_eq!(creates.len(), 1, "{creates:?}");
@@ -7347,6 +7353,39 @@ fn files_panel_shows_a_failed_create_in_the_row_and_keeps_it_open(cx: &mut TestA
     let state = files_state(&mut visual, &disk);
     assert_eq!((state["creating"].clone(), state["file"].clone()), (Value::Null, json!("new.txt")), "{state}");
     assert_eq!(files_creates(&disk).len(), 5);
+}
+
+// A new file is text, whatever its name: it opens in the editor, never handed to the system.
+#[gpui::test]
+fn files_panel_opens_a_new_env_file_in_the_editor(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[("/fixture/project/superbase.env", "")]);
+    let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values(idle_agent()), &disk);
+    files_step(&mut visual, &disk, "newfile");
+    files_step(&mut visual, &disk, "submit superbase.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!((state["file"].clone(), state["opened"].clone(), state["editable"].clone()), (json!("superbase.env"), Value::Null, json!(true)), "{state}");
+    assert!(disk.borrow().opens.is_empty(), "no system open: {:?}", disk.borrow().opens);
+}
+
+// Windows: a create whose folder listing does not show the new name says so and does not open the editor.
+#[gpui::test]
+fn files_panel_reports_a_windows_create_that_the_listing_does_not_show(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[]);
+    let (mut visual, _runtime, _root) = mount_files(cx, &staged, files_values_in("C:/proj", true), &disk);
+    files_step(&mut visual, &disk, "newfile");
+    files_step(&mut visual, &disk, "submit superbase.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!(state["creating"]["error"], json!("HyperOx could not create superbase.env in C:/proj"), "{state}");
+    assert_eq!((state["file"].clone(), state["sel"].clone()), (Value::Null, Value::Null), "{state}");
+    assert!(disk.borrow().opens.is_empty());
+    disk.borrow_mut().listing.insert("C:/proj".into(), vec![('f', "Superbase.env".into())]);
+    files_step(&mut visual, &disk, "submit superbase.env");
+    let state = files_state(&mut visual, &disk);
+    assert_eq!((state["creating"].clone(), state["file"].clone()), (Value::Null, json!("superbase.env")), "{state}");
 }
 
 // A remote machine gets `sh` there even from a Windows window; one with no `sh` (a Windows machine) gets
@@ -13537,6 +13576,8 @@ fn files_panel_decides_by_extension_whatever_its_case_and_never_hands_dotfiles_o
         ("/fixture/project/README.MD", "# hi\n"),
         ("/fixture/project/.mp4", "dot\n"),
         ("/fixture/project/.env", "A=1\n"),
+        ("/fixture/project/superbase.env", "A=1\n"),
+        ("/fixture/project/a.config.env", "A=1\n"),
         ("/fixture/project/Makefile", "all:\n"),
         ("/fixture/project/blob", "a\0b"),
         ("/fixture/project/odd.t-x", "text\n"),
@@ -13548,7 +13589,7 @@ fn files_panel_decides_by_extension_whatever_its_case_and_never_hands_dotfiles_o
         assert!(tree.contains("Opened in its default app"), "{name}: {tree}");
     }
     let handed = opens(&disk).len();
-    for name in ["README.MD", ".mp4", ".env", "Makefile", "odd.t-x"] {
+    for name in ["README.MD", ".mp4", ".env", "Makefile", "odd.t-x", "superbase.env", "a.config.env"] {
         let tree = describe_files(cx, &staged, files_values(idle_agent()), &disk, &format!("this.show({}, cx);", serde_json::to_string(name).unwrap()));
         assert_eq!(opens(&disk).len(), handed, "{name} is read, not handed over: {tree}");
         assert!(!tree.contains("Opened in its default app"), "{name}: {tree}");

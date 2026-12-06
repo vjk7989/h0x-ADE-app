@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- New files in the Files panel open in the editor right away, including .env files.
 - The phone pairing QR code shows again after HyperOx restarts, with a "Generating QR code…" placeholder while it is being made.
 - New tabs no longer open inside HyperOx's own install folder, and a failed update names any tab that is still there.
 

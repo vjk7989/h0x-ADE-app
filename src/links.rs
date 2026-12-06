@@ -384,7 +384,7 @@ fn web_or_mail(url: &str) -> bool {
 /// Extensions that open in HyperOx's editor (scripts too: they are read, never run).
 const TEXT: &[&str] = &[
     "txt", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "rs", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "go", "java", "kt", "c", "h", "cpp",
-    "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "fish", "html", "htm", "css", "scss", "xml", "csv", "log", "ini", "cfg", "conf",
+    "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "fish", "html", "htm", "css", "scss", "xml", "csv", "log", "ini", "cfg", "conf", "env",
 ];
 
 /// Well-known text files without an extension (exact names) that open in HyperOx's editor too.
@@ -1386,7 +1386,7 @@ mod tests {
         for name in [
             "a.txt", "a.md", "a.markdown", "a.json", "a.jsonc", "Cargo.toml", "a.yaml", "a.yml", "a.rs", "a.js", "a.mjs", "a.cjs", "a.ts", "a.tsx", "a.jsx", "a.py",
             "a.go", "a.java", "a.kt", "a.c", "a.h", "a.cpp", "a.hpp", "a.cs", "a.rb", "a.php", "a.sh", "a.bash", "a.zsh", "a.fish", "a.html", "a.htm", "a.css",
-            "a.scss", "a.xml", "a.csv", "a.log", "a.ini", "a.cfg", "a.conf", "UPPER.TXT", "Mixed.Md", "release.notes.rs", "a b.txt",
+            "a.scss", "a.xml", "a.csv", "a.log", "a.ini", "a.cfg", "a.conf", "a.env", "superbase.env", "a.config.env", "UPPER.TXT", "Mixed.Md", "release.notes.rs", "a b.txt",
         ] {
             assert_eq!(kind(&touch(name)), Kind::Text, "{name}");
         }

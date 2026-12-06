@@ -28,7 +28,7 @@ const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 // The extensions the editor reads (links.rs TEXT). A file with any other real extension goes to
 // openFile first, and the host has the last word: it answers "text" for one it would have us read.
-const TEXT_EXT = new Set(["txt", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "rs", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "go", "java", "kt", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "fish", "html", "htm", "css", "scss", "xml", "csv", "log", "ini", "cfg", "conf"]);
+const TEXT_EXT = new Set(["txt", "md", "markdown", "json", "jsonc", "toml", "yaml", "yml", "rs", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "go", "java", "kt", "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "fish", "html", "htm", "css", "scss", "xml", "csv", "log", "ini", "cfg", "conf", "env"]);
 const nonText = path => {
   const name = path.split("/").pop(), dot = name.lastIndexOf("."), ext = dot > 0 ? name.slice(dot + 1) : "";
   return /^[A-Za-z0-9]+$/.test(ext) && !TEXT_EXT.has(ext.toLowerCase());
@@ -276,7 +276,16 @@ export default class Files extends View {
         await this.loadFolder(c.dir, context);
         if (!this.current(context)) return;
         this.sel = { path, dir: c.kind === "folder" };
-        if (c.kind === "file") this.show(path, cx);
+        if (c.kind === "file") {
+          // Windows: the listing must show the new name, or the create did not land where it was asked to.
+          const list = this.entries.get(c.dir);
+          if (!this.on && window()?.platform === "windows" && list && !this.limited && !list.some(e => e.name.toLowerCase() === value.toLowerCase())) {
+            this.creating = c; this.sel = null;
+            c.error = `HyperOx could not create ${value} in ${c.dir ? `${this.root}/${c.dir}` : this.root}`;
+            return;
+          }
+          this.show(path, cx, false, false, true);
+        }
       } catch (e) {
         if (this.creating === c) c.error = reason(e); else this.error = String(e);
       } finally { c.busy = false; cx.notify(); }
@@ -326,7 +335,8 @@ export default class Files extends View {
 
   // `restoring`: the folder's last file comes back by itself, not by a click. The system hands a file to its app
   // only for a click, a link or "Open again" (the card's buttons call the host themselves): a restored one shows its card.
-  show(path, cx, local, restoring) {
+  // `fresh`: a file just made here, empty: always text, whatever its extension.
+  show(path, cx, local, restoring, fresh) {
     this.line = null;
     if (!local) { this.link = null; if (shared(LAST_LINK)) setShared(LAST_LINK, null); }
     const prev = this.doc;
@@ -342,7 +352,7 @@ export default class Files extends View {
     cx.spawn(async cx => {
       try {
         // A video or a program is never read as text: the system opens it (or shows it in its folder).
-        if (!on && nonText(path)) {
+        if (!on && !fresh && nonText(path)) {
           if (restoring) { this.opened = { full, how: "opened" }; cx.notify(); return; }
           const how = openFile(full);
           if (this.file !== path || !this.current(context)) return;
