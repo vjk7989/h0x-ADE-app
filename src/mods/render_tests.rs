@@ -15172,11 +15172,11 @@ fn security_install_shows_installing_and_the_last_line_of_a_failure(cx: &mut Tes
     let staged = Staged::new();
     let replies = [("safe status", safe_status(false, Value::Null))];
     let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "this.press = (_e, cx) => { this.sec.installing = true; };", 2);
-    assert!(trees[2].contains("Installing\u{2026}") && !trees[2].contains("st-sec-install"), "{}", trees[2]);
+    assert!(trees[2].contains("Installing\u{2026}") && !trees[2].contains("\"st-sec-install\""), "{}", trees[2]);
     let replies = [("safe status", safe_status(false, Value::Null)), ("safe install", json!({"code":1,"stdout":"","stderr":"fetching uv\nsha256 mismatch\n"}))];
     let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "this.press = (_e, cx) => this.sec.install(cx);", 3);
     let last = trees.last().unwrap();
-    assert!(last.contains("sha256 mismatch") && !last.contains("fetching uv") && last.contains("st-sec-install"), "{last}");
+    assert!(last.contains("sha256 mismatch") && !last.contains("fetching uv") && last.contains("\"st-sec-install\""), "{last}");
 }
 
 #[gpui::test]
@@ -15468,7 +15468,7 @@ fn security_activity_tolerates_odd_rows_and_bad_lists(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let installed = safe_status(true, Value::Null);
-    // A list that can't be read shows as empty, never as an error.
+    // A list that can't be read says so; it is never shown as an empty one.
     for reply in [
         json!({"code":0, "stdout":"not json", "stderr":""}),
         core_ok(json!({"calls":null})),
@@ -15478,8 +15478,8 @@ fn security_activity_tolerates_odd_rows_and_bad_lists(cx: &mut TestAppContext) {
     ] {
         let replies = [("safe status", installed.clone()), ("safe calls", reply.clone())];
         let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
-        assert!(trees[1].contains("ACTIVITY") && trees[1].contains("No flagged commands yet."), "{reply}: {}", trees[1]);
-        assert!(!trees[1].contains("st-sec-row-"), "{reply}: {}", trees[1]);
+        assert!(trees[1].contains("ACTIVITY") && trees[1].contains("Could not read the activity."), "{reply}: {}", trees[1]);
+        assert!(!trees[1].contains("No flagged commands yet.") && !trees[1].contains("st-sec-row-"), "{reply}: {}", trees[1]);
     }
     let long_command = "a".repeat(4000);
     let long_finding = "f".repeat(2000);
@@ -15503,6 +15503,7 @@ fn security_activity_tolerates_odd_rows_and_bad_lists(cx: &mut TestAppContext) {
     for i in 0..20 {
         assert!(trees[1].contains(&format!("st-sec-row-{i}-warn")), "{i}: {}", trees[1]);
     }
+    assert!(!trees[1].contains("st-sec-row-20-"), "at most 20 rows: {}", trees[1]);
     let c = calls.borrow();
     let lists: Vec<_> = c.cores.iter().filter(|a| a.get(1).map(String::as_str) == Some("calls")).collect();
     assert!(!lists.is_empty() && lists.iter().all(|a| *a == &["safe", "calls", "--json", "--limit", "20"]), "{lists:?}");
@@ -15565,4 +15566,46 @@ fn security_gate_switched_off_while_open_hides_the_page_on_the_next_round(cx: &m
     let last = trees.last().unwrap();
     assert!(last.contains("Agent security is part of HyperOx Enterprise.") && !last.contains("st-sec-safe") && !last.contains("ACTIVITY"), "{last}");
     assert_eq!(safe_calls(&calls, "status"), 1, "no safe call once the gate is shut: {:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
+fn security_reads_literal_strings_and_skips_arrays_and_multiline_strings_in_config(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]})))];
+    // A literal string reads like a basic one.
+    let (trees, _) = security_page(cx, &staged, Some("enterprise_preview = true\nsafe_agents = 'block'\n"), &replies, "", 1);
+    assert!(trees[1].contains("st-sec-block-on"), "{}", trees[1]);
+    let (trees, _) = security_page(cx, &staged, Some("enterprise_preview = true\nsafe_agents = 'log'\n"), &replies, "", 1);
+    assert!(trees[1].contains("st-sec-safe-on") && trees[1].contains("st-sec-block-off"), "{}", trees[1]);
+    // `[1,2],` inside an array is not a table header: the key after it is still top level.
+    let (trees, _) = security_page(cx, &staged, Some("m = [\n  [1,2],\n]\nenterprise_preview = true\n"), &replies, "", 1);
+    assert!(trees[1].contains("st-sec-safe-off"), "the gate is open: {}", trees[1]);
+    // A key inside a multi-line string is not a key.
+    for text in ["note = \"\"\"\nenterprise_preview = true\n\"\"\"\n", "note = \'\'\'\nenterprise_preview = true\n\'\'\'\n"] {
+        let (trees, calls) = security_page(cx, &staged, Some(text), &replies, "", 1);
+        assert!(trees[1].contains("part of HyperOx Enterprise") && calls.borrow().cores.is_empty(), "{text:?}: {}", trees[1]);
+    }
+    // Editing leaves a string that holds the key alone and adds the real one.
+    let file = "note = \"\"\"\nsafe_agents = \"x\"\n\"\"\"\nenterprise_preview = true\n";
+    let (_, calls) = security_page(cx, &staged, Some(file), &replies, "this.press = (_e, cx) => this.sec.set('log', cx);", 2);
+    assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), format!("safe_agents = \"log\"\n{file}"))]);
+}
+
+#[gpui::test]
+fn security_status_that_is_not_an_object_or_not_installed_true_is_an_error_or_not_installed(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for stdout in ["null", "[]", "5", "\"x\""] {
+        let replies = [("safe status", json!({"code":0, "stdout":stdout, "stderr":""}))];
+        let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
+        assert!(trees[1].contains("st-sec-error") && !trees[1].contains("Reading status"), "{stdout}: {}", trees[1]);
+    }
+    for installed in [json!("true"), json!(1), Value::Null] {
+        let replies = [("safe status", core_ok(json!({"installed":installed, "uv":true, "needs":{}, "targets":[], "proxies":[], "last_error":null}))), ("safe calls", core_ok(json!({"calls":[]})))];
+        let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
+        assert!(trees[1].contains("Not installed.") && trees[1].contains("\"st-sec-install\""), "{installed}: {}", trees[1]);
+        assert!(!trees[1].contains("st-sec-targets") && !trees[1].contains("Installs into"), "empty targets: {}", trees[1]);
+        assert_eq!(safe_calls(&calls, "calls"), 0);
+    }
 }

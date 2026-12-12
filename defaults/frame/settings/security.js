@@ -6,13 +6,23 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { core, coreConfig, readTextFile } from "h0x";
 
+// A table header; a line like `  [1,2],` (inside an array) is not one.
+const TABLE = /^\s*\[\[?\s*[A-Za-z0-9_."' -]+\s*\]\]?\s*(#.*)?$/;
+
 /** The line of a top-level `key =` in a config.toml text, split on "\n": { parts, i } with i -1 when there is none. */
 export function coreKeyLine(text, key) {
   const parts = text.split("\n");
   const own = new RegExp(`^\\s*${key}\\s*=`);
+  let inside = ""; // the delimiter of a multi-line string the lines belong to
   for (let i = 0; i < parts.length; i++) {
-    if (/^\s*\[/.test(parts[i])) break;
-    if (own.test(parts[i])) return { parts, i };
+    const line = parts[i];
+    if (inside) {
+      if (line.includes(inside)) inside = "";
+      continue;
+    }
+    if (TABLE.test(line)) break;
+    if (own.test(line)) return { parts, i };
+    inside = ['"""', "'''"].find((d) => line.split(d).length % 2 === 0) ?? "";
   }
   return { parts, i: -1 };
 }
@@ -31,7 +41,8 @@ export async function enterpriseAvailable() {
 async function readMode() {
   try {
     const { parts, i } = coreKeyLine((await readTextFile(coreConfig())) ?? "", "safe_agents");
-    return /^\s*safe_agents\s*=\s*"(log|block)"\s*(#.*)?\r?$/.exec(i >= 0 ? parts[i] : "")?.[1] ?? "off";
+    const m = /^\s*safe_agents\s*=\s*(?:"(log|block)"|'(log|block)')\s*(#.*)?\r?$/.exec(i >= 0 ? parts[i] : "");
+    return m?.[1] ?? m?.[2] ?? "off";
   } catch {
     return "off";
   }
@@ -76,7 +87,9 @@ async function read(s) {
   try {
     const r = await core(["safe", "status", "--json"]);
     if (r.code !== 0) throw new Error(`${r.stderr}\n${r.stdout}`);
-    s.status = JSON.parse(r.stdout);
+    const status = JSON.parse(r.stdout);
+    if (status === null || typeof status !== "object" || Array.isArray(status)) throw new Error("Could not read the Safe agents status.");
+    s.status = status;
   } catch (e) {
     s.status = null;
     s.calls = null;
@@ -91,7 +104,7 @@ async function read(s) {
   }
   try {
     const r = await core(["safe", "calls", "--json", "--limit", String(LIMIT)]);
-    const list = r.code === 0 ? JSON.parse(r.stdout)?.calls : null;
+    const list = r.code === 0 ? JSON.parse(r.stdout)?.calls : null; // anything else: null, shown as unreadable
     s.calls = Array.isArray(list) ? list : null;
   } catch {
     s.calls = null;
@@ -112,7 +125,7 @@ export function securityInstall(view, cx) {
       s.installError = String(e?.message ?? e);
     }
     s.installing = false;
-    await read(s);
+    securityRefresh(view, cx); // through the loading guard, so a tick never runs a second round beside it
     cx.notify();
   });
   cx.notify();
@@ -153,25 +166,27 @@ export function securityPage(view, t, cx) {
   if (s.error) page.child(note("st-sec-error", s.error, t.blocked));
   const st = s.status;
   if (!st) return page.child(s.error ? div() : note("st-sec-reading", "Reading status…"));
+  const ok = st.installed === true;
   const proxies = Array.isArray(st.proxies) ? st.proxies : [];
-  page.child(note("st-sec-status", st.installed ? (proxies.length ? `Installed. Running: ${proxies.map((p) => `port ${p.port} (${p.mode})`).join(", ")}` : "Installed. Not running.") : "Not installed.",
-    st.installed ? t.foreground : t.dim));
+  page.child(note("st-sec-status", ok ? (proxies.length ? `Installed. Running: ${proxies.map((p) => `port ${p.port} (${p.mode})`).join(", ")}` : "Installed. Not running.") : "Not installed.",
+    ok ? t.foreground : t.dim));
   if (typeof st.last_error === "string" && st.last_error) page.child(note("st-sec-last-error", st.last_error, t.blocked));
-  if (!st.installed) {
+  if (!ok) {
     const n = st.needs ?? {};
     page
       .child(note("st-sec-needs", `Needs uv + Python + safeagents: ${n.total_download_mb ?? "?"} MB to download, ${n.disk_mb ?? "?"} MB on disk${st.uv ? "" : `, including uv (${n.uv_mb ?? "?"} MB)`}.`))
-      .child(note("st-sec-targets", `Installs into: ${(Array.isArray(st.targets) ? st.targets : []).join(", ")}`))
+      .when(Array.isArray(st.targets) && st.targets.length > 0, (el) => el.child(note("st-sec-targets", `Installs into: ${st.targets.join(", ")}`)))
       .when(Boolean(s.installError), (el) => el.child(note("st-sec-install-error", s.installError, t.blocked)))
       .child(div().pt(8).child(s.installing
         ? note("st-sec-installing", "Installing…", t.working)
         : view.button(t, "st-sec-install", "Install", (_e, cx) => securityInstall(view, cx), null, "primary")));
     return page;
   }
-  const calls = s.calls ?? [];
+  const calls = (s.calls ?? []).slice(0, LIMIT);
   page.child(h_flex().pt(12).pb(4).gap(10).items_center()
     .child(div().flex_1().text_size(12).font_semibold().text_color(t.dim).child("ACTIVITY"))
     .child(view.button(t, "st-sec-refresh", s.loading ? "Refreshing…" : "Refresh", (_e, cx) => securityRefresh(view, cx))));
+  if (s.calls === null) return page.child(note("st-sec-unreadable", "Could not read the activity."));
   if (!calls.length) return page.child(note("st-sec-empty", "No flagged commands yet."));
   calls.forEach((c, i) => {
     const color = c.verdict === "block" ? t.blocked : c.verdict === "flag" ? FLAG : t.ansi3;
