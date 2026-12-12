@@ -111,6 +111,16 @@ async function read(s) {
   }
 }
 
+// The last line of stderr; core prints a JSON {"error":{"message"}} there when piped, whose message is what to show.
+function failure(stderr) {
+  const line = String(stderr ?? "").trim().split("\n").pop().trim();
+  try {
+    const message = JSON.parse(line)?.error?.message;
+    if (typeof message === "string" && message.trim()) return message;
+  } catch {}
+  return line || "The install failed.";
+}
+
 /** Installs after a click; a second click while one runs does nothing. */
 export function securityInstall(view, cx) {
   const s = view.sec;
@@ -120,7 +130,7 @@ export function securityInstall(view, cx) {
   cx.spawn(async (cx) => {
     try {
       const r = await core(["safe", "install"]);
-      if (r.code !== 0) s.installError = String(r.stderr ?? "").trim().split("\n").pop() || "The install failed.";
+      if (r.code !== 0) s.installError = failure(r.stderr);
     } catch (e) {
       s.installError = String(e?.message ?? e);
     }

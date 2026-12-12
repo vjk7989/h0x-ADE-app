@@ -15611,3 +15611,25 @@ fn security_status_that_is_not_an_object_or_not_installed_true_is_an_error_or_no
         assert_eq!(safe_calls(&calls, "calls"), 0);
     }
 }
+
+#[gpui::test]
+fn security_install_failure_shows_core_s_json_message_or_the_plain_line_and_old_core_json_is_recognised(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let press = "this.press = (_e, cx) => this.sec.install(cx);";
+    for (stderr, want) in [
+        ("log line\n{\"error\":{\"kind\":\"failed\",\"message\":\"safeagents install failed: no network\"}}\n", "safeagents install failed: no network"),
+        ("{\"error\":{\"kind\":\"refused\",\"message\":\"refused: an install is already running\"}}", "refused: an install is already running"),
+        ("fetching uv\nsha256 mismatch\n", "sha256 mismatch"),
+        ("{\"error\":{\"kind\":\"failed\"}}", "{\"error\":{\"kind\":\"failed\"}}"),
+        ("", "The install failed."),
+    ] {
+        let replies = [("safe status", safe_status(false, Value::Null)), ("safe install", json!({"code":1, "stdout":"", "stderr":stderr}))];
+        let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, press, 3);
+        let last = trees.last().unwrap();
+        assert!(last.contains("st-sec-install-error") && last.contains(want), "{stderr:?}: {last}");
+    }
+    let replies = [("safe status", json!({"code":2, "stdout":"", "stderr":"{\"error\":{\"kind\":\"usage\",\"message\":\"unrecognized subcommand 'safe'\"}}"}))];
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
+    assert!(trees[1].contains("Update HyperOx core"), "{}", trees[1]);
+}
