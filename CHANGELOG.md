@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Security: Safe agents checks the commands Claude Code runs in HyperOx (Enterprise).
+
 ### Fixed
 
 - The phone panel's Cloudflare link stays up for 24 hours instead of 1.

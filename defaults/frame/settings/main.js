@@ -3,6 +3,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { agentsInit, loadAgents, agentsPage } from "./agents.js";
+import { coreKeyLine, securityInit, securityRefresh, securityPage } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
 import { core, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove } from "h0x";
 
@@ -17,6 +18,7 @@ const SECTIONS = [
   { id: "remote", title: "Remote", icon: "smartphone" },
   { id: "alerts", title: "Alerts", icon: "bell" },
   { id: "modes", title: "0x Modes", icon: "gauge" },
+  { id: "security", title: "Security", icon: "shield-check" },
   { id: "mods", title: "Mods", icon: "blocks" },
   { id: "updates", title: "Updates", icon: "refresh-cw" },
   { id: "info", title: "Info", icon: "info" },
@@ -124,9 +126,11 @@ export default class Settings extends View {
     this.tick = 0;
     this.webWaitAt = 0; // when the phone panel started waiting for its link
     agentsInit(this);
+    securityInit(this);
     // The agent activity graph is a nested view of its own (see activity.js), kept for as long as this page is open.
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
     if (this.section === "agents") loadAgents(this, cx);
+    if (this.section === "security") securityRefresh(this, cx);
     this.handle = cx.focus_handle();
     this.handle.focus();
     // `frame-settings.section:<id>` (app.settings --section while open) switches the section.
@@ -154,7 +158,7 @@ export default class Settings extends View {
       } else cx.notify(); // the pairing countdown
     });
     // Tokens saved: live while 0x Modes is the page shown.
-    cx.timer.every(5000, (cx) => { if (this.section === "modes") this.refreshSaved(cx); });
+    cx.timer.every(5000, (cx) => { if (this.section === "modes") this.refreshSaved(cx); if (this.section === "security") securityRefresh(this, cx); });
     cx.timer.every(200, (cx) => {
       if (this.section !== "remote" || !this.tokenAt || Date.now() - this.tokenAt < 400) return;
       this.tokenAt = 0;
@@ -181,6 +185,7 @@ export default class Settings extends View {
     if (id === "remote") cx.spawn(async (cx) => { await this.loadRemote(); cx.notify(); });
     if (id === "modes") this.refreshSaved(cx);
     if (id === "agents") loadAgents(this, cx);
+    if (id === "security") securityRefresh(this, cx);
     this.graph.set_props({ shown: id === "profile" });
     cx.notify();
   }
@@ -259,60 +264,60 @@ export default class Settings extends View {
     });
   }
 
-  // Core's own config.toml (keep_awake). Edited line by line so every other byte stays as it was.
-  keepAwakeLine(text) {
-    const parts = text.split("\n");
-    for (let i = 0; i < parts.length; i++) {
-      if (/^\s*\[/.test(parts[i])) break;
-      if (/^\s*keep_awake\s*=/.test(parts[i])) return { parts, i };
-    }
-    return { parts, i: -1 };
-  }
-
+  // Core's own config.toml (keep_awake, safe_agents). Edited line by line so every other byte stays as it was.
   async loadKeepAwake() {
     try {
       const text = (await readTextFile(coreConfig())) ?? "";
-      const { parts, i } = this.keepAwakeLine(text);
+      const { parts, i } = coreKeyLine(text, "keep_awake");
       this.keepAwake = i >= 0 && /^\s*keep_awake\s*=\s*true\s*(#.*)?\r?$/.test(parts[i]);
     } catch {
       this.keepAwake = false;
     }
   }
 
+  // Sets a top-level key of core's config.toml to `value` (TOML text) or removes it (null). True when it was written.
+  async setCoreKey(key, value) {
+    let last = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let raw;
+      try {
+        raw = await readTextFile(coreConfig());
+      } catch {
+        this.error = "h0x-core's config.toml can't be read, so nothing was changed. Fix the file, then try again.";
+        return false;
+      }
+      const text = raw ?? "";
+      const { parts, i } = coreKeyLine(text, key);
+      let next;
+      if (i >= 0) {
+        const bom = i === 0 && parts[0].startsWith("\uFEFF") ? "\uFEFF" : "";
+        if (value === null) {
+          parts.splice(i, 1);
+          if (i === 0 && parts.length) parts[0] = bom + parts[0];
+        } else parts[i] = `${bom}${key} = ${value}${parts[i].endsWith("\r") ? "\r" : ""}`;
+        next = parts.join("\n");
+      } else if (value === null) {
+        this.error = null;
+        return true;
+      } else {
+        const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+        next = `${bom}${key} = ${value}${text.includes("\r\n") ? "\r\n" : "\n"}${text.slice(bom.length)}`;
+      }
+      try {
+        await writeTextFile(coreConfig(), next, raw);
+        this.error = null;
+        return true;
+      } catch (e) {
+        last = e;
+      }
+    }
+    this.error = String(last?.message ?? last);
+    return false;
+  }
+
   setKeepAwake(on, cx) {
     cx.spawn(async (cx) => {
-      let last = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        let raw;
-        try {
-          raw = await readTextFile(coreConfig());
-        } catch {
-          this.error = "h0x-core's config.toml can't be read, so nothing was changed. Fix the file, then try again.";
-          last = null;
-          break;
-        }
-        const text = raw ?? "";
-        const { parts, i } = this.keepAwakeLine(text);
-        let next;
-        if (i >= 0) {
-          const bom = i === 0 && parts[0].startsWith("\uFEFF") ? "\uFEFF" : "";
-          parts[i] = `${bom}keep_awake = ${on}${parts[i].endsWith("\r") ? "\r" : ""}`;
-          next = parts.join("\n");
-        } else {
-          const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
-          next = `${bom}keep_awake = ${on}${text.includes("\r\n") ? "\r\n" : "\n"}${text.slice(bom.length)}`;
-        }
-        try {
-          await writeTextFile(coreConfig(), next, raw);
-          this.keepAwake = on;
-          this.error = null;
-          last = null;
-          break;
-        } catch (e) {
-          last = e;
-        }
-      }
-      if (last) this.error = String(last?.message ?? last);
+      if (await this.setCoreKey("keep_awake", String(on))) this.keepAwake = on;
       cx.notify();
     });
   }
@@ -1461,7 +1466,6 @@ export default class Settings extends View {
       .when(on && this.saved !== null && typeof this.saved === "object" && !(Number(this.saved.tokens_saved) > 0), (el) =>
         el.child(div().id("st-modes-zero-hint").pb(4).text_size(12.5).line_height("18px").text_color(t.dim)
           .child("Counts Claude Code started in a HyperOx tab, when a Bash, Read or Grep output is big enough to shrink.")))
-      .child(soon("Security"))
       .child(soon("ZK Proofs"))
       .child(soon("Observability"));
   }
@@ -1905,6 +1909,8 @@ export default class Settings extends View {
                         ? this.remotePage(t)
                       : this.section === "alerts"
                         ? this.alerts(t)
+                      : this.section === "security"
+                        ? securityPage(this, t, cx)
                       : this.section === "modes"
                         ? this.modes(t)
                       : this.section === "mods"
