@@ -15442,9 +15442,11 @@ fn security_status_tolerates_malformed_and_partial_json(cx: &mut TestAppContext)
     let replies = [("safe status", core_ok(json!({})))];
     let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
     let tree = &trees[1];
-    for want in ["Not installed.", "? MB to download", "? MB on disk", "including uv (? MB)", "Installs into: ", "\"st-sec-install\""] {
+    for want in ["Not installed.", "? MB to download", "? MB on disk", "including uv (? MB)", "\"st-sec-install\""] {
         assert!(tree.contains(want), "{want}: {tree}");
     }
+    // No targets: the "Installs into:" line is left out (decided in SA-5 fix round 1).
+    assert!(!tree.contains("Installs into:"), "{tree}");
     assert!(!tree.contains("st-sec-last-error") && !tree.contains("ACTIVITY"), "{tree}");
     assert_eq!(safe_calls(&calls, "calls"), 0);
     // Null needs, no targets, uv already there.
