@@ -60,6 +60,7 @@ async function readSkillScan() {
 
 const OLD = /unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command/i;
 const LIMIT = 20;
+const MAX_ROWS = 50; // skill rows drawn; the rest are in the report
 const FLAG = "#fb923c";
 
 export function securityInit(view) {
@@ -382,7 +383,12 @@ function skillsSection(view, t, page) {
       : view.button(t, "st-sk-install", "Install SkillSpector", (_e, cx) => k.install(cx))));
   }
   if (!r) return page.child(k.error ? div() : note("st-sk-reading", "Reading skills report…"));
-  (r.skills ?? []).forEach((sk, i) => page.child(skillRow(view, t, String(i), String(sk?.name ?? ""), sk?.result?.color ?? "none", sk?.result?.findings, typeof sk?.path === "string" ? sk.path : null, sk?.result?.scanner)));
+  // At most MAX_ROWS skill rows, red first, then yellow, then the rest (by name); ids keep the report's own index.
+  const rank = (c) => (c === "red" ? 0 : c === "yellow" ? 1 : 2);
+  const all = (Array.isArray(r.skills) ? r.skills : []).map((sk, i) => ({ sk, i, name: String(sk?.name ?? "") }));
+  all.sort((x, y) => rank(x.sk?.result?.color) - rank(y.sk?.result?.color) || (x.name < y.name ? -1 : x.name > y.name ? 1 : x.i - y.i));
+  all.slice(0, MAX_ROWS).forEach(({ sk, i, name }) => page.child(skillRow(view, t, String(i), name, sk?.result?.color ?? "none", sk?.result?.findings, typeof sk?.path === "string" ? sk.path : null, sk?.result?.scanner)));
+  if (all.length > MAX_ROWS) page.child(note("st-sk-more", `+${all.length - MAX_ROWS} more \u2014 see the report`));
   page.child(skillRow(view, t, "mcp", "MCP servers", r.mcp?.color ?? "none", r.mcp?.findings, null));
   for (const n of Array.isArray(r.notes) ? r.notes : []) page.child(note(`st-sk-note-${n?.id ?? ""}`, String(n?.title ?? "")));
   return page;

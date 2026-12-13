@@ -15842,19 +15842,23 @@ fn skills_empty_report_shows_one_mcp_row_and_never_says_safe(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn skills_two_hundred_rows_are_all_shown(cx: &mut TestAppContext) {
+fn skills_long_lists_show_the_worst_fifty_and_a_more_line(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let color = |i: usize| if i % 2 == 0 { "red" } else { "yellow" };
-    let many: Vec<Value> = (0..200).map(|i| skill(&format!("s{i}"), color(i), json!([finding("x", "high", &format!("t{i}"))]))).collect();
+    // 200 skills; the red and yellow ones sit at the end of the report.
+    let bad = [150usize, 170, 185, 199];
+    let color = |i: usize| match bad.iter().position(|b| *b == i) { Some(p) if p % 2 == 0 => "red", Some(_) => "yellow", None => "none" };
+    let many: Vec<Value> = (0..200).map(|i| skill(&format!("s{i:03}"), color(i), json!([finding("x", "high", &format!("t{i}"))]))).collect();
     let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", skills_report(json!(many), "none", json!([]), json!([])))], "", 1);
     let tree = &trees[1];
-    for i in 0..200 {
+    for i in bad {
         let c = color(i);
-        assert!(tree.contains(&format!("\"st-sk-row-{i}-{c}\"")) && tree.contains(&format!("\"st-sk-quarantine-{i}\"")) && tree.contains(&skills_text(&format!("t{i}"))), "row {i}");
+        assert!(tree.contains(&format!("\"st-sk-row-{i}-{c}\"")) && tree.contains(&format!("\"st-sk-quarantine-{i}\"")) && tree.contains(&skills_text(&format!("t{i}"))), "bad row {i} is among the shown");
     }
-    assert!(!tree.contains("\"st-sk-row-200-"), "no extra row");
-    assert_eq!(tree.matches("Str(\"st-sk-quarantine-").count(), 200, "one Quarantine per red/yellow row");
+    assert_eq!(tree.matches("Str(\"st-sk-row-").count(), 51, "50 skill rows and the MCP row");
+    assert_eq!(tree.matches("Str(\"st-sk-quarantine-").count(), 4, "one Quarantine per shown red/yellow row");
+    assert!(tree.contains("+150 more"), "{tree}");
+    assert!(tree.contains("st-sk-row-mcp-"), "the MCP row always shows");
 }
 
 #[gpui::test]
