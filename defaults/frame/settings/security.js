@@ -111,12 +111,15 @@ async function read(s) {
   }
 }
 
-// The last line of stderr; core prints a JSON {"error":{"message"}} there when piped, whose message is what to show.
+// The last line of stderr; core prints a JSON {"error":{"message"}} there when piped, whose message is what to show (JSON without one: the generic line).
 function failure(stderr) {
   const line = String(stderr ?? "").trim().split("\n").pop().trim();
   try {
-    const message = JSON.parse(line)?.error?.message;
-    if (typeof message === "string" && message.trim()) return message;
+    const json = JSON.parse(line);
+    if (json !== null && typeof json === "object") {
+      const message = json.error?.message;
+      return typeof message === "string" && message.trim() ? message : "The install failed.";
+    }
   } catch {}
   return line || "The install failed.";
 }

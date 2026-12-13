@@ -15621,7 +15621,7 @@ fn security_install_failure_shows_core_s_json_message_or_the_plain_line_and_old_
         ("log line\n{\"error\":{\"kind\":\"failed\",\"message\":\"safeagents install failed: no network\"}}\n", "safeagents install failed: no network"),
         ("{\"error\":{\"kind\":\"refused\",\"message\":\"refused: an install is already running\"}}", "refused: an install is already running"),
         ("fetching uv\nsha256 mismatch\n", "sha256 mismatch"),
-        ("{\"error\":{\"kind\":\"failed\"}}", "{\"error\":{\"kind\":\"failed\"}}"),
+        ("{\"error\":{\"kind\":\"failed\"}}", "The install failed."),
         ("", "The install failed."),
     ] {
         let replies = [("safe status", safe_status(false, Value::Null)), ("safe install", json!({"code":1, "stdout":"", "stderr":stderr}))];
