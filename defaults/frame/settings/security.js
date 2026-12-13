@@ -4,7 +4,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { core, coreConfig, readTextFile, copyText } from "h0x";
+import { core, coreConfig, readTextFile, copyText, focused, home } from "h0x";
 
 // A table header; a line like `  [1,2],` (inside an array) is not one.
 const TABLE = /^\s*\[\[?\s*[A-Za-z0-9_."' -]+\s*\]\]?\s*(#.*)?$/;
@@ -64,7 +64,7 @@ const FLAG = "#fb923c";
 
 export function securityInit(view) {
   view.sec = { enterprise: null, mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null,
-    skillScan: false, sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, path: null } };
+    skillScan: false, sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, shown: false } };
   // What the page's controls do, by name.
   view.sec.install = (cx) => securityInstall(view, cx);
   view.sec.refresh = (cx) => securityRefresh(view, cx);
@@ -76,7 +76,7 @@ export function securityInit(view) {
   sk.ask = (path, cx) => { sk.confirm = path; cx.notify(); };
   sk.cancel = (cx) => { sk.confirm = null; cx.notify(); };
   sk.confirmed = (cx) => skillsQuarantine(view, cx);
-  sk.showPath = (cx) => skillsPath(view, cx);
+  sk.showPath = (cx) => { sk.shown = true; cx.notify(); };
 }
 
 /** Reads the gate, the mode, the status and, when installed, the latest calls; one round at a time (like refreshSaved).
@@ -185,7 +185,7 @@ function skillsAct(view, cx, what, work) {
 }
 
 export function skillsScan(view, cx) {
-  skillsAct(view, cx, "scan", (k) => skillsCall(k, ["scan", "--json"]));
+  skillsAct(view, cx, "scan", (k) => skillsCall(k, ["scan", "--json", "--cwd", focused()?.cwd || home()]));
 }
 
 export function skillsInstall(view, cx) {
@@ -215,20 +215,6 @@ export function skillsQuarantine(view, cx) {
       await readSkills(k);
       k.error = String(e?.message ?? e);
     }
-  });
-}
-
-// The report's path is the first line of the plain `skills report`; shown with a Copy button.
-export function skillsPath(view, cx) {
-  const k = view.sec.sk;
-  cx.spawn(async (cx) => {
-    try {
-      const r = await core(["skills", "report"]);
-      k.path = r.code === 0 ? String(r.stdout).split("\n")[0].trim() || null : null;
-    } catch {
-      k.path = null;
-    }
-    cx.notify();
   });
 }
 
@@ -331,23 +317,30 @@ function safeAgents(view, t, page) {
 }
 
 const RANK = { low: 1, medium: 2, high: 3, critical: 4 };
-const worst = (findings) => findings.reduce((a, f) => (a === null || (RANK[f?.severity] ?? 0) > (RANK[a.severity] ?? 0) ? f : a), null);
+const titleOf = (f) => (typeof f.title === "string" && f.title ? f.title : "(no title)");
+// The worst finding that has a title; none has one: a titleless one.
+const worst = (findings) => {
+  const pick = (list) => list.reduce((a, f) => (a === null || (RANK[f.severity] ?? 0) > (RANK[a.severity] ?? 0) ? f : a), null);
+  return pick(findings.filter((f) => typeof f.title === "string" && f.title)) ?? pick(findings);
+};
+const VERDICT = { DO_NOT_INSTALL: "SkillSpector: do not install", CAUTION: "SkillSpector: use with caution" };
 
 // One row: dot, name, the worst finding (or "No known issues found"), details; `path` set means it can be quarantined.
-function skillRow(view, t, id, name, color, findings, path) {
+function skillRow(view, t, id, name, color, findings, path, scanner) {
   const k = view.sec.sk;
-  const list = Array.isArray(findings) ? findings : [];
+  const list = (Array.isArray(findings) ? findings : []).filter((f) => f !== null && typeof f === "object");
   const top = worst(list);
+  const said = top ? titleOf(top) : color === "none" ? "No known issues found" : VERDICT[scanner?.recommendation] ?? "Needs review";
   const dot = color === "red" ? t.blocked : color === "yellow" ? t.ansi3 : t.muted;
   const open = k.open[id] === true;
   const row = v_flex().id(`st-sk-row-${id}-${color}`).py(6).gap(2).border_b(1).border_color(t.border)
     .child(h_flex().gap(8).items_center().text_size(12.5)
       .child(div().w(8).h(8).rounded(4).bg(dot))
       .child(div().text_color(t.foreground).child(name))
-      .child(div().flex_1().text_color(color === "none" ? t.dim : t.foreground).child(top ? String(top.title ?? "") : "No known issues found"))
+      .child(div().flex_1().text_color(color === "none" ? t.dim : t.foreground).child(said))
       .when(list.length > 0, (el) => el.child(view.button(t, `st-sk-toggle-${id}`, open ? "Hide" : "Details", (_e, cx) => { k.open[id] = !open; cx.notify(); })))
-      .when(Boolean(path) && color !== "none", (el) => el.child(view.button(t, `st-sk-quarantine-${id}`, "Quarantine", (_e, cx) => k.ask(path, cx)))));
-  if (open) for (const f of list) row.child(div().pl(16).text_size(12.5).text_color(t.dim).child(`${f.severity}: ${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}`));
+      .when(Boolean(path) && (color === "red" || color === "yellow"), (el) => el.child(view.button(t, `st-sk-quarantine-${id}`, "Quarantine", (_e, cx) => k.ask(path, cx)))));
+  if (open) for (const f of list) row.child(div().pl(16).text_size(12.5).text_color(t.dim).child(`${f.severity}: ${titleOf(f)}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}`));
   if (path && k.confirm === path) {
     row.child(h_flex().pt(4).gap(8).items_center().text_size(12.5).text_color(t.foreground)
       .child(div().child(`Move ${name} to skills-quarantine? It will no longer load in Claude or Codex.`))
@@ -376,9 +369,10 @@ function skillsSection(view, t, page) {
       ? note("st-sk-scanning", "Scanning…", t.working)
       : view.button(t, "st-sk-scan", "Scan now", (_e, cx) => k.scan(cx), null, "primary"))
     .child(view.button(t, "st-sk-report", "Open report", (_e, cx) => k.showPath(cx))));
-  if (k.path) page.child(h_flex().pt(6).gap(8).items_center().text_size(12.5).text_color(t.dim)
-    .child(div().id("st-sk-path").flex_1().min_w(0).child(k.path))
-    .child(view.button(t, "st-sk-copy", "Copy", () => copyText(k.path))));
+  const path = typeof r?.report_path === "string" && r.report_path ? r.report_path : null; // from the report itself
+  if (k.shown && path) page.child(h_flex().pt(6).gap(8).items_center().text_size(12.5).text_color(t.dim)
+    .child(div().id("st-sk-path").flex_1().min_w(0).child(path))
+    .child(view.button(t, "st-sk-copy", "Copy", () => copyText(path))));
   if (k.error) page.child(note("st-sk-error", k.error, t.blocked));
   if (missing) {
     page.child(note("st-sk-install-note", "SkillSpector is not installed, so only HyperOx's own checks run. Installing it needs about 80 MB download, 180 MB on disk."));
@@ -388,7 +382,7 @@ function skillsSection(view, t, page) {
       : view.button(t, "st-sk-install", "Install SkillSpector", (_e, cx) => k.install(cx))));
   }
   if (!r) return page.child(k.error ? div() : note("st-sk-reading", "Reading skills report…"));
-  (r.skills ?? []).forEach((sk, i) => page.child(skillRow(view, t, String(i), String(sk?.name ?? ""), sk?.result?.color ?? "none", sk?.result?.findings, typeof sk?.path === "string" ? sk.path : null)));
+  (r.skills ?? []).forEach((sk, i) => page.child(skillRow(view, t, String(i), String(sk?.name ?? ""), sk?.result?.color ?? "none", sk?.result?.findings, typeof sk?.path === "string" ? sk.path : null, sk?.result?.scanner)));
   page.child(skillRow(view, t, "mcp", "MCP servers", r.mcp?.color ?? "none", r.mcp?.findings, null));
   for (const n of Array.isArray(r.notes) ? r.notes : []) page.child(note(`st-sk-note-${n?.id ?? ""}`, String(n?.title ?? "")));
   return page;

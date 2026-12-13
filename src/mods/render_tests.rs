@@ -15772,9 +15772,15 @@ fn skills_report_that_cannot_be_read_or_a_core_without_skills_says_so(cx: &mut T
 fn skills_report_path_is_shown_with_copy_and_the_timer_never_reads_the_report(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let replies = [("skills report --json", skills_report(json!([]), "none", json!([]), json!([]))), ("skills report", json!({"code":0, "stdout":"/state/skillscan-report.md\n0 skills", "stderr":""}))];
+    let with_path = core_ok(json!({"skills":[], "mcp":{"color":"none", "findings":[]}, "notes":[], "report_path":"/state/skillscan-report.md"}));
+    let replies = [("skills report", with_path)];
     let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "this.press = (_e, cx) => this.sec.sk.showPath(cx);", 2);
     assert!(trees[2].contains("/state/skillscan-report.md") && trees[2].contains("st-sk-copy"), "{}", trees[2]);
+    // No report_path (or not a string): nothing to show, no Copy.
+    for report in [skills_report(json!([]), "none", json!([]), json!([])), core_ok(json!({"skills":[], "mcp":{"color":"none", "findings":[]}, "notes":[], "report_path":5}))] {
+        let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", report)], "this.press = (_e, cx) => this.sec.sk.showPath(cx);", 2);
+        assert!(!trees[2].contains("st-sk-path") && !trees[2].contains("st-sk-copy"), "{}", trees[2]);
+    }
     let (_, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 70);
     assert_eq!(skills_calls(&calls, "report"), 1, "only the opening read: {:?}", calls.borrow().cores);
 }
@@ -16004,7 +16010,7 @@ fn skills_cancel_then_scan_now_scans_and_never_quarantines(cx: &mut TestAppConte
     let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-quarantine-0", "st-sk-cancel", "st-sk-scan"]), 4);
     assert_eq!(skills_calls(&calls, "quarantine"), 0, "{:?}", calls.borrow().cores);
     assert_eq!(skills_calls(&calls, "scan"), 1, "{:?}", calls.borrow().cores);
-    assert!(calls.borrow().cores.iter().any(|c| c == &["skills", "scan", "--json"]), "{:?}", calls.borrow().cores);
+    assert!(calls.borrow().cores.iter().any(|c| c == &["skills", "scan", "--json", "--cwd", "/fixture/project"]), "{:?}", calls.borrow().cores);
     let tree = trees.last().unwrap();
     assert!(tree.contains(&skills_text("after-scan")) && !tree.contains("\"st-sk-confirm\"") && tree.contains("\"st-sk-scan\""), "{tree}");
 }
@@ -16222,4 +16228,27 @@ fn skills_unreadable_first_report_says_so_and_still_offers_scan_now(cx: &mut Tes
         assert!(part.contains("\"st-sk-scan\"") && part.contains("\"st-sk-report\""), "{reply}: {part}");
         assert_eq!(skills_calls(&calls, "scan"), 0);
     }
+}
+
+#[gpui::test]
+fn skills_scan_always_passes_a_cwd_and_rows_without_findings_never_claim_no_issues(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let report = skills_report(json!([skill("a", "none", json!([]))]), "none", json!([]), json!([]));
+    let (_, calls) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", report.clone()), ("skills scan", report)], "this.press = (_e, cx) => this.sec.sk.scan(cx);", 3);
+    let scans: Vec<_> = calls.borrow().cores.iter().filter(|c| c.get(1).map(String::as_str) == Some("scan")).cloned().collect();
+    assert_eq!(scans.len(), 1);
+    assert!(scans[0].iter().any(|a| a == "--cwd") && scans[0].last().is_some_and(|d| !d.is_empty() && !d.starts_with("--")), "{scans:?}");
+    // Red or yellow without findings: the scanner's verdict, else "Needs review"; never the all-clear line.
+    let mut red = skill("r", "red", json!([]));
+    red["result"]["scanner"] = json!({"score":9, "severity":"high", "recommendation":"DO_NOT_INSTALL"});
+    let mut yellow = skill("y", "yellow", json!([]));
+    yellow["result"]["scanner"] = json!({"score":5, "severity":"medium", "recommendation":"CAUTION"});
+    let report = skills_report(json!([red, yellow, skill("z", "red", json!([])), skill("t", "red", json!([{"id":"x", "severity":"high"}, null]))]), "none", json!([]), json!([]));
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", report)], "", 1);
+    let tree = &trees[1];
+    for want in ["SkillSpector: do not install", "SkillSpector: use with caution", "Needs review", "(no title)"] {
+        assert!(tree.contains(want), "{want}: {tree}");
+    }
+    assert_eq!(tree.matches("No known issues found").count(), 1, "only the MCP row (colour none) says it: {tree}");
 }
