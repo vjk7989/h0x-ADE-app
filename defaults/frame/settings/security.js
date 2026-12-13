@@ -4,7 +4,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { core, coreConfig, readTextFile } from "h0x";
+import { core, coreConfig, readTextFile, copyText } from "h0x";
 
 // A table header; a line like `  [1,2],` (inside an array) is not one.
 const TABLE = /^\s*\[\[?\s*[A-Za-z0-9_."' -]+\s*\]\]?\s*(#.*)?$/;
@@ -48,21 +48,40 @@ async function readMode() {
   }
 }
 
+/** True when config.toml has `skill_scan = true` at the top level. */
+async function readSkillScan() {
+  try {
+    const { parts, i } = coreKeyLine((await readTextFile(coreConfig())) ?? "", "skill_scan");
+    return i >= 0 && /^\s*skill_scan\s*=\s*true\s*(#.*)?\r?$/.test(parts[i]);
+  } catch {
+    return false;
+  }
+}
+
 const OLD = /unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command/i;
 const LIMIT = 20;
 const FLAG = "#fb923c";
 
 export function securityInit(view) {
-  view.sec = { enterprise: null, mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null };
+  view.sec = { enterprise: null, mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null,
+    skillScan: false, sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, path: null } };
   // What the page's controls do, by name.
   view.sec.install = (cx) => securityInstall(view, cx);
   view.sec.refresh = (cx) => securityRefresh(view, cx);
   view.sec.set = (mode, cx) => setSafeMode(view, mode, cx);
+  // The Skills & MCP check's controls, by name.
+  const sk = view.sec.sk;
+  sk.scan = (cx) => skillsScan(view, cx);
+  sk.install = (cx) => skillsInstall(view, cx);
+  sk.ask = (path, cx) => { sk.confirm = path; cx.notify(); };
+  sk.cancel = (cx) => { sk.confirm = null; cx.notify(); };
+  sk.confirmed = (cx) => skillsQuarantine(view, cx);
+  sk.showPath = (cx) => skillsPath(view, cx);
 }
 
 /** Reads the gate, the mode, the status and, when installed, the latest calls; one round at a time (like refreshSaved).
  * `safe` is never asked while the gate is closed. */
-export function securityRefresh(view, cx) {
+export function securityRefresh(view, cx, withSkills = false) {
   const s = view.sec;
   if (s.loading || s.installing) return;
   s.loading = true;
@@ -71,7 +90,9 @@ export function securityRefresh(view, cx) {
       s.enterprise = await enterpriseAvailable();
       if (s.enterprise) {
         s.mode = await readMode();
+        s.skillScan = await readSkillScan();
         await read(s);
+        if (withSkills) await readSkills(s.sk);
       }
     } finally {
       s.loading = false;
@@ -124,6 +145,93 @@ function failure(stderr) {
   return line || "The install failed.";
 }
 
+const BAD_REPORT = "Could not read the skills report.";
+
+// Runs `h0x-core skills <args>` into sk.report (or sk.error / sk.old).
+async function skillsCall(k, args) {
+  k.error = null;
+  k.old = false;
+  try {
+    const r = await core(["skills", ...args]);
+    if (r.code !== 0) {
+      if (OLD.test(`${r.stderr}\n${r.stdout}`)) k.old = true;
+      else k.error = failure(r.stderr) === "The install failed." ? BAD_REPORT : failure(r.stderr);
+      return;
+    }
+    const report = JSON.parse(r.stdout);
+    if (report === null || typeof report !== "object" || !Array.isArray(report.skills) || report.mcp === null || typeof report.mcp !== "object") throw new Error(BAD_REPORT);
+    k.report = report;
+  } catch {
+    k.error = BAD_REPORT;
+  }
+}
+
+const readSkills = (k) => skillsCall(k, ["report", "--json"]);
+
+/** One skills action at a time; `then` runs when it is done. */
+function skillsAct(view, cx, what, work) {
+  const k = view.sec.sk;
+  if (k.busy) return;
+  k.busy = what;
+  cx.spawn(async (cx) => {
+    try {
+      await work(k);
+    } finally {
+      k.busy = null;
+    }
+    cx.notify();
+  });
+  cx.notify();
+}
+
+export function skillsScan(view, cx) {
+  skillsAct(view, cx, "scan", (k) => skillsCall(k, ["scan", "--json"]));
+}
+
+export function skillsInstall(view, cx) {
+  skillsAct(view, cx, "install", async (k) => {
+    k.installError = null;
+    try {
+      const r = await core(["skills", "install"]);
+      if (r.code !== 0) k.installError = failure(r.stderr);
+    } catch (e) {
+      k.installError = String(e?.message ?? e);
+    }
+    await readSkills(k);
+  });
+}
+
+export function skillsQuarantine(view, cx) {
+  const k = view.sec.sk;
+  const path = k.confirm;
+  if (!path || k.busy) return;
+  k.confirm = null;
+  skillsAct(view, cx, "quarantine", async (k) => {
+    try {
+      const r = await core(["skills", "quarantine", path]);
+      await readSkills(k);
+      if (r.code !== 0) k.error = failure(r.stderr);
+    } catch (e) {
+      await readSkills(k);
+      k.error = String(e?.message ?? e);
+    }
+  });
+}
+
+// The report's path is the first line of the plain `skills report`; shown with a Copy button.
+export function skillsPath(view, cx) {
+  const k = view.sec.sk;
+  cx.spawn(async (cx) => {
+    try {
+      const r = await core(["skills", "report"]);
+      k.path = r.code === 0 ? String(r.stdout).split("\n")[0].trim() || null : null;
+    } catch {
+      k.path = null;
+    }
+    cx.notify();
+  });
+}
+
 /** Installs after a click; a second click while one runs does nothing. */
 export function securityInstall(view, cx) {
   const s = view.sec;
@@ -165,7 +273,14 @@ export function securityPage(view, t, cx) {
     return page.child(div().id("st-sec-enterprise").pb(6).text_size(12.5).line_height("18px").text_color(t.dim)
       .child(s.enterprise === null ? "" : "Agent security is part of HyperOx Enterprise."));
   }
-  const note = (id, text, color) => div().id(id).pt(6).text_size(12.5).line_height("18px").text_color(color ?? t.dim).child(text);
+  return skillsSection(view, t, safeAgents(view, t, page));
+}
+
+const noteOf = (t, id, text, color) => div().id(id).pt(6).text_size(12.5).line_height("18px").text_color(color ?? t.dim).child(text);
+
+function safeAgents(view, t, page) {
+  const s = view.sec;
+  const note = (id, text, color) => noteOf(t, id, text, color);
   const on = s.mode !== "off";
   page
     .child(view.row(t, "Safe agents",
@@ -212,5 +327,69 @@ export function securityPage(view, t, cx) {
       .child(div().text_size(12.5).text_color(t.foreground).child(String(c.command ?? "")))
       .child(div().text_size(12.5).text_color(t.dim).child(String(c.finding ?? ""))));
   });
+  return page;
+}
+
+const RANK = { low: 1, medium: 2, high: 3, critical: 4 };
+const worst = (findings) => findings.reduce((a, f) => (a === null || (RANK[f?.severity] ?? 0) > (RANK[a.severity] ?? 0) ? f : a), null);
+
+// One row: dot, name, the worst finding (or "No known issues found"), details; `path` set means it can be quarantined.
+function skillRow(view, t, id, name, color, findings, path) {
+  const k = view.sec.sk;
+  const list = Array.isArray(findings) ? findings : [];
+  const top = worst(list);
+  const dot = color === "red" ? t.blocked : color === "yellow" ? t.ansi3 : t.muted;
+  const open = k.open[id] === true;
+  const row = v_flex().id(`st-sk-row-${id}-${color}`).py(6).gap(2).border_b(1).border_color(t.border)
+    .child(h_flex().gap(8).items_center().text_size(12.5)
+      .child(div().w(8).h(8).rounded(4).bg(dot))
+      .child(div().text_color(t.foreground).child(name))
+      .child(div().flex_1().text_color(color === "none" ? t.dim : t.foreground).child(top ? String(top.title ?? "") : "No known issues found"))
+      .when(list.length > 0, (el) => el.child(view.button(t, `st-sk-toggle-${id}`, open ? "Hide" : "Details", (_e, cx) => { k.open[id] = !open; cx.notify(); })))
+      .when(Boolean(path) && color !== "none", (el) => el.child(view.button(t, `st-sk-quarantine-${id}`, "Quarantine", (_e, cx) => k.ask(path, cx)))));
+  if (open) for (const f of list) row.child(div().pl(16).text_size(12.5).text_color(t.dim).child(`${f.severity}: ${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}`));
+  if (path && k.confirm === path) {
+    row.child(h_flex().pt(4).gap(8).items_center().text_size(12.5).text_color(t.foreground)
+      .child(div().child(`Move ${name} to skills-quarantine? It will no longer load in Claude or Codex.`))
+      .child(view.button(t, "st-sk-confirm", "Confirm", (_e, cx) => k.confirmed(cx), null, "primary"))
+      .child(view.button(t, "st-sk-cancel", "Cancel", (_e, cx) => k.cancel(cx))));
+  }
+  return row;
+}
+
+function skillsSection(view, t, page) {
+  const s = view.sec, k = s.sk;
+  const note = (id, text, color) => noteOf(t, id, text, color);
+  page.child(div().pt(18).pb(4).text_size(12).font_semibold().text_color(t.dim).child("SKILLS & MCP CHECK"));
+  page.child(view.row(t, "Check skills when an agent starts", "Looks at skills and MCP servers for risky content. HyperOx's own checks and SkillSpector, offline.",
+    view.toggle(t, "st-sec-skillscan", s.skillScan, (_e, cx) => {
+      cx.spawn(async (cx) => {
+        if (await view.setCoreKey("skill_scan", s.skillScan ? null : "true")) s.skillScan = !s.skillScan;
+        cx.notify();
+      });
+    })));
+  if (k.old) return page.child(note("st-sk-old", "Update HyperOx core", t.blocked));
+  const r = k.report;
+  const missing = Array.isArray(r?.notes) && r.notes.some((n) => n?.id === "scanner-missing");
+  page.child(h_flex().pt(8).gap(10).items_center()
+    .child(k.busy === "scan"
+      ? note("st-sk-scanning", "Scanning…", t.working)
+      : view.button(t, "st-sk-scan", "Scan now", (_e, cx) => k.scan(cx), null, "primary"))
+    .child(view.button(t, "st-sk-report", "Open report", (_e, cx) => k.showPath(cx))));
+  if (k.path) page.child(h_flex().pt(6).gap(8).items_center().text_size(12.5).text_color(t.dim)
+    .child(div().id("st-sk-path").flex_1().min_w(0).child(k.path))
+    .child(view.button(t, "st-sk-copy", "Copy", () => copyText(k.path))));
+  if (k.error) page.child(note("st-sk-error", k.error, t.blocked));
+  if (missing) {
+    page.child(note("st-sk-install-note", "SkillSpector is not installed, so only HyperOx's own checks run. Installing it needs about 80 MB download, 180 MB on disk."));
+    if (k.installError) page.child(note("st-sk-install-error", k.installError, t.blocked));
+    page.child(div().pt(6).child(k.busy === "install"
+      ? note("st-sk-installing", "Installing…", t.working)
+      : view.button(t, "st-sk-install", "Install SkillSpector", (_e, cx) => k.install(cx))));
+  }
+  if (!r) return page.child(k.error ? div() : note("st-sk-reading", "Reading skills report…"));
+  (r.skills ?? []).forEach((sk, i) => page.child(skillRow(view, t, String(i), String(sk?.name ?? ""), sk?.result?.color ?? "none", sk?.result?.findings, typeof sk?.path === "string" ? sk.path : null)));
+  page.child(skillRow(view, t, "mcp", "MCP servers", r.mcp?.color ?? "none", r.mcp?.findings, null));
+  for (const n of Array.isArray(r.notes) ? r.notes : []) page.child(note(`st-sk-note-${n?.id ?? ""}`, String(n?.title ?? "")));
   return page;
 }

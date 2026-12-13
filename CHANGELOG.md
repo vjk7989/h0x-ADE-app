@@ -5,6 +5,7 @@
 ### Added
 
 - Settings → Security: Safe agents checks the commands Claude Code runs in HyperOx (Enterprise).
+- Settings → Security: check skills and MCP servers for risky content (Enterprise).
 
 ### Fixed
 

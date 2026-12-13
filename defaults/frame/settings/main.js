@@ -130,7 +130,7 @@ export default class Settings extends View {
     // The agent activity graph is a nested view of its own (see activity.js), kept for as long as this page is open.
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
     if (this.section === "agents") loadAgents(this, cx);
-    if (this.section === "security") securityRefresh(this, cx);
+    if (this.section === "security") securityRefresh(this, cx, true);
     this.handle = cx.focus_handle();
     this.handle.focus();
     // `frame-settings.section:<id>` (app.settings --section while open) switches the section.
@@ -185,7 +185,7 @@ export default class Settings extends View {
     if (id === "remote") cx.spawn(async (cx) => { await this.loadRemote(); cx.notify(); });
     if (id === "modes") this.refreshSaved(cx);
     if (id === "agents") loadAgents(this, cx);
-    if (id === "security") securityRefresh(this, cx);
+    if (id === "security") securityRefresh(this, cx, true);
     this.graph.set_props({ shown: id === "profile" });
     cx.notify();
   }
