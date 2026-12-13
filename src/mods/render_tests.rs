@@ -15778,3 +15778,448 @@ fn skills_report_path_is_shown_with_copy_and_the_timer_never_reads_the_report(cx
     let (_, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 70);
     assert_eq!(skills_calls(&calls, "report"), 1, "only the opening read: {:?}", calls.borrow().cores);
 }
+
+// SK-6 edge cases ----------------------------------------------------------------------------------------------
+
+// Presses the page's buttons `ids` in order, one per render, each through its real click handler; an id ending in
+// "!!" is clicked twice in a row (a double click).
+fn skills_buttons(ids: &[&str]) -> String {
+    let ids = serde_json::to_string(ids).unwrap();
+    format!(
+        "const button = this.button.bind(this); const ids = {ids}; let step = 0; \
+        this.button = (t, id, label, onClick, ...rest) => {{ const want = ids[step] ?? ''; \
+        if (id === want.replace('!!', '')) this.press = (e, cx) => {{ step++; onClick(e, cx); if (want.endsWith('!!')) onClick(e, cx); }}; \
+        return button(t, id, label, onClick, ...rest); }};"
+    )
+}
+
+// Runs `body` as a press three timer ticks in, once the page's opening reads are done.
+fn skills_later(body: &str) -> String {
+    format!("this.press = () => {{ this.press = () => {{ this.press = (_e, cx) => {{ {body} }}; }}; }};")
+}
+
+// The lines of one skills row (from its id to the next row), so a text can be tied to its row.
+fn skills_row(tree: &str, id: &str) -> String {
+    let lines: Vec<&str> = tree.lines().collect();
+    let at = lines.iter().position(|l| l.contains(&format!("\"st-sk-row-{id}-"))).unwrap_or_else(|| panic!("no row {id}: {tree}"));
+    let end = lines.iter().skip(at + 1).position(|l| l.contains("\"st-sk-row-")).map_or(lines.len(), |n| at + 1 + n);
+    lines[at..end].join("\n")
+}
+
+// The Skills & MCP part of the page (the Safe agents part above it says "safe" by name).
+fn skills_part(tree: &str) -> &str {
+    tree.split("SKILLS & MCP CHECK").nth(1).unwrap_or_else(|| panic!("no skills section: {tree}"))
+}
+
+// A text node as the tree prints it.
+fn skills_text(s: &str) -> String {
+    format!("text {s:?}")
+}
+
+fn scanner_missing() -> Value {
+    json!({"id":"scanner-missing", "severity":"low", "title":"SkillSpector not installed: only HyperOx's own checks ran", "file":".", "line":null})
+}
+
+#[gpui::test]
+fn skills_empty_report_shows_one_mcp_row_and_never_says_safe(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", skills_report(json!([]), "none", json!([]), json!([])))], "", 1);
+    let part = skills_part(&trees[1]);
+    assert!(part.contains("\"st-sk-row-mcp-none\"") && part.contains(&skills_text("MCP servers")) && part.contains(&skills_text("No known issues found")), "{part}");
+    for gone in ["\"st-sk-row-0-", "st-sk-toggle-", "st-sk-quarantine-", "st-sk-install", "st-sk-error", "Reading skills report"] {
+        assert!(!part.contains(gone), "{gone}: {part}");
+    }
+    assert!(!part.to_lowercase().contains("safe"), "{part}");
+    assert_eq!(skills_calls(&calls, "report"), 1);
+    assert_eq!(skills_calls(&calls, "scan"), 0);
+}
+
+#[gpui::test]
+fn skills_two_hundred_rows_are_all_shown(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let color = |i: usize| if i % 2 == 0 { "red" } else { "yellow" };
+    let many: Vec<Value> = (0..200).map(|i| skill(&format!("s{i}"), color(i), json!([finding("x", "high", &format!("t{i}"))]))).collect();
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", skills_report(json!(many), "none", json!([]), json!([])))], "", 1);
+    let tree = &trees[1];
+    for i in 0..200 {
+        let c = color(i);
+        assert!(tree.contains(&format!("\"st-sk-row-{i}-{c}\"")) && tree.contains(&format!("\"st-sk-quarantine-{i}\"")) && tree.contains(&skills_text(&format!("t{i}"))), "row {i}");
+    }
+    assert!(!tree.contains("\"st-sk-row-200-"), "no extra row");
+    assert_eq!(tree.matches("Str(\"st-sk-quarantine-").count(), 200, "one Quarantine per red/yellow row");
+}
+
+#[gpui::test]
+fn skills_names_and_titles_are_shown_verbatim_whatever_they_contain(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = "x".repeat(10 * 1024);
+    let names: [&str; 4] = ["<script>alert(\"x\")</script>", long.as_str(), "\u{202e}gnp.exe\u{200b}\u{200f}", "two\nlines"];
+    let titles: [&str; 4] = ["say \"hi\" & <b>bold</b>", long.as_str(), "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{200d}\u{202b}rtl", "first\nsecond"];
+    let skills: Vec<Value> = names.iter().zip(titles.iter()).map(|(n, t)| skill(n, "red", json!([finding("x", "high", t)]))).collect();
+    let replies = [("skills report", skills_report(json!(skills), "none", json!([]), json!([])))];
+    let press = skills_later("const k = this.sec.sk; ['0', '1', '2', '3'].forEach((i) => { k.open[i] = true; }); k.ask(k.report.skills[0].path, cx);");
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &press, 2);
+    let tree = &trees[2];
+    for (i, (name, title)) in names.iter().zip(titles.iter()).enumerate() {
+        let row = skills_row(tree, &i.to_string());
+        assert!(row.contains(&skills_text(name)) && row.contains(&skills_text(title)), "row {i}: {row}");
+        assert!(row.contains(&skills_text(&format!("high: {title} (SKILL.md:3)"))), "row {i} details: {row}");
+    }
+    assert!(tree.contains(&skills_text(&format!("Move {} to skills-quarantine? It will no longer load in Claude or Codex.", names[0]))), "{tree}");
+    assert_eq!(tree.matches("Str(\"st-sk-confirm\")").count(), 1, "only the asked row confirms: {tree}");
+}
+
+#[gpui::test]
+fn skills_details_lines_files_and_odd_severities(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let f = |sev: &str, title: &str, file: &str, line: Value| json!({"id":"x", "severity":sev, "title":title, "file":file, "line":line});
+    let findings = json!([
+        f("info", "odd", "a.md", json!(1)),
+        f("high", "zero", "a.md", json!(0)),
+        f("high", "none", "a.md", Value::Null),
+        f("high", "huge", "a.md", json!(4294967295u64)),
+        f("low", "nofile", "", json!(5)),
+        f("High", "caps", "b.md", json!(2)),
+    ]);
+    let replies = [("skills report", skills_report(json!([skill("s", "red", findings)]), "none", json!([]), json!([])))];
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-toggle-0"]), 2);
+    let row = skills_row(&trees[2], "0");
+    for want in ["info: odd (a.md:1)", "high: zero (a.md)", "high: none (a.md)", "high: huge (a.md:4294967295)", "low: nofile", "High: caps (b.md:2)"] {
+        assert!(row.contains(&skills_text(want)), "{want}: {row}");
+    }
+    // The first of the worst known severity is the row's title; unknown ones never outrank it.
+    assert!(row.contains(&skills_text("zero")) && row.contains("\"st-sk-toggle-0\"") && row.contains(&skills_text("Hide")), "{row}");
+    // Only unknown severities: still a title, never "No known issues found".
+    let odd = json!([f("info", "only info", "a.md", json!(1)), f("High", "only caps", "a.md", json!(1))]);
+    let replies = [("skills report", skills_report(json!([skill("s", "yellow", odd)]), "none", json!([]), json!([])))];
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
+    let row = skills_row(&trees[1], "0");
+    assert!((row.contains(&skills_text("only info")) || row.contains(&skills_text("only caps"))) && !row.contains("No known issues found"), "{row}");
+}
+
+#[gpui::test]
+fn skills_missing_or_odd_fields_never_break_the_page(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let skills = json!([
+        {"name":"nocolor", "path":"/s/nocolor", "result":{"findings":[]}},
+        {"name":"noresult", "path":"/s/noresult"},
+        {"name":"nullfindings", "path":"/s/n", "result":{"color":"none", "findings":null}},
+        {"name":"objfindings", "path":"/s/o", "result":{"color":"none", "findings":{"a":1}}},
+        null,
+        {"name":"nopath", "result":{"color":"red", "findings":[finding("x", "high", "bad one")]}},
+        {"name":"emptypath", "path":"", "result":{"color":"red", "findings":[finding("x", "high", "bad two")]}},
+        {"name":5, "path":7, "result":{"color":"yellow", "findings":[finding("x", "medium", "numbers")]}},
+    ]);
+    let report = core_ok(json!({"skills":skills, "mcp":{}, "notes":null}));
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", report)], "", 1);
+    let part = skills_part(&trees[1]);
+    for (i, color) in ["none", "none", "none", "none", "none", "red", "red", "yellow"].iter().enumerate() {
+        assert!(part.contains(&format!("\"st-sk-row-{i}-{color}\"")), "{i} {color}: {part}");
+        assert!(!part.contains(&format!("\"st-sk-quarantine-{i}\"")), "{i}: no folder, no Quarantine: {part}");
+    }
+    for i in 0..5 {
+        assert!(!part.contains(&format!("\"st-sk-toggle-{i}\"")), "{i}: nothing to detail: {part}");
+    }
+    assert!(part.contains(&skills_text("bad one")) && part.contains(&skills_text("bad two")) && part.contains(&skills_text("5")) && part.contains(&skills_text("numbers")), "{part}");
+    assert!(part.contains("\"st-sk-row-mcp-none\"") && !part.contains("st-sk-install") && !part.contains("Could not read the skills report."), "{part}");
+    assert!(calls.borrow().unexpected.iter().all(|u| !u.contains("skills")), "{:?}", calls.borrow().unexpected);
+}
+
+// A red skill with no findings is SkillSpector's DO_NOT_INSTALL verdict (core cache.rs color_of); yellow with none is CAUTION.
+#[gpui::test]
+fn skills_red_or_yellow_row_without_findings_never_says_no_known_issues(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut red = skill("verdict-red", "red", json!([]));
+    red["result"]["scanner"] = json!({"score":90, "severity":"HIGH", "recommendation":"DO_NOT_INSTALL"});
+    let mut yellow = skill("verdict-yellow", "yellow", json!([]));
+    yellow["result"]["scanner"] = json!({"score":40, "severity":"MEDIUM", "recommendation":"CAUTION"});
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", skills_report(json!([red, yellow]), "none", json!([]), json!([])))], "", 1);
+    for id in ["0", "1"] {
+        let row = skills_row(&trees[1], id);
+        assert!(!row.contains("No known issues found"), "a red/yellow dot with an all-clear line: {row}");
+    }
+    assert!(trees[1].contains("\"st-sk-quarantine-0\"") && trees[1].contains("\"st-sk-quarantine-1\""), "{}", trees[1]);
+}
+
+#[gpui::test]
+fn skills_quarantine_is_offered_only_on_red_or_yellow(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let skills = json!([
+        skill("blue", "blue", json!([finding("x", "high", "odd color")])),
+        skill("caps", "Red", json!([finding("x", "high", "caps color")])),
+        skill("ok", "red", json!([finding("x", "high", "bad")])),
+    ]);
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", skills_report(skills, "none", json!([]), json!([])))], "", 1);
+    let tree = &trees[1];
+    assert!(tree.contains("\"st-sk-row-0-blue\"") && tree.contains(&skills_text("odd color")) && tree.contains("\"st-sk-quarantine-2\""), "{tree}");
+    assert!(!tree.contains("\"st-sk-quarantine-0\"") && !tree.contains("\"st-sk-quarantine-1\""), "only red/yellow rows can be quarantined: {tree}");
+}
+
+#[gpui::test]
+fn skills_details_skip_null_or_partial_findings(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let findings = json!([null, {"id":"x", "severity":"high"}, finding("y", "high", "ok one")]);
+    let replies = [("skills report", skills_report(json!([skill("s", "red", findings)]), "none", json!([]), json!([])))];
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-toggle-0"]), 2);
+    let row = skills_row(&trees[2], "0");
+    assert!(row.contains(&skills_text("high: ok one (SKILL.md:3)")) && row.contains(&skills_text("Hide")), "{row}");
+    assert!(!row.contains("undefined") && !row.contains("null:"), "{row}");
+}
+
+#[gpui::test]
+fn skills_quarantine_targets_the_clicked_row_s_path_as_one_argument(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let windows = "C:\\Users\\J\u{f6}hn Doe\\proj x\\.claude\\skills\\same";
+    let mut first = skill("same", "red", json!([finding("x", "high", "first")]));
+    first["path"] = json!("/home/u/.claude/skills/same");
+    let mut second = skill("same", "red", json!([finding("x", "high", "second")]));
+    second["root"] = json!(".claude/skills");
+    second["path"] = json!(windows);
+    let report = skills_report(json!([first, second]), "none", json!([]), json!([]));
+    let replies = [("skills report", report), ("skills quarantine", json!({"code":0, "stdout":"{\"quarantined\":\"x\"}", "stderr":""}))];
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-quarantine-1", "st-sk-confirm!!"]), 3);
+    assert!(skills_row(&trees[1], "1").contains("\"st-sk-confirm\"") && !skills_row(&trees[1], "0").contains("\"st-sk-confirm\""), "{}", trees[1]);
+    let quarantined: Vec<Vec<String>> = calls.borrow().cores.iter().filter(|c| c.get(1).map(String::as_str) == Some("quarantine")).cloned().collect();
+    assert_eq!(quarantined, vec![vec!["skills".to_string(), "quarantine".to_string(), windows.to_string()]], "once, the clicked row's path, one argument");
+    assert_eq!(skills_calls(&calls, "report"), 2, "read again after: {:?}", calls.borrow().cores);
+    assert!(!trees[3].contains("\"st-sk-confirm\""), "{}", trees[3]);
+}
+
+#[gpui::test]
+fn skills_cancel_then_scan_now_scans_and_never_quarantines(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let before = skills_report(json!([skill("evil", "red", json!([finding("x", "high", "bad")]))]), "none", json!([]), json!([]));
+    let after = skills_report(json!([skill("after-scan", "yellow", json!([finding("x", "medium", "meh")]))]), "none", json!([]), json!([]));
+    let replies = [("skills report", before), ("skills scan", after), ("skills quarantine", json!({"code":0, "stdout":"", "stderr":""}))];
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-quarantine-0", "st-sk-cancel", "st-sk-scan"]), 4);
+    assert_eq!(skills_calls(&calls, "quarantine"), 0, "{:?}", calls.borrow().cores);
+    assert_eq!(skills_calls(&calls, "scan"), 1, "{:?}", calls.borrow().cores);
+    assert!(calls.borrow().cores.iter().any(|c| c == &["skills", "scan", "--json"]), "{:?}", calls.borrow().cores);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains(&skills_text("after-scan")) && !tree.contains("\"st-sk-confirm\"") && tree.contains("\"st-sk-scan\""), "{tree}");
+}
+
+#[gpui::test]
+fn skills_one_action_at_a_time_across_scan_install_and_quarantine(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let report = skills_report(json!([skill("evil", "red", json!([finding("x", "high", "bad")]))]), "none", json!([]), json!([scanner_missing()]));
+    let ok = json!({"code":0, "stdout":"{}", "stderr":""});
+    let replies = [("skills report", report.clone()), ("skills scan", report), ("skills install", ok.clone()), ("skills quarantine", ok)];
+    let count = |calls: &Rc<RefCell<Calls>>| (skills_calls(calls, "scan"), skills_calls(calls, "install"), skills_calls(calls, "quarantine"));
+    // Scan first: install, a second scan and a confirmed quarantine do nothing while it runs.
+    let press = skills_later("const k = this.sec.sk; k.scan(cx); k.install(cx); k.scan(cx); k.ask(k.report.skills[0].path, cx); k.confirmed(cx);");
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &press, 2);
+    assert_eq!(count(&calls), (1, 0, 0), "{:?}", calls.borrow().cores);
+    assert!(trees[2].contains("\"st-sk-scan\"") && trees[2].contains("\"st-sk-install\""), "busy is cleared after: {}", trees[2]);
+    // Install first: Scan now does nothing while it runs.
+    let (_, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_later("this.sec.sk.install(cx); this.sec.sk.scan(cx);"), 2);
+    assert_eq!(count(&calls), (0, 1, 0), "{:?}", calls.borrow().cores);
+    // While an action runs the page says so (its button is gone) and every other press is ignored.
+    for (busy, shown, gone) in [
+        ("scan", skills_text("Scanning\u{2026}"), "\"st-sk-scan\""),
+        ("install", skills_text("Installing\u{2026}"), "\"st-sk-install\""),
+        ("quarantine", "\"st-sk-scan\"".to_string(), "Scanning\u{2026}"),
+    ] {
+        let press = skills_later(&format!("const k = this.sec.sk; k.busy = '{busy}'; k.scan(cx); k.install(cx); k.ask(k.report.skills[0].path, cx); k.confirmed(cx);"));
+        let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &press, 2);
+        assert_eq!(count(&calls), (0, 0, 0), "{busy}: {:?}", calls.borrow().cores);
+        assert!(trees[2].contains(&shown) && !trees[2].contains(gone), "{busy}: {}", trees[2]);
+    }
+}
+
+#[gpui::test]
+fn skills_scan_failure_shows_why_and_frees_scan_now(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let bad = "Could not read the skills report.";
+    let cases = [
+        (Some(json!({"code":1, "stdout":"", "stderr":"{\"error\":{\"kind\":\"internal\",\"message\":\"cannot read ~/.claude/skills: denied\"}}"})), "cannot read ~/.claude/skills: denied"),
+        (Some(json!({"code":1, "stdout":"", "stderr":"{\"error\":{\"kind\":\"internal\"}}"})), bad),
+        (Some(json!({"code":1, "stdout":"", "stderr":""})), bad),
+        (Some(json!({"code":1, "stdout":"", "stderr":"progress\nerror: plain line\n"})), "error: plain line"),
+        (Some(json!({"code":0, "stdout":"Scanning... done", "stderr":""})), bad),
+        (Some(json!({"code":0, "stdout":"", "stderr":""})), bad),
+        // core itself could not be started: the call rejects
+        (None, bad),
+    ];
+    for (reply, want) in cases {
+        let mut replies = vec![("skills report", skills_report(json!([]), "none", json!([]), json!([])))];
+        if let Some(r) = reply.clone() {
+            replies.push(("skills scan", r));
+        }
+        let press = skills_later("this.sec.sk.scan(cx); this.press = (_e, cx) => this.sec.sk.scan(cx);");
+        let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &press, 2);
+        assert_eq!(skills_calls(&calls, "scan"), 2, "{reply:?}: busy is cleared after a failure: {:?}", calls.borrow().cores);
+        let tree = &trees[2];
+        assert!(tree.contains("\"st-sk-error\"") && tree.contains(&skills_text(want)), "{reply:?}: {tree}");
+        assert!(tree.contains("\"st-sk-scan\"") && !tree.contains("Scanning\u{2026}") && !tree.contains("Update HyperOx core"), "{reply:?}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn skills_scan_on_an_old_core_says_update(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [
+        ("skills report", skills_report(json!([skill("evil", "red", json!([finding("x", "high", "bad")]))]), "none", json!([]), json!([]))),
+        ("skills scan", json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'scan'"})),
+    ];
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_later("this.sec.sk.scan(cx);"), 2);
+    let part = skills_part(&trees[2]);
+    assert!(part.contains("Update HyperOx core") && !part.contains("\"st-sk-row-") && !part.contains("\"st-sk-scan\""), "{part}");
+}
+
+#[gpui::test]
+fn skills_gate_closed_during_a_scan_hides_the_section_and_reads_no_more(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let report = skills_report(json!([skill("evil", "red", json!([finding("x", "high", "bad")]))]), "none", json!([]), json!([]));
+    let replies = [("skills report", report.clone()), ("skills scan", report)];
+    let press = skills_later("this.sec.sk.scan(cx); cx.spawn(async (cx) => { await this.setCoreKey('enterprise_preview', null); this.sec.refresh(cx); });");
+    let (trees, calls) = security_page(cx, &staged, Some("enterprise_preview = true\nskill_scan = true\n"), &replies, &press, 3);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains("Agent security is part of HyperOx Enterprise.") && !tree.contains("SKILLS & MCP CHECK") && !tree.contains("st-sk-") && !tree.contains("st-sec-skillscan"), "{tree}");
+    assert_eq!(skills_calls(&calls, "report"), 1, "{:?}", calls.borrow().cores);
+    assert_eq!(skills_calls(&calls, "scan"), 1, "{:?}", calls.borrow().cores);
+    assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "skill_scan = true\n".to_string())]);
+}
+
+#[gpui::test]
+fn skills_toggle_is_on_only_for_a_top_level_true(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (rest, on) in [
+        ("skill_scan = true # on\n", true),
+        ("skill_scan=true\n", true),
+        ("skill_scan = true\r\n", true),
+        ("skill_scan = \"true\"\n", false),
+        ("skill_scan = TRUE\n", false),
+        ("skill_scan = false\n", false),
+        ("skill_scan = 1\n", false),
+        ("# skill_scan = true\n", false),
+        ("[scan]\nskill_scan = true\n", false),
+        ("note = \"\"\"\nskill_scan = true\n\"\"\"\n", false),
+        ("", false),
+    ] {
+        let file = format!("{ENTERPRISE}{rest}");
+        let (trees, _) = security_page(cx, &staged, Some(file.as_str()), &[], "", 1);
+        let id = if on { "st-sec-skillscan-on" } else { "st-sec-skillscan-off" };
+        assert!(trees[1].contains(&format!("\"{id}\"")), "{rest:?}: {}", trees[1]);
+    }
+    // Closed gate: no switch and no skills call, even with skill_scan on.
+    let (trees, calls) = security_page(cx, &staged, Some("skill_scan = true\n"), &[], "", 1);
+    assert!(!trees[1].contains("st-sec-skillscan") && skills_calls(&calls, "report") == 0, "{}", trees[1]);
+}
+
+#[gpui::test]
+fn skills_toggle_clicks_replace_a_string_value_and_never_touch_a_table(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let press = "const tg = this.toggle.bind(this); this.toggle = (t, id, on, f) => { if (id === 'st-sec-skillscan') this.press = f; return tg(t, id, on, f); };";
+    let multi = "enterprise_preview = true\nnote = \"\"\"\nskill_scan = true\n\"\"\"\n";
+    let multi_on = format!("skill_scan = true\n{multi}");
+    for (file, first, second) in [
+        ("enterprise_preview = true\nskill_scan = \"true\"\nk = 1\n", "enterprise_preview = true\nskill_scan = true\nk = 1\n", "enterprise_preview = true\nk = 1\n"),
+        ("enterprise_preview = true\n[scan]\nskill_scan = true\n", "skill_scan = true\nenterprise_preview = true\n[scan]\nskill_scan = true\n", "enterprise_preview = true\n[scan]\nskill_scan = true\n"),
+        (multi, multi_on.as_str(), multi),
+    ] {
+        let (trees, calls) = security_page(cx, &staged, Some(file), &[], press, 2);
+        assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), first.to_string()), (CORE_CONFIG.to_string(), second.to_string())], "{file:?}");
+        assert!(trees[0].contains("st-sec-skillscan-off") && trees[1].contains("st-sec-skillscan-on") && trees[2].contains("st-sec-skillscan-off"), "{file:?}: {}", trees[2]);
+        assert_eq!(skills_calls(&calls, "scan"), 0, "the switch never scans: {:?}", calls.borrow().cores);
+    }
+}
+
+#[gpui::test]
+fn skills_open_report_edges_and_copy(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let report = skills_report(json!([]), "none", json!([]), json!([]));
+    for plain in [
+        json!({"code":0, "stdout":"\n0 skills", "stderr":""}),
+        json!({"code":0, "stdout":"   \r\n", "stderr":""}),
+        json!({"code":0, "stdout":"", "stderr":""}),
+        json!({"code":1, "stdout":"/state/skillscan-report.md\n", "stderr":"boom"}),
+    ] {
+        let replies = [("skills report --json", report.clone()), ("skills report", plain.clone())];
+        let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_later("this.sec.sk.showPath(cx);"), 2);
+        assert!(!trees[2].contains("st-sk-path") && !trees[2].contains("st-sk-copy") && trees[2].contains("\"st-sk-report\""), "{plain}: {}", trees[2]);
+    }
+    let path = "C:\\Users\\J\u{f6}hn Doe\\AppData\\Local\\h0x\\skillscan-report.md";
+    let replies = [("skills report --json", report.clone()), ("skills report", json!({"code":0, "stdout":format!("{path}\r\n0 skills: 0 red"), "stderr":""}))];
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-report", "st-sk-copy"]), 3);
+    let at = trees[3].lines().position(|l| l.contains("\"st-sk-path\"")).unwrap_or_else(|| panic!("{}", trees[3]));
+    assert!(trees[3].lines().skip(at).take(3).any(|l| l.trim() == skills_text(path)), "the path, without its \\r: {}", trees[3]);
+    let copies: Vec<Value> = calls.borrow().effects.iter().filter(|(n, _)| n == "copyText").map(|(_, a)| a[0].clone()).collect();
+    assert_eq!(copies, vec![json!(path)], "{:?}", calls.borrow().effects);
+    assert_eq!(skills_calls(&calls, "scan"), 0);
+}
+
+// h0x-core prints JSON whenever stdout is piped (core cli.rs: `let json = asked || piped`), and the app's `core` always pipes.
+#[gpui::test]
+fn skills_open_report_never_shows_the_json_core_prints_when_piped(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let report = skills_report(json!([skill("evil", "red", json!([finding("x", "high", "bad")]))]), "none", json!([]), json!([]));
+    let replies = [("skills report", report.clone())];
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-report", "st-sk-copy"]), 3);
+    let first_line = report["stdout"].as_str().unwrap().lines().next().unwrap().to_string();
+    assert!(!trees[3].contains(&skills_text(&first_line)), "the report's JSON is not its path: {}", trees[3]);
+    assert!(calls.borrow().effects.iter().filter(|(n, _)| n == "copyText").all(|(_, a)| !a[0].as_str().unwrap_or("").starts_with('{')), "{:?}", calls.borrow().effects);
+}
+
+#[gpui::test]
+fn skills_install_failure_notes_dim_and_report_reread(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let dim = security_values()["theme"]["dim"].clone();
+    let partial = json!({"id":"partial", "severity":"low", "title":"one folder was skipped", "file":".", "line":null});
+    let report = skills_report(json!([]), "none", json!([]), json!([null, scanner_missing(), partial]));
+    let replies = [("skills report", report), ("skills install", json!({"code":1, "stdout":"", "stderr":"downloading\npip: no space left on device"}))];
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-install!!"]), 2);
+    assert_eq!(skills_calls(&calls, "install"), 1, "a double click installs once: {:?}", calls.borrow().cores);
+    assert!(calls.borrow().cores.iter().any(|c| c == &["skills", "install"]), "{:?}", calls.borrow().cores);
+    assert_eq!(skills_calls(&calls, "report"), 2, "read again after the install: {:?}", calls.borrow().cores);
+    let tree = &trees[2];
+    assert!(tree.contains("\"st-sk-install-error\"") && tree.contains(&skills_text("pip: no space left on device")) && tree.contains("\"st-sk-install\"") && !tree.contains("Installing\u{2026}"), "{tree}");
+    for id in ["st-sk-note-partial", "st-sk-note-scanner-missing"] {
+        let line = tree.lines().find(|l| l.contains(&format!("\"{id}\""))).unwrap_or_else(|| panic!("{id}: {tree}"));
+        assert!(line.contains(&format!(".text_color[Str({dim})]")), "{id} is dim: {line}");
+    }
+}
+
+#[gpui::test]
+fn skills_unreadable_first_report_says_so_and_still_offers_scan_now(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let bad = "Could not read the skills report.";
+    for (stdout, code, stderr, want) in [
+        ("", 0, "", bad),
+        ("[]", 0, "", bad),
+        ("true", 0, "", bad),
+        ("\"x\"", 0, "", bad),
+        ("{\"skills\":null,\"mcp\":{}}", 0, "", bad),
+        ("{\"skills\":[],\"mcp\":null}", 0, "", bad),
+        ("{\"skills\":[],\"mcp\":\"none\"}", 0, "", bad),
+        ("{\"skills\":[", 0, "", bad),
+        ("", 1, "{\"error\":{\"kind\":\"internal\",\"message\":\"state folder unreadable\"}}", "state folder unreadable"),
+    ] {
+        let reply = json!({"code":code, "stdout":stdout, "stderr":stderr});
+        let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", reply.clone())], "", 1);
+        let part = skills_part(&trees[1]);
+        assert!(part.contains(&skills_text(want)) && !part.contains("\"st-sk-row-") && !part.contains("Reading skills report"), "{reply}: {part}");
+        assert!(part.contains("\"st-sk-scan\"") && part.contains("\"st-sk-report\""), "{reply}: {part}");
+        assert_eq!(skills_calls(&calls, "scan"), 0);
+    }
+}
