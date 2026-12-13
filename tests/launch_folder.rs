@@ -485,6 +485,35 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     let saved = env.command(EXE).arg("shot").arg(&profile_shot).stdin(Stdio::null()).output();
     eprintln!("profile page: settings {:?}, screenshot {} {:?}", opened.map(|o| o.status), profile_shot.display(), saved.map(|o| (o.status, String::from_utf8_lossy(&o.stderr).into_owned())));
 
+    // For a person to look at, not an assertion: Settings > Security with the Enterprise gate closed, then open
+    // with nothing on, then with both switches on (artifact `info-page-<platform>`). The core's config.toml is
+    // this run's own (XDG_CONFIG_HOME is under the isolated root). The core is the release archive, so it may not
+    // know `safe` or `skills` yet: the page then says "Update HyperOx core", which is what the shot shows.
+    let shots_dir = std::env::var_os("RUNNER_TEMP").map(PathBuf::from).unwrap_or_else(|| root.clone());
+    let security = |name: &str, config: Option<&str>| {
+        let file = env.root.join("config").join("h0x-core").join("config.toml");
+        match config {
+            Some(text) => {
+                let _ = std::fs::create_dir_all(file.parent().unwrap());
+                let _ = std::fs::write(&file, text);
+            }
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        let opened = env.command(EXE).args(["do", "app.settings", "--section", "security"]).stdin(Stdio::null()).output();
+        std::thread::sleep(Duration::from_secs(4));
+        let saved = env.command(EXE).arg("shot").arg(shots_dir.join(name)).stdin(Stdio::null()).output();
+        eprintln!("security {name}: settings {:?}, screenshot {:?}", opened.map(|o| o.status), saved.map(|o| (o.status, String::from_utf8_lossy(&o.stderr).into_owned())));
+        // Another page and back, so the next shot reads the config again.
+        let _ = env.command(EXE).args(["do", "app.settings", "--section", "info"]).stdin(Stdio::null()).output();
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    security("security-gate-closed.png", None);
+    security("security-not-installed.png", Some("enterprise_preview = true\n"));
+    security("security-safe-on.png", Some("enterprise_preview = true\nsafe_agents = \"log\"\nskill_scan = true\n"));
+    let _ = std::fs::remove_file(env.root.join("config").join("h0x-core").join("config.toml"));
+
     // For a person to look at, not an assertion: Settings > Look with the shipped themes, then the
     // window in a light and a dark new theme (artifact `info-page-<platform>`). A light theme is
     // the layout's light half, so the appearance is set to match through settings.json.
