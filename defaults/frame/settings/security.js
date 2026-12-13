@@ -369,7 +369,7 @@ function skillsSection(view, t, page) {
       ? note("st-sk-scanning", "Scanning…", t.working)
       : view.button(t, "st-sk-scan", "Scan now", (_e, cx) => k.scan(cx), null, "primary"))
     .child(view.button(t, "st-sk-report", "Open report", (_e, cx) => k.showPath(cx))));
-  const path = typeof r?.report_path === "string" && r.report_path ? r.report_path : null; // from the report itself
+  const path = typeof r?.report_path === "string" && r.report_path.trim() ? r.report_path.trim() : null; // from the report itself
   if (k.shown && path) page.child(h_flex().pt(6).gap(8).items_center().text_size(12.5).text_color(t.dim)
     .child(div().id("st-sk-path").flex_1().min_w(0).child(path))
     .child(view.button(t, "st-sk-copy", "Copy", () => copyText(path))));

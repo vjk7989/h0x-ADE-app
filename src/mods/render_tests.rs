@@ -16149,24 +16149,30 @@ fn skills_toggle_clicks_replace_a_string_value_and_never_touch_a_table(cx: &mut 
 
 #[gpui::test]
 fn skills_open_report_edges_and_copy(cx: &mut TestAppContext) {
+    // Decided (SK-6 fix round 1): the report path comes from the report JSON's `report_path`, never from plain text.
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let report = skills_report(json!([]), "none", json!([]), json!([]));
-    for plain in [
-        json!({"code":0, "stdout":"\n0 skills", "stderr":""}),
-        json!({"code":0, "stdout":"   \r\n", "stderr":""}),
-        json!({"code":0, "stdout":"", "stderr":""}),
-        json!({"code":1, "stdout":"/state/skillscan-report.md\n", "stderr":"boom"}),
-    ] {
-        let replies = [("skills report --json", report.clone()), ("skills report", plain.clone())];
-        let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_later("this.sec.sk.showPath(cx);"), 2);
-        assert!(!trees[2].contains("st-sk-path") && !trees[2].contains("st-sk-copy") && trees[2].contains("\"st-sk-report\""), "{plain}: {}", trees[2]);
+    let with_path = |p: Value| {
+        let mut r = skills_report(json!([]), "none", json!([]), json!([]));
+        let mut body: Value = serde_json::from_str(r["stdout"].as_str().unwrap()).unwrap();
+        if !p.is_null() {
+            body["report_path"] = p;
+        }
+        r["stdout"] = json!(body.to_string());
+        r
+    };
+    for p in [Value::Null, json!(""), json!("   \r\n"), json!(5), json!(["/x"])] {
+        let replies = [("skills report --json", with_path(p.clone()))];
+        let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-report"]), 2);
+        let last = trees.last().unwrap();
+        assert!(!last.contains("st-sk-path") && !last.contains("st-sk-copy") && last.contains("\"st-sk-report\""), "{p}: {last}");
+        assert!(calls.borrow().effects.iter().all(|(n, _)| n != "copyText"), "{p}");
     }
     let path = "C:\\Users\\J\u{f6}hn Doe\\AppData\\Local\\h0x\\skillscan-report.md";
-    let replies = [("skills report --json", report.clone()), ("skills report", json!({"code":0, "stdout":format!("{path}\r\n0 skills: 0 red"), "stderr":""}))];
+    let replies = [("skills report --json", with_path(json!(format!("{path}\r\n"))))];
     let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_buttons(&["st-sk-report", "st-sk-copy"]), 3);
     let at = trees[3].lines().position(|l| l.contains("\"st-sk-path\"")).unwrap_or_else(|| panic!("{}", trees[3]));
-    assert!(trees[3].lines().skip(at).take(3).any(|l| l.trim() == skills_text(path)), "the path, without its \\r: {}", trees[3]);
+    assert!(trees[3].lines().skip(at).take(3).any(|l| l.trim() == skills_text(path)), "the path, trimmed: {}", trees[3]);
     let copies: Vec<Value> = calls.borrow().effects.iter().filter(|(n, _)| n == "copyText").map(|(_, a)| a[0].clone()).collect();
     assert_eq!(copies, vec![json!(path)], "{:?}", calls.borrow().effects);
     assert_eq!(skills_calls(&calls, "scan"), 0);
