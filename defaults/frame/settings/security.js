@@ -376,7 +376,7 @@ function skillsSection(view, t, page) {
     .child(view.button(t, "st-sk-copy", "Copy", () => copyText(path))));
   if (k.error) page.child(note("st-sk-error", k.error, t.blocked));
   if (missing) {
-    page.child(note("st-sk-install-note", "SkillSpector is not installed, so only HyperOx's own checks run. Installing it needs about 80 MB download, 180 MB on disk."));
+    page.child(note("st-sk-install-note", "SkillSpector is not installed, so only HyperOx's own checks run. Installing it needs about 80 MB download, 210 MB on disk."));
     if (k.installError) page.child(note("st-sk-install-error", k.installError, t.blocked));
     page.child(div().pt(6).child(k.busy === "install"
       ? note("st-sk-installing", "Installing…", t.working)

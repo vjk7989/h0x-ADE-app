@@ -15727,7 +15727,7 @@ fn skills_scanner_install_only_after_the_click_one_at_a_time(cx: &mut TestAppCon
     let missing = skills_report(json!([]), "none", json!([]), json!([{"id":"scanner-missing", "severity":"low", "title":"SkillSpector not installed: only HyperOx's own checks ran", "file":".", "line":null}]));
     let replies = [("skills report", missing), ("skills install", json!({"code":0, "stdout":"", "stderr":""}))];
     let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
-    assert!(trees[1].contains("\"st-sk-install\"") && trees[1].contains("80 MB download, 180 MB on disk") && trees[1].contains("SkillSpector not installed"), "{}", trees[1]);
+    assert!(trees[1].contains("\"st-sk-install\"") && trees[1].contains("80 MB download, 210 MB on disk") && trees[1].contains("SkillSpector not installed"), "{}", trees[1]);
     assert_eq!(skills_calls(&calls, "install"), 0);
     let (_, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "this.press = (_e, cx) => { this.sec.sk.install(cx); this.sec.sk.install(cx); };", 3);
     assert_eq!(skills_calls(&calls, "install"), 1, "{:?}", calls.borrow().cores);
