@@ -46,7 +46,9 @@ impl Isolated {
         cmd.env("H0X_ADE_HOME", &self.home)
             .env("H0X_CORE_SESSION", &self.session)
             .env("H0X_CORE_DIRS", &self.core_dir)
-            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            // Under the app home: the app reads the core's config.toml for Settings, and a mod may read only the
+            // home folder, the app home and the open spaces' folders (src/mod_files.rs allowed_roots).
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env_remove("H0X_TERMINAL_ID")
@@ -487,11 +489,11 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
 
     // For a person to look at, not an assertion: Settings > Security with the Enterprise gate closed, then open
     // with nothing on, then with both switches on (artifact `info-page-<platform>`). The core's config.toml is
-    // this run's own (XDG_CONFIG_HOME is under the isolated root). The core is the release archive, so it may not
+    // this run's own (XDG_CONFIG_HOME is under the isolated app home). The core is the release archive, so it may not
     // know `safe` or `skills` yet: the page then says "Update HyperOx core", which is what the shot shows.
     let shots_dir = std::env::var_os("RUNNER_TEMP").map(PathBuf::from).unwrap_or_else(|| root.clone());
     let security = |name: &str, config: Option<&str>| {
-        let file = env.root.join("config").join("h0x-core").join("config.toml");
+        let file = env.home.join("config").join("h0x-core").join("config.toml");
         match config {
             Some(text) => {
                 let _ = std::fs::create_dir_all(file.parent().unwrap());
@@ -512,7 +514,7 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     security("security-gate-closed.png", None);
     security("security-not-installed.png", Some("enterprise_preview = true\n"));
     security("security-safe-on.png", Some("enterprise_preview = true\nsafe_agents = \"log\"\nskill_scan = true\n"));
-    let _ = std::fs::remove_file(env.root.join("config").join("h0x-core").join("config.toml"));
+    let _ = std::fs::remove_file(env.home.join("config").join("h0x-core").join("config.toml"));
 
     // For a person to look at, not an assertion: Settings > Look with the shipped themes, then the
     // window in a light and a dark new theme (artifact `info-page-<platform>`). A light theme is
