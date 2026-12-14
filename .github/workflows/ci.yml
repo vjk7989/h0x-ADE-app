@@ -265,6 +265,9 @@ jobs:
           path: |
             ${{ runner.temp }}/info-page.png
             ${{ runner.temp }}/profile-page.png
+            ${{ runner.temp }}/security-gate-closed.png
+            ${{ runner.temp }}/security-not-installed.png
+            ${{ runner.temp }}/security-safe-on.png
             ${{ runner.temp }}/todo-panel.png
             ${{ runner.temp }}/look-themes.png
             ${{ runner.temp }}/theme-neo-brutalism.png

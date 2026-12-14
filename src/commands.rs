@@ -110,6 +110,19 @@ pub const COMMANDS: &[Command] = &[
     cmd("window.maximize", &[], "Maximize the window, or back."),
 ];
 
+/// Test-only: `h0x-ade do frame-settings.press:<element id>` presses a button of the Settings page. Allowed only when
+/// the app was started with H0X_E2E=1 (the launch end-to-end test), read once; otherwise it is refused like any
+/// unknown command.
+pub fn e2e() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("H0X_E2E").as_deref() == Ok("1"))
+}
+
+/// A command that may run only in an E2E run (`e2e` says whether this is one).
+pub fn refused_outside_e2e(name: &str, e2e: bool) -> bool {
+    !e2e && name.starts_with("frame-settings.press:")
+}
+
 pub fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name)
 }
@@ -174,6 +187,16 @@ mod tests {
     use super::*;
 
     /// The guide agents read (written to the home folder) names every command.
+    #[test]
+    fn the_settings_press_command_is_refused_unless_the_app_runs_an_e2e() {
+        assert!(refused_outside_e2e("frame-settings.press:st-sec-safe", false));
+        assert!(!refused_outside_e2e("frame-settings.press:st-sec-safe", true));
+        // Everything else is untouched either way.
+        for name in ["frame-settings.section:look", "tab.new", "frame-files.press:x", "frame-settings.pressed"] {
+            assert!(!refused_outside_e2e(name, false), "{name}");
+        }
+    }
+
     #[test]
     fn the_guide_names_every_command() {
         let guide = include_str!("../defaults/AGENTS.md");

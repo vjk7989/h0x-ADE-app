@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Security: Safe agents checks the commands Claude Code runs in HyperOx (Enterprise).
+- Settings → Security: check skills and MCP servers for risky content (Enterprise).
+
 ### Fixed
 - HyperOx keeps an h0x runtime installed beside it up to date itself, instead of reporting a failed runtime update.
 

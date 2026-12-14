@@ -3090,6 +3090,9 @@ impl AppWindow {
             return self.run_as(n, args, person, window, cx);
         }
         let Some(command) = crate::commands::find(name) else {
+            if crate::commands::refused_outside_e2e(name, crate::commands::e2e()) {
+                return json!({ "error": format!("unknown command {name:?}: see `h0x-ade commands`; a mod's are <mod>.<command> and need the mod loaded") });
+            }
             // `<mod>.<command>` goes to that mod's nextCommand().
             if let Some((m, c)) = name.split_once('.')
                 && mods::send_command(m, c)
