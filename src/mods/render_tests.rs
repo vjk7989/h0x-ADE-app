@@ -16262,3 +16262,19 @@ fn skills_scan_always_passes_a_cwd_and_rows_without_findings_never_claim_no_issu
     }
     assert_eq!(tree.matches("No known issues found").count(), 1, "only the MCP row (colour none) says it: {tree}");
 }
+
+#[gpui::test]
+fn the_test_only_press_runs_the_handler_a_click_runs_and_ignores_unknown_ids(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe status", safe_status(true, Value::Null))];
+    // The press waits for the first draw (handlers are registered as the page is drawn), then presses by id.
+    let press = "this.press = (_e, cx) => { this.pressId('nothing-here', cx); this.pressId('st-sec-safe', cx); };";
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, press, 3);
+    assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "safe_agents = \"log\"\nenterprise_preview = true\n".to_string())], "the same write the switch's click makes");
+    assert!(trees.last().unwrap().contains("st-sec-safe-on"), "{}", trees.last().unwrap());
+    // A second press on Block, then Safe agents off, as the launch test does.
+    let press = "this.press = (_e, cx) => { this.pressId('st-sec-safe', cx); }; ";
+    let (_, calls) = security_page(cx, &staged, Some("enterprise_preview = true\nsafe_agents = \"log\"\n"), &replies, press, 3);
+    assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "enterprise_preview = true\n".to_string())]);
+}

@@ -88,6 +88,7 @@ export default class Settings extends View {
     this.unreadable = false;
     this.error = null;
     this.keepAwake = false;
+    this.handlers = {}; // id -> onClick of what is drawn (see pressId)
     this.previews = {}; // layout name -> its "preview" picture
     this.previewsOf = "";
     this.machineList = null;
@@ -139,6 +140,8 @@ export default class Settings extends View {
         const c = await nextCommand();
         const id = c.startsWith("section:") ? c.slice(8) : "";
         if (SECTIONS.some((s) => s.id === id)) this.openSection(id, cx);
+        // `frame-settings.press:<element id>`: the app lets it through only when it runs with H0X_E2E=1 (the launch test).
+        if (c.startsWith("press:")) this.pressId(c.slice(6), cx);
       }
     });
     cx.spawn(async (cx) => {
@@ -355,7 +358,15 @@ export default class Settings extends View {
 
   // kind: "primary" (solid), "danger" (red text) or "row" (a list row: the icon first, label, an arrow out at the end).
   // `icon` follows the label, or comes first when kind is "first".
+  // The click handler of every button and switch drawn, by id, so a test-only `press:<id>` runs the very one a click runs.
+  pressId(id, cx) {
+    const handler = this.handlers[id];
+    if (typeof handler === "function") handler(null, cx);
+    cx.notify();
+  }
+
   button(t, id, label, onClick, icon, kind, external) {
+    this.handlers[id] = onClick;
     if (kind === "row") {
       return h_flex().id(id).h(32).w_full().gap(10).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click(onClick)
@@ -435,6 +446,7 @@ export default class Settings extends View {
 
   // `asTag`: the [on] / [off] tag instead of the switch; the whole tag is the target.
   toggle(t, id, on, onClick, asTag) {
+    this.handlers[id] = onClick;
     if (asTag) {
       return h_flex().id(id).px(4).rounded(4).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick)
         .child(this.tag(t, on ? "on" : "off", on ? t.accent : t.muted, true));
