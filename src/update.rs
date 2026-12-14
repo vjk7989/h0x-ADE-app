@@ -836,7 +836,7 @@ fn ended(result: Result<runtime::Update, String>) -> Ended {
 }
 
 /// Downloads the runtime release `asset` (checked: checksum and release signature) into `work`
-/// and returns the `h0x` executable in it.
+/// and returns the `h0x` executable in it (on Windows `COMPANIONS` are beside it).
 fn unpack_runtime(asset: &runtime::Asset, work: &Path) -> Result<PathBuf, String> {
     let name = asset.url.rsplit('/').next().unwrap_or("h0x");
     let bytes = download(&asset.url, &work.join(name), "600")?;
@@ -845,7 +845,7 @@ fn unpack_runtime(asset: &runtime::Asset, work: &Path) -> Result<PathBuf, String
     }
     let exe = work.join(runtime::program());
     if cfg!(windows) {
-        // A zip with h0x.exe (and the ConPTY files, which stay as installed).
+        // A zip with h0x.exe, conpty/ and THIRD-PARTY-NOTICES/.
         let home = crate::mods::ensure_app_dir().map_err(|e| format!("{}: {e}", crate::mods::app_dir().display()))?;
         let (sealed_dir, sealed) = seal(&home, &bytes, "h0x.zip")?;
         let extracted = run(crate::spawn::command(system("tar")).arg("-xf").arg(&sealed).arg("-C").arg(work));
@@ -859,27 +859,59 @@ fn unpack_runtime(asset: &runtime::Asset, work: &Path) -> Result<PathBuf, String
     exe.is_file().then_some(exe).ok_or_else(|| "the download holds no h0x".to_owned())
 }
 
-/// Puts `staged` in place of `bin`, keeping `bin` as `h0x.previous`. `version_of` is what the
-/// new one then reports; anything but `version` puts the old one back.
-fn swap_runtime(bin: &Path, staged: &Path, version: &str, version_of: impl Fn(&Path) -> Option<String>) -> Ended {
+/// What ships beside `h0x.exe` in the Windows release zip: the ConPTY files a runtime is built
+/// against and the notices. They are replaced together with it.
+const COMPANIONS: [&str; 2] = ["conpty", "THIRD-PARTY-NOTICES"];
+
+/// Puts `staged` in place of `bin`, and the `COMPANIONS` found beside `staged` in place of
+/// those beside `bin` (added if missing), keeping each replaced one as `<name>.previous`.
+/// `version_of` is what the new `bin` then reports; anything but `version` puts everything back.
+/// `mv` renames (it fails while a running h0x or terminal holds the file: then nothing has
+/// changed and it is `Busy`).
+fn swap_runtime(bin: &Path, staged: &Path, version: &str, version_of: impl Fn(&Path) -> Option<String>, mv: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Ended {
+    let (from, to) = (staged.parent().unwrap_or(Path::new("")), bin.parent().unwrap_or(Path::new("")));
+    let moving: Vec<&str> = COMPANIONS.iter().copied().filter(|name| from.join(name).is_dir()).collect();
+    let old = |name: &str| to.join(format!("{name}.previous"));
     let previous = runtime::previous(bin);
+    let remove = |path: &Path| match if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) } {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    // Puts back what `asided` moved away and takes out what `placed` brought in.
+    let restore = |asided: &[&str], placed: &[&str]| {
+        for name in placed {
+            let _ = std::fs::remove_dir_all(to.join(name));
+        }
+        for name in asided {
+            let _ = mv(&old(name), &to.join(name));
+        }
+        let _ = std::fs::remove_file(bin);
+        mv(&previous, bin)
+    };
     // An old copy still running (Windows) cannot be removed or moved: wait.
-    match std::fs::remove_file(&previous) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Ended::Busy,
-        _ => {}
-    }
-    if std::fs::rename(bin, &previous).is_err() {
+    if moving.iter().map(|name| old(name)).chain([previous.clone()]).any(|path| remove(&path).is_err()) || mv(bin, &previous).is_err() {
         return Ended::Busy;
     }
-    if let Err(e) = std::fs::rename(staged, bin) {
-        let _ = std::fs::rename(&previous, bin);
+    let mut asided = Vec::new();
+    for name in &moving {
+        if to.join(name).exists() {
+            if mv(&to.join(name), &old(name)).is_err() {
+                let _ = restore(&asided, &[]);
+                return Ended::Busy;
+            }
+            asided.push(*name);
+        }
+    }
+    let mut placed = Vec::new();
+    let put = mv(staged, bin).and_then(|()| moving.iter().try_for_each(|name| mv(&from.join(name), &to.join(name)).map(|()| placed.push(*name))));
+    if let Err(e) = put {
+        let _ = restore(&asided, &placed);
         return Ended::Failed(format!("cannot put the new runtime in place: {e}"));
     }
     if version_of(bin).as_deref() == Some(version) {
         return Ended::Updated(Some(version.to_owned()));
     }
-    let _ = std::fs::remove_file(bin);
-    match std::fs::rename(&previous, bin) {
+    match restore(&asided, &placed) {
         Ok(()) => Ended::RolledBack(format!("the new runtime doesn't run as {version}")),
         Err(e) => Ended::Failed(format!("the new runtime doesn't run as {version}, and the previous one is not back: {e}")),
     }
@@ -906,7 +938,7 @@ fn update_beside(bin: &Path) -> Ended {
             _ => Err(format!("the download doesn't run as {}", asset.version)),
         });
     let ended = match ended {
-        Ok(staged) => swap_runtime(bin, &staged, &asset.version, runtime::version),
+        Ok(staged) => swap_runtime(bin, &staged, &asset.version, runtime::version, |a, b| std::fs::rename(a, b)),
         Err(e) => Ended::Failed(e),
     };
     let _ = std::fs::remove_dir_all(&work);
@@ -2719,12 +2751,12 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         std::fs::write(&bin, "old").unwrap();
         std::fs::write(&staged, "new").unwrap();
         let seen = |p: &Path| std::fs::read_to_string(p).ok().filter(|t| t == "new").map(|_| "0.9.17".to_owned());
-        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", seen), Ended::Updated(Some("0.9.17".into())));
+        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", seen, |a, b| std::fs::rename(a, b)), Ended::Updated(Some("0.9.17".into())));
         assert_eq!(std::fs::read_to_string(&bin).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(runtime::previous(&bin)).unwrap(), "old");
         // A second update replaces the earlier previous.
         std::fs::write(&staged, "new").unwrap();
-        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", seen), Ended::Updated(Some("0.9.17".into())));
+        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", seen, |a, b| std::fs::rename(a, b)), Ended::Updated(Some("0.9.17".into())));
         assert_eq!(std::fs::read_to_string(runtime::previous(&bin)).unwrap(), "new");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2736,7 +2768,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         for reported in [None, Some("0.9.16".to_owned())] {
             std::fs::write(&bin, "old").unwrap();
             std::fs::write(&staged, "new").unwrap();
-            let ended = swap_runtime(&bin, &staged, "0.9.17", |_| reported.clone());
+            let ended = swap_runtime(&bin, &staged, "0.9.17", |_| reported.clone(), |a, b| std::fs::rename(a, b));
             assert_eq!(ended, Ended::RolledBack("the new runtime doesn't run as 0.9.17".into()));
             assert_eq!(std::fs::read_to_string(&bin).unwrap(), "old");
             assert!(!runtime::previous(&bin).exists());
@@ -2750,19 +2782,81 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
         std::fs::write(&bin, "old").unwrap();
         std::fs::write(&staged, "new").unwrap();
-        // An earlier previous that cannot be removed (a folder stands for a running exe).
-        std::fs::create_dir(runtime::previous(&bin)).unwrap();
-        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run")), Ended::Busy);
+        // The running exe cannot be moved aside.
+        let held = |_: &Path, _: &Path| Err(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run"), held), Ended::Busy);
         assert_eq!(std::fs::read_to_string(&bin).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(&staged).unwrap(), "new");
-        std::fs::remove_dir(runtime::previous(&bin)).unwrap();
         // The new file is gone: nothing was lost, and it is a failure.
         std::fs::remove_file(&staged).unwrap();
-        let ended = swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run"));
+        let ended = swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run"), |a, b| std::fs::rename(a, b));
         assert!(matches!(ended, Ended::Failed(ref e) if e.starts_with("cannot put the new runtime in place")), "{ended:?}");
         assert_eq!(std::fs::read_to_string(&bin).unwrap(), "old");
         assert!(!runtime::previous(&bin).exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A runtime folder: `h0x` and a `conpty` with `old`; and a download folder with `new` ones.
+    fn runtime_with_conpty(name: &str, old_conpty: bool) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = runtime_dir(name);
+        let (bin, work) = (dir.join(runtime::program()), dir.join("h0x.download"));
+        std::fs::create_dir_all(work.join("conpty")).unwrap();
+        std::fs::create_dir_all(work.join("THIRD-PARTY-NOTICES")).unwrap();
+        std::fs::write(work.join("h0x"), "new").unwrap();
+        std::fs::write(work.join("conpty/conpty.dll"), "new").unwrap();
+        std::fs::write(work.join("THIRD-PARTY-NOTICES/n.md"), "new").unwrap();
+        std::fs::write(&bin, "old").unwrap();
+        if old_conpty {
+            std::fs::create_dir_all(dir.join("conpty")).unwrap();
+            std::fs::write(dir.join("conpty/conpty.dll"), "old").unwrap();
+        }
+        (dir, bin, work.join("h0x"))
+    }
+
+    fn text(path: PathBuf) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    #[test]
+    fn the_conpty_files_and_notices_are_swapped_with_h0x_or_added_when_missing() {
+        for old_conpty in [true, false] {
+            let (dir, bin, staged) = runtime_with_conpty("conpty swap", old_conpty);
+            let seen = |p: &Path| text(p.to_path_buf()).filter(|t| t == "new").map(|_| "0.9.17".to_owned());
+            assert_eq!(swap_runtime(&bin, &staged, "0.9.17", seen, |a, b| std::fs::rename(a, b)), Ended::Updated(Some("0.9.17".into())));
+            assert_eq!(text(dir.join("conpty/conpty.dll")).as_deref(), Some("new"));
+            assert_eq!(text(dir.join("THIRD-PARTY-NOTICES/n.md")).as_deref(), Some("new"));
+            assert_eq!(text(dir.join("conpty.previous/conpty.dll")).as_deref(), old_conpty.then_some("old"));
+            assert_eq!(text(runtime::previous(&bin)).as_deref(), Some("old"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn conpty_in_use_leaves_everything_as_it_was_for_a_later_retry() {
+        let (dir, bin, staged) = runtime_with_conpty("conpty busy", true);
+        // A running h0x or terminal holds conpty: it cannot be moved aside.
+        let held = |a: &Path, b: &Path| if b.ends_with("conpty.previous") { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::rename(a, b) };
+        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run"), held), Ended::Busy);
+        assert_eq!(text(bin.clone()).as_deref(), Some("old"));
+        assert_eq!(text(dir.join("conpty/conpty.dll")).as_deref(), Some("old"));
+        assert_eq!(text(staged.clone()).as_deref(), Some("new"));
+        assert!(!runtime::previous(&bin).exists() && !dir.join("conpty.previous").exists());
+        assert!(dir.join("h0x.download/conpty").is_dir() && !dir.join("THIRD-PARTY-NOTICES").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_version_check_puts_h0x_and_conpty_back() {
+        for old_conpty in [true, false] {
+            let (dir, bin, staged) = runtime_with_conpty("conpty back", old_conpty);
+            let ended = swap_runtime(&bin, &staged, "0.9.17", |_| None, |a, b| std::fs::rename(a, b));
+            assert_eq!(ended, Ended::RolledBack("the new runtime doesn't run as 0.9.17".into()));
+            assert_eq!(text(bin.clone()).as_deref(), Some("old"));
+            assert_eq!(text(dir.join("conpty/conpty.dll")).as_deref(), old_conpty.then_some("old"));
+            assert!(!dir.join("THIRD-PARTY-NOTICES").exists());
+            assert!(!runtime::previous(&bin).exists() && !dir.join("conpty.previous").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
