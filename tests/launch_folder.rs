@@ -537,6 +537,9 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
             std::thread::sleep(Duration::from_millis(300));
         }
         assert!(ok(&read()), "{what}: config.toml is {:?}", read());
+        // The page redraws (and takes up the new state's click handlers) a moment after the file changes: the next
+        // press must be on that drawing, as a person's click would be.
+        std::thread::sleep(Duration::from_millis(if cfg!(windows) { 3500 } else { 1500 }));
     };
     press("st-sec-safe");
     config_becomes("Safe agents on", &|t| t.contains("safe_agents = \"log\""));
@@ -546,6 +549,7 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     config_becomes("Safe agents off", &|t| !t.contains("safe_agents") && t.contains("enterprise_preview = true"));
     press("st-sec-skillscan");
     config_becomes("Skills check on", &|t| t.contains("skill_scan = true"));
+    eprintln!("SECURITY-E2E toggles ok");
 
     // A skill that pipes curl into sh, in the opened folders' own .claude/skills (the scan looks at the shown folder).
     for dir in [&a, &b] {
