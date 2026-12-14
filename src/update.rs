@@ -4590,4 +4590,586 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert_eq!((note.from.as_str(), note.to.as_str(), note.reason.as_str()), ("0.2.0", "0.1.9", "the new version exited before it started OK"));
         let _ = std::fs::remove_dir_all(&parent);
     }
+
+    /// RT-APP-OWN edge cases: the runtime beside the app, which the app updates itself.
+    mod runtime_own_edges {
+        use super::*;
+
+        const NEW: &str = "0.9.17";
+
+        /// Like `in_own_home`, for a test in this module.
+        fn own_home(name: &str) -> bool {
+            const CHILD: &str = "H0X_TEST_UPDATE_OWN_HOME";
+            if std::env::var_os(CHILD).is_some() {
+                return true;
+            }
+            let home = std::env::temp_dir().join(format!("h0x-ade-rt-own-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("settings.json"), r#"{"share_analytics": false}"#).unwrap();
+            let test = format!("update::tests::runtime_own_edges::{name}");
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"]).env(CHILD, "1").env("H0X_ADE_HOME", &home);
+            for key in ["H0X_ADE_RELEASES_URL", "H0X_CORE_RELEASES_URL", "H0X_RUNTIME_RELEASES_URL", "H0X_ADE_UPDATE_EXPECTED"] {
+                child.env_remove(key);
+            }
+            let out = child.output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            false
+        }
+
+        fn read(path: &Path) -> Option<String> {
+            std::fs::read_to_string(path).ok()
+        }
+
+        fn rename(a: &Path, b: &Path) -> std::io::Result<()> {
+            std::fs::rename(a, b)
+        }
+
+        /// A loopback release site serving `body` at `/dl/<name>`, unsigned (the stub's rule).
+        fn serve(name: &str, body: &[u8]) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let routes = Routes::default();
+            routes.lock().unwrap().insert(format!("/dl/{name}"), Some(body.to_vec()));
+            let asked = release_server(listener, routes);
+            (format!("{base}/dl/{name}"), asked)
+        }
+
+        // AC: a sibling is exactly <app root parent or core dir parent>/runtime/h0x(.exe).
+        #[test]
+        fn a_sibling_is_only_runtime_h0x_beside_an_install_parent() {
+            let base = PathBuf::from(if cfg!(windows) { r"C:\Apps\Hyper Ox" } else { "/opt/Hyper Ox" });
+            let (app, core) = (base.join("h0x-ade"), base.join("core"));
+            let bin = base.join("runtime").join(runtime::program());
+            assert!(runtime::sibling(&bin, &[app.as_path()]));
+            assert!(runtime::sibling(&bin, &[core.as_path()]), "beside the core's folder counts too");
+            let trailing = PathBuf::from(format!("{}/", app.display()));
+            assert!(runtime::sibling(&bin, &[trailing.as_path()]), "a trailing slash on the install is the same folder");
+            assert!(!runtime::sibling(&runtime::previous(&bin), &[app.as_path()]), "the kept previous is not the runtime");
+            assert!(!runtime::sibling(&base.join("runtime").join("h0x.download").join(runtime::program()), &[app.as_path()]), "nor the download");
+            assert!(!runtime::sibling(&base.join("runtime").join("h0x-core"), &[app.as_path()]));
+            assert!(!runtime::sibling(&base.join("runtime"), &[app.as_path()]), "the folder itself");
+            assert!(!runtime::sibling(&app.join("runtime").join(runtime::program()), &[app.as_path()]), "inside the install, not beside it");
+            assert!(!runtime::sibling(&bin, &[Path::new("/")]), "a root install has no parent");
+            assert!(!runtime::sibling(Path::new(""), &[app.as_path()]));
+            assert!(!runtime::sibling(Path::new(""), &[Path::new("")]));
+            assert_eq!(runtime::sibling(&base.join("Runtime").join(runtime::program()), &[app.as_path()]), cfg!(windows), "case counts only off Windows");
+            if cfg!(windows) {
+                assert!(!runtime::sibling(&base.join("runtime").join("h0x"), &[app.as_path()]), "Windows needs h0x.exe");
+            }
+            // Spaces and non-ASCII names.
+            let intl = base.join("Jürgen Ölçer アプリ");
+            let intl_app = intl.join("h0x-ade");
+            assert!(runtime::sibling(&intl.join("runtime").join(runtime::program()), &[intl_app.as_path()]));
+            assert_eq!(runtime::sibling(&base.join("JÜRGEN ÖLÇER アプリ").join("runtime").join(runtime::program()), &[intl_app.as_path()]), cfg!(windows));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_windows_sibling_ignores_verbatim_prefixes_on_either_side_and_mixed_slashes() {
+            let app = Path::new(r"\\?\C:\Apps\Hyper Ox\h0x-ade");
+            assert!(runtime::sibling(Path::new("c:/apps/hyper ox/runtime/H0X.exe"), &[app]));
+            assert!(runtime::sibling(Path::new(r"C:\Apps/Hyper Ox\runtime/h0x.exe"), &[Path::new(r"C:/Apps\Hyper Ox/h0x-ade")]));
+            assert!(!runtime::sibling(Path::new(r"D:\Apps\Hyper Ox\runtime\h0x.exe"), &[app]), "another drive");
+        }
+
+        // AC: "\\?\-insensitive" -- `inside_install` already treats `\\?\UNC\srv\share` as `\\srv\share`.
+        #[cfg(windows)]
+        #[test]
+        fn a_verbatim_unc_runtime_is_the_same_sibling_as_its_plain_unc_spelling() {
+            let app = Path::new(r"\\srv\share\Hyper Ox\h0x-ade");
+            assert!(runtime::sibling(Path::new(r"\\?\UNC\srv\share\Hyper Ox\runtime\h0x.exe"), &[app]));
+            assert!(runtime::sibling(Path::new(r"\\srv\share\Hyper Ox\runtime\h0x.exe"), &[Path::new(r"\\?\UNC\srv\share\Hyper Ox\h0x-ade")]));
+        }
+
+        /// A PATH entry that links (symlink / junction) to the sibling folder: the sibling spelling
+        /// comes first, so it is the one checked and updated; the linked spelling is not a sibling.
+        #[test]
+        fn a_path_entry_linked_to_the_sibling_folder_does_not_take_its_place() {
+            let dir = runtime_dir("own link");
+            let real = dir.join("Hyper Ox");
+            let runtime_folder = real.join("runtime");
+            std::fs::create_dir_all(&runtime_folder).unwrap();
+            std::fs::write(runtime_folder.join(runtime::program()), "h0x").unwrap();
+            let link = dir.join("on path");
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(&runtime_folder, &link).is_ok();
+            #[cfg(windows)]
+            let linked = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&runtime_folder).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+            if !linked {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let app = real.join("h0x-ade");
+            let path = std::env::join_paths([&link]).unwrap();
+            let found = runtime::candidates(&path, &[app.as_path()]);
+            assert_eq!(found.first(), Some(&runtime_folder.join(runtime::program())), "{found:?}");
+            assert!(runtime::sibling(&found[0], &[app.as_path()]));
+            assert!(!runtime::sibling(&link.join(runtime::program()), &[app.as_path()]), "the linked spelling is not compared through the link");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // AC: any other location -> `h0x update --yes --json`; its unmanaged refusal is no failure.
+        #[test]
+        fn only_the_runtime_refusal_is_quiet_and_every_other_reply_keeps_its_meaning() {
+            let reply = |text: &str| ended(runtime::parse(text.as_bytes()));
+            assert_eq!(reply(r#"{"updated":false,"rolled_back":true,"error":"h0x in /x is not managed by the h0x installer"}"#), Ended::Current);
+            assert_eq!(reply(r#"{"updated":false,"error":{"message":"h0x in /x is not managed by the h0x installer"}}"#), Ended::Current);
+            assert_eq!(reply(r#"{"updated":false,"error":"h0x Is Not Managed By The H0X Installer"}"#), Ended::Failed("h0x Is Not Managed By The H0X Installer".into()));
+            assert_eq!(reply(r#"{"updated":true}"#), Ended::Updated(None));
+            assert_eq!(reply(r#"{"updated":true,"error":"half done"}"#), Ended::Failed("half done".into()));
+            assert_eq!(reply(r#"{"updated":false,"rolled_back":true}"#), Ended::RolledBack("rolled back".into()));
+            assert_eq!(reply(""), Ended::Failed("h0x update printed nothing".into()));
+            assert_eq!(reply("  \n"), Ended::Failed("h0x update printed nothing".into()));
+            assert_eq!(reply("Segmentation fault"), Ended::Failed("h0x update: unreadable reply".into()));
+            assert_eq!(reply("[1,2]"), Ended::Failed("h0x update: unreadable reply".into()));
+            assert!(!runtime::unmanaged(""));
+        }
+
+        // Edges: leading `v`, `h0x 0.9.17`, prerelease vs release, equal, garbage, nothing.
+        #[test]
+        fn runtime_versions_read_only_h0x_x_y_z_and_compare_like_semver() {
+            assert_eq!(runtime::version_in("h0x 0.9.17").as_deref(), Some("0.9.17"));
+            assert_eq!(runtime::version_in("h0x 0.9.17\r\n").as_deref(), Some("0.9.17"));
+            assert_eq!(runtime::version_in("  h0x 0.9.17 (abc123 2026-12-01)").as_deref(), Some("0.9.17"));
+            assert_eq!(runtime::version_in("h0x 0.9.18-rc.1").as_deref(), Some("0.9.18-rc.1"));
+            for garbage in ["", "\n", "garbage", "h0x", "h0x ", "0.9.17", "h0x v0.9.17", "h0x 0.9", "h0x 0.9.17.1", "h0x 0.9.x", "h0x-core 0.9.17", "H0X 0.9.17", "h0x .9.17"] {
+                assert_eq!(runtime::version_in(garbage), None, "{garbage:?}");
+            }
+            assert!(newer("0.9.18-rc.1", "0.9.17"), "a prerelease of the next version is newer");
+            assert!(!newer("0.9.17", "0.9.18-rc.1"));
+            assert!(!newer("0.9.17-rc.1", "0.9.17"), "a prerelease is older than its release");
+            assert!(!newer(NEW, NEW), "equal versions: nothing to do");
+            assert!(newer("v0.9.18", "0.9.17") && !newer("v0.9.17", "0.9.17") && !newer("0.9.17", "v0.9.17"), "a leading v is ignored");
+            assert!(newer("0.10.0", "0.9.17"), "numbers, not text");
+        }
+
+        // A runtime binary that prints nothing, garbage, or fails is not a version.
+        #[cfg(unix)]
+        #[test]
+        fn a_runtime_that_prints_nothing_garbage_or_fails_has_no_version() {
+            let dir = runtime_dir("own says");
+            let cases = [
+                ("echo 'h0x 0.9.17'", Some("0.9.17")),
+                ("exit 0", None),
+                ("echo garbage", None),
+                ("echo 'h0x 0.9.17' >&2", None),
+                ("echo 'h0x 0.9.17'; exit 1", None),
+                ("echo 'h0x v0.9.17'", None),
+            ];
+            for (i, (body, says)) in cases.into_iter().enumerate() {
+                let bin = dir.join(format!("h0x-{i}"));
+                fake_exe(&bin, body);
+                assert_eq!(runtime::version(&bin).as_deref(), says, "{body}");
+            }
+            assert_eq!(runtime::version(&dir.join("missing")), None);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        fn manifest(json: &str) -> Result<runtime::Asset, String> {
+            runtime::asset(json, "windows-x86_64")
+        }
+
+        // Edges: target key missing, extra targets, sha256 uppercase/short/missing, bad shapes.
+        #[test]
+        fn the_runtime_manifest_needs_a_version_url_and_checksum_for_the_target() {
+            let full = r#"{"version":"0.9.17","assets":{"linux-x86_64":"https://github.com/a","windows-x86_64":"https://github.com/w.zip","future-os":"x"},"sha256":{"linux-x86_64":"11","windows-x86_64":"ABCDEF","future-os":"x"},"extra":1}"#;
+            let asset = manifest(full).unwrap();
+            assert_eq!((asset.version.as_str(), asset.url.as_str(), asset.sha.as_str()), ("0.9.17", "https://github.com/w.zip", "ABCDEF"));
+            for broken in [
+                r#"{"version":"0.9.17","assets":{"windows-x86_64":"https://github.com/w.zip"},"sha256":{}}"#,
+                r#"{"version":"0.9.17","assets":{},"sha256":{"windows-x86_64":"ab"}}"#,
+                r#"{"version":"0.9.17","assets":{"windows-x86_64":"https://github.com/w.zip"}}"#,
+                r#"{"assets":{"windows-x86_64":"https://github.com/w.zip"},"sha256":{"windows-x86_64":"ab"}}"#,
+                r#"{"version":917,"assets":{"windows-x86_64":"https://github.com/w.zip"},"sha256":{"windows-x86_64":"ab"}}"#,
+                r#"{"version":"0.9.17","assets":{"windows-x86_64":null},"sha256":{"windows-x86_64":"ab"}}"#,
+                r#"{"version":"0.9.17","assets":["https://github.com/w.zip"],"sha256":["ab"]}"#,
+                r#"{"version":"0.9.17","assets":{"WINDOWS-X86_64":"https://github.com/w.zip"},"sha256":{"WINDOWS-X86_64":"ab"}}"#,
+                "[]",
+                "null",
+                "not json",
+                "",
+            ] {
+                assert!(manifest(broken).is_err(), "{broken}");
+            }
+        }
+
+        // Edge: a url that is not https or not on GitHub is refused by download(), before curl runs.
+        #[test]
+        fn a_runtime_asset_off_https_github_is_refused_and_nothing_is_written() {
+            let work = runtime_dir("own untrusted");
+            for url in [
+                "http://github.com/o/r/releases/download/v0.9.17/h0x",
+                "https://evil.example/h0x",
+                "https://github.com.evil.example/h0x",
+                "https://github.com@evil.example/h0x",
+                "https://github.com:8443/h0x",
+                "file:///etc/passwd",
+                "ftp://github.com/h0x",
+                "http://127.0.0.1:0/h0x",
+                "",
+            ] {
+                let asset = runtime::Asset { version: NEW.into(), url: url.into(), sha: sha256(b"") };
+                let err = unpack_runtime(&asset, &work).unwrap_err();
+                assert!(err.ends_with("not an https GitHub URL"), "{url}: {err}");
+            }
+            assert!(std::fs::read_dir(&work).unwrap().next().is_none(), "nothing was written");
+            std::fs::remove_dir_all(work).unwrap();
+        }
+
+        // AC: manifest sha256 per target. Edges: short, empty, padded, another file's.
+        #[test]
+        fn a_short_empty_padded_or_foreign_checksum_is_a_damaged_download() {
+            let (url, _) = serve(NAME, PAYLOAD);
+            let work = runtime_dir("own sha");
+            let good = sha256(PAYLOAD);
+            for sha in [good[..32].to_owned(), String::new(), format!(" {good}"), format!("{good}\n"), sha256(b"other"), format!("{good}00")] {
+                let asset = runtime::Asset { version: NEW.into(), url: url.clone(), sha: sha.clone() };
+                assert_eq!(unpack_runtime(&asset, &work).unwrap_err(), "the download is damaged (checksum mismatch)", "{sha:?}");
+                assert!(!work.join(runtime::program()).exists(), "{sha:?}");
+            }
+            std::fs::remove_dir_all(work).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn an_uppercase_checksum_matches_and_the_runtime_is_written_executable() {
+            use std::os::unix::fs::PermissionsExt;
+            let (url, _) = serve(NAME, PAYLOAD);
+            let work = runtime_dir("own sha upper");
+            let asset = runtime::Asset { version: NEW.into(), url, sha: sha256(PAYLOAD).to_ascii_uppercase() };
+            let exe = unpack_runtime(&asset, &work).unwrap();
+            assert_eq!(exe, work.join("h0x"));
+            assert_eq!(std::fs::read(&exe).unwrap(), PAYLOAD);
+            assert_ne!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o111, 0);
+            std::fs::remove_dir_all(work).unwrap();
+        }
+
+        /// A zip archive with `entries` stored uncompressed.
+        #[cfg(windows)]
+        fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut c = !0u32;
+                for &b in data {
+                    c ^= u32::from(b);
+                    for _ in 0..8 {
+                        c = if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                    }
+                }
+                !c
+            }
+            fn put(out: &mut Vec<u8>, parts: &[&[u8]]) {
+                for part in parts {
+                    out.extend_from_slice(part);
+                }
+            }
+            let (mut out, mut central) = (Vec::new(), Vec::new());
+            for &(name, data) in entries {
+                let (offset, crc, size, len) = ((out.len() as u32).to_le_bytes(), crc32(data).to_le_bytes(), (data.len() as u32).to_le_bytes(), (name.len() as u16).to_le_bytes());
+                let (zero16, zero32, v20, date) = (0u16.to_le_bytes(), 0u32.to_le_bytes(), 20u16.to_le_bytes(), 0x21u16.to_le_bytes());
+                // Local header: version 2.0, no flags, stored, 1980-01-01.
+                put(&mut out, &[&0x0403_4b50u32.to_le_bytes(), &v20, &zero16, &zero16, &zero16, &date, &crc, &size, &size, &len, &zero16, name.as_bytes(), data]);
+                put(&mut central, &[&0x0201_4b50u32.to_le_bytes(), &v20, &v20, &zero16, &zero16, &zero16, &date, &crc, &size, &size, &len, &zero16, &zero16, &zero16, &zero16, &zero32, &offset, name.as_bytes()]);
+            }
+            let (at, size, count) = ((out.len() as u32).to_le_bytes(), (central.len() as u32).to_le_bytes(), (entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&central);
+            put(&mut out, &[&0x0605_4b50u32.to_le_bytes(), &0u16.to_le_bytes(), &0u16.to_le_bytes(), &count, &count, &size, &at, &0u16.to_le_bytes()]);
+            out
+        }
+
+        // Edges: zip without h0x.exe, zip-slip `..` entries, a file that is not a zip, a good zip;
+        // the sealed copy in the app home is always removed.
+        #[cfg(windows)]
+        #[test]
+        fn windows_runtime_zips_unpack_only_inside_the_work_folder() {
+            if !own_home("windows_runtime_zips_unpack_only_inside_the_work_folder") {
+                return;
+            }
+            let dir = runtime_dir("own zip");
+            let work = dir.join("runtime").join("h0x.download");
+            let unpack = |body: &[u8]| {
+                let _ = std::fs::remove_dir_all(&work);
+                std::fs::create_dir_all(&work).unwrap();
+                let (url, _) = serve("h0x-windows-x86_64.zip", body);
+                unpack_runtime(&runtime::Asset { version: NEW.into(), url, sha: sha256(body) }, &work)
+            };
+            let new: &[u8] = b"MZ new";
+            let dll: &[u8] = b"dll";
+            let exe = unpack(zip(&[("h0x.exe", new), ("conpty/conpty.dll", dll)]).as_slice()).unwrap();
+            assert_eq!(exe, work.join("h0x.exe"));
+            assert_eq!(std::fs::read(&exe).unwrap(), new);
+            assert_eq!(unpack(zip(&[("conpty/conpty.dll", dll)]).as_slice()).unwrap_err(), "the download holds no h0x");
+            assert!(unpack(PAYLOAD).is_err(), "not a zip");
+            assert!(!work.join("h0x.exe").exists(), "not a zip leaves no runtime");
+            let x: &[u8] = b"x";
+            let slip = zip(&[("h0x.exe", new), ("../escape-fwd.txt", x), ("..\\escape-back.txt", x), ("conpty/../../escape-mid.txt", x), ("../../escape-up2.txt", x)]);
+            let slipped = unpack(slip.as_slice());
+            for outside in [dir.join("runtime"), dir.clone()] {
+                for name in ["escape-fwd.txt", "escape-back.txt", "escape-mid.txt", "escape-up2.txt"] {
+                    assert!(!outside.join(name).exists(), "zip-slip wrote {} ({slipped:?})", outside.join(name).display());
+                }
+            }
+            let home = crate::mods::app_dir();
+            let sealed: Vec<_> = std::fs::read_dir(&home).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("sealed-")).collect();
+            assert!(sealed.is_empty(), "sealed copies left in {}", home.display());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Edge: h0x.previous(.exe) exists and is read-only, or is a folder left behind.
+        #[test]
+        fn a_read_only_or_folder_previous_is_replaced_by_the_old_runtime() {
+            let dir = runtime_dir("own previous");
+            let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+            let seen = |p: &Path| read(p).filter(|t| t == "new").map(|_| NEW.to_owned());
+            let previous = runtime::previous(&bin);
+            for folder in [false, true] {
+                let _ = std::fs::remove_file(&previous);
+                std::fs::write(&bin, "old").unwrap();
+                std::fs::write(&staged, "new").unwrap();
+                let stale = if folder { previous.join("stale.txt") } else { previous.clone() };
+                std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+                std::fs::write(&stale, "stale").unwrap();
+                let mut perms = std::fs::metadata(&stale).unwrap().permissions();
+                perms.set_readonly(true);
+                std::fs::set_permissions(&stale, perms).unwrap();
+                assert_eq!(swap_runtime(&bin, &staged, NEW, seen, rename), Ended::Updated(Some(NEW.into())), "folder: {folder}");
+                assert_eq!(read(&bin).as_deref(), Some("new"));
+                assert_eq!(read(&previous).as_deref(), Some("old"), "folder: {folder}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // AC: run --version, roll back on wrong version. Edges: prerelease, garbage, nothing.
+        #[test]
+        fn only_the_exact_release_version_is_kept() {
+            let dir = runtime_dir("own version");
+            let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+            let cases = [("0.9.18-rc.1", Some("0.9.18-rc.1"), true), (NEW, Some("0.9.18-rc.1"), false), (NEW, Some("garbage"), false), (NEW, Some(""), false), (NEW, None, false), (NEW, Some("0.9.16"), false)];
+            for (wanted, says, kept) in cases {
+                std::fs::write(&bin, "old").unwrap();
+                std::fs::write(&staged, "new").unwrap();
+                let ended = swap_runtime(&bin, &staged, wanted, |_| says.map(str::to_owned), rename);
+                if kept {
+                    assert_eq!(ended, Ended::Updated(Some(wanted.to_owned())));
+                    assert_eq!(read(&bin).as_deref(), Some("new"));
+                } else {
+                    assert_eq!(ended, Ended::RolledBack(format!("the new runtime doesn't run as {wanted}")), "{says:?}");
+                    assert_eq!(read(&bin).as_deref(), Some("old"), "{says:?}");
+                    assert!(!runtime::previous(&bin).exists());
+                }
+                let _ = std::fs::remove_file(runtime::previous(&bin));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // AC: roll back on failure -- when the old one cannot come back it is a failure, and the
+        // old runtime is still kept as previous, not lost.
+        #[test]
+        fn a_rollback_that_cannot_put_the_old_runtime_back_fails_and_keeps_it_as_previous() {
+            let dir = runtime_dir("own stuck");
+            let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+            std::fs::write(&bin, "old").unwrap();
+            std::fs::write(&staged, "new").unwrap();
+            let previous = runtime::previous(&bin);
+            let stuck = |a: &Path, b: &Path| if a == previous.as_path() { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::rename(a, b) };
+            let ended = swap_runtime(&bin, &staged, NEW, |_| None, stuck);
+            assert!(matches!(ended, Ended::Failed(ref e) if e.starts_with("the new runtime doesn't run as 0.9.17, and the previous one is not back")), "{ended:?}");
+            assert_eq!(read(&previous).as_deref(), Some("old"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Edge: the sibling folder is read-only: nothing changes and nothing is reported as updated.
+        #[cfg(unix)]
+        #[test]
+        fn a_read_only_runtime_folder_changes_nothing() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = runtime_dir("own ro dir");
+            let folder = dir.join("runtime");
+            let (bin, staged) = (folder.join("h0x"), folder.join("h0x.download").join("h0x"));
+            std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            std::fs::write(&bin, "old").unwrap();
+            std::fs::write(&staged, "new").unwrap();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let root = std::fs::write(folder.join("probe"), "").is_ok();
+            let ended = (!root).then(|| swap_runtime(&bin, &staged, NEW, |_| panic!("not run"), rename));
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(ended) = ended {
+                assert!(matches!(ended, Ended::Busy | Ended::Failed(_)), "{ended:?}");
+                assert_eq!(read(&bin).as_deref(), Some("old"));
+                assert_eq!(read(&staged).as_deref(), Some("new"));
+                assert!(!runtime::previous(&bin).exists());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// A runtime site at `H0X_RUNTIME_RELEASES_URL` whose latest.json offers `NEW` (with an
+        /// uppercase checksum and an extra target) as an executable that says `h0x <says>`.
+        #[cfg(unix)]
+        fn runtime_site(says: &str) -> std::sync::Arc<Mutex<Vec<String>>> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let payload = format!("#!/bin/sh\ncase \"$1\" in --version) echo \"h0x {says}\";; esac\n").into_bytes();
+            let (target, sha) = (target(), sha256(&payload).to_ascii_uppercase());
+            let manifest = format!(r#"{{"version":"{NEW}","assets":{{"{target}":"{base}/rt/dl/h0x-new","future-os":"https://github.com/x"}},"sha256":{{"{target}":"{sha}","future-os":"00"}}}}"#);
+            let routes = Routes::default();
+            routes.lock().unwrap().insert("/rt/latest/download/latest.json".into(), Some(manifest.into_bytes()));
+            routes.lock().unwrap().insert("/rt/dl/h0x-new".into(), Some(payload));
+            let asked = release_server(listener, routes);
+            // A child process (own home), set before any update thread runs.
+            unsafe { std::env::set_var("H0X_RUNTIME_RELEASES_URL", format!("{base}/rt")) };
+            asked
+        }
+
+        /// `<dir>/runtime/h0x` (or `<dir>/elsewhere/h0x`) at 0.9.16, the core at `<dir>/core`;
+        /// `h0x update` prints `reply` and leaves `h0x.asked`.
+        #[cfg(unix)]
+        fn installed_runtime(name: &str, beside: bool, reply: &str) -> (PathBuf, PathBuf) {
+            let dir = runtime_dir(name);
+            crate::core_bin::use_core(dir.join("core").join("h0x-core"));
+            let bin = dir.join(if beside { "runtime" } else { "elsewhere" }).join("h0x");
+            fake_exe(&bin, &format!("case \"$1\" in --version) echo \"h0x 0.9.16\";; update) touch \"$0.asked\"; echo '{reply}';; esac"));
+            assert_eq!(runtime::beside_app(&bin), beside);
+            (dir, bin)
+        }
+
+        /// Waits for the background update to end.
+        #[cfg(unix)]
+        fn settle() {
+            let began = std::time::Instant::now();
+            while RUNTIME.lock().unwrap().updating {
+                assert!(began.elapsed() < Duration::from_secs(120), "the runtime update never ended");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        #[cfg(unix)]
+        fn texts() -> Vec<(&'static str, String)> {
+            take_notices().into_iter().map(|n| (n.level, n.text)).collect()
+        }
+
+        // AC: in use -> Busy, no notice, retried; edge: repeated Busy across rounds does not spam;
+        // a download folder left by a crashed run is cleared; the next round updates and keeps previous.
+        #[cfg(unix)]
+        #[test]
+        fn a_busy_sibling_is_retried_quietly_every_round_then_updated_once() {
+            use std::os::unix::fs::PermissionsExt;
+            if !own_home("a_busy_sibling_is_retried_quietly_every_round_then_updated_once") {
+                return;
+            }
+            let asked = runtime_site(NEW);
+            let (dir, bin) = installed_runtime("own e2e busy", true, "{}");
+            // An old previous still held: a folder that cannot be emptied.
+            let previous = runtime::previous(&bin);
+            std::fs::create_dir_all(&previous).unwrap();
+            std::fs::write(previous.join("held"), "").unwrap();
+            std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o555)).unwrap();
+            if std::fs::write(previous.join("probe"), "").is_ok() {
+                return; // root ignores the mode
+            }
+            check_runtime_of(Some(bin.clone())).unwrap();
+            assert_eq!(RUNTIME.lock().unwrap().ready.as_deref(), Some(NEW));
+            for round in 0..3 {
+                update_runtime();
+                settle();
+                let said = texts();
+                assert!(said.is_empty(), "round {round}: Busy says nothing: {said:?}");
+                let r = RUNTIME.lock().unwrap();
+                assert_eq!((r.ready.as_deref(), r.bin.as_deref(), r.failed.as_deref()), (Some(NEW), Some(bin.as_path()), None), "round {round}");
+                drop(r);
+                assert_eq!(runtime::version(&bin).as_deref(), Some("0.9.16"), "round {round}");
+            }
+            std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let work = bin.with_file_name("h0x.download");
+            std::fs::create_dir_all(work.join("crashed")).unwrap();
+            std::fs::write(work.join("crashed").join("h0x"), "half").unwrap();
+            update_runtime();
+            settle();
+            assert_eq!(texts(), vec![("success", format!("Runtime updated to {NEW}"))]);
+            assert_eq!(runtime::version(&bin).as_deref(), Some(NEW));
+            assert_eq!(runtime::version(&previous).as_deref(), Some("0.9.16"));
+            assert!(!work.exists(), "the download folder is gone");
+            update_runtime();
+            settle();
+            let said = texts();
+            assert!(said.is_empty(), "nothing more to do: {said:?}");
+            assert!(!bin.with_file_name("h0x.asked").exists(), "a sibling is never asked to update itself");
+            assert!(asked.lock().unwrap().iter().any(|p| p == "/rt/dl/h0x-new"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// One failed sibling update for `NEW`: one notice, then no retry of that version.
+        #[cfg(unix)]
+        fn fails_once(name: &str, says: &str, leftover_file: bool) {
+            let asked = runtime_site(says);
+            let (dir, bin) = installed_runtime(name, true, "{}");
+            let work = bin.with_file_name("h0x.download");
+            if leftover_file {
+                std::fs::write(&work, "left by a crash").unwrap();
+            }
+            check_runtime_of(Some(bin.clone())).unwrap();
+            update_runtime();
+            settle();
+            assert_eq!(texts(), vec![("error", "Runtime update failed. A report was sent.".to_owned())]);
+            assert_eq!(RUNTIME.lock().unwrap().failed.as_deref(), Some(NEW));
+            assert_eq!(runtime::version(&bin).as_deref(), Some("0.9.16"), "the old runtime stays");
+            assert!(!runtime::previous(&bin).exists());
+            assert!(!work.is_dir(), "no download folder is left");
+            let downloads = || asked.lock().unwrap().iter().filter(|p| p.as_str() == "/rt/dl/h0x-new").count();
+            let before = downloads();
+            for round in 0..3 {
+                check_runtime_of(Some(bin.clone())).unwrap();
+                assert_eq!(RUNTIME.lock().unwrap().ready, None, "round {round}: the failed version is not offered again");
+                update_runtime();
+                settle();
+                let said = texts();
+                assert!(said.is_empty(), "round {round}: {said:?}");
+            }
+            assert_eq!(downloads(), before, "no retry loop");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Edge: Failed once per version (a download that runs as the wrong version).
+        #[cfg(unix)]
+        #[test]
+        fn a_sibling_download_of_the_wrong_version_fails_once_and_is_not_retried() {
+            if own_home("a_sibling_download_of_the_wrong_version_fails_once_and_is_not_retried") {
+                fails_once("own e2e wrong", "0.9.99", false);
+            }
+        }
+
+        // Edge: `runtime/h0x.download` left behind as a file.
+        #[cfg(unix)]
+        #[test]
+        fn a_download_path_left_as_a_file_fails_once_and_is_not_retried() {
+            if own_home("a_download_path_left_as_a_file_fails_once_and_is_not_retried") {
+                fails_once("own e2e file", NEW, true);
+            }
+        }
+
+        // AC: another location -> `h0x update --yes --json`; its unmanaged refusal: no notice, no failure.
+        #[cfg(unix)]
+        #[test]
+        fn a_runtime_elsewhere_is_asked_to_update_itself_and_its_refusal_is_quiet() {
+            if !own_home("a_runtime_elsewhere_is_asked_to_update_itself_and_its_refusal_is_quiet") {
+                return;
+            }
+            let asked = runtime_site(NEW);
+            let refusal = r#"{"updated":false,"error":"h0x in /x is not managed by the h0x installer; update it with what installed it"}"#;
+            let (dir, bin) = installed_runtime("own e2e elsewhere", false, refusal);
+            check_runtime_of(Some(bin.clone())).unwrap();
+            assert_eq!(RUNTIME.lock().unwrap().ready.as_deref(), Some(NEW));
+            update_runtime();
+            settle();
+            assert!(PathBuf::from(format!("{}.asked", bin.display())).exists(), "h0x update ran");
+            let said = texts();
+            assert!(said.is_empty(), "{said:?}");
+            assert_eq!(RUNTIME.lock().unwrap().failed, None);
+            assert!(!asked.lock().unwrap().iter().any(|p| p == "/rt/dl/h0x-new"), "the app downloads nothing for it");
+            assert_eq!(runtime::version(&bin).as_deref(), Some("0.9.16"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
