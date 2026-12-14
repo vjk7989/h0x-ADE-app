@@ -2864,11 +2864,13 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let file = asset_file(work);
         assert_eq!(file, work.join("asset.bin"));
         assert_eq!(file.parent(), Some(work));
-        // A hostile URL's last segment never reaches the path.
-        for url in [r"https://github.com/o/r/releases/download/v1/..\h0x.exe", "https://github.com/o/r/releases/download/v1/../h0x"] {
-            let name = url.rsplit('/').next().unwrap();
-            assert!(name.contains(".."));
-            assert_eq!(asset_file(work), file, "{url}");
+        // The URL is not an input: whatever its last segment (`..\h0x.exe`, `../h0x`), the file is
+        // `asset.bin` directly inside the work folder, never outside it.
+        for work in [Path::new("runtime/h0x.download"), Path::new("/opt/Hyper Ox/runtime/h0x.download")] {
+            let file = asset_file(work);
+            assert_eq!(file, work.join("asset.bin"));
+            assert_eq!(file.parent(), Some(work));
+            assert!(!file.components().any(|c| c == std::path::Component::ParentDir));
         }
     }
 
