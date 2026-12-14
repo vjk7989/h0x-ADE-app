@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.46] - 2026-12-14
+
+Agent security (Enterprise preview) and runtime updates for HyperOx installed on another drive. Bundles h0x-core 0.1.25.
+
 ### Added
 
 - Settings → Security: Safe agents checks the commands Claude Code runs in HyperOx (Enterprise).
