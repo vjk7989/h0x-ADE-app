@@ -15800,6 +15800,11 @@ fn skills_buttons(ids: &[&str]) -> String {
 }
 
 // Runs `body` as a press three timer ticks in, once the page's opening reads are done.
+// A press that comes after two draws of the page (6 timer ticks), for the id-keyed handlers drawing registers.
+fn after_draws(body: &str) -> String {
+    format!("let n = 0; const go = (_e, cx) => {{ if (++n < 6) {{ this.press = go; return; }} {body} }}; this.press = go;")
+}
+
 fn skills_later(body: &str) -> String {
     format!("this.press = () => {{ this.press = () => {{ this.press = (_e, cx) => {{ {body} }}; }}; }};")
 }
@@ -16268,14 +16273,15 @@ fn the_test_only_press_runs_the_handler_a_click_runs_and_ignores_unknown_ids(cx:
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let replies = [("safe status", safe_status(true, Value::Null))];
-    // Handlers are registered as the page is drawn, so the press comes a few ticks later. The harness names the
+    // Handlers are registered as the page is drawn, and the harness draws only between its 150 ms steps (3 timer
+    // ticks each), so the press waits 6 ticks: skills_later's 3 all fall before the first draw. The harness names the
     // switch by its state (st-sec-safe-off), which is the id it is drawn with here; the real id is st-sec-safe.
-    let press = skills_later("this.pressId('nothing-here', cx); this.pressId('st-sec-safe-off', cx);");
+    let press = after_draws("this.pressId('nothing-here', cx); this.pressId('st-sec-safe-off', cx);");
     let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &press, 5);
     assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "safe_agents = \"log\"\nenterprise_preview = true\n".to_string())], "the same write the switch's click makes");
     assert!(trees.last().unwrap().contains("st-sec-safe-on"), "{}", trees.last().unwrap());
     // On, then pressed again: the key is gone.
-    let press = skills_later("this.pressId('st-sec-safe-on', cx);");
+    let press = after_draws("this.pressId('st-sec-safe-on', cx);");
     let (_, calls) = security_page(cx, &staged, Some("enterprise_preview = true\nsafe_agents = \"log\"\n"), &replies, &press, 5);
     assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "enterprise_preview = true\n".to_string())]);
 }
