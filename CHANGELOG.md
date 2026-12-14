@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- HyperOx keeps an h0x runtime installed beside it up to date itself, instead of reporting a failed runtime update.
+
 ## [0.1.45] - 2026-12-06
 
 The phone panel's Cloudflare link stays up longer. Bundles h0x-core 0.1.24.

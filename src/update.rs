@@ -645,8 +645,58 @@ mod runtime {
         parse(&out.stdout).map_err(|e| format!("{e} {}", String::from_utf8_lossy(&out.stderr).trim()).trim().to_owned())
     }
 
-    fn program() -> &'static str {
+    pub fn program() -> &'static str {
         if cfg!(windows) { "h0x.exe" } else { "h0x" }
+    }
+
+    /// The install folders a runtime may sit beside: the app's, the core's.
+    fn installs() -> Vec<PathBuf> {
+        super::root().into_iter().chain(crate::core_bin::path().parent().map(Path::to_path_buf)).collect()
+    }
+
+    /// `bin` is the `runtime/h0x` beside one of `installs`: hand-placed with the app, so the app
+    /// keeps it up to date (a runtime under `~/.h0x/packages` or on another PATH entry is not).
+    pub fn sibling(bin: &Path, installs: &[&Path]) -> bool {
+        installs.iter().filter_map(|dir| dir.parent()).any(|parent| same_key(&parent.join("runtime").join(program())) == same_key(bin))
+    }
+
+    /// `bin` is beside this app or its core.
+    pub fn beside_app(bin: &Path) -> bool {
+        let installs = installs();
+        sibling(bin, &installs.iter().map(PathBuf::as_path).collect::<Vec<_>>())
+    }
+
+    /// Where the replaced runtime is kept: `h0x.previous(.exe)` beside `bin`.
+    pub fn previous(bin: &Path) -> PathBuf {
+        bin.with_file_name(format!("h0x.previous{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    /// A file held by a running program: Windows sharing or lock violation, Unix busy. No other
+    /// error means "in use".
+    pub fn in_use(e: &std::io::Error) -> bool {
+        if cfg!(windows) { matches!(e.raw_os_error(), Some(32 | 33)) } else { matches!(e.raw_os_error(), Some(16 | 26)) }
+    }
+
+    /// The runtime's refusal to update a copy its installer did not put there.
+    pub fn unmanaged(error: &str) -> bool {
+        error.contains("is not managed by the h0x installer")
+    }
+
+    /// The latest release in a runtime `latest.json`: its version, the asset for `target`
+    /// (`windows-x86_64`) and that asset's checksum.
+    pub struct Asset {
+        pub version: String,
+        pub url: String,
+        pub sha: String,
+    }
+
+    pub fn asset(manifest: &str, target: &str) -> Result<Asset, String> {
+        let value: serde_json::Value = serde_json::from_str(manifest).map_err(|e| format!("runtime latest.json: {e}"))?;
+        let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+        match (text(&value["version"]), text(&value["assets"][target]), text(&value["sha256"][target])) {
+            (Some(version), Some(url), Some(sha)) => Ok(Asset { version, url, sha }),
+            _ => Err(format!("runtime latest.json: no {target} release")),
+        }
     }
 
     /// Where a runtime may be, best first: `runtime/h0x` beside each given install folder (the
@@ -666,9 +716,8 @@ mod runtime {
     /// The first candidate that is a HyperOx runtime (`--version` says `h0x X.Y.Z`); a foreign
     /// `h0x` earlier on PATH is skipped without a word.
     pub fn find() -> Option<PathBuf> {
-        let app = super::root();
-        let core = crate::core_bin::path();
-        let installs: Vec<&Path> = app.as_deref().into_iter().chain(core.parent()).collect();
+        let installs = installs();
+        let installs: Vec<&Path> = installs.iter().map(PathBuf::as_path).collect();
         candidates(&std::env::var_os("PATH").unwrap_or_default(), &installs).into_iter().find(|bin| version(bin).is_some())
     }
 
@@ -692,9 +741,8 @@ mod runtime {
 
     /// A path as a comparison key: no `\\?\` prefix, and no case on Windows.
     pub fn same_key(path: &Path) -> String {
-        let text = path.to_string_lossy();
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        if cfg!(windows) { text.replace('/', "\\").to_lowercase() } else { text.to_owned() }
+        let (text, _) = super::unverbatim(path);
+        if cfg!(windows) { text.replace('/', "\\").to_lowercase() } else { text }
     }
 
     pub fn version(bin: &Path) -> Option<String> {
@@ -762,7 +810,163 @@ fn latest_runtime_for(bin: &Path) -> Result<Option<String>, String> {
     Ok(newer(&latest, &have).then_some(latest))
 }
 
-/// `h0x update --yes --json`, in the background, for a newer runtime found by the check.
+/// How a runtime update ended.
+#[derive(Debug, PartialEq)]
+enum Ended {
+    /// Now at this version (`None`: the runtime did not say).
+    Updated(Option<String>),
+    /// Nothing to do: already current, deferred, or not ours to update.
+    Current,
+    /// The runtime is in use: nothing changed, try again on the next idle round.
+    Busy,
+    Failed(String),
+    /// The new runtime failed, the old one was put back.
+    RolledBack(String),
+}
+
+/// What `h0x update --yes --json` came to. A runtime its installer does not manage (a hand-placed
+/// copy) refuses, and is left to the app's own update beside it: no failure.
+fn ended(result: Result<runtime::Update, String>) -> Ended {
+    match result {
+        Err(e) if runtime::unmanaged(&e) => Ended::Current,
+        Err(e) => Ended::Failed(e),
+        Ok(update) => match update.failure() {
+            Some((_, e)) if runtime::unmanaged(&e) => Ended::Current,
+            Some((true, e)) => Ended::RolledBack(e),
+            Some((false, e)) => Ended::Failed(e),
+            None if update.updated => Ended::Updated(update.to),
+            None => Ended::Current,
+        },
+    }
+}
+
+/// Where a runtime download is written: a fixed name in `work`, never one taken from the URL.
+fn asset_file(work: &Path) -> PathBuf {
+    work.join("asset.bin")
+}
+
+/// Downloads the runtime release `asset` (checked: checksum and release signature) into `work`
+/// and returns the `h0x` executable in it (on Windows `COMPANIONS` are beside it).
+fn unpack_runtime(asset: &runtime::Asset, work: &Path) -> Result<PathBuf, String> {
+    let bytes = download(&asset.url, &asset_file(work), "600")?;
+    if sha256(&bytes) != asset.sha.to_ascii_lowercase() {
+        return Err("the download is damaged (checksum mismatch)".into());
+    }
+    let exe = work.join(runtime::program());
+    if cfg!(windows) {
+        // A zip with h0x.exe, conpty/ and THIRD-PARTY-NOTICES/.
+        let home = crate::mods::ensure_app_dir().map_err(|e| format!("{}: {e}", crate::mods::app_dir().display()))?;
+        let (sealed_dir, sealed) = seal(&home, &bytes, "h0x.zip")?;
+        let extracted = run(crate::spawn::command(system("tar")).arg("-xf").arg(&sealed).arg("-C").arg(work));
+        let _ = std::fs::remove_dir_all(&sealed_dir);
+        extracted?;
+    } else {
+        std::fs::write(&exe, &bytes).map_err(|e| format!("{}: {e}", exe.display()))?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    exe.is_file().then_some(exe).ok_or_else(|| "the download holds no h0x".to_owned())
+}
+
+/// What ships beside `h0x.exe` in the Windows release zip: the ConPTY files a runtime is built
+/// against and the notices. They are replaced together with it.
+const COMPANIONS: [&str; 2] = ["conpty", "THIRD-PARTY-NOTICES"];
+
+/// Puts `staged` in place of `bin`, and the `COMPANIONS` found beside `staged` in place of
+/// those beside `bin` (added if missing), keeping each replaced one as `<name>.previous`.
+/// `version_of` is what the new `bin` then reports; anything but `version` puts everything back.
+/// `mv` renames (it fails while a running h0x or terminal holds the file: then nothing has
+/// changed and it is `Busy`).
+fn swap_runtime(bin: &Path, staged: &Path, version: &str, version_of: impl Fn(&Path) -> Option<String>, mv: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Ended {
+    let (from, to) = (staged.parent().unwrap_or(Path::new("")), bin.parent().unwrap_or(Path::new("")));
+    let moving: Vec<&str> = COMPANIONS.iter().copied().filter(|name| from.join(name).is_dir()).collect();
+    let old = |name: &str| to.join(format!("{name}.previous"));
+    let previous = runtime::previous(bin);
+    let remove = |path: &Path| match if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) } {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    // Puts back what `asided` moved away and takes out what `placed` brought in.
+    let restore = |asided: &[&str], placed: &[&str]| {
+        for name in placed {
+            let _ = std::fs::remove_dir_all(to.join(name));
+        }
+        for name in asided {
+            let _ = mv(&old(name), &to.join(name));
+        }
+        let _ = std::fs::remove_file(bin);
+        mv(&previous, bin)
+    };
+    // A copy in use (Windows: sharing or lock violation) cannot be removed or moved: wait. Any
+    // other error is a failure.
+    let stuck = |e: std::io::Error, what: &Path| if runtime::in_use(&e) { Ended::Busy } else { Ended::Failed(format!("{}: {e}", what.display())) };
+    for path in moving.iter().map(|name| old(name)).chain([previous.clone()]) {
+        if let Err(e) = remove(&path) {
+            return stuck(e, &path);
+        }
+    }
+    if let Err(e) = mv(bin, &previous) {
+        return stuck(e, bin);
+    }
+    let mut asided = Vec::new();
+    for name in &moving {
+        if to.join(name).exists() {
+            if let Err(e) = mv(&to.join(name), &old(name)) {
+                let _ = restore(&asided, &[]);
+                return stuck(e, &to.join(name));
+            }
+            asided.push(*name);
+        }
+    }
+    let mut placed = Vec::new();
+    let put = mv(staged, bin).and_then(|()| moving.iter().try_for_each(|name| mv(&from.join(name), &to.join(name)).map(|()| placed.push(*name))));
+    if let Err(e) = put {
+        let _ = restore(&asided, &placed);
+        return Ended::Failed(format!("cannot put the new runtime in place: {e}"));
+    }
+    if version_of(bin).as_deref().map(bare) == Some(bare(version)) {
+        return Ended::Updated(Some(version.to_owned()));
+    }
+    match restore(&asided, &placed) {
+        Ok(()) => Ended::RolledBack(format!("the new runtime doesn't run as {version}")),
+        Err(e) => Ended::Failed(format!("the new runtime doesn't run as {version}, and the previous one is not back: {e}")),
+    }
+}
+
+/// Updates the runtime beside the app itself: the newest signed release for this OS, kept
+/// only if it runs as that version.
+fn update_beside(bin: &Path) -> Ended {
+    let asset = match first_ok(&runtime_sources(), |releases| runtime::asset(&curl_text(&format!("{releases}/latest/download/latest.json"))?, &target())) {
+        Ok(asset) => asset,
+        Err(e) => return Ended::Failed(e),
+    };
+    let Some(have) = runtime::version(bin) else { return Ended::Failed("h0x --version doesn't run".into()) };
+    if !newer(&asset.version, &have) {
+        return Ended::Current;
+    }
+    let work = bin.with_file_name("h0x.download");
+    // A leftover of a crashed run: a folder, or a file.
+    let cleared = if work.is_dir() { std::fs::remove_dir_all(&work) } else { std::fs::remove_file(&work) };
+    if let Err(e) = cleared.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+        return Ended::Failed(format!("{}: {e}", work.display()));
+    }
+    let ended = std::fs::create_dir_all(&work)
+        .map_err(|e| format!("{}: {e}", work.display()))
+        .and_then(|()| unpack_runtime(&asset, &work))
+        .and_then(|staged| match runtime::version(&staged) {
+            Some(v) if bare(&v) == bare(&asset.version) => Ok(staged),
+            _ => Err(format!("the download doesn't run as {}", asset.version)),
+        });
+    let ended = match ended {
+        Ok(staged) => swap_runtime(bin, &staged, &asset.version, runtime::version, |a, b| std::fs::rename(a, b)),
+        Err(e) => Ended::Failed(e),
+    };
+    let _ = std::fs::remove_dir_all(&work);
+    ended
+}
+
+/// The runtime update, in the background, for a newer runtime found by the check: the app's
+/// own for a runtime beside it, else `h0x update --yes --json`.
 fn update_runtime() {
     let (version, bin) = {
         let mut r = RUNTIME.lock().unwrap();
@@ -780,31 +984,32 @@ fn update_runtime() {
     std::thread::spawn(move || {
         let from = runtime::version(&bin).unwrap_or_default();
         let started = unix_now();
-        let result = runtime::run(&bin);
+        let result = if runtime::beside_app(&bin) { update_beside(&bin) } else { ended(runtime::run(&bin)) };
         let mut r = RUNTIME.lock().unwrap();
         r.updating = false;
-        let failure = match &result {
-            Ok(update) => update.failure(),
-            Err(e) => Some((false, e.clone())),
-        };
-        match (failure, result) {
-            (Some((rolled_back, error)), _) => {
-                r.failed = Some(version.clone());
-                crate::analytics::report("runtime_update_failed", if rolled_back { "rollback" } else { "update" }, &error);
-                if rolled_back {
-                    crate::events::update_rolled_back("runtime", known(Some(from.as_str())), &version);
-                    notify("error", rolled_back_text("Runtime", &version, &from));
-                } else {
-                    notify("error", "Runtime update failed. A report was sent.".into());
-                }
+        match result {
+            Ended::Busy => {
+                r.ready = Some(version);
+                r.bin = Some(bin);
             }
-            (None, Ok(update)) if update.updated => {
-                let to = update.to.unwrap_or(version);
+            Ended::Failed(error) => {
+                r.failed = Some(version);
+                crate::analytics::report("runtime_update_failed", "update", &error);
+                notify("error", "Runtime update failed. A report was sent.".into());
+            }
+            Ended::RolledBack(error) => {
+                r.failed = Some(version.clone());
+                crate::analytics::report("runtime_update_failed", "rollback", &error);
+                crate::events::update_rolled_back("runtime", known(Some(from.as_str())), &version);
+                notify("error", rolled_back_text("Runtime", &version, &from));
+            }
+            Ended::Updated(to) => {
+                let to = to.unwrap_or(version);
                 crate::events::update_applied("runtime", known(Some(from.as_str())), &to, unix_now().saturating_sub(started));
                 notify("success", format!("Runtime updated to {to}"));
             }
             // Deferred, or nothing to do: the next check looks again.
-            _ => {}
+            Ended::Current => {}
         }
     });
 }
@@ -1038,10 +1243,15 @@ fn version_of(app: &Path) -> Option<String> {
 /// `a` is a later version than `b` (semver: a release comes after its pre-releases,
 /// pre-release parts compare one by one, numbers numerically and before words;
 /// `+build` is ignored).
+/// A version without its leading `v`.
+fn bare(version: &str) -> &str {
+    version.trim_start_matches('v')
+}
+
 pub(crate) fn newer(a: &str, b: &str) -> bool {
     use std::cmp::Ordering::{Equal, Greater, Less};
     fn parts(v: &str) -> (Vec<u64>, Option<&str>) {
-        let v = v.trim_start_matches('v');
+        let v = bare(v);
         let v = v.split_once('+').map_or(v, |(v, _)| v);
         let (core, pre) = v.split_once('-').map_or((v, None), |(c, p)| (c, Some(p)));
         (core.split('.').map(|n| n.parse().unwrap_or(0)).collect(), pre)
@@ -1107,18 +1317,19 @@ pub(crate) fn inside_install(path: &Path) -> bool {
     install.is_some_and(|install| within(path, &install))
 }
 
+/// Drops the verbatim prefix (`\\?\C:\x` is `C:\x`, `\\?\UNC\s\x` is `\\s\x`);
+/// true when the result is a network path.
+fn unverbatim(p: &Path) -> (String, bool) {
+    let s = p.to_string_lossy();
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned(),
+    };
+    let unc = cfg!(windows) && (s.starts_with(r"\\") || s.starts_with("//"));
+    (s, unc)
+}
+
 fn within(path: &Path, install: &Path) -> bool {
-    /// Drops the verbatim prefix (`\\?\C:\x` is `C:\x`, `\\?\UNC\s\x` is `\\s\x`);
-    /// true when the result is a network path.
-    fn unverbatim(p: &Path) -> (String, bool) {
-        let s = p.to_string_lossy();
-        let s = match s.strip_prefix(r"\\?\UNC\") {
-            Some(rest) => format!(r"\\{rest}"),
-            None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned(),
-        };
-        let unc = cfg!(windows) && (s.starts_with(r"\\") || s.starts_with("//"));
-        (s, unc)
-    }
     /// The nearest existing ancestor resolved, the rest appended as written.
     fn resolved(p: &Path) -> PathBuf {
         let mut tail = Vec::new();
@@ -2498,6 +2709,241 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(std::fs::read_to_string(root.join("previous")).unwrap(), "keep me");
         assert!(!beside(&root, ".previous").exists());
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    fn runtime_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("h0x-runtime-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_runtime_beside_the_app_is_ours_to_update_and_no_other_is() {
+        let app = Path::new("C:/Program Files/Hyper Ox/h0x-ade");
+        let core = Path::new("C:/Program Files/Hyper Ox/core");
+        let exe = if cfg!(windows) { "h0x.exe" } else { "h0x" };
+        let beside = |dir: &str| Path::new(dir).join(exe);
+        assert!(runtime::sibling(&beside("C:/Program Files/Hyper Ox/runtime"), &[app]));
+        assert!(runtime::sibling(&beside("C:/Program Files/Hyper Ox/runtime"), &[Path::new("D:/x/y"), core]));
+        assert!(!runtime::sibling(&beside("C:/Users/me with space/.h0x/packages/runtime"), &[app]));
+        assert!(!runtime::sibling(&beside("C:/Program Files/Hyper Ox/bin"), &[app]));
+        assert!(!runtime::sibling(&beside("C:/Program Files/Hyper Ox/runtime/x"), &[app]));
+        assert!(!runtime::sibling(&beside("C:/Program Files/Hyper Ox/runtime"), &[]));
+        assert!(!runtime::sibling(&beside("C:/Program Files/Hyper Ox/runtime"), &[Path::new("")]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_runtime_beside_the_app_matches_with_backslashes_case_and_spaces() {
+        let app = Path::new(r"C:\Program Files\Hyper Ox\h0x-ade");
+        assert!(runtime::sibling(Path::new(r"c:\program files\hyper ox\runtime\H0X.EXE"), &[app]));
+        assert!(runtime::sibling(Path::new(r"\\?\C:\Program Files\Hyper Ox\runtime\h0x.exe"), &[app]));
+        assert!(!runtime::sibling(Path::new(r"C:\Program Files\Hyper Ox\runtime2\h0x.exe"), &[app]));
+        assert_eq!(runtime::previous(Path::new(r"C:\Program Files\Hyper Ox\runtime\h0x.exe")), Path::new(r"C:\Program Files\Hyper Ox\runtime\h0x.previous.exe"));
+    }
+
+    #[test]
+    fn the_runtime_release_for_this_os_comes_from_its_signed_manifest() {
+        let manifest = r#"{"version":"0.9.17","assets":{"windows-x86_64":"https://github.com/o/r/releases/download/v0.9.17/h0x-windows-x86_64.zip"},"sha256":{"windows-x86_64":"ab12"}}"#;
+        let asset = runtime::asset(manifest, "windows-x86_64").unwrap();
+        assert_eq!((asset.version.as_str(), asset.sha.as_str()), ("0.9.17", "ab12"));
+        assert!(asset.url.ends_with("/h0x-windows-x86_64.zip"));
+        assert!(runtime::asset(manifest, "linux-aarch64").is_err());
+        assert!(runtime::asset(r#"{"assets":{},"sha256":{}}"#, "windows-x86_64").is_err());
+        assert!(runtime::asset("", "windows-x86_64").is_err());
+        // Newer updates; the same version or an older release leaves the runtime alone.
+        assert!(newer("0.9.17", "0.9.16") && !newer("0.9.17", "0.9.17") && !newer("0.9.16", "0.9.17"));
+    }
+
+    #[test]
+    fn an_unmanaged_runtime_is_skipped_without_a_failure_and_real_failures_still_count() {
+        let reply = |text: &str| ended(runtime::parse(text.as_bytes()));
+        let refusal = r#"{"updated":false,"error":"h0x in C:\\Program Files\\Hyper Ox\\runtime is not managed by the h0x installer; update it with what installed it"}"#;
+        assert_eq!(reply(refusal), Ended::Current);
+        assert_eq!(ended(Err("h0x in /opt/h0x is not managed by the h0x installer; update it".into())), Ended::Current);
+        assert_eq!(reply(r#"{"updated":false,"error":"offline"}"#), Ended::Failed("offline".into()));
+        assert_eq!(reply(r#"{"updated":false,"rolled_back":true,"error":"bad"}"#), Ended::RolledBack("bad".into()));
+        assert_eq!(reply(r#"{"updated":true,"to":"0.9.17"}"#), Ended::Updated(Some("0.9.17".into())));
+        assert_eq!(reply(r#"{"updated":false}"#), Ended::Current);
+        assert_eq!(ended(Err("cannot run h0x update: gone".into())), Ended::Failed("cannot run h0x update: gone".into()));
+    }
+
+    #[test]
+    fn a_runtime_that_runs_as_the_new_version_replaces_the_old_and_keeps_it_as_previous() {
+        let dir = runtime_dir("swap ok");
+        let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+        std::fs::write(&bin, "old").unwrap();
+        std::fs::write(&staged, "new").unwrap();
+        let seen = |p: &Path| std::fs::read_to_string(p).ok().filter(|t| t == "new").map(|_| "0.9.17".to_owned());
+        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", seen, |a, b| std::fs::rename(a, b)), Ended::Updated(Some("0.9.17".into())));
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(runtime::previous(&bin)).unwrap(), "old");
+        // A second update replaces the earlier previous.
+        std::fs::write(&staged, "new").unwrap();
+        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", seen, |a, b| std::fs::rename(a, b)), Ended::Updated(Some("0.9.17".into())));
+        assert_eq!(std::fs::read_to_string(runtime::previous(&bin)).unwrap(), "new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_runtime_that_fails_or_reports_the_wrong_version_is_rolled_back() {
+        let dir = runtime_dir("swap back");
+        let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+        for reported in [None, Some("0.9.16".to_owned())] {
+            std::fs::write(&bin, "old").unwrap();
+            std::fs::write(&staged, "new").unwrap();
+            let ended = swap_runtime(&bin, &staged, "0.9.17", |_| reported.clone(), |a, b| std::fs::rename(a, b));
+            assert_eq!(ended, Ended::RolledBack("the new runtime doesn't run as 0.9.17".into()));
+            assert_eq!(std::fs::read_to_string(&bin).unwrap(), "old");
+            assert!(!runtime::previous(&bin).exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_runtime_in_use_is_left_alone_to_be_tried_again_and_a_missing_download_restores_it() {
+        let dir = runtime_dir("swap busy");
+        let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+        std::fs::write(&bin, "old").unwrap();
+        std::fs::write(&staged, "new").unwrap();
+        // The running exe cannot be moved aside.
+        let held = |_: &Path, _: &Path| Err(in_use_error());
+        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run"), held), Ended::Busy);
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "new");
+        // The new file is gone: nothing was lost, and it is a failure.
+        std::fs::remove_file(&staged).unwrap();
+        let ended = swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run"), |a, b| std::fs::rename(a, b));
+        assert!(matches!(ended, Ended::Failed(ref e) if e.starts_with("cannot put the new runtime in place")), "{ended:?}");
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "old");
+        assert!(!runtime::previous(&bin).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A runtime folder: `h0x` and a `conpty` with `old`; and a download folder with `new` ones.
+    fn runtime_with_conpty(name: &str, old_conpty: bool) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = runtime_dir(name);
+        let (bin, work) = (dir.join(runtime::program()), dir.join("h0x.download"));
+        std::fs::create_dir_all(work.join("conpty")).unwrap();
+        std::fs::create_dir_all(work.join("THIRD-PARTY-NOTICES")).unwrap();
+        std::fs::write(work.join("h0x"), "new").unwrap();
+        std::fs::write(work.join("conpty/conpty.dll"), "new").unwrap();
+        std::fs::write(work.join("THIRD-PARTY-NOTICES/n.md"), "new").unwrap();
+        std::fs::write(&bin, "old").unwrap();
+        if old_conpty {
+            std::fs::create_dir_all(dir.join("conpty")).unwrap();
+            std::fs::write(dir.join("conpty/conpty.dll"), "old").unwrap();
+        }
+        (dir, bin, work.join("h0x"))
+    }
+
+    /// What a held file reports: a sharing violation (Windows) or EBUSY.
+    fn in_use_error() -> std::io::Error {
+        std::io::Error::from_raw_os_error(if cfg!(windows) { 32 } else { 16 })
+    }
+
+    #[test]
+    fn only_a_held_file_is_in_use_and_every_other_error_is_a_failure() {
+        assert!(runtime::in_use(&in_use_error()));
+        assert!(runtime::in_use(&std::io::Error::from_raw_os_error(if cfg!(windows) { 33 } else { 26 })));
+        assert!(!runtime::in_use(&std::io::ErrorKind::PermissionDenied.into()));
+        assert!(!runtime::in_use(&std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 })));
+        let (dir, bin, staged) = runtime_with_conpty("denied", true);
+        let denied = |_: &Path, _: &Path| Err(std::io::ErrorKind::PermissionDenied.into());
+        let ended = swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run"), denied);
+        assert!(matches!(ended, Ended::Failed(_)), "{ended:?}");
+        assert_eq!(text(bin).as_deref(), Some("old"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_download_is_written_under_a_fixed_name_in_the_work_folder_whatever_the_url_ends_with() {
+        let work = Path::new("C:/Apps/Hyper Ox/runtime/h0x.download");
+        let file = asset_file(work);
+        assert_eq!(file, work.join("asset.bin"));
+        assert_eq!(file.parent(), Some(work));
+        // The URL is not an input: whatever its last segment (`..\h0x.exe`, `../h0x`), the file is
+        // `asset.bin` directly inside the work folder, never outside it.
+        for work in [Path::new("runtime/h0x.download"), Path::new("/opt/Hyper Ox/runtime/h0x.download")] {
+            let file = asset_file(work);
+            assert_eq!(file, work.join("asset.bin"));
+            assert_eq!(file.parent(), Some(work));
+            assert!(!file.components().any(|c| c == std::path::Component::ParentDir));
+        }
+    }
+
+    #[test]
+    fn a_leading_v_is_ignored_when_a_new_runtime_reports_its_version() {
+        let (dir, bin, staged) = runtime_with_conpty("v prefix", false);
+        let ended = swap_runtime(&bin, &staged, "v0.9.17", |_| Some("0.9.17".into()), |a, b| std::fs::rename(a, b));
+        assert_eq!(ended, Ended::Updated(Some("v0.9.17".into())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn text(path: PathBuf) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    #[test]
+    fn the_conpty_files_and_notices_are_swapped_with_h0x_or_added_when_missing() {
+        for old_conpty in [true, false] {
+            let (dir, bin, staged) = runtime_with_conpty("conpty swap", old_conpty);
+            let seen = |p: &Path| text(p.to_path_buf()).filter(|t| t == "new").map(|_| "0.9.17".to_owned());
+            assert_eq!(swap_runtime(&bin, &staged, "0.9.17", seen, |a, b| std::fs::rename(a, b)), Ended::Updated(Some("0.9.17".into())));
+            assert_eq!(text(dir.join("conpty/conpty.dll")).as_deref(), Some("new"));
+            assert_eq!(text(dir.join("THIRD-PARTY-NOTICES/n.md")).as_deref(), Some("new"));
+            assert_eq!(text(dir.join("conpty.previous/conpty.dll")).as_deref(), old_conpty.then_some("old"));
+            assert_eq!(text(runtime::previous(&bin)).as_deref(), Some("old"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn conpty_in_use_leaves_everything_as_it_was_for_a_later_retry() {
+        let (dir, bin, staged) = runtime_with_conpty("conpty busy", true);
+        // A running h0x or terminal holds conpty: it cannot be moved aside.
+        let held = |a: &Path, b: &Path| if b.ends_with("conpty.previous") { Err(in_use_error()) } else { std::fs::rename(a, b) };
+        assert_eq!(swap_runtime(&bin, &staged, "0.9.17", |_| panic!("not run"), held), Ended::Busy);
+        assert_eq!(text(bin.clone()).as_deref(), Some("old"));
+        assert_eq!(text(dir.join("conpty/conpty.dll")).as_deref(), Some("old"));
+        assert_eq!(text(staged.clone()).as_deref(), Some("new"));
+        assert!(!runtime::previous(&bin).exists() && !dir.join("conpty.previous").exists());
+        assert!(dir.join("h0x.download/conpty").is_dir() && !dir.join("THIRD-PARTY-NOTICES").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_version_check_puts_h0x_and_conpty_back() {
+        for old_conpty in [true, false] {
+            let (dir, bin, staged) = runtime_with_conpty("conpty back", old_conpty);
+            let ended = swap_runtime(&bin, &staged, "0.9.17", |_| None, |a, b| std::fs::rename(a, b));
+            assert_eq!(ended, Ended::RolledBack("the new runtime doesn't run as 0.9.17".into()));
+            assert_eq!(text(bin.clone()).as_deref(), Some("old"));
+            assert_eq!(text(dir.join("conpty/conpty.dll")).as_deref(), old_conpty.then_some("old"));
+            assert!(!dir.join("THIRD-PARTY-NOTICES").exists());
+            assert!(!runtime::previous(&bin).exists() && !dir.join("conpty.previous").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_runtime_download_with_a_wrong_signature_or_checksum_is_refused_and_nothing_is_kept() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/download/v1/{NAME}", listener.local_addr().unwrap());
+        let routes = Routes::default();
+        release_server(listener, routes.clone());
+        routes.lock().unwrap().insert(format!("/download/v1/{NAME}"), Some(PAYLOAD.to_vec()));
+        let asset = |sha: String| runtime::Asset { version: "0.9.17".into(), url: url.clone(), sha };
+        let work = runtime_dir("download");
+        routes.lock().unwrap().insert(format!("/download/v1/{NAME}.minisig"), Some(OTHER_KEY_SIG.to_vec()));
+        let err = unpack_runtime(&asset(sha256(PAYLOAD)), &work).unwrap_err();
+        assert!(err.contains("not signed by the test key"), "{err}");
+        routes.lock().unwrap().insert(format!("/download/v1/{NAME}.minisig"), Some(SIG.to_vec()));
+        let err = unpack_runtime(&asset("0".repeat(64)), &work).unwrap_err();
+        assert_eq!(err, "the download is damaged (checksum mismatch)");
+        assert!(!work.join(runtime::program()).exists());
         std::fs::remove_dir_all(work).unwrap();
     }
 
@@ -4212,5 +4658,590 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let note = take_pending(&w.pending).expect("the helper leaves a note");
         assert_eq!((note.from.as_str(), note.to.as_str(), note.reason.as_str()), ("0.2.0", "0.1.9", "the new version exited before it started OK"));
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// RT-APP-OWN edge cases: the runtime beside the app, which the app updates itself.
+    mod runtime_own_edges {
+        use super::*;
+
+        const NEW: &str = "0.9.17";
+
+        /// Like `in_own_home`, for a test in this module.
+        fn own_home(name: &str) -> bool {
+            const CHILD: &str = "H0X_TEST_UPDATE_OWN_HOME";
+            if std::env::var_os(CHILD).is_some() {
+                return true;
+            }
+            let home = std::env::temp_dir().join(format!("h0x-ade-rt-own-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("settings.json"), r#"{"share_analytics": false}"#).unwrap();
+            let test = format!("update::tests::runtime_own_edges::{name}");
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"]).env(CHILD, "1").env("H0X_ADE_HOME", &home);
+            for key in ["H0X_ADE_RELEASES_URL", "H0X_CORE_RELEASES_URL", "H0X_RUNTIME_RELEASES_URL", "H0X_ADE_UPDATE_EXPECTED"] {
+                child.env_remove(key);
+            }
+            let out = child.output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            false
+        }
+
+        fn read(path: &Path) -> Option<String> {
+            std::fs::read_to_string(path).ok()
+        }
+
+        fn rename(a: &Path, b: &Path) -> std::io::Result<()> {
+            std::fs::rename(a, b)
+        }
+
+        /// A loopback release site serving `body` at `/dl/<name>`, unsigned (the stub's rule).
+        fn serve(name: &str, body: &[u8]) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let routes = Routes::default();
+            routes.lock().unwrap().insert(format!("/dl/{name}"), Some(body.to_vec()));
+            let asked = release_server(listener, routes);
+            (format!("{base}/dl/{name}"), asked)
+        }
+
+        // AC: a sibling is exactly <app root parent or core dir parent>/runtime/h0x(.exe).
+        #[test]
+        fn a_sibling_is_only_runtime_h0x_beside_an_install_parent() {
+            let base = PathBuf::from(if cfg!(windows) { r"C:\Apps\Hyper Ox" } else { "/opt/Hyper Ox" });
+            let (app, core) = (base.join("h0x-ade"), base.join("core"));
+            let bin = base.join("runtime").join(runtime::program());
+            assert!(runtime::sibling(&bin, &[app.as_path()]));
+            assert!(runtime::sibling(&bin, &[core.as_path()]), "beside the core's folder counts too");
+            let trailing = PathBuf::from(format!("{}/", app.display()));
+            assert!(runtime::sibling(&bin, &[trailing.as_path()]), "a trailing slash on the install is the same folder");
+            assert!(!runtime::sibling(&runtime::previous(&bin), &[app.as_path()]), "the kept previous is not the runtime");
+            assert!(!runtime::sibling(&base.join("runtime").join("h0x.download").join(runtime::program()), &[app.as_path()]), "nor the download");
+            assert!(!runtime::sibling(&base.join("runtime").join("h0x-core"), &[app.as_path()]));
+            assert!(!runtime::sibling(&base.join("runtime"), &[app.as_path()]), "the folder itself");
+            assert!(!runtime::sibling(&app.join("runtime").join(runtime::program()), &[app.as_path()]), "inside the install, not beside it");
+            assert!(!runtime::sibling(&bin, &[Path::new("/")]), "a root install has no parent");
+            assert!(!runtime::sibling(Path::new(""), &[app.as_path()]));
+            assert!(!runtime::sibling(Path::new(""), &[Path::new("")]));
+            assert_eq!(runtime::sibling(&base.join("Runtime").join(runtime::program()), &[app.as_path()]), cfg!(windows), "case counts only off Windows");
+            if cfg!(windows) {
+                assert!(!runtime::sibling(&base.join("runtime").join("h0x"), &[app.as_path()]), "Windows needs h0x.exe");
+            }
+            // Spaces and non-ASCII names.
+            let intl = base.join("Jürgen Ölçer アプリ");
+            let intl_app = intl.join("h0x-ade");
+            assert!(runtime::sibling(&intl.join("runtime").join(runtime::program()), &[intl_app.as_path()]));
+            assert_eq!(runtime::sibling(&base.join("JÜRGEN ÖLÇER アプリ").join("runtime").join(runtime::program()), &[intl_app.as_path()]), cfg!(windows));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_windows_sibling_ignores_verbatim_prefixes_on_either_side_and_mixed_slashes() {
+            let app = Path::new(r"\\?\C:\Apps\Hyper Ox\h0x-ade");
+            assert!(runtime::sibling(Path::new("c:/apps/hyper ox/runtime/H0X.exe"), &[app]));
+            assert!(runtime::sibling(Path::new(r"C:\Apps/Hyper Ox\runtime/h0x.exe"), &[Path::new(r"C:/Apps\Hyper Ox/h0x-ade")]));
+            assert!(!runtime::sibling(Path::new(r"D:\Apps\Hyper Ox\runtime\h0x.exe"), &[app]), "another drive");
+        }
+
+        // AC: "\\?\-insensitive" -- `inside_install` already treats `\\?\UNC\srv\share` as `\\srv\share`.
+        #[cfg(windows)]
+        #[test]
+        fn a_verbatim_unc_runtime_is_the_same_sibling_as_its_plain_unc_spelling() {
+            let app = Path::new(r"\\srv\share\Hyper Ox\h0x-ade");
+            assert!(runtime::sibling(Path::new(r"\\?\UNC\srv\share\Hyper Ox\runtime\h0x.exe"), &[app]));
+            assert!(runtime::sibling(Path::new(r"\\srv\share\Hyper Ox\runtime\h0x.exe"), &[Path::new(r"\\?\UNC\srv\share\Hyper Ox\h0x-ade")]));
+        }
+
+        /// A PATH entry that links (symlink / junction) to the sibling folder: the sibling spelling
+        /// comes first, so it is the one checked and updated; the linked spelling is not a sibling.
+        #[test]
+        fn a_path_entry_linked_to_the_sibling_folder_does_not_take_its_place() {
+            let dir = runtime_dir("own link");
+            let real = dir.join("Hyper Ox");
+            let runtime_folder = real.join("runtime");
+            std::fs::create_dir_all(&runtime_folder).unwrap();
+            std::fs::write(runtime_folder.join(runtime::program()), "h0x").unwrap();
+            let link = dir.join("on path");
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(&runtime_folder, &link).is_ok();
+            #[cfg(windows)]
+            let linked = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&runtime_folder).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+            if !linked {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let app = real.join("h0x-ade");
+            let path = std::env::join_paths([&link]).unwrap();
+            let found = runtime::candidates(&path, &[app.as_path()]);
+            assert_eq!(found.first(), Some(&runtime_folder.join(runtime::program())), "{found:?}");
+            assert!(runtime::sibling(&found[0], &[app.as_path()]));
+            assert!(!runtime::sibling(&link.join(runtime::program()), &[app.as_path()]), "the linked spelling is not compared through the link");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // AC: any other location -> `h0x update --yes --json`; its unmanaged refusal is no failure.
+        #[test]
+        fn only_the_runtime_refusal_is_quiet_and_every_other_reply_keeps_its_meaning() {
+            let reply = |text: &str| ended(runtime::parse(text.as_bytes()));
+            assert_eq!(reply(r#"{"updated":false,"rolled_back":true,"error":"h0x in /x is not managed by the h0x installer"}"#), Ended::Current);
+            assert_eq!(reply(r#"{"updated":false,"error":{"message":"h0x in /x is not managed by the h0x installer"}}"#), Ended::Current);
+            assert_eq!(reply(r#"{"updated":false,"error":"h0x Is Not Managed By The H0X Installer"}"#), Ended::Failed("h0x Is Not Managed By The H0X Installer".into()));
+            assert_eq!(reply(r#"{"updated":true}"#), Ended::Updated(None));
+            assert_eq!(reply(r#"{"updated":true,"error":"half done"}"#), Ended::Failed("half done".into()));
+            assert_eq!(reply(r#"{"updated":false,"rolled_back":true}"#), Ended::RolledBack("rolled back".into()));
+            assert_eq!(reply(""), Ended::Failed("h0x update printed nothing".into()));
+            assert_eq!(reply("  \n"), Ended::Failed("h0x update printed nothing".into()));
+            assert_eq!(reply("Segmentation fault"), Ended::Failed("h0x update: unreadable reply".into()));
+            assert_eq!(reply("[1,2]"), Ended::Failed("h0x update: unreadable reply".into()));
+            assert!(!runtime::unmanaged(""));
+        }
+
+        // Edges: leading `v`, `h0x 0.9.17`, prerelease vs release, equal, garbage, nothing.
+        #[test]
+        fn runtime_versions_read_only_h0x_x_y_z_and_compare_like_semver() {
+            assert_eq!(runtime::version_in("h0x 0.9.17").as_deref(), Some("0.9.17"));
+            assert_eq!(runtime::version_in("h0x 0.9.17\r\n").as_deref(), Some("0.9.17"));
+            assert_eq!(runtime::version_in("  h0x 0.9.17 (abc123 2026-12-01)").as_deref(), Some("0.9.17"));
+            assert_eq!(runtime::version_in("h0x 0.9.18-rc.1").as_deref(), Some("0.9.18-rc.1"));
+            for garbage in ["", "\n", "garbage", "h0x", "h0x ", "0.9.17", "h0x v0.9.17", "h0x 0.9", "h0x 0.9.17.1", "h0x 0.9.x", "h0x-core 0.9.17", "H0X 0.9.17", "h0x .9.17"] {
+                assert_eq!(runtime::version_in(garbage), None, "{garbage:?}");
+            }
+            assert!(newer("0.9.18-rc.1", "0.9.17"), "a prerelease of the next version is newer");
+            assert!(!newer("0.9.17", "0.9.18-rc.1"));
+            assert!(!newer("0.9.17-rc.1", "0.9.17"), "a prerelease is older than its release");
+            assert!(!newer(NEW, NEW), "equal versions: nothing to do");
+            assert!(newer("v0.9.18", "0.9.17") && !newer("v0.9.17", "0.9.17") && !newer("0.9.17", "v0.9.17"), "a leading v is ignored");
+            assert!(newer("0.10.0", "0.9.17"), "numbers, not text");
+        }
+
+        // A runtime binary that prints nothing, garbage, or fails is not a version.
+        #[cfg(unix)]
+        #[test]
+        fn a_runtime_that_prints_nothing_garbage_or_fails_has_no_version() {
+            let dir = runtime_dir("own says");
+            let cases = [
+                ("echo 'h0x 0.9.17'", Some("0.9.17")),
+                ("exit 0", None),
+                ("echo garbage", None),
+                ("echo 'h0x 0.9.17' >&2", None),
+                ("echo 'h0x 0.9.17'; exit 1", None),
+                ("echo 'h0x v0.9.17'", None),
+            ];
+            for (i, (body, says)) in cases.into_iter().enumerate() {
+                let bin = dir.join(format!("h0x-{i}"));
+                fake_exe(&bin, body);
+                assert_eq!(runtime::version(&bin).as_deref(), says, "{body}");
+            }
+            assert_eq!(runtime::version(&dir.join("missing")), None);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        fn manifest(json: &str) -> Result<runtime::Asset, String> {
+            runtime::asset(json, "windows-x86_64")
+        }
+
+        // Edges: target key missing, extra targets, sha256 uppercase/short/missing, bad shapes.
+        #[test]
+        fn the_runtime_manifest_needs_a_version_url_and_checksum_for_the_target() {
+            let full = r#"{"version":"0.9.17","assets":{"linux-x86_64":"https://github.com/a","windows-x86_64":"https://github.com/w.zip","future-os":"x"},"sha256":{"linux-x86_64":"11","windows-x86_64":"ABCDEF","future-os":"x"},"extra":1}"#;
+            let asset = manifest(full).unwrap();
+            assert_eq!((asset.version.as_str(), asset.url.as_str(), asset.sha.as_str()), ("0.9.17", "https://github.com/w.zip", "ABCDEF"));
+            for broken in [
+                r#"{"version":"0.9.17","assets":{"windows-x86_64":"https://github.com/w.zip"},"sha256":{}}"#,
+                r#"{"version":"0.9.17","assets":{},"sha256":{"windows-x86_64":"ab"}}"#,
+                r#"{"version":"0.9.17","assets":{"windows-x86_64":"https://github.com/w.zip"}}"#,
+                r#"{"assets":{"windows-x86_64":"https://github.com/w.zip"},"sha256":{"windows-x86_64":"ab"}}"#,
+                r#"{"version":917,"assets":{"windows-x86_64":"https://github.com/w.zip"},"sha256":{"windows-x86_64":"ab"}}"#,
+                r#"{"version":"0.9.17","assets":{"windows-x86_64":null},"sha256":{"windows-x86_64":"ab"}}"#,
+                r#"{"version":"0.9.17","assets":["https://github.com/w.zip"],"sha256":["ab"]}"#,
+                r#"{"version":"0.9.17","assets":{"WINDOWS-X86_64":"https://github.com/w.zip"},"sha256":{"WINDOWS-X86_64":"ab"}}"#,
+                "[]",
+                "null",
+                "not json",
+                "",
+            ] {
+                assert!(manifest(broken).is_err(), "{broken}");
+            }
+        }
+
+        // Edge: a url that is not https or not on GitHub is refused by download(), before curl runs.
+        #[test]
+        fn a_runtime_asset_off_https_github_is_refused_and_nothing_is_written() {
+            let work = runtime_dir("own untrusted");
+            for url in [
+                "http://github.com/o/r/releases/download/v0.9.17/h0x",
+                "https://evil.example/h0x",
+                "https://github.com.evil.example/h0x",
+                "https://github.com@evil.example/h0x",
+                "https://github.com:8443/h0x",
+                "file:///etc/passwd",
+                "ftp://github.com/h0x",
+                "http://127.0.0.1:0/h0x",
+                "",
+            ] {
+                let asset = runtime::Asset { version: NEW.into(), url: url.into(), sha: sha256(b"") };
+                let err = unpack_runtime(&asset, &work).unwrap_err();
+                assert!(err.ends_with("not an https GitHub URL"), "{url}: {err}");
+            }
+            assert!(std::fs::read_dir(&work).unwrap().next().is_none(), "nothing was written");
+            std::fs::remove_dir_all(work).unwrap();
+        }
+
+        // AC: manifest sha256 per target. Edges: short, empty, padded, another file's.
+        #[test]
+        fn a_short_empty_padded_or_foreign_checksum_is_a_damaged_download() {
+            let (url, _) = serve(NAME, PAYLOAD);
+            let work = runtime_dir("own sha");
+            let good = sha256(PAYLOAD);
+            for sha in [good[..32].to_owned(), String::new(), format!(" {good}"), format!("{good}\n"), sha256(b"other"), format!("{good}00")] {
+                let asset = runtime::Asset { version: NEW.into(), url: url.clone(), sha: sha.clone() };
+                assert_eq!(unpack_runtime(&asset, &work).unwrap_err(), "the download is damaged (checksum mismatch)", "{sha:?}");
+                assert!(!work.join(runtime::program()).exists(), "{sha:?}");
+            }
+            std::fs::remove_dir_all(work).unwrap();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn an_uppercase_checksum_matches_and_the_runtime_is_written_executable() {
+            use std::os::unix::fs::PermissionsExt;
+            let (url, _) = serve(NAME, PAYLOAD);
+            let work = runtime_dir("own sha upper");
+            let asset = runtime::Asset { version: NEW.into(), url, sha: sha256(PAYLOAD).to_ascii_uppercase() };
+            let exe = unpack_runtime(&asset, &work).unwrap();
+            assert_eq!(exe, work.join("h0x"));
+            assert_eq!(std::fs::read(&exe).unwrap(), PAYLOAD);
+            assert_ne!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o111, 0);
+            std::fs::remove_dir_all(work).unwrap();
+        }
+
+        /// A zip archive with `entries` stored uncompressed.
+        #[cfg(windows)]
+        fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut c = !0u32;
+                for &b in data {
+                    c ^= u32::from(b);
+                    for _ in 0..8 {
+                        c = if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                    }
+                }
+                !c
+            }
+            fn put(out: &mut Vec<u8>, parts: &[&[u8]]) {
+                for part in parts {
+                    out.extend_from_slice(part);
+                }
+            }
+            let (mut out, mut central) = (Vec::new(), Vec::new());
+            for &(name, data) in entries {
+                let (offset, crc, size, len) = ((out.len() as u32).to_le_bytes(), crc32(data).to_le_bytes(), (data.len() as u32).to_le_bytes(), (name.len() as u16).to_le_bytes());
+                let (zero16, zero32, v20, date) = (0u16.to_le_bytes(), 0u32.to_le_bytes(), 20u16.to_le_bytes(), 0x21u16.to_le_bytes());
+                // Local header: version 2.0, no flags, stored, 1980-01-01.
+                put(&mut out, &[&0x0403_4b50u32.to_le_bytes(), &v20, &zero16, &zero16, &zero16, &date, &crc, &size, &size, &len, &zero16, name.as_bytes(), data]);
+                put(&mut central, &[&0x0201_4b50u32.to_le_bytes(), &v20, &v20, &zero16, &zero16, &zero16, &date, &crc, &size, &size, &len, &zero16, &zero16, &zero16, &zero16, &zero32, &offset, name.as_bytes()]);
+            }
+            let (at, size, count) = ((out.len() as u32).to_le_bytes(), (central.len() as u32).to_le_bytes(), (entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&central);
+            put(&mut out, &[&0x0605_4b50u32.to_le_bytes(), &0u16.to_le_bytes(), &0u16.to_le_bytes(), &count, &count, &size, &at, &0u16.to_le_bytes()]);
+            out
+        }
+
+        // Edges: zip without h0x.exe, zip-slip `..` entries, a file that is not a zip, a good zip;
+        // the sealed copy in the app home is always removed.
+        #[cfg(windows)]
+        #[test]
+        fn windows_runtime_zips_unpack_only_inside_the_work_folder() {
+            if !own_home("windows_runtime_zips_unpack_only_inside_the_work_folder") {
+                return;
+            }
+            let dir = runtime_dir("own zip");
+            let work = dir.join("runtime").join("h0x.download");
+            let unpack = |body: &[u8]| {
+                let _ = std::fs::remove_dir_all(&work);
+                std::fs::create_dir_all(&work).unwrap();
+                let (url, _) = serve("h0x-windows-x86_64.zip", body);
+                unpack_runtime(&runtime::Asset { version: NEW.into(), url, sha: sha256(body) }, &work)
+            };
+            let new: &[u8] = b"MZ new";
+            let dll: &[u8] = b"dll";
+            let exe = unpack(zip(&[("h0x.exe", new), ("conpty/conpty.dll", dll)]).as_slice()).unwrap();
+            assert_eq!(exe, work.join("h0x.exe"));
+            assert_eq!(std::fs::read(&exe).unwrap(), new);
+            assert_eq!(unpack(zip(&[("conpty/conpty.dll", dll)]).as_slice()).unwrap_err(), "the download holds no h0x");
+            assert!(unpack(PAYLOAD).is_err(), "not a zip");
+            assert!(!work.join("h0x.exe").exists(), "not a zip leaves no runtime");
+            let x: &[u8] = b"x";
+            let slip = zip(&[("h0x.exe", new), ("../escape-fwd.txt", x), ("..\\escape-back.txt", x), ("conpty/../../escape-mid.txt", x), ("../../escape-up2.txt", x)]);
+            let slipped = unpack(slip.as_slice());
+            for outside in [dir.join("runtime"), dir.clone()] {
+                for name in ["escape-fwd.txt", "escape-back.txt", "escape-mid.txt", "escape-up2.txt"] {
+                    assert!(!outside.join(name).exists(), "zip-slip wrote {} ({slipped:?})", outside.join(name).display());
+                }
+            }
+            let home = crate::mods::app_dir();
+            let sealed: Vec<_> = std::fs::read_dir(&home).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("sealed-")).collect();
+            assert!(sealed.is_empty(), "sealed copies left in {}", home.display());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Edge: h0x.previous(.exe) exists and is read-only, or is a folder left behind.
+        #[test]
+        fn a_read_only_or_folder_previous_is_replaced_by_the_old_runtime() {
+            let dir = runtime_dir("own previous");
+            let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+            let seen = |p: &Path| read(p).filter(|t| t == "new").map(|_| NEW.to_owned());
+            let previous = runtime::previous(&bin);
+            for folder in [false, true] {
+                let _ = std::fs::remove_file(&previous);
+                std::fs::write(&bin, "old").unwrap();
+                std::fs::write(&staged, "new").unwrap();
+                let stale = if folder { previous.join("stale.txt") } else { previous.clone() };
+                std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+                std::fs::write(&stale, "stale").unwrap();
+                let mut perms = std::fs::metadata(&stale).unwrap().permissions();
+                perms.set_readonly(true);
+                std::fs::set_permissions(&stale, perms).unwrap();
+                assert_eq!(swap_runtime(&bin, &staged, NEW, seen, rename), Ended::Updated(Some(NEW.into())), "folder: {folder}");
+                assert_eq!(read(&bin).as_deref(), Some("new"));
+                assert_eq!(read(&previous).as_deref(), Some("old"), "folder: {folder}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // AC: run --version, roll back on wrong version. Edges: prerelease, garbage, nothing.
+        #[test]
+        fn only_the_exact_release_version_is_kept() {
+            let dir = runtime_dir("own version");
+            let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+            let cases = [("0.9.18-rc.1", Some("0.9.18-rc.1"), true), (NEW, Some("0.9.18-rc.1"), false), (NEW, Some("garbage"), false), (NEW, Some(""), false), (NEW, None, false), (NEW, Some("0.9.16"), false)];
+            for (wanted, says, kept) in cases {
+                std::fs::write(&bin, "old").unwrap();
+                std::fs::write(&staged, "new").unwrap();
+                let ended = swap_runtime(&bin, &staged, wanted, |_| says.map(str::to_owned), rename);
+                if kept {
+                    assert_eq!(ended, Ended::Updated(Some(wanted.to_owned())));
+                    assert_eq!(read(&bin).as_deref(), Some("new"));
+                } else {
+                    assert_eq!(ended, Ended::RolledBack(format!("the new runtime doesn't run as {wanted}")), "{says:?}");
+                    assert_eq!(read(&bin).as_deref(), Some("old"), "{says:?}");
+                    assert!(!runtime::previous(&bin).exists());
+                }
+                let _ = std::fs::remove_file(runtime::previous(&bin));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // AC: roll back on failure -- when the old one cannot come back it is a failure, and the
+        // old runtime is still kept as previous, not lost.
+        #[test]
+        fn a_rollback_that_cannot_put_the_old_runtime_back_fails_and_keeps_it_as_previous() {
+            let dir = runtime_dir("own stuck");
+            let (bin, staged) = (dir.join(runtime::program()), dir.join("staged"));
+            std::fs::write(&bin, "old").unwrap();
+            std::fs::write(&staged, "new").unwrap();
+            let previous = runtime::previous(&bin);
+            let stuck = |a: &Path, b: &Path| if a == previous.as_path() { Err(std::io::ErrorKind::PermissionDenied.into()) } else { std::fs::rename(a, b) };
+            let ended = swap_runtime(&bin, &staged, NEW, |_| None, stuck);
+            assert!(matches!(ended, Ended::Failed(ref e) if e.starts_with("the new runtime doesn't run as 0.9.17, and the previous one is not back")), "{ended:?}");
+            assert_eq!(read(&previous).as_deref(), Some("old"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // Edge: the sibling folder is read-only: nothing changes and nothing is reported as updated.
+        #[cfg(unix)]
+        #[test]
+        fn a_read_only_runtime_folder_changes_nothing() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = runtime_dir("own ro dir");
+            let folder = dir.join("runtime");
+            let (bin, staged) = (folder.join("h0x"), folder.join("h0x.download").join("h0x"));
+            std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            std::fs::write(&bin, "old").unwrap();
+            std::fs::write(&staged, "new").unwrap();
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let root = std::fs::write(folder.join("probe"), "").is_ok();
+            let ended = (!root).then(|| swap_runtime(&bin, &staged, NEW, |_| panic!("not run"), rename));
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(ended) = ended {
+                assert!(matches!(ended, Ended::Busy | Ended::Failed(_)), "{ended:?}");
+                assert_eq!(read(&bin).as_deref(), Some("old"));
+                assert_eq!(read(&staged).as_deref(), Some("new"));
+                assert!(!runtime::previous(&bin).exists());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// A runtime site at `H0X_RUNTIME_RELEASES_URL` whose latest.json offers `NEW` (with an
+        /// uppercase checksum and an extra target) as an executable that says `h0x <says>`.
+        #[cfg(unix)]
+        fn runtime_site(says: &str) -> std::sync::Arc<Mutex<Vec<String>>> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let payload = format!("#!/bin/sh\ncase \"$1\" in --version) echo \"h0x {says}\";; esac\n").into_bytes();
+            let (target, sha) = (target(), sha256(&payload).to_ascii_uppercase());
+            let manifest = format!(r#"{{"version":"{NEW}","assets":{{"{target}":"{base}/rt/dl/h0x-new","future-os":"https://github.com/x"}},"sha256":{{"{target}":"{sha}","future-os":"00"}}}}"#);
+            let routes = Routes::default();
+            routes.lock().unwrap().insert("/rt/latest/download/latest.json".into(), Some(manifest.into_bytes()));
+            routes.lock().unwrap().insert("/rt/dl/h0x-new".into(), Some(payload));
+            let asked = release_server(listener, routes);
+            // A child process (own home), set before any update thread runs.
+            unsafe { std::env::set_var("H0X_RUNTIME_RELEASES_URL", format!("{base}/rt")) };
+            asked
+        }
+
+        /// `<dir>/runtime/h0x` (or `<dir>/elsewhere/h0x`) at 0.9.16, the core at `<dir>/core`;
+        /// `h0x update` prints `reply` and leaves `h0x.asked`.
+        #[cfg(unix)]
+        fn installed_runtime(name: &str, beside: bool, reply: &str) -> (PathBuf, PathBuf) {
+            let dir = runtime_dir(name);
+            crate::core_bin::use_core(dir.join("core").join("h0x-core"));
+            let bin = dir.join(if beside { "runtime" } else { "elsewhere" }).join("h0x");
+            fake_exe(&bin, &format!("case \"$1\" in --version) echo \"h0x 0.9.16\";; update) touch \"$0.asked\"; echo '{reply}';; esac"));
+            assert_eq!(runtime::beside_app(&bin), beside);
+            (dir, bin)
+        }
+
+        /// Waits for the background update to end.
+        #[cfg(unix)]
+        fn settle() {
+            let began = std::time::Instant::now();
+            while RUNTIME.lock().unwrap().updating {
+                assert!(began.elapsed() < Duration::from_secs(120), "the runtime update never ended");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        #[cfg(unix)]
+        fn texts() -> Vec<(&'static str, String)> {
+            take_notices().into_iter().map(|n| (n.level, n.text)).collect()
+        }
+
+        // A `.previous` that cannot be removed (a read-only folder) is a real failure, not "in
+        // use": one notice, no retry of that version. A download folder left by a crashed run is cleared.
+        #[cfg(unix)]
+        #[test]
+        fn a_read_only_previous_folder_fails_once_and_is_not_retried() {
+            use std::os::unix::fs::PermissionsExt;
+            if !own_home("a_read_only_previous_folder_fails_once_and_is_not_retried") {
+                return;
+            }
+            let asked = runtime_site(NEW);
+            let (dir, bin) = installed_runtime("own e2e previous", true, "{}");
+            let previous = runtime::previous(&bin);
+            std::fs::create_dir_all(&previous).unwrap();
+            std::fs::write(previous.join("held"), "").unwrap();
+            std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o555)).unwrap();
+            if std::fs::write(previous.join("probe"), "").is_ok() {
+                return; // root ignores the mode
+            }
+            let work = bin.with_file_name("h0x.download");
+            std::fs::create_dir_all(work.join("crashed")).unwrap();
+            std::fs::write(work.join("crashed").join("h0x"), "half").unwrap();
+            check_runtime_of(Some(bin.clone())).unwrap();
+            assert_eq!(RUNTIME.lock().unwrap().ready.as_deref(), Some(NEW));
+            update_runtime();
+            settle();
+            assert_eq!(texts(), vec![("error", "Runtime update failed. A report was sent.".to_owned())]);
+            assert_eq!(RUNTIME.lock().unwrap().failed.as_deref(), Some(NEW));
+            assert_eq!(runtime::version(&bin).as_deref(), Some("0.9.16"), "the old runtime stays");
+            assert!(previous.is_dir() && !work.exists(), "nothing else changed, the download folder is gone");
+            let downloads = || asked.lock().unwrap().iter().filter(|p| p.as_str() == "/rt/dl/h0x-new").count();
+            let before = downloads();
+            for round in 0..3 {
+                check_runtime_of(Some(bin.clone())).unwrap();
+                assert_eq!(RUNTIME.lock().unwrap().ready, None, "round {round}: the failed version is not offered again");
+                update_runtime();
+                settle();
+                let said = texts();
+                assert!(said.is_empty(), "round {round}: {said:?}");
+            }
+            assert_eq!(downloads(), before, "no retry loop");
+            assert!(!bin.with_file_name("h0x.asked").exists(), "a sibling is never asked to update itself");
+            std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// One failed sibling update for `NEW`: one notice, then no retry of that version.
+        #[cfg(unix)]
+        fn fails_once(name: &str, says: &str) {
+            let asked = runtime_site(says);
+            let (dir, bin) = installed_runtime(name, true, "{}");
+            let work = bin.with_file_name("h0x.download");
+            check_runtime_of(Some(bin.clone())).unwrap();
+            update_runtime();
+            settle();
+            assert_eq!(texts(), vec![("error", "Runtime update failed. A report was sent.".to_owned())]);
+            assert_eq!(RUNTIME.lock().unwrap().failed.as_deref(), Some(NEW));
+            assert_eq!(runtime::version(&bin).as_deref(), Some("0.9.16"), "the old runtime stays");
+            assert!(!runtime::previous(&bin).exists());
+            assert!(!work.is_dir(), "no download folder is left");
+            let downloads = || asked.lock().unwrap().iter().filter(|p| p.as_str() == "/rt/dl/h0x-new").count();
+            let before = downloads();
+            for round in 0..3 {
+                check_runtime_of(Some(bin.clone())).unwrap();
+                assert_eq!(RUNTIME.lock().unwrap().ready, None, "round {round}: the failed version is not offered again");
+                update_runtime();
+                settle();
+                let said = texts();
+                assert!(said.is_empty(), "round {round}: {said:?}");
+            }
+            assert_eq!(downloads(), before, "no retry loop");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Edge: Failed once per version (a download that runs as the wrong version).
+        #[cfg(unix)]
+        #[test]
+        fn a_sibling_download_of_the_wrong_version_fails_once_and_is_not_retried() {
+            if own_home("a_sibling_download_of_the_wrong_version_fails_once_and_is_not_retried") {
+                fails_once("own e2e wrong", "0.9.99");
+            }
+        }
+
+        // Edge: `runtime/h0x.download` left behind as a file is removed and the update completes.
+        #[cfg(unix)]
+        #[test]
+        fn a_download_path_left_as_a_file_is_removed_and_the_update_completes() {
+            if !own_home("a_download_path_left_as_a_file_is_removed_and_the_update_completes") {
+                return;
+            }
+            runtime_site(NEW);
+            let (dir, bin) = installed_runtime("own e2e file", true, "{}");
+            let work = bin.with_file_name("h0x.download");
+            std::fs::write(&work, "left by a crash").unwrap();
+            check_runtime_of(Some(bin.clone())).unwrap();
+            update_runtime();
+            settle();
+            assert_eq!(texts(), vec![("success", format!("Runtime updated to {NEW}"))]);
+            assert_eq!(runtime::version(&bin).as_deref(), Some(NEW));
+            assert!(!work.exists(), "the leftover is gone");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // AC: another location -> `h0x update --yes --json`; its unmanaged refusal: no notice, no failure.
+        #[cfg(unix)]
+        #[test]
+        fn a_runtime_elsewhere_is_asked_to_update_itself_and_its_refusal_is_quiet() {
+            if !own_home("a_runtime_elsewhere_is_asked_to_update_itself_and_its_refusal_is_quiet") {
+                return;
+            }
+            let asked = runtime_site(NEW);
+            let refusal = r#"{"updated":false,"error":"h0x in /x is not managed by the h0x installer; update it with what installed it"}"#;
+            let (dir, bin) = installed_runtime("own e2e elsewhere", false, refusal);
+            check_runtime_of(Some(bin.clone())).unwrap();
+            assert_eq!(RUNTIME.lock().unwrap().ready.as_deref(), Some(NEW));
+            update_runtime();
+            settle();
+            assert!(PathBuf::from(format!("{}.asked", bin.display())).exists(), "h0x update ran");
+            let said = texts();
+            assert!(said.is_empty(), "{said:?}");
+            assert_eq!(RUNTIME.lock().unwrap().failed, None);
+            assert!(!asked.lock().unwrap().iter().any(|p| p == "/rt/dl/h0x-new"), "the app downloads nothing for it");
+            assert_eq!(runtime::version(&bin).as_deref(), Some("0.9.16"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
