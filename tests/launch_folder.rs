@@ -569,7 +569,9 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     }
     let last = last.expect("skills report --json answers");
     let index = evil(&last).unwrap_or_else(|| panic!("no red evil-skill after Scan now: {last}"));
-    assert!(last["notes"].as_array().is_some_and(|n| n.iter().any(|f| f["id"] == "scanner-missing")), "the scanner-missing note: {last}");
+    // The core reports it as a finding of each skill (older: a note of the report).
+    let missing = |l: &Value| l.as_array().is_some_and(|l| l.iter().any(|f| f["id"] == "scanner-missing"));
+    assert!(missing(&last["notes"]) || last["skills"].as_array().is_some_and(|l| l.iter().any(|s| missing(&s["result"]["findings"]))), "the scanner-missing note: {last}");
     let moved = |dir: &Path| dir.join(".claude").join("skills-quarantine").is_dir();
     std::thread::sleep(Duration::from_secs(2));
     press(&format!("st-sk-quarantine-{index}"));

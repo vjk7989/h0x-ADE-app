@@ -16268,13 +16268,37 @@ fn the_test_only_press_runs_the_handler_a_click_runs_and_ignores_unknown_ids(cx:
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let replies = [("safe status", safe_status(true, Value::Null))];
-    // The press waits for the first draw (handlers are registered as the page is drawn), then presses by id.
-    let press = "this.press = (_e, cx) => { this.pressId('nothing-here', cx); this.pressId('st-sec-safe', cx); };";
-    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, press, 3);
+    // Handlers are registered as the page is drawn, so the press comes a few ticks later. The harness names the
+    // switch by its state (st-sec-safe-off), which is the id it is drawn with here; the real id is st-sec-safe.
+    let press = skills_later("this.pressId('nothing-here', cx); this.pressId('st-sec-safe-off', cx);");
+    let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &press, 5);
     assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "safe_agents = \"log\"\nenterprise_preview = true\n".to_string())], "the same write the switch's click makes");
     assert!(trees.last().unwrap().contains("st-sec-safe-on"), "{}", trees.last().unwrap());
-    // A second press on Block, then Safe agents off, as the launch test does.
-    let press = "this.press = (_e, cx) => { this.pressId('st-sec-safe', cx); }; ";
-    let (_, calls) = security_page(cx, &staged, Some("enterprise_preview = true\nsafe_agents = \"log\"\n"), &replies, press, 3);
+    // On, then pressed again: the key is gone.
+    let press = skills_later("this.pressId('st-sec-safe-on', cx);");
+    let (_, calls) = security_page(cx, &staged, Some("enterprise_preview = true\nsafe_agents = \"log\"\n"), &replies, &press, 5);
     assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "enterprise_preview = true\n".to_string())]);
+}
+
+#[gpui::test]
+fn skills_missing_scanner_as_a_finding_of_each_skill_shows_install_and_is_not_the_rows_text(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let gone = finding("scanner-missing", "low", "SkillSpector not installed: only HyperOx's own checks ran");
+    // The real core's shape: the note rides in each skill's findings, the report's own notes are empty.
+    let report = skills_report(
+        json!([
+            skill("clean", "none", json!([gone.clone()])),
+            skill("evil", "red", json!([gone.clone(), finding("c", "high", "pipes curl to sh")])),
+        ]),
+        "none",
+        json!([]),
+        json!([]),
+    );
+    let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", report)], "", 1);
+    let tree = &trees[1];
+    assert!(tree.contains("\"st-sk-install\"") && tree.contains("80 MB download"), "{tree}");
+    assert!(tree.contains(&skills_text("pipes curl to sh")) && tree.contains(&skills_text("No known issues found")), "{tree}");
+    assert!(!tree.contains(&skills_text("SkillSpector not installed: only HyperOx's own checks ran")), "the note is never a row's text: {tree}");
+    assert!(!tree.contains("\"st-sk-toggle-0\""), "a skill with only that note has no findings to open: {tree}");
 }

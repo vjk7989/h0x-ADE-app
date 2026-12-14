@@ -329,7 +329,7 @@ const VERDICT = { DO_NOT_INSTALL: "SkillSpector: do not install", CAUTION: "Skil
 // One row: dot, name, the worst finding (or "No known issues found"), details; `path` set means it can be quarantined.
 function skillRow(view, t, id, name, color, findings, path, scanner) {
   const k = view.sec.sk;
-  const list = (Array.isArray(findings) ? findings : []).filter((f) => f !== null && typeof f === "object");
+  const list = (Array.isArray(findings) ? findings : []).filter((f) => f !== null && typeof f === "object" && f.id !== "scanner-missing"); // that one is the Install note, not a finding of the skill
   const top = worst(list);
   const said = top ? titleOf(top) : color === "none" ? "No known issues found" : VERDICT[scanner?.recommendation] ?? "Needs review";
   const dot = color === "red" ? t.blocked : color === "yellow" ? t.ansi3 : t.muted;
@@ -364,7 +364,9 @@ function skillsSection(view, t, page) {
     })));
   if (k.old) return page.child(note("st-sk-old", "Update HyperOx core", t.blocked));
   const r = k.report;
-  const missing = Array.isArray(r?.notes) && r.notes.some((n) => n?.id === "scanner-missing");
+  // The core reports the missing scanner as a finding of each skill (and may also as a note of the report).
+  const gone = (f) => f?.id === "scanner-missing";
+  const missing = (Array.isArray(r?.notes) && r.notes.some(gone)) || (Array.isArray(r?.skills) && r.skills.some((sk) => Array.isArray(sk?.result?.findings) && sk.result.findings.some(gone)));
   page.child(h_flex().pt(8).gap(10).items_center()
     .child(k.busy === "scan"
       ? note("st-sk-scanning", "Scanning…", t.working)
