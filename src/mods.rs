@@ -1269,9 +1269,13 @@ const INSTALL_REFUSED: &str = "installing OpenCode is for the welcome frame";
 const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames";
 
 /// Pairing a phone or Telegram, and starting the web panel, need a signed-in account: the core's
-/// `bridge pair` and `bridge web`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
+/// `bridge pair`, `bridge web` and `bridge login set|off`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
 fn pairing_gate(args: &[String], signed_in: bool) -> Result<(), HostError> {
-    let bridge = |a: &[String]| a.first().map(String::as_str) == Some("bridge") && matches!(a.get(1).map(String::as_str), Some("pair" | "web"));
+    let bridge = |a: &[String]| a.first().map(String::as_str) == Some("bridge") && match a.get(1).map(String::as_str) {
+        Some("pair" | "web") => true,
+        Some("login") => matches!(a.get(2).map(String::as_str), Some("set" | "off")),
+        _ => false,
+    };
     let after_run = args.iter().position(|a| a == "--").is_some_and(|i| args.get(i + 1).map(String::as_str) == Some("h0x-core") && bridge(&args[i + 2..]));
     if (bridge(args) || after_run) && !signed_in {
         return Err(HostError::new("Sign in to pair a phone or Telegram."));
@@ -2655,6 +2659,9 @@ mod tests {
         for args in [
             a("bridge pair --transport telegram --json"),
             a("bridge web --json --lan"),
+            a("bridge login set --user vijay --generate --json"),
+            a("bridge login off --json"),
+            run("bridge login set --user vijay --generate --json"),
             run("bridge web --json --tunnel --yes"),
             run("bridge pair"),
             // The start the settings page sends now, without --keep (QR-WAIT).
@@ -2667,6 +2674,8 @@ mod tests {
         for args in [
             Vec::new(),
             a("bridge ls --json"),
+            a("bridge login status --json"),
+            a("bridge login"),
             a("bridge unpair i1"),
             a("bridge lock"),
             a("bridge unlock"),
