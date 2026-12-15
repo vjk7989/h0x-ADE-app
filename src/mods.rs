@@ -1271,12 +1271,18 @@ const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames"
 /// Pairing a phone or Telegram, and starting the web panel, need a signed-in account: the core's
 /// `bridge pair`, `bridge web` and `bridge login set|off`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
 fn pairing_gate(args: &[String], signed_in: bool) -> Result<(), HostError> {
-    let bridge = |a: &[String]| a.first().map(String::as_str) == Some("bridge") && match a.get(1).map(String::as_str) {
-        Some("pair" | "web") => true,
-        Some("login") => matches!(a.get(2).map(String::as_str), Some("set" | "off")),
+    // The words of a command line: flags (the global `--json` too) and empty elements do not count.
+    let words = |a: &[String]| a.iter().map(String::as_str).filter(|w| !w.is_empty() && !w.starts_with('-')).take(3).collect::<Vec<_>>();
+    let bridge = |a: &[String]| match words(a)[..] {
+        ["bridge", "pair" | "web", ..] => true,
+        ["bridge", "login", "set" | "off"] => true,
         _ => false,
     };
-    let after_run = args.iter().position(|a| a == "--").is_some_and(|i| args.get(i + 1).map(String::as_str) == Some("h0x-core") && bridge(&args[i + 2..]));
+    let core_name = |c: &str| {
+        let name = c.rsplit(['/', '\\']).next().unwrap_or(c).to_ascii_lowercase();
+        name == "h0x-core" || name == "h0x-core.exe"
+    };
+    let after_run = args.iter().position(|a| a == "--").is_some_and(|i| args.get(i + 1).is_some_and(|c| core_name(c)) && bridge(&args[i + 2..]));
     if (bridge(args) || after_run) && !signed_in {
         return Err(HostError::new("Sign in to pair a phone or Telegram."));
     }
