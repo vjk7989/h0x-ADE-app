@@ -2692,6 +2692,65 @@ mod tests {
     }
 
     #[test]
+    fn browser_login_set_and_off_need_an_account_whatever_the_flag_order_or_spacing() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for args in [
+            v(&["bridge", "login", "set", "--generate", "--json", "--user", "vijay"]),
+            v(&["bridge", "login", "set", "--json", "--user=vijay", "--generate"]),
+            v(&["bridge", "login", "set"]),
+            v(&["bridge", "login", "off"]),
+            v(&["bridge", "login", "set", "--user", "", "--generate", "--json"]),
+            v(&["bridge", "login", "set", "--user", "José 名", "--generate", "--json"]),
+            // Odd spacing in a typed line, split on whitespace.
+            "bridge   login  set --user vijay --generate".split_whitespace().map(str::to_owned).collect(),
+            "run --  h0x-core bridge login off".split_whitespace().map(str::to_owned).collect(),
+            v(&["run", "--", "h0x-core", "bridge", "login", "off"]),
+            v(&["run", "--bg", "--name", "x", "--", "h0x-core", "bridge", "login", "set", "--user", "vijay", "--generate"]),
+        ] {
+            let why = pairing_gate(&args, false).expect_err(&format!("{args:?}"));
+            assert_eq!(why.message(), "Sign in to pair a phone or Telegram.", "{args:?}");
+            assert!(pairing_gate(&args, true).is_ok(), "{args:?}: signed in");
+        }
+        for args in [
+            v(&["bridge", "login", "status"]),
+            v(&["bridge", "login", "status", "--json"]),
+            v(&["run", "--", "h0x-core", "bridge", "login", "status", "--json"]),
+            v(&["bridge", "login", "SET"]),
+            v(&["bridge", "logins", "set"]),
+            v(&["run", "--", "h0x-core", "bridge", "login"]),
+            v(&["run", "--"]),
+        ] {
+            assert!(pairing_gate(&args, false).is_ok(), "{args:?}");
+        }
+    }
+
+    // `--json` is a global flag of the core (clap `global = true`), so these run `login set|off` there too.
+    #[test]
+    fn browser_login_set_and_off_need_an_account_with_the_global_json_flag_before_the_subcommand() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for args in [
+            v(&["bridge", "login", "--json", "set", "--user", "vijay", "--generate"]),
+            v(&["bridge", "--json", "login", "off"]),
+            v(&["--json", "bridge", "login", "off"]),
+            v(&["run", "--", "h0x-core", "bridge", "login", "--json", "off"]),
+        ] {
+            assert!(pairing_gate(&args, false).is_err(), "{args:?}");
+        }
+    }
+
+    // On Windows `run` starts the core by its file name or full path as well.
+    #[test]
+    fn browser_login_set_and_off_need_an_account_when_run_names_the_core_by_a_windows_path() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for args in [
+            v(&["run", "--", "h0x-core.exe", "bridge", "login", "off"]),
+            v(&["run", "--", r"C:\Users\me\AppData\Local\h0x-core\bin\h0x-core.exe", "bridge", "login", "set", "--user", "vijay", "--generate"]),
+        ] {
+            assert!(pairing_gate(&args, false).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn every_link_on_the_info_page_is_allowed_and_none_points_to_source_repos() {
         let page = include_str!("../defaults/frame/settings/main.js");
         let start = page.find("  info(t) {").expect("the settings frame has an Info page");
