@@ -16398,9 +16398,9 @@ fn settings_remote_browser_login_copy_all_copies_the_ten_codes_and_the_view_goes
     let press = "const real = this.button.bind(this); let pressed = false; \
         this.button = (t, id, label, onClick) => { if (id === 'st-r-login-codes-copy' && !pressed) { pressed = true; onClick(); } return real(t, id, label, onClick); };";
     let (_, calls) = describe_remote(cx, &staged, &replies, &format!("this.loginSet('vijay', cx); {press}"));
-    let copies: Vec<&Vec<Value>> = calls.borrow().effects.iter().filter(|(n, _)| n == "copyText").map(|(_, a)| a).collect();
+    let copies: Vec<Vec<Value>> = calls.borrow().effects.iter().filter(|(n, _)| n == "copyText").map(|(_, a)| a.clone()).collect();
     let all = "aaaaa-bbbbb\nccccc-ddddd\neeeee-fffff\nggggg-hhhhh\njjjjj-kkkkk\nmmmmm-nnnnn\nppppp-qqqqq\nrrrrr-sssss\nttttt-uuuuu\nvvvvv-wwwww";
-    assert_eq!(copies, [&vec![json!(all)]], "{:?}", calls.borrow().effects);
+    assert_eq!(copies, vec![vec![json!(all)]], "{:?}", calls.borrow().effects);
     // Leaving the page and coming back shows no secrets.
     let (tree, _) = describe_remote(cx, &staged, &replies, "this.loginSet('vijay', cx); this.openSection('look', cx); this.openSection('remote', cx);");
     assert!(!tree.contains("st-r-login-shown") && !tree.contains("abcde-fghjk") && !tree.contains("Save these now"), "{tree}");
