@@ -1272,11 +1272,9 @@ const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames"
 /// `bridge pair`, `bridge web` and `bridge login set|off`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
 fn pairing_gate(args: &[String], signed_in: bool) -> Result<(), HostError> {
     // The words of a command line: flags (the global `--json` too) and empty elements do not count.
-    let words = |a: &[String]| a.iter().map(String::as_str).filter(|w| !w.is_empty() && !w.starts_with('-')).take(3).collect::<Vec<_>>();
-    let bridge = |a: &[String]| match words(a)[..] {
-        ["bridge", "pair" | "web", ..] => true,
-        ["bridge", "login", "set" | "off"] => true,
-        _ => false,
+    let bridge = |a: &[String]| {
+        let words: Vec<&str> = a.iter().map(String::as_str).filter(|w| !w.is_empty() && !w.starts_with('-')).take(3).collect();
+        matches!(words[..], ["bridge", "pair" | "web", ..] | ["bridge", "login", "set" | "off"])
     };
     let core_name = |c: &str| {
         let name = c.rsplit(['/', '\\']).next().unwrap_or(c).to_ascii_lowercase();
