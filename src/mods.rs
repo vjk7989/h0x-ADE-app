@@ -1269,10 +1269,18 @@ const INSTALL_REFUSED: &str = "installing OpenCode is for the welcome frame";
 const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames";
 
 /// Pairing a phone or Telegram, and starting the web panel, need a signed-in account: the core's
-/// `bridge pair` and `bridge web`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
+/// `bridge pair`, `bridge web` and `bridge login set|off`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
 fn pairing_gate(args: &[String], signed_in: bool) -> Result<(), HostError> {
-    let bridge = |a: &[String]| a.first().map(String::as_str) == Some("bridge") && matches!(a.get(1).map(String::as_str), Some("pair" | "web"));
-    let after_run = args.iter().position(|a| a == "--").is_some_and(|i| args.get(i + 1).map(String::as_str) == Some("h0x-core") && bridge(&args[i + 2..]));
+    // The words of a command line: flags (the global `--json` too) and empty elements do not count.
+    let bridge = |a: &[String]| {
+        let words: Vec<&str> = a.iter().map(String::as_str).filter(|w| !w.is_empty() && !w.starts_with('-')).take(3).collect();
+        matches!(words[..], ["bridge", "pair" | "web", ..] | ["bridge", "login", "set" | "off"])
+    };
+    let core_name = |c: &str| {
+        let name = c.rsplit(['/', '\\']).next().unwrap_or(c).to_ascii_lowercase();
+        name == "h0x-core" || name == "h0x-core.exe"
+    };
+    let after_run = args.iter().position(|a| a == "--").is_some_and(|i| args.get(i + 1).is_some_and(|c| core_name(c)) && bridge(&args[i + 2..]));
     if (bridge(args) || after_run) && !signed_in {
         return Err(HostError::new("Sign in to pair a phone or Telegram."));
     }
@@ -2655,6 +2663,9 @@ mod tests {
         for args in [
             a("bridge pair --transport telegram --json"),
             a("bridge web --json --lan"),
+            a("bridge login set --user vijay --generate --json"),
+            a("bridge login off --json"),
+            run("bridge login set --user vijay --generate --json"),
             run("bridge web --json --tunnel --yes"),
             run("bridge pair"),
             // The start the settings page sends now, without --keep (QR-WAIT).
@@ -2667,6 +2678,8 @@ mod tests {
         for args in [
             Vec::new(),
             a("bridge ls --json"),
+            a("bridge login status --json"),
+            a("bridge login"),
             a("bridge unpair i1"),
             a("bridge lock"),
             a("bridge unlock"),
@@ -2679,6 +2692,65 @@ mod tests {
             a("run --name bridge -- sh -c bridge web"),
         ] {
             assert!(pairing_gate(&args, false).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn browser_login_set_and_off_need_an_account_whatever_the_flag_order_or_spacing() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for args in [
+            v(&["bridge", "login", "set", "--generate", "--json", "--user", "vijay"]),
+            v(&["bridge", "login", "set", "--json", "--user=vijay", "--generate"]),
+            v(&["bridge", "login", "set"]),
+            v(&["bridge", "login", "off"]),
+            v(&["bridge", "login", "set", "--user", "", "--generate", "--json"]),
+            v(&["bridge", "login", "set", "--user", "José 名", "--generate", "--json"]),
+            // Odd spacing in a typed line, split on whitespace.
+            "bridge   login  set --user vijay --generate".split_whitespace().map(str::to_owned).collect(),
+            "run --  h0x-core bridge login off".split_whitespace().map(str::to_owned).collect(),
+            v(&["run", "--", "h0x-core", "bridge", "login", "off"]),
+            v(&["run", "--bg", "--name", "x", "--", "h0x-core", "bridge", "login", "set", "--user", "vijay", "--generate"]),
+        ] {
+            let why = pairing_gate(&args, false).expect_err(&format!("{args:?}"));
+            assert_eq!(why.message(), "Sign in to pair a phone or Telegram.", "{args:?}");
+            assert!(pairing_gate(&args, true).is_ok(), "{args:?}: signed in");
+        }
+        for args in [
+            v(&["bridge", "login", "status"]),
+            v(&["bridge", "login", "status", "--json"]),
+            v(&["run", "--", "h0x-core", "bridge", "login", "status", "--json"]),
+            v(&["bridge", "login", "SET"]),
+            v(&["bridge", "logins", "set"]),
+            v(&["run", "--", "h0x-core", "bridge", "login"]),
+            v(&["run", "--"]),
+        ] {
+            assert!(pairing_gate(&args, false).is_ok(), "{args:?}");
+        }
+    }
+
+    // `--json` is a global flag of the core (clap `global = true`), so these run `login set|off` there too.
+    #[test]
+    fn browser_login_set_and_off_need_an_account_with_the_global_json_flag_before_the_subcommand() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for args in [
+            v(&["bridge", "login", "--json", "set", "--user", "vijay", "--generate"]),
+            v(&["bridge", "--json", "login", "off"]),
+            v(&["--json", "bridge", "login", "off"]),
+            v(&["run", "--", "h0x-core", "bridge", "login", "--json", "off"]),
+        ] {
+            assert!(pairing_gate(&args, false).is_err(), "{args:?}");
+        }
+    }
+
+    // On Windows `run` starts the core by its file name or full path as well.
+    #[test]
+    fn browser_login_set_and_off_need_an_account_when_run_names_the_core_by_a_windows_path() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for args in [
+            v(&["run", "--", "h0x-core.exe", "bridge", "login", "off"]),
+            v(&["run", "--", r"C:\Users\me\AppData\Local\h0x-core\bin\h0x-core.exe", "bridge", "login", "set", "--user", "vijay", "--generate"]),
+        ] {
+            assert!(pairing_gate(&args, false).is_err(), "{args:?}");
         }
     }
 

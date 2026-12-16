@@ -114,6 +114,11 @@ export default class Settings extends View {
     this.remoteNotice = null;
     this.remoteProblem = null;
     this.remoteBusy = {};
+    this.login = null; // bridge login status; the last good answer stays when a later one fails
+    this.loginOld = false; // the core has no `bridge login`
+    this.loginInput = InputState.new({ placeholder: "Username" });
+    this.loginShown = null; // the answer of the last `bridge login set`: secrets, shown until the page is left
+    this.loginAsk = null; // "reset" | "off": waiting for a yes
     this.remoteLoading = null; // the load in flight, so a second caller waits for it
     this.pairing = null; // {code, expires_ms}
     this.webLink = null; // {url, pair}
@@ -178,6 +183,7 @@ export default class Settings extends View {
 
   // Shows a section, as the nav does.
   openSection(id, cx) {
+    if (id !== this.section) { this.loginShown = null; this.loginAsk = null; }
     this.section = id;
     this.picking = null;
     this.machineEdit = null;
@@ -1055,6 +1061,7 @@ export default class Settings extends View {
 
   async loadRemoteOnce() {
     try {
+      await this.loadLogin();
       const ls = await this.coreJson(["bridge", "ls", "--json"]);
       if (!Array.isArray(ls?.identities)) throw new Error("Couldn't read remote control.");
       this.remote = ls;
@@ -1093,6 +1100,23 @@ export default class Settings extends View {
     } catch (e) {
       this.remoteError = e.message ?? String(e);
     }
+  }
+
+  async loadLogin() {
+    try {
+      this.login = await this.coreJson(["bridge", "login", "status", "--json"]);
+      this.loginOld = false;
+    } catch (e) {
+      const text = e.message ?? String(e);
+      this.loginOld = /unrecogni[sz]ed subcommand|update h0x-core/i.test(text);
+      if (!this.loginOld) this.remoteProblem = text;
+    }
+  }
+
+  // A QR answer that can be drawn: `size` rows of `size` characters.
+  qrFits(q) {
+    const n = q?.size;
+    return Number.isInteger(n) && n > 0 && Array.isArray(q.rows) && q.rows.length === n && q.rows.every((r) => typeof r === "string" && r.length === n);
   }
 
   remoteAction(key, work, cx) {
@@ -1371,6 +1395,95 @@ export default class Settings extends View {
         .child(div().id("st-r-link").text_size(12).text_color(t.dim).child(this.webLink?.pair ?? this.webLink?.url ?? ""))));
   }
 
+  // `bridge login set|off`: the core's refusals in plain words.
+  async loginRun(args) {
+    const r = await core(args);
+    let payload = null;
+    try { payload = JSON.parse(r.stdout || r.stderr); } catch {}
+    if (r.code === 0) return payload;
+    const code = typeof payload?.error === "string" ? payload.error : payload?.error?.kind;
+    const text = (payload?.message || payload?.error?.message || r.stderr || r.stdout || "It didn't work.").trim();
+    const plain = {
+      bad_user: "The username can use letters, numbers, dots, dashes and underscores, up to 64 characters.",
+      weak_password: "That password is too weak. Use at least 12 characters.",
+      no_stdin: "The core could not read a password from the app. Generate one instead.",
+    };
+    throw new Error(plain[code] ?? (/unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command/i.test(text) ? "Update h0x-core to use browser login." : text));
+  }
+
+  loginSet(user, cx) {
+    this.remoteAction("st-r-login", async () => {
+      const r = await this.loginRun(["bridge", "login", "set", "--user", user, "--generate", "--json"]);
+      this.loginAsk = null;
+      this.loginShown = r;
+      this.loginRevoked(r?.revoked);
+    }, cx);
+  }
+
+  loginRevoked(n) {
+    if (n > 0) notify({ title: `Signed out ${n} browser${n === 1 ? "" : "s"}`, level: "success" });
+  }
+
+  remoteLogin(t) {
+    const l = this.login;
+    const copy = (text) => () => {
+      const why = copyText(text);
+      notify(why ? { title: "Couldn't copy", body: why, level: "error" } : { title: "Copied", level: "success" });
+    };
+    const shown = this.loginShown;
+    const rows = shown?.qr?.rows;
+    const qrOk = this.qrFits(shown?.qr);
+    const codes = Array.isArray(shown?.recovery) ? shown.recovery : [];
+    const signedIn = Boolean(account().current);
+    const ask = (id, label, what) => this.button(t, id, label, (_e, cx) => { this.loginAsk = what; cx.notify(); });
+    const no = this.button(t, "st-r-login-ask-no", "Cancel", (_e, cx) => { this.loginAsk = null; cx.notify(); });
+    const view = v_flex().w_full().child(this.heading(t, "Browser login"));
+    if (l === null) return this.loginOld ? view.child(div().py(10).text_size(12.5).text_color(t.dim).child("Update h0x-core to use browser login.")) : v_flex();
+    if (shown) {
+      view.child(v_flex().id("st-r-login-shown").w_full().py(10).gap(8)
+        .child(div().text_size(12.5).line_height("18px").text_color(t.ansi3).child("Save these now. They will not be shown again."))
+        .when(typeof shown.password === "string" && shown.password !== "", (e) => e.child(h_flex().gap(8).items_center()
+          .child(div().text_size(12.5).text_color(t.muted).child("Password"))
+          .child(div().id("st-r-login-password").flex_1().min_w(0).text_size(14).font_semibold().text_color(t.foreground).child(shown.password))
+          .child(div().flex_none().child(this.button(t, "st-r-login-password-copy", "Copy", copy(shown.password))))))
+        .child(div().text_size(12.5).text_color(t.muted).child("Scan with your authenticator app"))
+        .when(qrOk, (e) => e.child(div().id("st-r-login-qr").child(this.qrGrid({ size: shown.qr.size, rows }))))
+        .when(!qrOk, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the text below.")))
+        .child(h_flex().gap(8).items_center()
+          .child(div().id("st-r-login-otpauth").flex_1().min_w(0).text_size(12).text_color(t.dim).child(shown.otpauth ?? ""))
+          .child(div().flex_none().child(this.button(t, "st-r-login-otpauth-copy", "Copy", copy(shown.otpauth ?? "")))))
+        .child(div().text_size(12.5).text_color(t.muted).child("Recovery codes (each works once, instead of the 6-digit code)"))
+        .child(v_flex().id("st-r-login-codes").gap(2).children(codes.map((c) => div().text_size(13).text_color(t.foreground).child(c))))
+        .child(h_flex().child(this.button(t, "st-r-login-codes-copy", "Copy all", copy(codes.join("\n"))))));
+    }
+    if (l.enabled) {
+      const reset = this.loginAsk === "reset", off = this.loginAsk === "off";
+      view.child(this.row(t, ["Browser login is on" + (l.user ? ` for ${l.user}` : ""), Number.isFinite(l.recovery_left) ? `${l.recovery_left} recovery code${l.recovery_left === 1 ? "" : "s"} left` : ""].filter(Boolean).join(" · "), "A browser signs in with the username, password and authenticator code.", h_flex().gap(8)
+        .child(!signedIn ? this.disabledButton(t, "st-r-login-reset", "Reset (new password, code and recovery codes)") : ask("st-r-login-reset", "Reset (new password, code and recovery codes)", "reset"))
+        .child(!signedIn ? this.disabledButton(t, "st-r-login-off", "Turn off") : ask("st-r-login-off", "Turn off", "off"))));
+      if (reset) view.child(h_flex().id("st-r-login-ask").w_full().py(8).gap(8).items_center()
+        .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child("Reset? The password, the authenticator code and the recovery codes change, and every browser signed in this way is signed out."))
+        .child(no)
+        .child(this.button(t, "st-r-login-reset-yes", this.remoteBusy["st-r-login"] ? "…" : "Reset", (_e, cx) => this.loginSet(l.user, cx), undefined, "primary")));
+      if (off) view.child(h_flex().id("st-r-login-ask").w_full().py(8).gap(8).items_center()
+        .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child("Turn off browser login? Every browser signed in this way is signed out."))
+        .child(no)
+        .child(this.button(t, "st-r-login-off-yes", this.remoteBusy["st-r-login"] ? "…" : "Turn off", (_e, cx) => this.remoteAction("st-r-login", async () => {
+          const r = await this.loginRun(["bridge", "login", "off", "--json"]);
+          this.loginAsk = null;
+          this.loginShown = null;
+          this.loginRevoked(r?.revoked);
+        }, cx))));
+      return view;
+    }
+    return view
+      .child(div().py(6).text_size(12.5).line_height("18px").text_color(t.dim).child("Let a browser sign in to the web panel with a username, password and authenticator code. The pairing link still works without it."))
+      .child(h_flex().w_full().py(8).gap(6).items_center()
+        .child(Input.new(this.loginInput).flex_1().min_w(0).h(32).px(10).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground))
+        .child(div().flex_none().child(!signedIn ? this.disabledButton(t, "st-r-login-generate", "Generate password and turn on")
+          : this.button(t, "st-r-login-generate", this.remoteBusy["st-r-login"] ? "…" : "Generate password and turn on", (_e, cx) => this.loginSet(this.loginInput.value().trim(), cx), undefined, "primary"))));
+  }
+
   remoteActivity(t) {
     const names = Object.fromEntries((this.remote?.identities ?? []).map((i) => [i.id, i.label || i.user_id || i.id]));
     return v_flex().w_full()
@@ -1396,6 +1509,7 @@ export default class Settings extends View {
         .child(this.remoteStatus(t))
         .child(this.remoteTelegram(t))
         .child(this.remoteWeb(t))
+        .child(this.remoteLogin(t))
         .child(this.remoteActivity(t)));
   }
 

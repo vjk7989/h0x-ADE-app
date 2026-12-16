@@ -4520,9 +4520,33 @@ fn bridge_ls(identities: Value, locked: bool, token: &str) -> Value {
     core_ok(json!({"identities":identities, "locked":locked, "telegram_token":token}))
 }
 
+fn login_status(enabled: bool, user: Option<&str>, recovery_left: u32) -> Value {
+    core_ok(json!({"enabled":enabled, "user":user, "created_ms":user.map(|_| 1700000000000i64), "recovery_left":recovery_left}))
+}
+
+// The core's refusal of `bridge login`, as `--json` prints it.
+fn login_refused(code: &str) -> Value {
+    json!({"code":1, "stdout":"", "stderr":json!({"error":code, "message":format!("core says {code}")}).to_string()})
+}
+
+fn login_set_reply() -> Value {
+    core_ok(json!({
+        "user":"vijay", "password":"abcde-fghjk-mnpqr-stuvw",
+        "otpauth":"otpauth://totp/HyperOx:vijay?secret=JBSWY3DPEHPK3PXP&issuer=HyperOx",
+        "qr":{"size":3, "rows":["101", "010", "111"]},
+        "recovery":["aaaaa-bbbbb", "ccccc-ddddd", "eeeee-fffff", "ggggg-hhhhh", "jjjjj-kkkkk", "mmmmm-nnnnn", "ppppp-qqqqq", "rrrrr-sssss", "ttttt-uuuuu", "vvvvv-wwwww"],
+        "revoked":2
+    }))
+}
+
+fn login_calls(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
+    calls.borrow().cores.iter().filter(|a| a.get(..2) == Some(&["bridge".to_string(), "login".to_string()][..]) && a.get(2).map(String::as_str) != Some("status")).cloned().collect()
+}
+
 fn remote_replies(ls: Value, terminals: Value) -> Vec<(&'static str, Value)> {
     vec![
         ("bridge ls", ls),
+        ("bridge login status", login_status(false, None, 0)),
         ("bridge log", core_ok(json!({"entries":[
             {"time_ms":1700000000000i64, "identity":"i1", "command":"list", "result":"ok"},
             {"time_ms":1700000060000i64, "identity":"i1", "command":"send", "what":"t1", "result":"ok"}
@@ -16307,4 +16331,298 @@ fn skills_missing_scanner_as_a_finding_of_each_skill_shows_install_and_is_not_th
     assert!(tree.contains(&skills_text("pipes curl to sh")) && tree.contains(&skills_text("No known issues found")), "{tree}");
     assert!(!tree.contains(&skills_text("SkillSpector not installed: only HyperOx's own checks ran")), "the note is never a row's text: {tree}");
     assert!(!tree.contains("\"st-sk-toggle-0\""), "a skill with only that note has no findings to open: {tree}");
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_off_offers_a_username_and_generate_only(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    let (tree, calls) = describe_remote(cx, &staged, &replies, "");
+    assert!(tree.contains("BROWSER LOGIN") && tree.contains("Let a browser sign in to the web panel with a username, password and authenticator code. The pairing link still works without it."), "{tree}");
+    assert!(tree.contains("st-r-login-generate") && tree.contains("Generate password and turn on"), "{tree}");
+    // `core` has no stdin, so there is no own-password field and no --password-stdin.
+    assert!(!tree.contains("own password") && !tree.contains("st-r-login-reset") && !tree.contains("st-r-login-off") && !tree.contains("st-r-login-shown"), "{tree}");
+    let c = calls.borrow();
+    assert!(c.cores.iter().any(|a| *a == ["bridge", "login", "status", "--json"]), "{:?}", c.cores);
+    assert!(login_calls(&calls).is_empty() && c.unexpected.is_empty(), "{:?} {:?}", c.cores, c.unexpected);
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_on_shows_the_user_and_codes_left_and_asks_before_reset_or_off(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login status", login_status(true, Some("vijay"), 7)));
+    let (tree, calls) = describe_remote(cx, &staged, &replies, "");
+    assert!(tree.contains("Browser login is on for vijay · 7 recovery codes left"), "{tree}");
+    assert!(tree.contains("st-r-login-reset") && tree.contains("Reset (new password, code and recovery codes)") && tree.contains("st-r-login-off") && tree.contains("Turn off"), "{tree}");
+    assert!(!tree.contains("st-r-login-generate") && !tree.contains("st-r-login-ask") && !tree.contains("st-r-login-shown"), "nothing secret and no question until asked: {tree}");
+    // Reset and Turn off only ask: the question has a yes and a cancel, and the core is not called.
+    for (ask, yes, text) in [("reset", "st-r-login-reset-yes", "Reset? The password"), ("off", "st-r-login-off-yes", "Turn off browser login?")] {
+        let (tree, calls) = describe_remote(cx, &staged, &replies, &format!("this.loginAsk = '{ask}';"));
+        assert!(tree.contains("st-r-login-ask") && tree.contains(text) && tree.contains(yes) && tree.contains("st-r-login-ask-no"), "{ask}: {tree}");
+        assert!(login_calls(&calls).is_empty(), "{ask}: asking changes nothing: {:?}", calls.borrow().cores);
+    }
+    assert!(login_calls(&calls).is_empty(), "{:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_set_shows_the_secrets_once_and_never_puts_them_in_an_argument(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login set", login_set_reply()));
+    let (tree, calls) = describe_remote(cx, &staged, &replies, "this.loginSet('vijay', cx);");
+    let c = calls.borrow();
+    assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "set", "--user", "vijay", "--generate", "--json"]], "{:?}", c.cores);
+    assert!(c.cores.iter().all(|a| !a.join(" ").contains("abcde-fghjk") && !a.iter().any(|x| x == "--password-stdin" || x == "--password")), "no password on a command line: {:?}", c.cores);
+    assert!(tree.contains("st-r-login-shown") && tree.contains("Save these now. They will not be shown again."), "{tree}");
+    assert!(tree.contains("abcde-fghjk-mnpqr-stuvw") && tree.contains("st-r-login-password-copy"), "the generated password and its Copy: {tree}");
+    assert!(tree.contains("st-r-login-qr") && tree.matches("#000000").count() >= 6 && tree.contains("#ffffff"), "the authenticator QR is drawn: {tree}");
+    assert!(tree.contains("otpauth://totp/HyperOx:vijay?secret=JBSWY3DPEHPK3PXP") && tree.contains("st-r-login-otpauth-copy"), "{tree}");
+    for code in ["aaaaa-bbbbb", "ccccc-ddddd", "eeeee-fffff", "ggggg-hhhhh", "jjjjj-kkkkk", "mmmmm-nnnnn", "ppppp-qqqqq", "rrrrr-sssss", "ttttt-uuuuu", "vvvvv-wwwww"] {
+        assert!(tree.contains(code), "{code}: {tree}");
+    }
+    assert!(tree.contains("st-r-login-codes-copy") && tree.contains("Copy all"), "{tree}");
+    let toasts: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "notify").map(|(_, a)| &a[0]).collect();
+    assert_eq!(toasts, [&json!({"title":"Signed out 2 browsers","level":"success"})], "{:?}", c.effects);
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_copy_all_copies_the_ten_codes_and_the_view_goes_when_the_page_is_left(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login set", login_set_reply()));
+    let press = "const real = this.button.bind(this); let pressed = false; \
+        this.button = (t, id, label, onClick) => { if (id === 'st-r-login-codes-copy' && !pressed) { pressed = true; onClick(); } return real(t, id, label, onClick); };";
+    let (_, calls) = describe_remote(cx, &staged, &replies, &format!("this.loginSet('vijay', cx); {press}"));
+    let copies: Vec<Vec<Value>> = calls.borrow().effects.iter().filter(|(n, _)| n == "copyText").map(|(_, a)| a.clone()).collect();
+    let all = "aaaaa-bbbbb\nccccc-ddddd\neeeee-fffff\nggggg-hhhhh\njjjjj-kkkkk\nmmmmm-nnnnn\nppppp-qqqqq\nrrrrr-sssss\nttttt-uuuuu\nvvvvv-wwwww";
+    assert_eq!(copies, vec![vec![json!(all)]], "{:?}", calls.borrow().effects);
+    // Leaving the page and coming back shows no secrets. The page is left by a press 6 timer ticks in, after the
+    // `bridge login set` reply has landed (each tick lets the tasks finish).
+    let leave = after_draws("this.openSection('look', cx); this.openSection('remote', cx);");
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &format!("this.loginSet('vijay', cx); {leave}"), 2);
+    assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "set", "--user", "vijay", "--generate", "--json"]], "{:?}", calls.borrow().cores);
+    assert!(!tree.contains("st-r-login-shown") && !tree.contains("abcde-fghjk") && !tree.contains("Save these now"), "{tree}");
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_off_asks_then_turns_off_and_reports_the_signed_out_browsers(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login status", login_status(true, Some("vijay"), 10)));
+    replies.push(("bridge login off", core_ok(json!({"enabled":false, "revoked":3}))));
+    let setup = format!("this.loginAsk = 'off'; {}", press_each(&["st-r-login-off-yes"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    let c = calls.borrow();
+    assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "off", "--json"]], "{:?}", c.cores);
+    let toasts: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "notify").map(|(_, a)| &a[0]).collect();
+    assert_eq!(toasts, [&json!({"title":"Signed out 3 browsers","level":"success"})], "{:?}", c.effects);
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_reset_after_yes_sets_a_new_login_for_the_same_user(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login status", login_status(true, Some("vijay"), 4)));
+    replies.push(("bridge login set", login_set_reply()));
+    let setup = format!("this.loginAsk = 'reset'; {}", press_each(&["st-r-login-reset-yes"], false));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "set", "--user", "vijay", "--generate", "--json"]], "{:?}", calls.borrow().cores);
+    assert!(tree.contains("st-r-login-shown") && tree.contains("abcde-fghjk-mnpqr-stuvw"), "the new secrets are shown: {tree}");
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_refusals_are_plain_and_show_no_secrets(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (code, want) in [
+        ("bad_user", "The username can use letters, numbers, dots, dashes and underscores, up to 64 characters."),
+        ("weak_password", "That password is too weak. Use at least 12 characters."),
+        ("no_stdin", "The core could not read a password from the app. Generate one instead."),
+        ("other", "core says other"),
+    ] {
+        let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+        replies.push(("bridge login set", login_refused(code)));
+        let (tree, calls) = describe_remote(cx, &staged, &replies, "this.loginSet('bad user!', cx);");
+        assert!(tree.contains(want), "{code}: {tree}");
+        assert!(!tree.contains("st-r-login-shown") && !tree.contains("Save these now"), "{code}: {tree}");
+        assert!(calls.borrow().effects.iter().all(|(n, _)| n != "notify"), "{code}: {:?}", calls.borrow().effects);
+    }
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_an_older_core_without_it_shows_the_update_hint_and_the_rest_of_the_page_works(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login status", json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'login'\n"})));
+    let (tree, calls) = describe_remote(cx, &staged, &replies, "");
+    assert!(tree.contains("BROWSER LOGIN") && tree.contains("Update h0x-core to use browser login."), "{tree}");
+    assert!(!tree.contains("st-r-login-generate") && !tree.contains("st-r-login-reset") && !tree.contains("st-r-login-off"), "no login buttons on an older core: {tree}");
+    assert!(!tree.contains("unrecognized subcommand") && !tree.contains("Update h0x-core to use remote control."), "the rest of Remote is not an error: {tree}");
+    assert!(tree.contains("st-r-lock") && tree.contains("st-r-web-start"), "{tree}");
+    assert!(login_calls(&calls).is_empty(), "{:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_status_with_no_recovery_codes_left_or_an_empty_object_still_renders(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login status", core_ok(json!({"enabled":true, "user":"vijay", "created_ms":null, "recovery_left":0}))));
+    let (tree, _) = describe_remote(cx, &staged, &replies, "");
+    assert!(tree.contains("Browser login is on for vijay · 0 recovery codes left") && tree.contains("st-r-login-reset"), "{tree}");
+    // `{}` (no `enabled`) reads as off: a username field and Generate, never "undefined".
+    replies.push(("bridge login status", core_ok(json!({}))));
+    let (tree, _) = describe_remote(cx, &staged, &replies, "");
+    assert!(tree.contains("st-r-login-generate") && !tree.contains("st-r-login-reset") && !tree.contains("undefined"), "{tree}");
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_on_with_a_null_user_or_missing_fields_never_shows_null_or_undefined(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for status in [json!({"enabled":true, "user":null, "created_ms":null, "recovery_left":3}), json!({"enabled":true})] {
+        let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+        replies.push(("bridge login status", core_ok(status.clone())));
+        let (tree, _) = describe_remote(cx, &staged, &replies, "");
+        assert!(tree.contains("st-r-login-off"), "{status}: still on, still can be turned off: {tree}");
+        assert!(!tree.contains("for null") && !tree.contains("undefined"), "{status}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_an_empty_or_blank_username_is_sent_as_one_empty_argument_and_the_core_refusal_is_shown(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login set", login_refused("bad_user")));
+    for input in ["", "   "] {
+        let setup = format!("this.loginInput.set_value('{input}'); {}", press_each(&["st-r-login-generate"], false));
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+        // `--generate` is never read as the username.
+        assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "set", "--user", "", "--generate", "--json"]], "{input:?}");
+        assert!(tree.contains("The username can use letters, numbers, dots, dashes and underscores, up to 64 characters."), "{input:?}: {tree}");
+        assert!(!tree.contains("st-r-login-shown"), "{input:?}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_a_username_with_spaces_and_unicode_goes_to_the_core_as_one_argument_and_bad_user_is_shown(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login set", login_refused("bad_user")));
+    let setup = format!("this.loginInput.set_value('  José 名 k  '); {}", press_each(&["st-r-login-generate"], false));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "set", "--user", "José 名 k", "--generate", "--json"]], "trimmed, not split");
+    assert!(tree.contains("The username can use letters, numbers, dots, dashes and underscores, up to 64 characters."), "{tree}");
+    assert!(!tree.contains("core says bad_user") && !tree.contains("st-r-login-shown"), "{tree}");
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_double_click_on_generate_runs_set_once(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login set", login_set_reply()));
+    let setup = format!("this.loginInput.set_value('vijay'); {}", press_each(&["st-r-login-generate"], true));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    assert_eq!(login_calls(&calls).len(), 1, "{:?}", calls.borrow().cores);
+    assert!(tree.contains("st-r-login-shown") && tree.contains("abcde-fghjk-mnpqr-stuvw"), "{tree}");
+    // Two direct calls while the first is pending: still one.
+    let (_, calls) = describe_remote(cx, &staged, &replies, "this.loginSet('vijay', cx); this.loginSet('vijay', cx);");
+    assert_eq!(login_calls(&calls).len(), 1, "{:?}", calls.borrow().cores);
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_signed_out_shows_generate_reset_and_off_without_a_click_handler(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let signed_out = account_value(&[], None);
+    let off = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    let mut on = off.clone();
+    on.push(("bridge login status", login_status(true, Some("vijay"), 5)));
+    for (label, replies, ids) in [("off", &off, &["st-r-login-generate"][..]), ("on", &on, &["st-r-login-reset", "st-r-login-off"][..])] {
+        let (tree, calls) = describe_pair(cx, &staged, "remote", signed_out.clone(), replies, "", 0);
+        for id in ids {
+            let line = id_line(&tree, id);
+            assert!(!line.contains(":on_click(fn)") && !line.contains(".cursor_pointer"), "{label} {id}: {line}");
+        }
+        assert!(login_calls(&calls).is_empty(), "{label}: {:?}", calls.borrow().cores);
+        let (tree, _) = describe_pair(cx, &staged, "remote", signed_in(), replies, "", 0);
+        for id in ids {
+            assert!(id_line(&tree, id).contains(":on_click(fn)"), "{label} {id}: signed in: {tree}");
+        }
+    }
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_a_qr_whose_size_does_not_match_its_rows_still_shows_the_codes_and_the_otpauth_text(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut reply: Value = serde_json::from_str(login_set_reply()["stdout"].as_str().unwrap()).unwrap();
+    for qr in [json!({"size":21, "rows":["101", "010", "111"]}), json!({"size":0, "rows":[]}), json!({"size":3, "rows":["1x1", "010", "111"]}), json!(null)] {
+        reply["qr"] = qr.clone();
+        let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+        replies.push(("bridge login set", core_ok(reply.clone())));
+        let (tree, _) = describe_remote(cx, &staged, &replies, "this.loginSet('vijay', cx);");
+        assert!(tree.contains("st-r-login-shown") && tree.contains("abcde-fghjk-mnpqr-stuvw"), "{qr}: {tree}");
+        assert!(tree.contains("otpauth://totp/HyperOx:vijay?secret=JBSWY3DPEHPK3PXP") && tree.contains("st-r-login-otpauth-copy"), "{qr}: {tree}");
+        assert!(tree.contains("aaaaa-bbbbb") && tree.contains("vvvvv-wwwww") && tree.contains("st-r-login-codes-copy"), "{qr}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_a_recovery_list_shorter_than_ten_or_missing_shows_and_copies_what_came(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let press = "const real = this.button.bind(this); let pressed = false; \
+        this.button = (t, id, label, onClick) => { if (id === 'st-r-login-codes-copy' && !pressed) { pressed = true; onClick(); } return real(t, id, label, onClick); };";
+    let mut reply: Value = serde_json::from_str(login_set_reply()["stdout"].as_str().unwrap()).unwrap();
+    for (recovery, copied) in [(json!(["aaaaa-bbbbb", "ccccc-ddddd", "eeeee-fffff"]), "aaaaa-bbbbb\nccccc-ddddd\neeeee-fffff"), (json!([]), ""), (json!(null), "")] {
+        reply["recovery"] = recovery.clone();
+        let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+        replies.push(("bridge login set", core_ok(reply.clone())));
+        let (tree, calls) = describe_remote(cx, &staged, &replies, &format!("this.loginSet('vijay', cx); {press}"));
+        assert!(tree.contains("st-r-login-shown") && tree.contains("abcde-fghjk-mnpqr-stuvw") && tree.contains("otpauth://totp/"), "{recovery}: {tree}");
+        assert!(!tree.contains("ggggg-hhhhh"), "{recovery}: {tree}");
+        let copies: Vec<Vec<Value>> = calls.borrow().effects.iter().filter(|(n, _)| n == "copyText").map(|(_, a)| a.clone()).collect();
+        assert_eq!(copies, vec![vec![json!(copied)]], "{recovery}");
+    }
+}
+
+#[gpui::test]
+fn settings_remote_browser_login_revoked_zero_or_missing_has_no_toast_and_one_is_singular(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut reply: Value = serde_json::from_str(login_set_reply()["stdout"].as_str().unwrap()).unwrap();
+    for (revoked, want) in [(json!(0), None), (json!(null), None), (json!(1), Some("Signed out 1 browser"))] {
+        reply["revoked"] = revoked.clone();
+        let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+        replies.push(("bridge login set", core_ok(reply.clone())));
+        let (tree, calls) = describe_remote(cx, &staged, &replies, "this.loginSet('vijay', cx);");
+        assert!(tree.contains("st-r-login-shown"), "{revoked}: {tree}");
+        let c = calls.borrow();
+        let toasts: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "notify").map(|(_, a)| &a[0]).collect();
+        match want {
+            None => assert!(toasts.is_empty(), "{revoked}: {:?}", c.effects),
+            Some(title) => assert_eq!(toasts, [&json!({"title":title, "level":"success"})], "{revoked}: {:?}", c.effects),
+        }
+    }
+    // `off` with nothing signed out: no toast either.
+    let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
+    replies.push(("bridge login status", login_status(true, Some("vijay"), 10)));
+    replies.push(("bridge login off", core_ok(json!({"enabled":false, "revoked":0}))));
+    let setup = format!("this.loginAsk = 'off'; {}", press_each(&["st-r-login-off-yes"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
+    let c = calls.borrow();
+    assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "off", "--json"]], "{:?}", c.cores);
+    assert!(c.effects.iter().all(|(n, _)| n != "notify"), "{:?}", c.effects);
 }
