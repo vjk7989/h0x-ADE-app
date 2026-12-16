@@ -16401,8 +16401,11 @@ fn settings_remote_browser_login_copy_all_copies_the_ten_codes_and_the_view_goes
     let copies: Vec<Vec<Value>> = calls.borrow().effects.iter().filter(|(n, _)| n == "copyText").map(|(_, a)| a.clone()).collect();
     let all = "aaaaa-bbbbb\nccccc-ddddd\neeeee-fffff\nggggg-hhhhh\njjjjj-kkkkk\nmmmmm-nnnnn\nppppp-qqqqq\nrrrrr-sssss\nttttt-uuuuu\nvvvvv-wwwww";
     assert_eq!(copies, vec![vec![json!(all)]], "{:?}", calls.borrow().effects);
-    // Leaving the page and coming back shows no secrets.
-    let (tree, _) = describe_remote(cx, &staged, &replies, "this.loginSet('vijay', cx); this.openSection('look', cx); this.openSection('remote', cx);");
+    // Leaving the page and coming back shows no secrets. The page is left by a press 6 timer ticks in, after the
+    // `bridge login set` reply has landed (each tick lets the tasks finish).
+    let leave = after_draws("this.openSection('look', cx); this.openSection('remote', cx);");
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &format!("this.loginSet('vijay', cx); {leave}"), 2);
+    assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "set", "--user", "vijay", "--generate", "--json"]], "{:?}", calls.borrow().cores);
     assert!(!tree.contains("st-r-login-shown") && !tree.contains("abcde-fghjk") && !tree.contains("Save these now"), "{tree}");
 }
 
@@ -16413,9 +16416,8 @@ fn settings_remote_browser_login_off_asks_then_turns_off_and_reports_the_signed_
     let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
     replies.push(("bridge login status", login_status(true, Some("vijay"), 10)));
     replies.push(("bridge login off", core_ok(json!({"enabled":false, "revoked":3}))));
-    let press = "const real = this.button.bind(this); let pressed = false; \
-        this.button = (t, id, label, onClick) => { if (id === 'st-r-login-off-yes' && !pressed) { pressed = true; onClick(null, cx); } return real(t, id, label, onClick); };";
-    let (_, calls) = describe_remote(cx, &staged, &replies, &format!("this.loginAsk = 'off'; {press}"));
+    let setup = format!("this.loginAsk = 'off'; {}", press_each(&["st-r-login-off-yes"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
     let c = calls.borrow();
     assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "off", "--json"]], "{:?}", c.cores);
     let toasts: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "notify").map(|(_, a)| &a[0]).collect();
@@ -16429,9 +16431,8 @@ fn settings_remote_browser_login_reset_after_yes_sets_a_new_login_for_the_same_u
     let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
     replies.push(("bridge login status", login_status(true, Some("vijay"), 4)));
     replies.push(("bridge login set", login_set_reply()));
-    let press = "const real = this.button.bind(this); let pressed = false; \
-        this.button = (t, id, label, onClick) => { if (id === 'st-r-login-reset-yes' && !pressed) { pressed = true; onClick(null, cx); } return real(t, id, label, onClick); };";
-    let (tree, calls) = describe_remote(cx, &staged, &replies, &format!("this.loginAsk = 'reset'; {press}"));
+    let setup = format!("this.loginAsk = 'reset'; {}", press_each(&["st-r-login-reset-yes"], false));
+    let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
     assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "set", "--user", "vijay", "--generate", "--json"]], "{:?}", calls.borrow().cores);
     assert!(tree.contains("st-r-login-shown") && tree.contains("abcde-fghjk-mnpqr-stuvw"), "the new secrets are shown: {tree}");
 }
@@ -16619,9 +16620,8 @@ fn settings_remote_browser_login_revoked_zero_or_missing_has_no_toast_and_one_is
     let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
     replies.push(("bridge login status", login_status(true, Some("vijay"), 10)));
     replies.push(("bridge login off", core_ok(json!({"enabled":false, "revoked":0}))));
-    let press = "const real = this.button.bind(this); let pressed = false; \
-        this.button = (t, id, label, onClick) => { if (id === 'st-r-login-off-yes' && !pressed) { pressed = true; onClick(null, cx); } return real(t, id, label, onClick); };";
-    let (_, calls) = describe_remote(cx, &staged, &replies, &format!("this.loginAsk = 'off'; {press}"));
+    let setup = format!("this.loginAsk = 'off'; {}", press_each(&["st-r-login-off-yes"], false));
+    let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &replies, &setup, 1);
     let c = calls.borrow();
     assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "off", "--json"]], "{:?}", c.cores);
     assert!(c.effects.iter().all(|(n, _)| n != "notify"), "{:?}", c.effects);
