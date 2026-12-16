@@ -90,6 +90,7 @@ fn attach_console() -> bool {
 }
 
 fn main() {
+    spawn::suppress_error_dialogs();
     events::process_started();
     analytics::install_crash_hook();
     let args: Vec<String> = std::env::args().collect();

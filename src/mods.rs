@@ -1010,7 +1010,31 @@ fn exec_limit(options: Option<&HostValue>) -> Result<Duration, HostError> {
     }
 }
 
-fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<(i32, String, String), String> {
+type Run = (i32, String, String);
+
+const LOW_MEMORY: &str = "Windows is low on memory, so h0x-core could not start. HyperOx will try again.";
+
+/// Runs `attempt`; when the program could not start (the command never ran, so
+/// retrying is safe) tries up to 3 more times, sleeping 500 ms, 1 s, 2 s between.
+fn retry_start(mut attempt: impl FnMut() -> Result<Run, String>, mut sleep: impl FnMut(Duration)) -> Result<Run, String> {
+    let mut delays = [500u64, 1000, 2000].into_iter();
+    loop {
+        let run = attempt()?;
+        if !crate::spawn::start_failed(Some(run.0)) {
+            return Ok(run);
+        }
+        match delays.next() {
+            Some(ms) => sleep(Duration::from_millis(ms)),
+            None => return Err(LOW_MEMORY.to_string()),
+        }
+    }
+}
+
+fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<Run, String> {
+    retry_start(|| run_once(command, args, cwd.clone(), limit), std::thread::sleep)
+}
+
+fn run_once(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<Run, String> {
     use std::io::Read;
     let mut cmd = crate::spawn::command(command);
     cmd.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1688,6 +1712,69 @@ pub fn prepare_load(inst: &Instance) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failed() -> Result<Run, String> {
+        Ok((0xC000_012Du32 as i32, String::new(), String::new()))
+    }
+
+    #[test]
+    fn retry_start_returns_a_normal_exit_at_once() {
+        let (mut calls, mut sleeps) = (0, Vec::new());
+        let run = retry_start(
+            || {
+                calls += 1;
+                Ok((1, "o".into(), "e".into()))
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(run, Ok((1, "o".into(), "e".into())));
+        assert_eq!((calls, sleeps.len()), (1, 0));
+    }
+
+    #[test]
+    fn retry_start_passes_an_error_through_without_retrying() {
+        let mut calls = 0;
+        let run = retry_start(
+            || {
+                calls += 1;
+                Err("boom".to_string())
+            },
+            |_| panic!("no sleep"),
+        );
+        assert_eq!((run, calls), (Err("boom".to_string()), 1));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn retry_start_gives_up_after_four_tries_with_the_low_memory_message() {
+        let (mut calls, mut sleeps) = (0, Vec::new());
+        let run = retry_start(
+            || {
+                calls += 1;
+                failed()
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(run, Err(LOW_MEMORY.to_string()));
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps, [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn retry_start_stops_at_the_first_success() {
+        let (mut calls, mut sleeps) = (0, Vec::new());
+        let run = retry_start(
+            || {
+                calls += 1;
+                if calls < 3 { failed() } else { Ok((0, "ok".into(), String::new())) }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(run, Ok((0, "ok".into(), String::new())));
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps.len(), 2);
+    }
 
     #[test]
     fn core_config_path_follows_the_cores_lookup() {
