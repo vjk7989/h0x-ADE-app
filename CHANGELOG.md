@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.47] - 2026-12-16
+
+Browser login for the web panel. Bundles h0x-core 0.1.26. Also carries everything in 0.1.46, which was tagged but never published.
+
+### Added
+
+- Settings → Remote: browser login for the web panel, with a username, a password and an authenticator code, plus ten one-time recovery codes.
+
 ## [0.1.46] - 2026-12-14
 
 Agent security (Enterprise preview) and runtime updates for HyperOx installed on another drive. Bundles h0x-core 0.1.25.
