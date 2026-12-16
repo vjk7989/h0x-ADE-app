@@ -53,6 +53,19 @@ mod tests {
     }
 
     #[test]
+    fn start_failed_rejects_neighbouring_ntstatus_codes() {
+        for code in [0xC000_012Cu32, 0xC000_012E, 0xC000_0141, 0xC000_0143, 0xC000_0005] {
+            assert!(!start_failed(Some(code as i32)), "{code:#X}");
+        }
+    }
+
+    #[test]
+    fn start_failed_rejects_the_i32_extremes() {
+        assert!(!start_failed(Some(i32::MIN)));
+        assert!(!start_failed(Some(i32::MAX)));
+    }
+
+    #[test]
     #[cfg(not(windows))]
     fn start_failed_is_never_true_off_windows() {
         assert!(!start_failed(Some(0xC000_012Du32 as i32)));

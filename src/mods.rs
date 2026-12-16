@@ -1777,6 +1777,104 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn retry_start_returns_the_last_attempts_output_not_the_first_failures() {
+        let (mut calls, mut sleeps) = (0, Vec::new());
+        let run = retry_start(
+            || {
+                calls += 1;
+                if calls < 4 {
+                    Ok((0xC000_0142u32 as i32, format!("fail out {calls}"), format!("fail err {calls}")))
+                } else {
+                    Ok((7, "real out".into(), "real err".into()))
+                }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(run, Ok((7, "real out".into(), "real err".into())));
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps, [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn retry_start_returns_a_normal_failure_after_a_start_failure_without_more_retries() {
+        let (mut calls, mut sleeps) = (0, Vec::new());
+        let run = retry_start(
+            || {
+                calls += 1;
+                if calls == 1 { failed() } else { Ok((2, String::new(), "usage".into())) }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(run, Ok((2, String::new(), "usage".into())));
+        assert_eq!(calls, 2);
+        assert_eq!(sleeps, [Duration::from_millis(500)]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn retry_start_stops_on_a_spawn_error_at_the_second_attempt() {
+        let (mut calls, mut sleeps) = (0, Vec::new());
+        let run = retry_start(
+            || {
+                calls += 1;
+                if calls == 1 { failed() } else { Err("spawn failed".to_string()) }
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(run, Err("spawn failed".to_string()));
+        assert_eq!(calls, 2);
+        assert_eq!(sleeps, [Duration::from_millis(500)]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn retry_start_sleeps_three_and_a_half_seconds_in_total_before_giving_up() {
+        let (mut calls, mut sleeps) = (0, Vec::new());
+        let run = retry_start(
+            || {
+                calls += 1;
+                Ok((0xC000_0142u32 as i32, "partial".into(), "dll init".into()))
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(run, Err(LOW_MEMORY.to_string()));
+        assert_eq!(calls, 4);
+        assert_eq!(sleeps.iter().sum::<Duration>(), Duration::from_millis(3500));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn retry_start_does_not_retry_a_neighbouring_ntstatus_exit() {
+        let mut calls = 0;
+        let run = retry_start(
+            || {
+                calls += 1;
+                Ok((0xC000_012Cu32 as i32, String::new(), String::new()))
+            },
+            |_| panic!("no sleep"),
+        );
+        assert_eq!(run, Ok((0xC000_012Cu32 as i32, String::new(), String::new())));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn retry_start_treats_the_start_failure_code_as_a_normal_exit_off_windows() {
+        let mut calls = 0;
+        let run = retry_start(
+            || {
+                calls += 1;
+                failed()
+            },
+            |_| panic!("no sleep"),
+        );
+        assert_eq!(run, failed());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn core_config_path_follows_the_cores_lookup() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |k: &str| pairs.iter().find(|(n, v)| *n == k && !v.is_empty()).map(|(_, v)| PathBuf::from(v))
