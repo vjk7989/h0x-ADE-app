@@ -1,5 +1,5 @@
 //! Fire-and-forget OS notification. `show` returns immediately and never fails:
-//! every error is logged at debug level and dropped.
+//! every error is dropped after a log line (the first one per process at warn).
 
 /// Show a desktop notification; an empty `body` shows the title only. A
 /// process about to exit joins the returned thread, or the notice is lost.
@@ -10,10 +10,21 @@ pub fn show(title: &str, body: &str) -> Option<std::thread::JoinHandle<()>> {
         .name("os-notice".into())
         .spawn(move || {
             if let Err(err) = platform::show(&title, &body) {
-                tracing::debug!("os notification failed: {err}");
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::debug!("os notification failed: {err}");
+                } else {
+                    tracing::warn!("os notification failed: {err}");
+                }
             }
         });
     spawned.inspect_err(|err| tracing::debug!("os notification thread failed: {err}")).ok()
+}
+
+/// Name this process for the Windows toast platform, matching the installer's shortcut.
+#[cfg(windows)]
+pub fn set_app_id() {
+    platform::set_app_id();
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -38,6 +49,7 @@ fn args_for_notify_send(title: &str, body: &str) -> Vec<String> {
 #[cfg(windows)]
 mod platform {
     use std::io;
+    use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
 
     use windows::{
@@ -46,6 +58,7 @@ mod platform {
         Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
         core::HSTRING,
     };
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegSetValueExW,
@@ -61,7 +74,32 @@ mod platform {
         value.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Give the toast source a friendly name. Only `DisplayName` is written.
+    pub fn set_app_id() {
+        let id = wide_null(APP_ID);
+        let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+        if hr != 0 {
+            tracing::warn!("setting the app user model id failed: {hr:#x}");
+        }
+    }
+
+    /// The toast icon: `h0x-ade.ico` beside the executable when it exists, else the executable.
+    fn icon_path(exe: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+        let ico = exe.with_file_name("h0x-ade.ico");
+        if exists(&ico) { ico } else { exe.to_path_buf() }
+    }
+
+    fn set_reg_string(key: HKEY, name: &str, value: &str) -> io::Result<()> {
+        let value = wide_null(value);
+        let status = unsafe {
+            RegSetValueExW(key, wide_null(name).as_ptr(), 0, REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32)
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
+
+    /// Give the toast source a friendly name and icon (`DisplayName`, `IconUri`).
     fn register_display_name() -> io::Result<()> {
         let path = wide_null(&format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
         let mut key: HKEY = null_mut();
@@ -81,24 +119,16 @@ mod platform {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        let value = wide_null("HyperOx");
-        let status = unsafe {
-            RegSetValueExW(
-                key,
-                wide_null("DisplayName").as_ptr(),
-                0,
-                REG_SZ,
-                value.as_ptr().cast(),
-                (value.len() * 2) as u32,
-            )
-        };
+        let written = set_reg_string(key, "DisplayName", "HyperOx").and_then(|()| {
+            match std::env::current_exe() {
+                Ok(exe) => set_reg_string(key, "IconUri", &icon_path(&exe, Path::exists).to_string_lossy()),
+                Err(_) => Ok(()),
+            }
+        });
         unsafe {
             RegCloseKey(key);
         }
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        Ok(())
+        written
     }
 
     fn notification_xml(title: &str, body: &str) -> io::Result<XmlDocument> {
@@ -125,6 +155,14 @@ mod platform {
         fn texts(xml: &XmlDocument) -> Vec<String> {
             let list = xml.GetElementsByTagName(&HSTRING::from("text")).unwrap();
             (0..list.Length().unwrap()).map(|i| list.Item(i).unwrap().InnerText().unwrap().to_string()).collect()
+        }
+
+        #[test]
+        fn the_icon_is_the_ico_beside_the_exe_else_the_exe() {
+            let exe = Path::new(r"C:\Users\a b\AppData\Local\Programs\HyperOx App\h0x-ade.exe");
+            let ico = Path::new(r"C:\Users\a b\AppData\Local\Programs\HyperOx App\h0x-ade.ico");
+            assert_eq!(icon_path(exe, |p| p == ico), ico);
+            assert_eq!(icon_path(exe, |_| false), exe);
         }
 
         // One test thread for all WinRT use: the windows crate caches its factories
