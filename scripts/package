@@ -64,7 +64,7 @@ out="dist/h0x-ade-$target.tar.gz"
 if [[ $os == linux || $os == windows ]]; then
   dir="$work/h0x-ade"
   mkdir -p "$dir"
-  if [[ $os == windows ]]; then cp "$bin/h0x-ade.exe" "$dir/"; else cp "$bin/h0x-ade" "$dir/"; fi
+  if [[ $os == windows ]]; then cp "$bin/h0x-ade.exe" assets/icons/h0x-ade.ico "$dir/"; else cp "$bin/h0x-ade" "$dir/"; fi
   cp assets/icons/h0x-ade-icon.svg "$dir/h0x-ade.svg"
   cp LICENSE THIRD-PARTY-NOTICES "$dir/"
   notices_path=h0x-ade/THIRD-PARTY-NOTICES
