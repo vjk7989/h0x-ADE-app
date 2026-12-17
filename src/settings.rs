@@ -1055,6 +1055,46 @@ mod tests {
     }
 
     #[test]
+    fn odd_notifications_values_load_or_fail_exactly_like_the_sounds_setting() {
+        use super::*;
+        // The same odd value under `notifications` (flag `desktop`) and under `sounds` (flag `enabled`).
+        for (odd, sounds) in [
+            ("null", "null"),
+            ("[]", "[]"),
+            ("[false]", "[false]"),
+            ("true", "true"),
+            ("\"off\"", "\"off\""),
+            ("{}", "{}"),
+            (r#"{"desktop":null}"#, r#"{"enabled":null}"#),
+            (r#"{"desktop":0}"#, r#"{"enabled":0}"#),
+            (r#"{"desktop":"false"}"#, r#"{"enabled":"false"}"#),
+            (r#"{"Desktop":false}"#, r#"{"Enabled":false}"#),
+            (r#"{"desktop":false,"desktop":true}"#, r#"{"enabled":false,"enabled":true}"#),
+            (r#"{"desktop":false,"later":{"a":[1]}}"#, r#"{"enabled":false,"later":{"a":[1]}}"#),
+        ] {
+            let notice = parse_person(&format!(r#"{{"zoom":1.5,"notifications":{odd}}}"#));
+            let sound = parse_person(&format!(r#"{{"zoom":1.5,"sounds":{sounds}}}"#));
+            assert_eq!(notice.is_ok(), sound.is_ok(), "{odd}: {notice:?} / {sounds}: {sound:?}");
+            if let (Ok(n), Ok(s)) = (&notice, &sound) {
+                assert_eq!(n.notifications.desktop, s.sounds.enabled, "{odd}");
+                assert_eq!(n.zoom, 1.5, "{odd}");
+            }
+        }
+        // Not a struct, or a flag that is not a bool: the whole file is rejected (the app keeps what it had).
+        for odd in ["null", "true", "\"off\"", r#"{"desktop":null}"#, r#"{"desktop":0}"#, r#"{"desktop":"false"}"#] {
+            assert!(parse_person(&format!(r#"{{"notifications":{odd}}}"#)).is_err(), "{odd}");
+        }
+        // Unknown keys (and a key in another case) are ignored; the flag keeps its default or its value.
+        assert!(parse_person(r#"{"notifications":{"Desktop":false}}"#).unwrap().notifications.desktop);
+        assert!(!parse_person(r#"{"notifications":{"desktop":false,"later":{"a":[1]}}}"#).unwrap().notifications.desktop);
+        // A byte order mark in front still reads the flag.
+        assert!(!parse_person("\u{feff}{\"notifications\":{\"desktop\":false}}").unwrap().notifications.desktop);
+        // Written out, the default names the flag, so a person can find and change it by hand.
+        let written = serde_json::to_string_pretty(&Person::default()).unwrap();
+        assert!(written.contains("\"notifications\"") && written.contains("\"desktop\": true"), "{written}");
+    }
+
+    #[test]
     fn terminal_ligatures_default_off_and_can_be_enabled() {
         use super::*;
         let person: Person = serde_json::from_str("{}").unwrap();
