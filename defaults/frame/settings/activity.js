@@ -4,7 +4,8 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, core, rpc, readTextFile, theme, windowVisible } from "h0x";
+import { appHome, core, coreConfig, rpc, readTextFile, writeTextFile, theme, windowVisible } from "h0x";
+import { coreKeyLine } from "./security.js";
 
 const WEEKS = 53, CELL = 9, GAP = 2, LABELS = 53;
 const MIN_CELL = 6, MAX_CELL = 14, DEFAULT_WIDTH = 634; // the content column at the standard window
@@ -32,7 +33,74 @@ export async function fetchSaved() {
   }
 }
 
-const PERIODS = [["today", "Today", 1], ["week", "7 days", 7], ["month", "30 days", 30], ["all", "All time", Infinity]];
+// The Agent cost card: core's `telemetry = true` in config.toml turns the tracking on (it is read when h0x-core starts).
+async function readTelemetry() {
+  try {
+    const { parts, i } = coreKeyLine((await readTextFile(coreConfig())) ?? "", "telemetry");
+    return i >= 0 && /^\s*telemetry\s*=\s*true\s*(#.*)?\r?$/.test(parts[i]);
+  } catch {
+    return false;
+  }
+}
+
+// Sets `telemetry = true` or removes the line; every other byte of the file stays as it was. True when it is written.
+async function writeTelemetry(on) {
+  try {
+    const raw = await readTextFile(coreConfig());
+    const text = raw ?? "";
+    const bom = text.startsWith("﻿") ? "﻿" : "";
+    const { parts, i } = coreKeyLine(text, "telemetry");
+    let next;
+    if (i >= 0) {
+      if (on) parts[i] = `${i === 0 ? bom : ""}telemetry = true${parts[i].endsWith("\r") ? "\r" : ""}`;
+      else {
+        parts.splice(i, 1);
+        if (i === 0 && parts.length) parts[0] = bom + parts[0];
+      }
+      next = parts.join("\n");
+    } else if (!on) {
+      return true;
+    } else {
+      next = `${bom}telemetry = true${text.includes("\r\n") ? "\r\n" : "\n"}${text.slice(bom.length)}`;
+    }
+    await writeTextFile(coreConfig(), next, raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// `telemetry.stats` rows by agent and model: requests, cost and tokens added up, the dearest first. Rows without a
+// usage object are left out; a number that is not a finite count is 0.
+export function aggregateUsage(rows) {
+  const num = (x) => (Number.isFinite(x) && x > 0 ? x : 0);
+  const by = new Map();
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const u = r?.usage;
+    if (!u || typeof u !== "object") continue;
+    const agent = typeof r.agent === "string" ? r.agent : "", model = typeof r.model === "string" ? r.model : "";
+    const k = `${agent}\u0000${model}`;
+    const a = by.get(k) ?? { agent, model, requests: 0, cost: 0, tokens: 0, cache: 0 };
+    a.requests += num(u.requests);
+    a.cost += num(u.cost_usd);
+    a.tokens += num(u.input_tokens) + num(u.output_tokens);
+    a.cache += num(u.cache_read_tokens) + num(u.cache_creation_tokens);
+    by.set(k, a);
+  }
+  return [...by.values()].sort((x, y) => y.cost - x.cost);
+}
+
+// The aggregated rows, or {error} when the core does not answer (there is no CLI to fall back on).
+async function fetchAgentCost() {
+  try {
+    const q = await rpc("telemetry.stats");
+    return q?.ok ? { rows: aggregateUsage(q.result?.rows) } : { error: true };
+  } catch {
+    return { error: true };
+  }
+}
+
+const PERIODS =[["today", "Today", 1], ["week", "7 days", 7], ["month", "30 days", 30], ["all", "All time", Infinity]];
 const AGENT_NAMES = new Map([["claude", "Claude Code"], ["codex", "Codex"]]);
 
 const pad = (n) => String(n).padStart(2, "0");
@@ -210,6 +278,8 @@ export function activityInit(view) {
   view.activityModel = null;
   view.activityWidth = DEFAULT_WIDTH; // the row's measured width
   view.tokenPeriod = "today"; // the Tokens card's period: today, week, month or all
+  view.telemetry = false; // config.toml's `telemetry = true`
+  view.agentCost = null; // {rows} or {error} from telemetry.stats; null while tracking is off or before the first read
 }
 
 // The graph is a retained nested view of its own: Settings > Profile draws it once and rebuilds it only when the
@@ -240,8 +310,22 @@ export class ActivityGraph extends View {
       try {
         await loadActivity(this);
         this.liveSaved = (await fetchSaved())?.tokens_saved ?? null;
+        this.telemetry = await readTelemetry();
+        this.agentCost = this.telemetry ? await fetchAgentCost() : null;
       } finally {
         this.refreshing = false;
+      }
+      cx.notify();
+    });
+  }
+
+  // The Agent cost switch: the file is read again, so what is flipped is what is on disk.
+  toggleTelemetry(cx) {
+    cx.spawn(async (cx) => {
+      const on = !(await readTelemetry());
+      if (await writeTelemetry(on)) {
+        this.telemetry = on;
+        this.agentCost = on ? await fetchAgentCost() : null;
       }
       cx.notify();
     });
@@ -326,6 +410,31 @@ function tokensCard(view, t) {
     .child(mono(div().text_size(10.5).text_color(t.dim)).child("Counted for agents started in HyperOx."));
 }
 
+// The Agent cost card: the switch for core's usage tracking and, once it is on, what agents spent by agent and model.
+const AGENT_COST_ROWS = 8;
+function agentCostCard(view, t) {
+  const on = view.telemetry === true, cost = on ? view.agentCost : null;
+  const note = (id, s) => mono(div().id(id).text_size(10.5).text_color(t.dim)).child(s);
+  const toggle = div().id(`st-prof-agentcost-${on ? "on" : "off"}`).w(36).h(20).rounded(10).p(2).cursor_pointer().bg(on ? t.accent : t.hover).flex()
+    .when(on, (el) => el.justify_end()).on_click((_e, cx) => view.toggleTelemetry(cx))
+    .child(div().w(16).h(16).rounded(8).bg(on ? t.accent_foreground : t.muted));
+  const rows = cost?.rows ?? [];
+  const line = (r, i) => {
+    const name = `${AGENT_NAMES.get(r.agent) ?? (r.agent || "unknown")} · ${r.model || "unknown"}`;
+    const nums = `${count(r.requests, "request", "requests")} · ${costText(r.cost)} · ${short(r.tokens)} tokens · ${short(r.cache)} cache`;
+    return h_flex().id(`st-prof-agentcost-row-${i}`).w_full().pl(12).justify_between().gap(8)
+      .child(mono(div().text_size(11).text_color(t.dim)).child(name)).child(mono(div().text_size(12).text_color(t.foreground)).child(nums));
+  };
+  return v_flex().id("st-prof-agentcost").w_full().mt(14).gap(8)
+    .child(div().text_size(13).line_height("18px").font_semibold().text_color(t.foreground).child("Agent cost"))
+    .child(h_flex().w_full().items_center().justify_between()
+      .child(mono(div().text_size(11).text_color(t.dim)).child("Track agent cost and tokens")).child(toggle))
+    .child(note("st-prof-agentcost-note", "Off by default. Counts only cost and tokens Claude Code reports in HyperOx terminals; stays on this computer; no prompts or account details. Takes effect the next time h0x-core starts."))
+    .when(Boolean(cost?.error), (el) => el.child(note("st-prof-agentcost-none", "h0x-core not reachable")))
+    .when(Boolean(cost && !cost.error && rows.length === 0), (el) => el.child(note("st-prof-agentcost-none", "No agent usage yet.")))
+    .children(rows.slice(0, AGENT_COST_ROWS).map(line));
+}
+
 export function activityBlock(view, t) {
   const m = model(view, t);
   const { weeks, days, colors, months, runs } = m;
@@ -406,5 +515,6 @@ export function activityBlock(view, t) {
           .child(note("·")).child(num(count(active, "active day", "active days")))
           .child(note("·")).child(note("longest streak")).child(num(count(longest, "day", "days"))))
       .when(!empty, (el) => el.child(legend)))
-    .child(tokensCard(view, t));
+    .child(tokensCard(view, t))
+    .child(agentCostCard(view, t));
 }
