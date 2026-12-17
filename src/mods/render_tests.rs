@@ -14464,6 +14464,359 @@ fn settings_profile_agent_cost_switch_writes_and_removes_telemetry_in_core_confi
     }
 }
 
+// The graph with a test's own `calls` (files, refusals, cas, rpc answers) and `values`; `setup` runs after init.
+fn describe_agent_cost_in(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, setup: &str) -> String {
+    calls.borrow_mut().replies.insert("fixture-unused".into(), Value::Null);
+    let scenario = format!(
+        "import {{ ActivityGraph }} from './frame/settings/activity.js';\nexport default class Scenario extends ActivityGraph {{ init(props, cx) {{ super.init({{ shown: true }}, cx); {setup} }} }}\n"
+    );
+    describe_activity_with(cx, staged, calls, values, None, Some(&scenario), None)
+}
+
+// The card's part of the tree: it is the last child of the activity block.
+fn agent_cost_part(tree: &str) -> &str {
+    &tree[tree.find("st-prof-agentcost").unwrap_or_else(|| panic!("no card: {tree}"))..]
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_switch_reads_only_a_real_top_level_telemetry_true(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (file, on) in [
+        ("telemetry=true\n", true),
+        ("telemetry = true # c\n", true),
+        ("telemetry = true # c\r\n", true),
+        ("  telemetry = true\n", true),
+        ("telemetry = true", true),
+        ("a = 1\ntelemetry\t=\ttrue\n[t]\nb = 2\n", true),
+        ("TELEMETRY = true\n", false),
+        ("Telemetry = true\n", false),
+        ("telemetry = trueish\n", false),
+        ("telemetry = True\n", false),
+        ("telemetry = 1\n", false),
+        ("telemetry =\n", false),
+        ("telemetry.enabled = true\n", false),
+        ("telemetry_x = true\n", false),
+        ("a = 1\n[t]\ntelemetry = true\n", false),
+        ("[[list]]\ntelemetry = true\n", false),
+        ("note = \"\"\"\ntelemetry = true\n\"\"\"\n", false),
+        ("note = '''\ntelemetry = true\n'''\n", false),
+        // A duplicate key (invalid TOML): the first top-level line decides, as for skill_scan.
+        ("telemetry = true\ntelemetry = false\n", true),
+        ("telemetry = false\ntelemetry = true\n", false),
+    ] {
+        let (tree, calls) = describe_agent_cost(cx, &staged, Some(file), Some(stats_reply(json!([]))), "");
+        let id = if on { "st-prof-agentcost-on" } else { "st-prof-agentcost-off" };
+        assert!(tree.contains(id), "{file:?}: {id}: {tree}");
+        let asked = calls.borrow().rpc_calls.iter().filter(|m| *m == "telemetry.stats").count();
+        assert_eq!(asked, usize::from(on), "{file:?}: telemetry.stats only while on");
+        assert_eq!(tree.contains("No agent usage yet."), on, "{file:?}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_switch_edits_only_the_top_level_line_and_keeps_bom_and_endings(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let cases: &[(&str, &str)] = &[
+        ("telemetry=false\n", "telemetry = true\n"),
+        ("telemetry = false\r\nb = 2\r\n", "telemetry = true\r\nb = 2\r\n"),
+        ("\u{feff}telemetry = false\r\nb = 2\r\n", "\u{feff}telemetry = true\r\nb = 2\r\n"),
+        ("\u{feff}", "\u{feff}telemetry = true\n"),
+        ("a = 1", "telemetry = true\na = 1"),
+        ("TELEMETRY = true\n", "telemetry = true\nTELEMETRY = true\n"),
+        ("a = 1\n[t]\ntelemetry = false\n", "telemetry = true\na = 1\n[t]\ntelemetry = false\n"),
+        ("note = \"\"\"\ntelemetry = true\n\"\"\"\n", "telemetry = true\nnote = \"\"\"\ntelemetry = true\n\"\"\"\n"),
+        // Off: only the top-level line goes; a table's own key stays.
+        ("  telemetry = true\n[t]\ntelemetry = true\n", "[t]\ntelemetry = true\n"),
+        ("a = 1\r\ntelemetry = true # c\r\n", "a = 1\r\n"),
+        ("a = 1\ntelemetry=true", "a = 1"),
+    ];
+    for (file, after) in cases {
+        let (_, calls) = describe_agent_cost(cx, &staged, Some(file), None, "this.toggleTelemetry(cx);");
+        assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), after.to_string())], "{file:?}");
+    }
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_switch_follows_a_windows_core_config_path(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let path = r"C:\Users\me\.config\h0x-core\config.toml";
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("coreConfig".into(), json!(path));
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    {
+        let mut c = calls.borrow_mut();
+        c.files.insert(path.to_string(), "a = 1\r\n".to_string());
+        c.rpcs.insert("telemetry.stats".into(), stats_reply(json!([usage_row("claude", "m", 1, 1.0, 1, 1, 0, 0)])));
+    }
+    describe_agent_cost_in(cx, &staged, &calls, values, "this.toggleTelemetry(cx);");
+    assert_eq!(calls.borrow().writes, vec![(path.to_string(), "telemetry = true\r\na = 1\r\n".to_string())]);
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_switch_stays_put_when_core_config_cannot_be_read_or_written(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (host, file) in [("readTextFile", Some("a = 1\n")), ("writeTextFile", Some("a = 1\n")), ("writeTextFile", Some("telemetry = true\n"))] {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        {
+            let mut c = calls.borrow_mut();
+            c.files.extend(file.map(|f| (CORE_CONFIG.to_string(), f.to_string())));
+            c.refusals.insert(format!("{host} {CORE_CONFIG}"), vec![Some("access denied".to_string())]);
+            c.rpcs.insert("telemetry.stats".into(), stats_reply(json!([usage_row("claude", "m", 1, 1.0, 1, 1, 0, 0)])));
+        }
+        let values = fixture(true, props(), updates("current", "current"));
+        let tree = describe_agent_cost_in(cx, &staged, &calls, values, "this.toggleTelemetry(cx);");
+        let c = calls.borrow();
+        assert!(c.writes.is_empty(), "{host} {file:?}: {:?}", c.writes);
+        assert_eq!(c.files.get(CORE_CONFIG).map(String::as_str), file, "{host} {file:?}: the file is untouched");
+        if host == "readTextFile" {
+            assert!(c.attempts.is_empty(), "an unreadable file is never written: {:?}", c.attempts);
+        }
+        // The switch shows what is on disk: a refused write changes nothing.
+        let on = file == Some("telemetry = true\n") && host == "writeTextFile";
+        assert!(tree.contains(if on { "st-prof-agentcost-on" } else { "st-prof-agentcost-off" }), "{host} {file:?}: {tree}");
+    }
+}
+
+// The switch pressed while the opening read (and its telemetry.stats) is still running: the card ends as the file
+// on disk says, with the core's write check (cas) on as in production; pressed twice, the same holds.
+#[gpui::test]
+fn settings_profile_agent_cost_switch_pressed_during_the_opening_read_ends_as_the_file_says(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let press = "this.toggleTelemetry(cx);";
+    for (file, setup, want_on) in [
+        ("a = 1\n", press.to_string(), true),
+        ("telemetry = true\na = 1\n", press.to_string(), false),
+        ("a = 1\n", format!("{press} {press}"), true),
+        ("telemetry = true\na = 1\n", format!("{press} {press}"), false),
+    ] {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        {
+            let mut c = calls.borrow_mut();
+            c.cas = true;
+            c.files.insert(CORE_CONFIG.to_string(), file.to_string());
+            c.rpcs.insert("telemetry.stats".into(), stats_reply(json!([usage_row("claude", "m", 1, 1.0, 1, 1, 0, 0)])));
+        }
+        let values = fixture(true, props(), updates("current", "current"));
+        let tree = describe_agent_cost_in(cx, &staged, &calls, values, &setup);
+        let c = calls.borrow();
+        let disk = c.files.get(CORE_CONFIG).cloned().unwrap_or_default();
+        let disk_on = disk.lines().next() == Some("telemetry = true");
+        let shown_on = tree.contains("st-prof-agentcost-on");
+        assert_eq!(shown_on, disk_on, "{file:?} {setup}: the switch and the file agree: {disk:?}: {tree}");
+        assert!(tree.contains(if shown_on { "st-prof-agentcost-on" } else { "st-prof-agentcost-off" }), "{tree}");
+        assert_eq!(tree.contains("st-prof-agentcost-row-0"), shown_on, "{file:?} {setup}: rows only while on: {tree}");
+        if setup == press {
+            assert_eq!(disk_on, want_on, "{file:?}: one press flips the file: {disk:?}");
+        }
+    }
+}
+
+// Settings > Profile with tracking on: telemetry.stats on the 5 s timer only while the window is shown; with tracking
+// off, never.
+#[gpui::test]
+fn settings_profile_asks_for_telemetry_stats_on_its_timer_only_while_the_window_is_shown(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    fn asked(cx: &mut TestAppContext, staged: &Staged, file: &str, visible: bool, presses: usize) -> usize {
+        let mut p = props();
+        p["section"] = json!("profile");
+        let mut values = fixture(true, p, updates("current", "current"));
+        values.insert("windowVisible".into(), json!(visible));
+        let (_, calls) = describe_pressing_replying(cx, staged, "frame/settings", values, None, &[(CORE_CONFIG, file)], &[], "", presses);
+        calls.borrow().rpc_calls.iter().filter(|m| *m == "telemetry.stats").count()
+    }
+    let on = "telemetry = true\n";
+    let opening = asked(cx, &staged, on, false, 2);
+    assert!(opening <= 1, "the opening asks at most once: {opening}");
+    assert_eq!(asked(cx, &staged, on, false, 70), opening, "hidden, the timer adds no telemetry.stats call");
+    assert!(asked(cx, &staged, on, true, 70) > asked(cx, &staged, on, true, 2), "shown, the timer asks again");
+    assert_eq!(asked(cx, &staged, "telemetry = false\n", true, 70), 0, "off, never asked");
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_card_treats_an_odd_reply_as_empty_or_unreachable(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let on = Some("telemetry = true\n");
+    let row = usage_row("claude", "m", 1, 1.0, 1, 1, 0, 0);
+    for (label, reply) in [
+        ("result a string", json!({"ok": true, "result": "rows"})),
+        ("result null", json!({"ok": true, "result": null})),
+        ("result an array", json!({"ok": true, "result": [row.clone()]})),
+        ("no result", json!({"ok": true})),
+        ("rows an object", json!({"ok": true, "result": {"rows": {"0": row.clone()}}})),
+        ("rows null", stats_reply(Value::Null)),
+        ("rows a number", stats_reply(json!(7))),
+    ] {
+        let (tree, _) = describe_agent_cost(cx, &staged, on, Some(reply), "");
+        assert!(tree.contains("No agent usage yet.") && !tree.contains("not reachable") && !tree.contains("st-prof-agentcost-row-"), "{label}: {tree}");
+    }
+    for (label, reply) in [
+        ("reply null", Value::Null),
+        ("reply a string", json!("ok")),
+        ("reply an array", json!([{"ok": true}])),
+        ("reply an empty object", json!({})),
+        ("not ok, no error", json!({"ok": false, "result": {"rows": [row.clone()]}})),
+    ] {
+        let (tree, _) = describe_agent_cost(cx, &staged, on, Some(reply), "");
+        assert!(tree.contains("h0x-core not reachable") && !tree.contains("No agent usage yet.") && !tree.contains("st-prof-agentcost-row-"), "{label}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_card_shows_hostile_agent_strings_as_plain_text(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = "m".repeat(10_000);
+    let control = "a\nb\r\tc\u{1b}[31mred\u{7}\u{0}";
+    let rows = stats_reply(json!([
+        usage_row("claude", &long, 1, 3.0, 1, 1, 0, 0),
+        usage_row("codex", control, 1, 2.0, 1, 1, 0, 0),
+        usage_row("evil<agent>\u{202e}", "", 1, 1.0, 1, 1, 0, 0),
+        {"terminal": "\n", "agent": 42, "model": null, "usage": {"requests": 1, "cost_usd": 0.5, "input_tokens": 1, "output_tokens": 1}},
+        usage_row("claude", "shared", 1, 0.25, 1, 1, 0, 0),
+        usage_row("codex", "shared", 1, 0.2, 1, 1, 0, 0),
+        usage_row("__proto__", "constructor", 1, 0.1, 1, 1, 0, 0),
+    ]));
+    let (tree, _) = describe_agent_cost(cx, &staged, Some("telemetry = true\n"), Some(rows), "");
+    let names = [
+        format!("Claude Code \u{b7} {long}"),
+        format!("Codex \u{b7} {control}"),
+        "evil<agent>\u{202e} \u{b7} unknown".to_string(),
+        "unknown \u{b7} unknown".to_string(),
+        "Claude Code \u{b7} shared".to_string(),
+        "Codex \u{b7} shared".to_string(),
+        "__proto__ \u{b7} constructor".to_string(),
+    ];
+    let mut last = 0;
+    for (i, name) in names.iter().enumerate() {
+        let at = tree.find(&format!("st-prof-agentcost-row-{i}")).unwrap_or_else(|| panic!("no row {i}: {tree}"));
+        assert!(at >= last, "row {i} is out of order: {tree}");
+        let text = format!("text {name:?}");
+        let named = tree.find(&text).unwrap_or_else(|| panic!("row {i}: {name:?} as one text: {tree}"));
+        assert!(named > at, "row {i}: {name:?} sits in its own row: {tree}");
+        last = named;
+    }
+    assert!(!tree.contains("st-prof-agentcost-row-7"), "{tree}");
+    assert!(tree.contains("text \"1 request \u{b7} $3.00 \u{b7} 2 tokens \u{b7} 0 cache\""), "{tree}");
+}
+
+// The agent and model are joined with a NUL for the grouping key, so an agent or model with a NUL in it must not
+// fold into another agent's row.
+#[gpui::test]
+fn settings_profile_agent_cost_card_keeps_agents_apart_when_names_hold_a_nul(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let rows = stats_reply(json!([
+        usage_row("claude", "x\u{0}m", 1, 2.0, 1, 1, 0, 0),
+        usage_row("claude\u{0}x", "m", 1, 1.0, 1, 1, 0, 0),
+    ]));
+    let (tree, _) = describe_agent_cost(cx, &staged, Some("telemetry = true\n"), Some(rows), "");
+    assert!(tree.contains("st-prof-agentcost-row-1"), "two agents, two rows: {tree}");
+    assert!(tree.contains(&format!("text {:?}", "Claude Code \u{b7} x\u{0}m")), "{tree}");
+    assert!(tree.contains(&format!("text {:?}", "claude\u{0}x \u{b7} m")), "{tree}");
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_card_counts_odd_numbers_as_zero_and_skips_rows_without_usage(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let rows = stats_reply(json!([
+        usage_row("codex", "real", 1, 0.5, 1, 1, 0, 0),
+        {"agent": "claude", "model": "strings", "usage": {"requests": "5", "cost_usd": "1.5", "input_tokens": "NaN", "output_tokens": "Infinity", "cache_read_tokens": "1e3", "cache_creation_tokens": true}},
+        {"agent": "claude", "model": "negatives", "usage": {"requests": -1, "cost_usd": -0.0, "input_tokens": -5, "output_tokens": 0, "cache_read_tokens": [1], "cache_creation_tokens": {"n": 1}}},
+        {"agent": "claude", "model": "usage null", "usage": null},
+        {"agent": "claude", "model": "usage a string", "usage": "1"},
+        {"agent": "claude", "model": "usage a number", "usage": 5},
+        {"agent": "claude", "model": "usage false", "usage": false},
+        {"agent": "claude", "model": "usage an array", "usage": [1, 2]},
+        "a row that is a string",
+        [usage_row("claude", "nested", 1, 9.0, 1, 1, 0, 0)],
+    ]));
+    let (tree, _) = describe_agent_cost(cx, &staged, Some("telemetry = true\n"), Some(rows), "");
+    let card = agent_cost_part(&tree);
+    assert!(card.contains("text \"Codex \u{b7} real\"") && card.find("Codex \u{b7} real") < card.find("Claude Code \u{b7} strings"), "{card}");
+    for name in ["strings", "negatives"] {
+        let at = card.find(&format!("text \"Claude Code \u{b7} {name}\"")).unwrap_or_else(|| panic!("{name}: {card}"));
+        assert!(card[at..].contains("text \"0 requests \u{b7} $0.00 \u{b7} 0 tokens \u{b7} 0 cache\""), "{name}: {card}");
+    }
+    for skipped in ["usage null", "usage a string", "usage a number", "usage false", "nested", "a row that is a string"] {
+        assert!(!card.contains(skipped), "{skipped}: {card}");
+    }
+    for bad in ["NaN", "Infinity", "undefined", "null"] {
+        assert!(!card.contains(bad), "{bad}: {card}");
+    }
+}
+
+// Costs near f64::MAX and token counts at and past 2^53: every number stays a plain figure, never NaN, Infinity or
+// exponent form.
+#[gpui::test]
+fn settings_profile_agent_cost_card_formats_huge_numbers_without_nan_or_exponents(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let rows = stats_reply(json!([
+        usage_row("claude", "2^53", 9_007_199_254_740_993, 1.0, 9_007_199_254_740_991, 2, 0, 0),
+        {"agent": "claude", "model": "huge cost", "usage": {"requests": 1, "cost_usd": 1e308, "input_tokens": 1, "output_tokens": 1}},
+        {"agent": "claude", "model": "summed cost", "usage": {"requests": 1, "cost_usd": 1.5e308}},
+        {"agent": "claude", "model": "summed cost", "usage": {"requests": 1, "cost_usd": 1.5e308}},
+        {"agent": "claude", "model": "huge tokens", "usage": {"requests": 1, "cost_usd": 0.5, "input_tokens": 1e308, "output_tokens": 0}},
+        {"agent": "claude", "model": "summed tokens", "usage": {"requests": 1e308, "cost_usd": 0.25, "input_tokens": 1e308, "output_tokens": 1e308, "cache_read_tokens": 1e308, "cache_creation_tokens": 1e308}},
+    ]));
+    let (tree, _) = describe_agent_cost(cx, &staged, Some("telemetry = true\n"), Some(rows), "");
+    let card = agent_cost_part(&tree);
+    for model in ["2^53", "huge cost", "summed cost", "huge tokens", "summed tokens"] {
+        assert!(card.contains(&format!("text \"Claude Code \u{b7} {model}\"")), "{model}: {card}");
+    }
+    assert!(card.contains("text \"9,007,199,254,740,992 requests \u{b7} $1.00 \u{b7} 9007199254.7M tokens \u{b7} 0 cache\""), "{card}");
+    for bad in ["NaN", "Infinity", "e+"] {
+        assert!(!card.contains(bad), "{bad}: {card}");
+    }
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_card_sorts_ties_stably_and_caps_after_adding_up(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let order = |tree: &str, names: &[String]| {
+        let mut last = 0;
+        for name in names {
+            let at = tree.find(&format!("text {name:?}")).unwrap_or_else(|| panic!("{name}: {tree}"));
+            assert!(at >= last, "{name} is out of order: {tree}");
+            last = at;
+        }
+    };
+    // Ties keep the order the core listed them in.
+    let rows = stats_reply(json!([
+        usage_row("claude", "b", 1, 1.0, 1, 1, 0, 0),
+        usage_row("claude", "a", 1, 1.0, 1, 1, 0, 0),
+        usage_row("claude", "c", 1, 1.0, 1, 1, 0, 0),
+        usage_row("claude", "z", 1, 2.0, 1, 1, 0, 0),
+    ]));
+    let (tree, _) = describe_agent_cost(cx, &staged, Some("telemetry = true\n"), Some(rows), "");
+    order(&tree, &["z", "b", "a", "c"].map(|m| format!("Claude Code \u{b7} {m}")));
+    // Exactly eight: all of them.
+    let eight: Vec<Value> = (0..8).map(|i| usage_row("claude", &format!("m{i}"), 1, f64::from(i), 1, 1, 0, 0)).collect();
+    let (tree, _) = describe_agent_cost(cx, &staged, Some("telemetry = true\n"), Some(stats_reply(json!(eight))), "");
+    assert!(tree.contains("st-prof-agentcost-row-7") && !tree.contains("st-prof-agentcost-row-8"), "{tree}");
+    order(&tree, &(0..8).rev().map(|i| format!("Claude Code \u{b7} m{i}")).collect::<Vec<_>>());
+    // Nine: the cheapest goes.
+    let nine: Vec<Value> = (0..9).map(|i| usage_row("claude", &format!("m{i}"), 1, f64::from(i), 1, 1, 0, 0)).collect();
+    let (tree, _) = describe_agent_cost(cx, &staged, Some("telemetry = true\n"), Some(stats_reply(json!(nine))), "");
+    assert!(tree.contains("st-prof-agentcost-row-7") && !tree.contains("st-prof-agentcost-row-8"), "{tree}");
+    assert!(tree.contains("text \"Claude Code \u{b7} m1\"") && !tree.contains("text \"Claude Code \u{b7} m0\""), "{tree}");
+    // Nine rows from the core that add up to eight (two are the same agent and model): all eight show.
+    let mut folded: Vec<Value> = (0..8).map(|i| usage_row("claude", &format!("m{i}"), 1, f64::from(i) + 1.0, 1, 1, 0, 0)).collect();
+    folded.push(usage_row("claude", "m0", 1, 0.5, 1, 1, 0, 0));
+    let (tree, _) = describe_agent_cost(cx, &staged, Some("telemetry = true\n"), Some(stats_reply(json!(folded))), "");
+    assert!(tree.contains("st-prof-agentcost-row-7") && !tree.contains("st-prof-agentcost-row-8") && tree.contains("text \"Claude Code \u{b7} m0\""), "{tree}");
+    assert!(tree.contains("text \"2 requests \u{b7} $1.50 \u{b7} 4 tokens \u{b7} 0 cache\""), "m0 added up: {tree}");
+}
+
 #[gpui::test]
 fn settings_profile_activity_shows_the_summary_the_legend_and_a_tooltip_on_hover(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
