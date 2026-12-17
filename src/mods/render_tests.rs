@@ -11224,6 +11224,103 @@ fn restart_agent_is_offered_only_for_an_idle_agent_and_runs_with_its_address(cx:
 }
 
 #[gpui::test]
+fn restart_agent_hides_only_for_exact_working_or_blocked_and_needs_a_truthy_agent(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = json!({"key":"claude", "name":"Claude Code", "shell":false, "agent":true});
+    let palette = "this.press = (_e, cx) => this.go(this.rows().map((r) => r.e).find((e) => e.name === 'terminal.restart_agent'));";
+    let runs = |calls: &Rc<RefCell<Calls>>| calls.borrow().effects.iter().filter(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))).count();
+    let with = |status: Option<Value>, program: Option<Value>| {
+        let mut values = restart_values("t1", "idle", agent.clone());
+        let t = values.get_mut("terminals").unwrap().as_array_mut().unwrap().iter_mut().find(|t| t["address"] == "t1").unwrap().as_object_mut().unwrap();
+        match status {
+            Some(s) => t.insert("status".into(), s),
+            None => t.remove("status"),
+        };
+        match program {
+            Some(p) => t.insert("program".into(), p),
+            None => t.remove("program"),
+        };
+        values
+    };
+    // Only the exact words "working" and "blocked" hide it; the core decides about anything else.
+    for status in [Some(json!("Working")), Some(json!("BLOCKED")), Some(json!("")), Some(Value::Null), Some(json!(7)), None] {
+        let tree = describe_with_values(cx, &staged, "mods/menu", with(status.clone(), Some(agent.clone())), None).unwrap();
+        assert!(tree.contains("Restart agent"), "menu {status:?}: {tree}");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", with(status.clone(), Some(agent.clone())), None, palette, 1);
+        assert_eq!(runs(&calls), 1, "palette {status:?}: {:?}", calls.borrow().effects);
+    }
+    // An agent flag that is empty, null, false or 0, no flag, a program that is not an object, or no program: not an agent.
+    for program in [
+        Some(json!({"key":"claude", "name":"Claude Code", "agent":""})),
+        Some(json!({"key":"claude", "name":"Claude Code", "agent":null})),
+        Some(json!({"key":"claude", "name":"Claude Code", "agent":false})),
+        Some(json!({"key":"claude", "name":"Claude Code", "agent":0})),
+        Some(json!({"key":"claude", "name":"Claude Code"})),
+        Some(json!("claude")),
+        Some(json!([])),
+        None,
+    ] {
+        let tree = describe_with_values(cx, &staged, "mods/menu", with(Some(json!("idle")), program.clone()), None).unwrap();
+        assert!(!tree.contains("Restart agent"), "menu {program:?}: {tree}");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", with(Some(json!("idle")), program.clone()), None, palette, 1);
+        assert_eq!(runs(&calls), 0, "palette {program:?}: {:?}", calls.borrow().effects);
+    }
+    // A hostile name (empty, multi-line, very long) changes neither the item nor what it sends.
+    for name in [json!(""), json!("Claude\nCode\r\u{1b}[31m"), json!("x".repeat(5000)), Value::Null] {
+        let program = json!({"key":"claude", "name": name, "shell":false, "agent":true});
+        let tree = describe_with_values(cx, &staged, "mods/menu", with(Some(json!("idle")), Some(program.clone())), None).unwrap();
+        assert!(tree.contains("Restart agent"), "menu {name}: {tree}");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", with(Some(json!("idle")), Some(program)), None, palette, 1);
+        let c = calls.borrow();
+        let sent: Vec<&Vec<Value>> = c.effects.iter().filter(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))).map(|(_, a)| a).collect();
+        assert_eq!(sent, [&vec![json!("terminal.restart_agent"), json!({"terminal":"t1"})]], "palette {name}");
+    }
+}
+
+#[gpui::test]
+fn restart_agent_sends_odd_and_long_remote_addresses_whole_and_every_click_runs(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = json!({"key":"claude", "name":"Claude Code", "shell":false, "agent":true});
+    let runs = |calls: &Rc<RefCell<Calls>>| -> Vec<Value> {
+        calls.borrow().effects.iter().filter(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))).map(|(_, a)| Value::Array(a.clone())).collect()
+    };
+    let long = format!("{}/t3", "m".repeat(200));
+    for address in [long.as_str(), "büro-ü.local/t7", "box_1.example.com/t12", "o'brien \"x\"/t2", "C:\\Users\\me/t4"] {
+        let values = restart_values(address, "idle", agent.clone());
+        let tree = describe_with_values(cx, &staged, "mods/menu", values.clone(), None).unwrap();
+        let at = tree.find("Restart agent").unwrap_or_else(|| panic!("{address}: no item: {tree}"));
+        let index: usize = tree[..at].rsplit(":id[Str(\"mi-").next().unwrap().split('"').next().unwrap().parse().unwrap();
+        // Two clicks in a row: two runs, no dedupe here (the core answers `restarting` to the second).
+        let setup = format!("const again = (_e, cx) => {{ this.press = again; this.choose({index}, cx); }}; this.press = again;");
+        let (_, calls) = describe_pressing(cx, &staged, "mods/menu", values.clone(), None, &setup, 2);
+        let one = json!(["terminal.restart_agent", {"terminal": address}]);
+        assert_eq!(runs(&calls), [one.clone(), one.clone()], "menu {address}");
+        let palette = "let e = null; const again = (_e, cx) => { this.press = again; e = e || this.rows().map((r) => r.e).find((x) => x.name === 'terminal.restart_agent'); this.go(e); }; this.press = again;";
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", values, None, palette, 2);
+        assert_eq!(runs(&calls), [one.clone(), one], "palette {address}");
+    }
+}
+
+#[gpui::test]
+fn palette_offers_no_restart_without_a_focused_running_agent(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = json!({"key":"claude", "name":"Claude Code", "shell":false, "agent":true});
+    let palette = "this.press = (_e, cx) => this.go(this.rows().map((r) => r.e).find((e) => e.name === 'terminal.restart_agent'));";
+    // Nothing focused, a focus with no terminal, a focused terminal that is gone, or an empty address.
+    // (A focused shell is covered by restart_agent_is_offered_only_for_an_idle_agent_and_runs_with_its_address.)
+    for focused in [Value::Null, json!({"space":"s1","tab":"tab1","pane":null,"terminal":null}), json!({"space":"s1","tab":"tab1","pane":"p9","terminal":"t9"}), json!({"space":"s1","tab":"tab1","pane":"p1","terminal":""})] {
+        let mut values = restart_values("t1", "idle", agent.clone());
+        values.insert("focused".into(), focused.clone());
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", values, None, palette, 1);
+        let c = calls.borrow();
+        assert!(!c.effects.iter().any(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))), "{focused}: {:?}", c.effects);
+    }
+}
+
+#[gpui::test]
 fn sessions_resume_all_agents_ignores_panes_without_an_agent_label(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();

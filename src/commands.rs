@@ -253,4 +253,31 @@ mod tests {
         // Names are optional: none is HyperOx's automatic one.
         assert_eq!(missing(find("space.new").unwrap(), &json!({})), None);
     }
+
+    #[test]
+    fn restart_agent_needs_one_terminal_string_and_refuses_anything_else() {
+        let c = find("terminal.restart_agent").unwrap();
+        assert_eq!(c.args.iter().map(|a| (a.name, a.required)).collect::<Vec<_>>(), [("terminal", true)]);
+        // Missing, null, empty or blank: the command stops before it reaches the core.
+        for args in [Value::Null, json!({}), json!({"terminal": null}), json!({"terminal": ""}), json!({"terminal": " \t"})] {
+            assert!(validate_args(c, &args).is_ok(), "{args}");
+            assert_eq!(missing(c, &args), Some("terminal"), "{args}");
+        }
+        // Not a string: refused, naming the command and the argument.
+        for value in [json!(5), json!(true), json!(["t1"]), json!({"address": "t1"})] {
+            let error = validate_args(c, &json!({"terminal": value})).unwrap_err();
+            assert!(error.contains("terminal.restart_agent") && error.contains("argument terminal must be a string"), "{error}");
+        }
+        assert!(validate_args(c, &json!({"terminal": "t1", "on": true})).unwrap_err().contains("unknown argument(s): on"));
+        assert!(validate_args(c, &json!("t1")).is_err());
+        // Any address string is passed on whole: remote, a long machine name, odd characters.
+        let long = format!("{}/t3", "m".repeat(255));
+        for t in ["t1", "remote/t5", long.as_str(), "büro-ü.local/t7", "C:\\Users\\me\\box/t2", "a b/t0"] {
+            assert!(validate_args(c, &json!({"terminal": t})).is_ok(), "{t}");
+            assert_eq!(missing(c, &json!({"terminal": t})), None, "{t}");
+        }
+        // Shorthand fills the terminal, a bare number too (there is no index).
+        assert_eq!(shorthand(c, "remote/t5"), json!({"terminal": "remote/t5"}));
+        assert_eq!(shorthand(c, "3"), json!({"terminal": "3"}));
+    }
 }
