@@ -3438,6 +3438,22 @@ impl AppWindow {
                     })
                     .detach();
             }
+            "terminal.restart_agent" => {
+                let t = Self::arg(a, "terminal").unwrap_or_default().to_owned();
+                if !self.live.contains_key(&t) {
+                    return self.fail(format!("no running terminal {t:?}"));
+                }
+                let name = self.program(&t)["name"].as_str().unwrap_or_default().to_owned();
+                let core = self.core.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = cx.background_executor().spawn(async move { core.call("terminal.restart_agent", json!({ "terminal": t })) }).await;
+                    let _ = this.update_in(cx, |this, window, cx| match restart_agent_outcome(&name, result) {
+                        Ok(title) => this.layout_notice(&title, "", window, cx),
+                        Err(error) => this.error_toast(&format!("Couldn't restart {name}"), &error, window, cx),
+                    });
+                })
+                .detach();
+            }
             "terminal.kill" => {
                 let t = Self::arg(a, "terminal").unwrap_or_default();
                 if !self.live.contains_key(t) {
@@ -5382,6 +5398,16 @@ fn resume_params(a: &Value, is_live: impl Fn(&str) -> bool) -> Result<Value, Str
         return Err(format!("no running terminal {t:?}"));
     }
     Ok(json!({ "terminal": t, "labels": { "h0x.resume": if on { "" } else { "off" } } }))
+}
+
+/// What `terminal.restart_agent` answered, as the person reads it: the notice for a
+/// restart, or the core's own message; a core without the method gets the update hint.
+fn restart_agent_outcome(name: &str, result: anyhow::Result<Value>) -> Result<String, String> {
+    match result {
+        Ok(_) => Ok(format!("Restarted {name} and resumed its session")),
+        Err(e) if e.downcast_ref::<crate::core_link::RpcError>().is_some_and(|r| r.0["code"] == -32601) => Err("Update h0x-core to restart agents".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// `app.start_at_login {on}`: runs `apply(on)` and returns `on` to keep in settings.json only
@@ -8970,6 +8996,25 @@ export default class Probe extends View { render() { return div().child("probe")
         assert!(recheck(Some(&checked(false, true, later)), "/src", false, true), "a repo, a minute on, in front");
         assert!(!recheck(Some(&checked(false, true, later)), "/src", false, false), "not while the window is behind");
         assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true), "not a repo: never on a timer");
+    }
+
+    #[test]
+    fn restart_agent_says_what_happened_in_the_cores_words() {
+        use crate::core_link::RpcError;
+        let rpc = |v: serde_json::Value| anyhow::Error::new(RpcError(v));
+        let ok = super::restart_agent_outcome("Claude Code", Ok(serde_json::json!({ "agent": "claude", "session": "s1" })));
+        assert_eq!(ok, Ok("Restarted Claude Code and resumed its session".into()));
+        let ok = super::restart_agent_outcome("Codex", Ok(serde_json::Value::Null));
+        assert_eq!(ok, Ok("Restarted Codex and resumed its session".into()));
+        let old = super::restart_agent_outcome("Codex", Err(rpc(serde_json::json!({ "code": -32601, "message": "method not found" }))));
+        assert_eq!(old, Err("Update h0x-core to restart agents".into()));
+        for kind in ["no_agent", "status_mismatch", "cannot_resume", "agent_did_not_exit", "restarting", "not_found", "finished", "machine_unknown", "unavailable"] {
+            let err = rpc(serde_json::json!({ "code": -32000, "message": format!("plain {kind}"), "data": { "kind": kind } }));
+            assert_eq!(super::restart_agent_outcome("Codex", Err(err)), Err(format!("plain {kind}")), "{kind}");
+        }
+        let hinted = rpc(serde_json::json!({ "code": -32000, "message": "Claude Code is busy", "data": { "kind": "status_mismatch", "hint": "wait for the turn" } }));
+        assert_eq!(super::restart_agent_outcome("Claude Code", Err(hinted)), Err("Claude Code is busy (wait for the turn)".into()));
+        assert_eq!(super::restart_agent_outcome("Codex", Err(anyhow::anyhow!("no reply from core"))), Err("no reply from core".into()));
     }
 
     #[test]

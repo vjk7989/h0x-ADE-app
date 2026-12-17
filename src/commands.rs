@@ -47,6 +47,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("terminal.right_click", &[req("to"), opt("terminal")], "Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: \"program\" or \"menu\" (HyperOx's, the default). Shift+right-click is always the menu."),
     cmd("terminal.pin", &[req("terminal"), req("pinned")], "Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pins are kept with the terminal, so every HyperOx client shows them, and end with it."),
     cmd("terminal.resume", &[req("terminal"), req("on")], "Turn auto-resume of a terminal's agent session on (default) or off (on false). Kept with the terminal, on any machine."),
+    cmd("terminal.restart_agent", &[req("terminal")], "Restart the agent in a terminal that is idle, keeping its conversation: it ends, then comes back resumed on the same session. A toast says so, or why not."),
     cmd("terminal.kill", &[req("terminal")], "End a terminal and its sub-agents."),
     // What you see.
     cmd("space.select", &[opt("index"), opt("id")], "Show a space (by position or id)."),
