@@ -2079,6 +2079,41 @@ mod tests {
         }
     }
 
+    // A connected core that fails every call: a refusal must come before it is asked, so the error is
+    // "method not allowed", never the core's own "lost the core".
+    #[gpui::test]
+    async fn rpc_refuses_case_and_whitespace_variants_and_other_core_methods_without_asking_the_core(_cx: &mut gpui::TestAppContext) {
+        let core = crate::core_link::offline();
+        let methods = [
+            "Machine.List", "MACHINE.LIST", "Gate.Stats", " machine.list", "machine.list\n", "\tgate.stats", "gate.stats\r\n",
+            "machine", "gate", "machine.list.", "machine.listx", "machine_list", "machine.list\0",
+            "terminal.list", "machine.exec", "doc.get", "machine.add", "machine.remove", "gate.reset",
+        ];
+        for method in methods {
+            for params in [Value::Null, json!({}), json!({"machine": "remote"})] {
+                let r = rpc_future(method.into(), params, Some(core.clone())).await.unwrap();
+                assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))), "{method:?}");
+                assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "method not allowed"), "{method:?}");
+                assert!(r.get("result").is_none(), "{method:?}");
+            }
+        }
+    }
+
+    // An allowed method on a core that fails resolves (never rejects) to the core's error text, with no result.
+    #[gpui::test]
+    async fn rpc_resolves_an_allowed_method_the_core_fails_to_its_error_text(_cx: &mut gpui::TestAppContext) {
+        let core = crate::core_link::offline();
+        for method in RPC_ALLOWED {
+            for params in [Value::Null, json!({}), json!({"path": "C:\\Users\\me\\proj"}), json!([1, "two"])] {
+                let r = rpc_future(method.into(), params.clone(), Some(core.clone())).await.unwrap();
+                assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))), "{method} {params}");
+                let want = format!("{method}: lost the core");
+                assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if *s == want), "{method} {params}: {:?}", r.get("error"));
+                assert!(r.get("result").is_none(), "{method} {params}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     async fn exec_returns_real_output_and_errors_under_the_test_scheduler(_cx: &mut gpui::TestAppContext) {
