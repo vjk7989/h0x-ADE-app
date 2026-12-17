@@ -2,13 +2,17 @@
 
 ## [Unreleased]
 
-## [0.1.47] - 2026-12-16
+## [0.1.47] - 2026-12-17
 
 Browser login for the web panel. Bundles h0x-core 0.1.26. Also carries everything in 0.1.46, which was tagged but never published.
 
 ### Added
 
 - Settings → Remote: browser login for the web panel, with a username, a password and an authenticator code, plus ten one-time recovery codes.
+
+### Fixed
+
+- When Windows is low on memory, HyperOx no longer shows a blocking "unable to start correctly" box; it retries starting h0x-core quietly and says plainly if it still can't.
 
 ## [0.1.46] - 2026-12-14
 
