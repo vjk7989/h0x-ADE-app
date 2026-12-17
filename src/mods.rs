@@ -1296,7 +1296,7 @@ pub fn set_core(core: std::sync::Arc<crate::core_link::Core>) {
 }
 
 /// The read-only core methods a mod may call over the app's own link.
-const RPC_ALLOWED: [&str; 2] = ["machine.list", "gate.stats"];
+const RPC_ALLOWED: [&str; 3] = ["machine.list", "gate.stats", "telemetry.stats"];
 
 fn rpc_result(ok: bool, key: &str, value: HostValue) -> HostValue {
     HostObject::new().field("ok", ok).field(key, value).into()
@@ -2252,7 +2252,7 @@ mod tests {
 
     #[gpui::test]
     async fn rpc_refuses_unlisted_methods_and_reports_a_missing_core(_cx: &mut gpui::TestAppContext) {
-        for method in ["", "machine.remove", "gate.stats ", "core.stop"] {
+        for method in ["", "machine.remove", "gate.stats ", "core.stop", "telemetry.stats ", "telemetry.reset"] {
             let r = rpc_future(method.into(), Value::Null, None).await.unwrap();
             assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))), "{method}");
             assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "method not allowed"), "{method}");
@@ -2272,7 +2272,7 @@ mod tests {
         let methods = [
             "Machine.List", "MACHINE.LIST", "Gate.Stats", " machine.list", "machine.list\n", "\tgate.stats", "gate.stats\r\n",
             "machine", "gate", "machine.list.", "machine.listx", "machine_list", "machine.list\0",
-            "terminal.list", "machine.exec", "doc.get", "machine.add", "machine.remove", "gate.reset",
+            "terminal.list", "machine.exec", "doc.get", "machine.add", "machine.remove", "gate.reset", "Telemetry.Stats", "telemetry.stats\n", "telemetry",
         ];
         for method in methods {
             for params in [Value::Null, json!({}), json!({"machine": "remote"})] {
