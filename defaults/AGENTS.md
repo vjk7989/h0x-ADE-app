@@ -716,6 +716,8 @@ What's about the user, never a look:
   goes there when clicked. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/h0x-ade`). Changes apply live,
   including the Play buttons in Settings > Alerts.
+- `notifications`: `{ "desktop": true }`. Show a system notification when an agent
+  finishes or needs you and HyperOx isn't in front (default true).
 - `core`: the h0x-core binary to use, when it isn't where HyperOx looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
