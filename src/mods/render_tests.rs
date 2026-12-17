@@ -6986,6 +6986,7 @@ fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<FilesDisk>>) -
         };
         Ok(std::future::ready(result))
     });
+    module = module.async_function("rpc", |a| Ok(super::rpc_future(a.string(0)?.to_owned(), Value::Null, None)));
     module.async_function("core", move |a| {
         let args: Vec<String> = serde_json::from_value(a.get(0).map(from_host).unwrap_or(Value::Null)).unwrap();
         let mut disk = disk.borrow_mut();
@@ -8761,6 +8762,7 @@ fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefCell<Session
         h.borrow_mut().execs.push(json!([a.get(0).map(from_host), a.get(1).map(from_host)]));
         Ok(std::future::ready(Ok(to_host(&json!({"code":1,"stdout":"","stderr":""})))))
     });
+    module = module.async_function("rpc", |a| Ok(super::rpc_future(a.string(0)?.to_owned(), Value::Null, None)));
     module.async_function("core", move |a| {
         let args: Vec<String> = serde_json::from_value(a.get(0).map(from_host).unwrap_or(Value::Null)).unwrap();
         let mut h = host.borrow_mut();
@@ -11437,6 +11439,7 @@ fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<TodoHost>>) -> 
     for name in ["nextCommand", "watchFolder"] {
         module = module.async_function(name, |_| Ok(std::future::pending::<gpui_shell::HostResult>()));
     }
+    module = module.async_function("rpc", |a| Ok(super::rpc_future(a.string(0)?.to_owned(), Value::Null, None)));
     for name in ["core", "exec"] {
         module = module.async_function(name, |_| Ok(std::future::ready(Ok(to_host(&json!({"code":1,"stdout":"","stderr":"fixture"}))))));
     }
