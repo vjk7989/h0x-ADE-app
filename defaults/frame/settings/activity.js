@@ -71,20 +71,21 @@ async function writeTelemetry(on) {
 }
 
 // `telemetry.stats` rows by agent and model: requests, cost and tokens added up, the dearest first. Rows without a
-// usage object are left out; a number that is not a finite count is 0.
+// usage object are left out; a number that is not a count is 0, and sums stop at the largest finite number.
 export function aggregateUsage(rows) {
-  const num = (x) => (Number.isFinite(x) && x > 0 ? x : 0);
+  const num = (x) => (typeof x === "number" && x > 0 ? Math.min(x, Number.MAX_VALUE) : 0);
+  const add = (a, b) => Math.min(a + b, Number.MAX_VALUE);
   const by = new Map();
   for (const r of Array.isArray(rows) ? rows : []) {
     const u = r?.usage;
-    if (!u || typeof u !== "object") continue;
+    if (!u || typeof u !== "object" || Array.isArray(u)) continue;
     const agent = typeof r.agent === "string" ? r.agent : "", model = typeof r.model === "string" ? r.model : "";
-    const k = `${agent}\u0000${model}`;
+    const k = JSON.stringify([agent, model]);
     const a = by.get(k) ?? { agent, model, requests: 0, cost: 0, tokens: 0, cache: 0 };
-    a.requests += num(u.requests);
-    a.cost += num(u.cost_usd);
-    a.tokens += num(u.input_tokens) + num(u.output_tokens);
-    a.cache += num(u.cache_read_tokens) + num(u.cache_creation_tokens);
+    a.requests = add(a.requests, num(u.requests));
+    a.cost = add(a.cost, num(u.cost_usd));
+    a.tokens = add(a.tokens, add(num(u.input_tokens), num(u.output_tokens)));
+    a.cache = add(a.cache, add(num(u.cache_read_tokens), num(u.cache_creation_tokens)));
     by.set(k, a);
   }
   return [...by.values()].sort((x, y) => y.cost - x.cost);
@@ -100,7 +101,7 @@ async function fetchAgentCost() {
   }
 }
 
-const PERIODS =[["today", "Today", 1], ["week", "7 days", 7], ["month", "30 days", 30], ["all", "All time", Infinity]];
+const PERIODS = [["today", "Today", 1], ["week", "7 days", 7], ["month", "30 days", 30], ["all", "All time", Infinity]];
 const AGENT_NAMES = new Map([["claude", "Claude Code"], ["codex", "Codex"]]);
 
 const pad = (n) => String(n).padStart(2, "0");
@@ -126,7 +127,8 @@ export function short(n) {
     const k = Math.round(n / 100) / 10;
     if (k < 1000) return `${k}k`;
   }
-  return `${Math.round(n / 1e5) / 10}M`;
+  const m = Math.round(n / 1e5) / 10; // never exponent form
+  return `${m >= 1e21 ? grouped(m) : m}M`;
 }
 
 // What the file says, or {} for no file or a damaged one: only well-formed days count.
@@ -208,6 +210,7 @@ export function tokenTotals(days, today) {
 
 // Dollars and cents, the whole amount rounded to cents first: 0.999 is 1.00.
 const cents = (c) => {
+  if (c >= 1e21) return `${grouped(c)}.00`; // no cents at this size, and c * 100 would overflow
   const n = Number.isFinite(c) && c > 0 ? Math.round(c * 100) : 0;
   return `${grouped(Math.floor(n / 100))}.${pad(n % 100)}`;
 };
@@ -278,6 +281,7 @@ export function activityInit(view) {
   view.activityModel = null;
   view.activityWidth = DEFAULT_WIDTH; // the row's measured width
   view.tokenPeriod = "today"; // the Tokens card's period: today, week, month or all
+  view.sequence = 0; // bumped by every press of the Agent cost switch: an older read of the file is dropped
   view.telemetry = false; // config.toml's `telemetry = true`
   view.agentCost = null; // {rows} or {error} from telemetry.stats; null while tracking is off or before the first read
 }
@@ -306,12 +310,18 @@ export class ActivityGraph extends View {
   refresh() {
     if (this.refreshing) return;
     this.refreshing = true;
+    const seen = this.sequence;
     this.cx.spawn(async (cx) => {
       try {
         await loadActivity(this);
         this.liveSaved = (await fetchSaved())?.tokens_saved ?? null;
-        this.telemetry = await readTelemetry();
-        this.agentCost = this.telemetry ? await fetchAgentCost() : null;
+        const telemetry = await readTelemetry();
+        const agentCost = telemetry ? await fetchAgentCost() : null;
+        // A switch pressed meanwhile has the newer answer: this one is dropped.
+        if (seen === this.sequence) {
+          this.telemetry = telemetry;
+          this.agentCost = agentCost;
+        }
       } finally {
         this.refreshing = false;
       }
@@ -321,11 +331,16 @@ export class ActivityGraph extends View {
 
   // The Agent cost switch: the file is read again, so what is flipped is what is on disk.
   toggleTelemetry(cx) {
+    this.sequence++;
     cx.spawn(async (cx) => {
-      const on = !(await readTelemetry());
-      if (await writeTelemetry(on)) {
-        this.telemetry = on;
-        this.agentCost = on ? await fetchAgentCost() : null;
+      await writeTelemetry(!(await readTelemetry()));
+      // Whatever the write did, the card shows what the file now says; a later press or refresh supersedes this.
+      const seen = ++this.sequence;
+      const telemetry = await readTelemetry();
+      const agentCost = telemetry ? await fetchAgentCost() : null;
+      if (seen === this.sequence) {
+        this.telemetry = telemetry;
+        this.agentCost = agentCost;
       }
       cx.notify();
     });
