@@ -1523,6 +1523,7 @@ export default class Settings extends View {
   alerts(t) {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
+    const desktop = (this.person.notifications ?? {}).desktop !== false;
     const file = (f) => (f ? f.split(/[\\/]/).pop() : "HyperOx's sound");
     return v_flex()
       .w_full()
@@ -1533,6 +1534,14 @@ export default class Settings extends View {
           "Play sounds",
           "When an agent needs you, and when one finishes while you're not looking. A note shows in the corner either way.",
           this.toggle(t, "st-sounds", on, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), enabled: !on }), cx)),
+        ),
+      )
+      .child(
+        this.row(
+          t,
+          "Desktop notifications",
+          "Show a system notification when an agent finishes or needs you and HyperOx isn't in front.",
+          this.toggle(t, "st-desktop-notice", desktop, (_e, cx) => this.change((p) => (p.notifications = { ...(p.notifications ?? {}), desktop: !desktop }), cx)),
         ),
       )
       .child(this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked"))))

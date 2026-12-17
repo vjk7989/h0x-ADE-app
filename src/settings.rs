@@ -386,6 +386,7 @@ pub struct Person {
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
     pub zoom: f32,
     pub sounds: Sounds,
+    pub notifications: Notifications,
     /// The h0x-core to use, when it isn't where HyperOx looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -595,6 +596,7 @@ impl Default for Person {
         Person {
             zoom: 1.0,
             sounds: Sounds::default(),
+            notifications: Notifications::default(),
             core: None,
             font: None,
             font_size: None,
@@ -658,6 +660,7 @@ pub struct Settings {
     pub scrollback_lines: u32,
     pub option_as_alt: OptionAsAlt,
     pub sounds: Sounds,
+    pub notifications: Notifications,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -676,6 +679,20 @@ pub struct Sounds {
 impl Default for Sounds {
     fn default() -> Self {
         Sounds { enabled: true, done: None, blocked: None }
+    }
+}
+
+/// `desktop`: a system notification when an agent needs you or finished and
+/// HyperOx isn't in front.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    pub desktop: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Notifications { desktop: true }
     }
 }
 
@@ -706,6 +723,7 @@ impl Default for Settings {
             scrollback_lines: SCROLLBACK_DEFAULT,
             option_as_alt: OptionAsAlt::Auto,
             sounds: Sounds::default(),
+            notifications: Notifications::default(),
         }
     }
 }
@@ -741,6 +759,7 @@ impl Settings {
             terminal_padding: look.terminal_padding.unwrap_or(d.terminal_padding),
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
+            notifications: person.notifications.clone(),
             clipboard_write: person.clipboard_write,
             check_updates: person.check_updates,
             share_analytics: person.share_analytics,
@@ -1019,6 +1038,22 @@ pub const DEFAULT_FONT: &str = "JetBrains Mono";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_notifications_default_on_and_an_old_file_without_the_key_loads() {
+        use super::*;
+        assert!(Settings::default().notifications.desktop);
+        let person: Person = serde_json::from_str(r#"{"sounds":{"enabled":false},"zoom":1.5}"#).unwrap();
+        assert!(person.notifications.desktop);
+        assert!(Settings::compose(&person, &crate::layout::Look::default(), true).notifications.desktop);
+        let off: Person = serde_json::from_str(r#"{"notifications":{"desktop":false}}"#).unwrap();
+        assert!(!Settings::compose(&off, &crate::layout::Look::default(), true).notifications.desktop);
+        let empty: Person = serde_json::from_str(r#"{"notifications":{}}"#).unwrap();
+        assert!(empty.notifications.desktop);
+        assert!(serde_json::from_str::<Person>(r#"{"notifications":{"desktop":"yes"}}"#).is_err());
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(!serde_json::from_str::<Person>(&saved).unwrap().notifications.desktop);
+    }
+
     #[test]
     fn terminal_ligatures_default_off_and_can_be_enabled() {
         use super::*;
