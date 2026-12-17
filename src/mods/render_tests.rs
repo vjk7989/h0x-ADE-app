@@ -335,6 +335,8 @@ fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> Hos
             Ok(std::future::ready(result))
         });
     }
+    // No core link in the fixture: the same answer production gives before the core connects.
+    module = module.async_function("rpc", |a| Ok(super::rpc_future(a.string(0)?.to_owned(), Value::Null, None)));
     module.declarations(DECLARATIONS)
 }
 
