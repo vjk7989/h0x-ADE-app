@@ -32,6 +32,7 @@ fn args_for_osascript(title: &str, body: &str) -> Vec<String> {
     vec![
         "-e".into(),
         "display notification (item 2 of argv) with title (item 1 of argv)".into(),
+        "--".into(),
         title.into(),
         body.into(),
     ]
@@ -39,7 +40,7 @@ fn args_for_osascript(title: &str, body: &str) -> Vec<String> {
 
 #[cfg_attr(any(windows, target_os = "macos", not(unix)), allow(dead_code))]
 fn args_for_notify_send(title: &str, body: &str) -> Vec<String> {
-    let mut args = vec!["--app-name=HyperOx".to_owned(), title.to_owned()];
+    let mut args = vec!["--app-name=HyperOx".to_owned(), "--".to_owned(), title.to_owned()];
     if !body.is_empty() {
         args.push(body.to_owned());
     }
@@ -327,29 +328,35 @@ mod tests {
     #[test]
     fn osascript_gets_the_title_and_body_as_arguments_never_in_its_script() {
         let args = args_for_osascript("HyperOx has been launched", ODD);
-        assert_eq!(args.len(), 4);
+        assert_eq!(args.len(), 5);
         assert_eq!(args[0], "-e");
         assert_eq!(args[1], "display notification (item 2 of argv) with title (item 1 of argv)");
-        assert_eq!(args[2], "HyperOx has been launched");
-        assert_eq!(args[3], ODD);
+        assert_eq!(args[2], "--");
+        assert_eq!(args[3], "HyperOx has been launched");
+        assert_eq!(args[4], ODD);
         assert!(!args[1].contains("HyperOx") && !args[1].contains(ODD));
         // An empty body is still `item 2`, so the script never fails on a missing item.
         let args = args_for_osascript("t", "");
-        assert_eq!(args.len(), 4);
-        assert_eq!(args[3], "");
+        assert_eq!(args.len(), 5);
+        assert_eq!(args[4], "");
         // A title that looks like AppleScript stays a value.
         let args = args_for_osascript("\" & (do shell script \"id\") & \"", "b");
         assert_eq!(args[1], "display notification (item 2 of argv) with title (item 1 of argv)");
-        assert_eq!(args[2], "\" & (do shell script \"id\") & \"");
+        assert_eq!(args[3], "\" & (do shell script \"id\") & \"");
+        // osascript reads options up to `--`, so a title like `-x` stays a value.
+        assert_eq!(
+            args_for_osascript("-x", "-l"),
+            ["-e", "display notification (item 2 of argv) with title (item 1 of argv)", "--", "-x", "-l"]
+        );
     }
 
     #[test]
     fn notify_send_names_the_app_and_leaves_out_an_empty_body() {
-        assert_eq!(args_for_notify_send("HyperOx has been launched", ""), ["--app-name=HyperOx", "HyperOx has been launched"]);
-        assert_eq!(args_for_notify_send("HyperOx has been launched", ODD), ["--app-name=HyperOx", "HyperOx has been launched", ODD]);
+        assert_eq!(args_for_notify_send("HyperOx has been launched", ""), ["--app-name=HyperOx", "--", "HyperOx has been launched"]);
+        assert_eq!(args_for_notify_send("HyperOx has been launched", ODD), ["--app-name=HyperOx", "--", "HyperOx has been launched", ODD]);
         // A body that looks like an option is still the body, after the title.
         let args = args_for_notify_send("t", "--urgency=critical");
-        assert_eq!(args, ["--app-name=HyperOx", "t", "--urgency=critical"]);
+        assert_eq!(args, ["--app-name=HyperOx", "--", "t", "--urgency=critical"]);
     }
 
     // notify-send parses options anywhere on its line (GLib), so an agent, space or tab name
