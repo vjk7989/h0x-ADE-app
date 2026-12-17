@@ -386,6 +386,7 @@ pub struct Person {
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
     pub zoom: f32,
     pub sounds: Sounds,
+    pub notifications: Notifications,
     /// The h0x-core to use, when it isn't where HyperOx looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -595,6 +596,7 @@ impl Default for Person {
         Person {
             zoom: 1.0,
             sounds: Sounds::default(),
+            notifications: Notifications::default(),
             core: None,
             font: None,
             font_size: None,
@@ -658,6 +660,7 @@ pub struct Settings {
     pub scrollback_lines: u32,
     pub option_as_alt: OptionAsAlt,
     pub sounds: Sounds,
+    pub notifications: Notifications,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -676,6 +679,20 @@ pub struct Sounds {
 impl Default for Sounds {
     fn default() -> Self {
         Sounds { enabled: true, done: None, blocked: None }
+    }
+}
+
+/// `desktop`: a system notification when an agent needs you or finished and
+/// HyperOx isn't in front.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    pub desktop: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Notifications { desktop: true }
     }
 }
 
@@ -706,6 +723,7 @@ impl Default for Settings {
             scrollback_lines: SCROLLBACK_DEFAULT,
             option_as_alt: OptionAsAlt::Auto,
             sounds: Sounds::default(),
+            notifications: Notifications::default(),
         }
     }
 }
@@ -741,6 +759,7 @@ impl Settings {
             terminal_padding: look.terminal_padding.unwrap_or(d.terminal_padding),
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
+            notifications: person.notifications.clone(),
             clipboard_write: person.clipboard_write,
             check_updates: person.check_updates,
             share_analytics: person.share_analytics,
@@ -1019,6 +1038,62 @@ pub const DEFAULT_FONT: &str = "JetBrains Mono";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_notifications_default_on_and_an_old_file_without_the_key_loads() {
+        use super::*;
+        assert!(Settings::default().notifications.desktop);
+        let person: Person = serde_json::from_str(r#"{"sounds":{"enabled":false},"zoom":1.5}"#).unwrap();
+        assert!(person.notifications.desktop);
+        assert!(Settings::compose(&person, &crate::layout::Look::default(), true).notifications.desktop);
+        let off: Person = serde_json::from_str(r#"{"notifications":{"desktop":false}}"#).unwrap();
+        assert!(!Settings::compose(&off, &crate::layout::Look::default(), true).notifications.desktop);
+        let empty: Person = serde_json::from_str(r#"{"notifications":{}}"#).unwrap();
+        assert!(empty.notifications.desktop);
+        assert!(serde_json::from_str::<Person>(r#"{"notifications":{"desktop":"yes"}}"#).is_err());
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(!serde_json::from_str::<Person>(&saved).unwrap().notifications.desktop);
+    }
+
+    #[test]
+    fn odd_notifications_values_load_or_fail_exactly_like_the_sounds_setting() {
+        use super::*;
+        // The same odd value under `notifications` (flag `desktop`) and under `sounds` (flag `enabled`).
+        for (odd, sounds) in [
+            ("null", "null"),
+            ("[]", "[]"),
+            ("[false]", "[false]"),
+            ("true", "true"),
+            ("\"off\"", "\"off\""),
+            ("{}", "{}"),
+            (r#"{"desktop":null}"#, r#"{"enabled":null}"#),
+            (r#"{"desktop":0}"#, r#"{"enabled":0}"#),
+            (r#"{"desktop":"false"}"#, r#"{"enabled":"false"}"#),
+            (r#"{"Desktop":false}"#, r#"{"Enabled":false}"#),
+            (r#"{"desktop":false,"desktop":true}"#, r#"{"enabled":false,"enabled":true}"#),
+            (r#"{"desktop":false,"later":{"a":[1]}}"#, r#"{"enabled":false,"later":{"a":[1]}}"#),
+        ] {
+            let notice = parse_person(&format!(r#"{{"zoom":1.5,"notifications":{odd}}}"#));
+            let sound = parse_person(&format!(r#"{{"zoom":1.5,"sounds":{sounds}}}"#));
+            assert_eq!(notice.is_ok(), sound.is_ok(), "{odd}: {notice:?} / {sounds}: {sound:?}");
+            if let (Ok(n), Ok(s)) = (&notice, &sound) {
+                assert_eq!(n.notifications.desktop, s.sounds.enabled, "{odd}");
+                assert_eq!(n.zoom, 1.5, "{odd}");
+            }
+        }
+        // Not a struct, or a flag that is not a bool: the whole file is rejected (the app keeps what it had).
+        for odd in ["null", "true", "\"off\"", r#"{"desktop":null}"#, r#"{"desktop":0}"#, r#"{"desktop":"false"}"#] {
+            assert!(parse_person(&format!(r#"{{"notifications":{odd}}}"#)).is_err(), "{odd}");
+        }
+        // Unknown keys (and a key in another case) are ignored; the flag keeps its default or its value.
+        assert!(parse_person(r#"{"notifications":{"Desktop":false}}"#).unwrap().notifications.desktop);
+        assert!(!parse_person(r#"{"notifications":{"desktop":false,"later":{"a":[1]}}}"#).unwrap().notifications.desktop);
+        // A byte order mark in front still reads the flag.
+        assert!(!parse_person("\u{feff}{\"notifications\":{\"desktop\":false}}").unwrap().notifications.desktop);
+        // Written out, the default names the flag, so a person can find and change it by hand.
+        let written = serde_json::to_string_pretty(&Person::default()).unwrap();
+        assert!(written.contains("\"notifications\"") && written.contains("\"desktop\": true"), "{written}");
+    }
+
     #[test]
     fn terminal_ligatures_default_off_and_can_be_enabled() {
         use super::*;

@@ -43,6 +43,7 @@ ChangesEnvironment=yes
 [Files]
 Source: "{#SourceDir}\h0x-ade.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\h0x-ade.svg"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\h0x-ade.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD-PARTY-NOTICES"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#CoreDir}\h0x-core.exe"; DestDir: "{localappdata}\Programs\h0x-core"; Flags: ignoreversion; Check: InstallCore
@@ -50,7 +51,7 @@ Source: "{#CoreDir}\conpty\*"; DestDir: "{localappdata}\Programs\h0x-core\conpty
 Source: "{#CoreDir}\THIRD-PARTY-NOTICES\*"; DestDir: "{localappdata}\Programs\h0x-core\THIRD-PARTY-NOTICES"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist; Check: InstallCore
 
 [Icons]
-Name: "{userprograms}\HyperOx"; Filename: "{app}\h0x-ade.exe"; WorkingDir: "{%USERPROFILE}"; Comment: "Terminals and coding agents that keep running"
+Name: "{userprograms}\HyperOx"; Filename: "{app}\h0x-ade.exe"; WorkingDir: "{%USERPROFILE}"; AppUserModelID: "HyperOx.Desktop"; Comment: "Terminals and coding agents that keep running"
 
 [Run]
 Filename: "{app}\h0x-ade.exe"; Description: "Launch HyperOx"; Flags: nowait postinstall skipifsilent

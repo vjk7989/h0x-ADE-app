@@ -2313,9 +2313,9 @@ impl AppWindow {
         }
     }
 
-    /// Tells the person an agent needs them or finished: HyperOx's sounds, and a
+    /// Tells the person an agent needs them or finished: HyperOx's sounds, a
     /// toast (drawn by the `toast` mod; click it to go there) unless they're
-    /// looking at that agent.
+    /// looking at that agent, and a system notification when HyperOx isn't in front.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
         if settings::get().sounds.enabled {
             crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
@@ -2350,6 +2350,9 @@ impl AppWindow {
             "title": title, "body": place, "level": level,
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
+        if wants_desktop_notice(window.is_window_active(), looking, settings::get().notifications.desktop) {
+            crate::os_notice::show(&title, place.as_deref().unwrap_or(""));
+        }
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
     }
 
@@ -5925,10 +5928,28 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
     }
 }
 
+/// A system notification only when HyperOx isn't the active window (the in-app
+/// toast covers that), they aren't looking at the agent, and the setting is on.
+fn wants_desktop_notice(window_active: bool, looking: bool, setting: bool) -> bool {
+    setting && !window_active && !looking
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn a_desktop_notice_needs_the_setting_and_a_window_that_is_not_in_front() {
+        for active in [false, true] {
+            for looking in [false, true] {
+                for setting in [false, true] {
+                    let want = !active && !looking && setting;
+                    assert_eq!(super::wants_desktop_notice(active, looking, setting), want, "{active} {looking} {setting}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_failed_update_names_the_tabs_still_in_the_install_folder() {

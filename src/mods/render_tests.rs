@@ -3428,6 +3428,74 @@ fn settings_analytics_switch_never_overwrites_a_settings_file_it_could_not_read(
     }
 }
 
+// Keeps the desktop notifications switch's click and names it by its state: st-desktop-notice-on or -off.
+const DESKTOP_NOTICE_PRESS: &str = "const toggle = this.toggle.bind(this); \
+    this.toggle = (t, id, on, onClick, asTag) => { if (id !== 'st-desktop-notice') return toggle(t, id, on, onClick, asTag); \
+    this.press = onClick; return toggle(t, id + (on ? '-on' : '-off'), on, onClick, asTag); };";
+
+#[gpui::test]
+fn settings_desktop_notifications_switch_turns_off_then_on_keeping_every_other_key(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("alerts");
+    let values = fixture(true, p, updates("current", "current"));
+    // settings.json, whether the switch shows on, then what each of two presses writes. Only false is off.
+    for (file, on, first, second) in [
+        (None, true, json!({"notifications": {"desktop": false}}), json!({"notifications": {"desktop": true}})),
+        (Some("{}"), true, json!({"notifications": {"desktop": false}}), json!({"notifications": {"desktop": true}})),
+        (
+            Some(r#"{"notifications": {"desktop": false}, "sounds": {"enabled": false}, "zoom": 1.25}"#),
+            false,
+            json!({"notifications": {"desktop": true}, "sounds": {"enabled": false}, "zoom": 1.25}),
+            json!({"notifications": {"desktop": false}, "sounds": {"enabled": false}, "zoom": 1.25}),
+        ),
+        (
+            Some(r#"{"notifications": {"desktop": true, "later": [1]}}"#),
+            true,
+            json!({"notifications": {"desktop": false, "later": [1]}}),
+            json!({"notifications": {"desktop": true, "later": [1]}}),
+        ),
+        (Some(r#"{"notifications": null}"#), true, json!({"notifications": {"desktop": false}}), json!({"notifications": {"desktop": true}})),
+        (Some(r#"{"notifications": []}"#), true, json!({"notifications": {"desktop": false}}), json!({"notifications": {"desktop": true}})),
+        (Some(r#"{"notifications": {"desktop": null}}"#), true, json!({"notifications": {"desktop": false}}), json!({"notifications": {"desktop": true}})),
+        (Some(r#"{"notifications": {"desktop": "no"}}"#), true, json!({"notifications": {"desktop": false}}), json!({"notifications": {"desktop": true}})),
+        (Some("\u{feff}{\"notifications\": {\"desktop\": false}}"), false, json!({"notifications": {"desktop": true}}), json!({"notifications": {"desktop": false}})),
+    ] {
+        let (trees, calls) = describe_pressing(cx, &staged, "frame/settings", values.clone(), file, DESKTOP_NOTICE_PRESS, 2);
+        let writes = written(&calls, "/fixture/app/settings.json");
+        assert_eq!(writes, [first.clone(), second.clone()], "{file:?}");
+        let shown = |on: bool| format!("\"st-desktop-notice-{}\"", if on { "on" } else { "off" });
+        assert!(trees[0].contains(&shown(on)), "{file:?} shows {on} before the press: {}", trees[0]);
+        assert!(trees[1].contains(&shown(!on)), "{file:?}: {}", trees[1]);
+        assert!(trees[2].contains(&shown(on)), "{file:?}: {}", trees[2]);
+        for tree in &trees {
+            assert!(tree.contains("Desktop notifications"), "{file:?}: {tree}");
+            assert!(!tree.contains("can't be read"), "{file:?}: {tree}");
+        }
+        // What the switch writes is what the app reads: off, then on again.
+        for (write, want) in [(&first, !on), (&second, on)] {
+            let person: crate::settings::Person = serde_json::from_value(write.clone()).unwrap_or_else(|e| panic!("{write}: {e}"));
+            assert_eq!(person.notifications.desktop, want, "{write}");
+        }
+        assert!(calls.borrow().unexpected.is_empty(), "{file:?}: {:?}", calls.borrow().unexpected);
+    }
+}
+
+#[gpui::test]
+fn settings_desktop_notifications_switch_never_overwrites_a_settings_file_it_could_not_read(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("alerts");
+    let values = fixture(true, p, updates("current", "current"));
+    for bad in ["", "   ", "{not json", "[]", "null", "\"notifications\""] {
+        let (trees, calls) = describe_pressing(cx, &staged, "frame/settings", values.clone(), Some(bad), DESKTOP_NOTICE_PRESS, 1);
+        assert!(calls.borrow().writes.is_empty(), "{bad:?}: {:?}", calls.borrow().writes);
+        assert!(trees[1].contains("can't be read"), "{bad:?}: the page says why nothing changed: {}", trees[1]);
+    }
+}
+
 fn modes_values() -> BTreeMap<String, Value> {
     let mut p = props();
     p["section"] = json!("modes");
