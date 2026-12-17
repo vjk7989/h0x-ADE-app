@@ -11072,7 +11072,9 @@ fn terminal_menu_offers_pane_items_only_for_a_pane_in_a_tab_and_never_on_a_sessi
         }
         // Copy and Paste (0.1.29) come first on every terminal.
         assert!(tree.contains("Copy") && tree.contains("Paste"), "{pane}: {tree}");
-        assert_eq!(items(&tree), 8, "{pane}: {tree}");
+        // t2's agent is idle (done), so it also offers a restart; t1's is working.
+        assert_eq!(items(&tree), if terminal == "t2" { 9 } else { 8 }, "{pane}: {tree}");
+        assert_eq!(tree.contains("Restart agent"), terminal == "t2", "{pane}: {tree}");
         assert!(tree.contains("Auto-resume") && tree.contains("✓"), "{pane}: on by default: {tree}");
     }
 
@@ -11178,6 +11180,164 @@ fn palette_auto_resume_flips_the_focused_terminal_and_offers_nothing_without_one
         values.insert("focused".into(), focused.clone());
         let (_, calls) = describe_pressing(cx, &staged, "frame/palette", values, None, setup, 1);
         assert!(resume_runs(&calls).is_empty(), "{focused}: {:?}", calls.borrow().effects);
+    }
+}
+
+// A pane menu or palette on `address` with its record set to `status` and `program`.
+fn restart_values(address: &str, status: &str, program: Value) -> BTreeMap<String, Value> {
+    let mut values = resume_values(json!({}));
+    let terminals = values.get_mut("terminals").unwrap().as_array_mut().unwrap();
+    if !terminals.iter().any(|t| t["address"] == address) {
+        terminals.push(json!({"address":address,"name":"Far","title":"Far","argv":["claude"],"parent":null,"labels":{},"state":"running","status":"done","report":{"app":"claude"},"program":null,"cwd":"/remote/project"}));
+    }
+    let t = terminals.iter_mut().find(|t| t["address"] == address).unwrap();
+    t["status"] = json!(status);
+    t["program"] = program;
+    if address != "t1" {
+        values.get_mut("panes").unwrap().as_array_mut().unwrap().push(json!({"pane":"p9","terminal":address,"tab":"tab1","title":"Far","cwd":"/remote/project","branch":null,"status":status,"app":"claude","program":null,"focused":false,"zoomed":false}));
+        let mut p = props();
+        p["tab"] = json!("pane");
+        p["target"] = json!({"pane":"p9", "terminal":address});
+        values.insert("props".into(), p);
+        values.get_mut("focused").unwrap()["terminal"] = json!(address);
+    }
+    values
+}
+
+#[gpui::test]
+fn restart_agent_is_offered_only_for_an_idle_agent_and_runs_with_its_address(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = json!({"key":"claude", "name":"Claude Code", "shell":false, "agent":true});
+    let shell = json!({"key":"shell", "name":"Shell", "shell":true, "agent":false});
+    let palette = "this.press = (_e, cx) => this.go(this.rows().map((r) => r.e).find((e) => e.name === 'terminal.restart_agent'));";
+    let runs = |calls: &Rc<RefCell<Calls>>| -> Vec<Value> {
+        calls.borrow().effects.iter().filter(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))).map(|(_, a)| Value::Array(a.clone())).collect()
+    };
+    // Idle or finished agents: the item is there. Working, blocked, a plain shell, no program: it is not.
+    for (status, program, offered) in [
+        ("idle", agent.clone(), true),
+        ("done", agent.clone(), true),
+        ("working", agent.clone(), false),
+        ("blocked", agent.clone(), false),
+        ("idle", shell.clone(), false),
+        ("idle", Value::Null, false),
+    ] {
+        let tree = describe_with_values(cx, &staged, "mods/menu", restart_values("t1", status, program.clone()), None).unwrap();
+        assert_eq!(tree.contains("Restart agent"), offered, "menu {status} {program}: {tree}");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", restart_values("t1", status, program.clone()), None, palette, 1);
+        assert_eq!(runs(&calls).len(), usize::from(offered), "palette {status} {program}: {:?}", calls.borrow().effects);
+    }
+    // Choosing it sends the terminal's address, a remote machine/tN one whole.
+    for address in ["t1", "remote/t5"] {
+        let values = restart_values(address, "idle", agent.clone());
+        let tree = describe_with_values(cx, &staged, "mods/menu", values.clone(), None).unwrap();
+        let at = tree.find("Restart agent").unwrap_or_else(|| panic!("{address}: no item: {tree}"));
+        let index: usize = tree[..at].rsplit(":id[Str(\"mi-").next().unwrap().split('"').next().unwrap().parse().unwrap();
+        let setup = format!("this.press = (_e, cx) => this.choose({index}, cx);");
+        let (_, calls) = describe_pressing(cx, &staged, "mods/menu", values.clone(), None, &setup, 1);
+        assert_eq!(runs(&calls), [json!(["terminal.restart_agent", {"terminal": address}])], "menu {address}");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", values, None, palette, 1);
+        assert_eq!(runs(&calls), [json!(["terminal.restart_agent", {"terminal": address}])], "palette {address}");
+    }
+}
+
+#[gpui::test]
+fn restart_agent_hides_only_for_exact_working_or_blocked_and_needs_a_truthy_agent(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = json!({"key":"claude", "name":"Claude Code", "shell":false, "agent":true});
+    let palette = "this.press = (_e, cx) => this.go(this.rows().map((r) => r.e).find((e) => e.name === 'terminal.restart_agent'));";
+    let runs = |calls: &Rc<RefCell<Calls>>| calls.borrow().effects.iter().filter(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))).count();
+    let with = |status: Option<Value>, program: Option<Value>| {
+        let mut values = restart_values("t1", "idle", agent.clone());
+        let t = values.get_mut("terminals").unwrap().as_array_mut().unwrap().iter_mut().find(|t| t["address"] == "t1").unwrap().as_object_mut().unwrap();
+        match status {
+            Some(s) => t.insert("status".into(), s),
+            None => t.remove("status"),
+        };
+        match program {
+            Some(p) => t.insert("program".into(), p),
+            None => t.remove("program"),
+        };
+        values
+    };
+    // Only the exact words "working" and "blocked" hide it; the core decides about anything else.
+    for status in [Some(json!("Working")), Some(json!("BLOCKED")), Some(json!("")), Some(Value::Null), Some(json!(7)), None] {
+        let tree = describe_with_values(cx, &staged, "mods/menu", with(status.clone(), Some(agent.clone())), None).unwrap();
+        assert!(tree.contains("Restart agent"), "menu {status:?}: {tree}");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", with(status.clone(), Some(agent.clone())), None, palette, 1);
+        assert_eq!(runs(&calls), 1, "palette {status:?}: {:?}", calls.borrow().effects);
+    }
+    // An agent flag that is empty, null, false or 0, no flag, a program that is not an object, or no program: not an agent.
+    for program in [
+        Some(json!({"key":"claude", "name":"Claude Code", "agent":""})),
+        Some(json!({"key":"claude", "name":"Claude Code", "agent":null})),
+        Some(json!({"key":"claude", "name":"Claude Code", "agent":false})),
+        Some(json!({"key":"claude", "name":"Claude Code", "agent":0})),
+        Some(json!({"key":"claude", "name":"Claude Code"})),
+        Some(json!("claude")),
+        Some(json!([])),
+        None,
+    ] {
+        let tree = describe_with_values(cx, &staged, "mods/menu", with(Some(json!("idle")), program.clone()), None).unwrap();
+        assert!(!tree.contains("Restart agent"), "menu {program:?}: {tree}");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", with(Some(json!("idle")), program.clone()), None, palette, 1);
+        assert_eq!(runs(&calls), 0, "palette {program:?}: {:?}", calls.borrow().effects);
+    }
+    // A hostile name (empty, multi-line, very long) changes neither the item nor what it sends.
+    for name in [json!(""), json!("Claude\nCode\r\u{1b}[31m"), json!("x".repeat(5000)), Value::Null] {
+        let program = json!({"key":"claude", "name": name, "shell":false, "agent":true});
+        let tree = describe_with_values(cx, &staged, "mods/menu", with(Some(json!("idle")), Some(program.clone())), None).unwrap();
+        assert!(tree.contains("Restart agent"), "menu {name}: {tree}");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", with(Some(json!("idle")), Some(program)), None, palette, 1);
+        let c = calls.borrow();
+        let sent: Vec<&Vec<Value>> = c.effects.iter().filter(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))).map(|(_, a)| a).collect();
+        assert_eq!(sent, [&vec![json!("terminal.restart_agent"), json!({"terminal":"t1"})]], "palette {name}");
+    }
+}
+
+#[gpui::test]
+fn restart_agent_sends_odd_and_long_remote_addresses_whole_and_every_click_runs(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = json!({"key":"claude", "name":"Claude Code", "shell":false, "agent":true});
+    let runs = |calls: &Rc<RefCell<Calls>>| -> Vec<Value> {
+        calls.borrow().effects.iter().filter(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))).map(|(_, a)| Value::Array(a.clone())).collect()
+    };
+    let long = format!("{}/t3", "m".repeat(200));
+    for address in [long.as_str(), "büro-ü.local/t7", "box_1.example.com/t12", "o'brien \"x\"/t2", "C:\\Users\\me/t4"] {
+        let values = restart_values(address, "idle", agent.clone());
+        let tree = describe_with_values(cx, &staged, "mods/menu", values.clone(), None).unwrap();
+        let at = tree.find("Restart agent").unwrap_or_else(|| panic!("{address}: no item: {tree}"));
+        let index: usize = tree[..at].rsplit(":id[Str(\"mi-").next().unwrap().split('"').next().unwrap().parse().unwrap();
+        // Two clicks in a row: two runs, no dedupe here (the core answers `restarting` to the second).
+        // The harness presses whatever `this.press` holds on each tick, so the first click arms
+        // only the second, which arms nothing (as `agents_save` does).
+        let setup = format!("this.press = (_e, cx) => {{ this.choose({index}, cx); this.press = (_e, cx) => this.choose({index}, cx); }};");
+        let (_, calls) = describe_pressing(cx, &staged, "mods/menu", values.clone(), None, &setup, 2);
+        let one = json!(["terminal.restart_agent", {"terminal": address}]);
+        assert_eq!(runs(&calls), [one.clone(), one.clone()], "menu {address}");
+        let palette = "this.press = (_e, cx) => { const e = this.rows().map((r) => r.e).find((x) => x.name === 'terminal.restart_agent'); this.go(e); this.press = (_e, cx) => this.go(e); };";
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", values, None, palette, 2);
+        assert_eq!(runs(&calls), [one.clone(), one], "palette {address}");
+    }
+}
+
+#[gpui::test]
+fn palette_offers_no_restart_without_a_focused_running_agent(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = json!({"key":"claude", "name":"Claude Code", "shell":false, "agent":true});
+    let palette = "this.press = (_e, cx) => this.go(this.rows().map((r) => r.e).find((e) => e.name === 'terminal.restart_agent'));";
+    // Nothing focused, a focus with no terminal, a focused terminal that is gone, or an empty address.
+    // (A focused shell is covered by restart_agent_is_offered_only_for_an_idle_agent_and_runs_with_its_address.)
+    for focused in [Value::Null, json!({"space":"s1","tab":"tab1","pane":null,"terminal":null}), json!({"space":"s1","tab":"tab1","pane":"p9","terminal":"t9"}), json!({"space":"s1","tab":"tab1","pane":"p1","terminal":""})] {
+        let mut values = restart_values("t1", "idle", agent.clone());
+        values.insert("focused".into(), focused.clone());
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", values, None, palette, 1);
+        let c = calls.borrow();
+        assert!(!c.effects.iter().any(|(n, a)| n == "run" && a.first() == Some(&json!("terminal.restart_agent"))), "{focused}: {:?}", c.effects);
     }
 }
 

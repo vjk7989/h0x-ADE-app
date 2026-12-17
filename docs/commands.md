@@ -173,6 +173,14 @@ Turn auto-resume of a terminal's agent session on (default) or off (on false). K
 | `terminal` | yes |
 | `on` | yes |
 
+## `terminal.restart_agent`
+
+Restart the agent in a terminal that is idle, keeping its conversation: it ends, then comes back resumed on the same session. A toast says so, or why not.
+
+| Argument | Required |
+|---|---|
+| `terminal` | yes |
+
 ## `terminal.kill`
 
 End a terminal and its sub-agents.

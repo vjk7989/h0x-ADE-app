@@ -47,6 +47,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("terminal.right_click", &[req("to"), opt("terminal")], "Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: \"program\" or \"menu\" (HyperOx's, the default). Shift+right-click is always the menu."),
     cmd("terminal.pin", &[req("terminal"), req("pinned")], "Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pins are kept with the terminal, so every HyperOx client shows them, and end with it."),
     cmd("terminal.resume", &[req("terminal"), req("on")], "Turn auto-resume of a terminal's agent session on (default) or off (on false). Kept with the terminal, on any machine."),
+    cmd("terminal.restart_agent", &[req("terminal")], "Restart the agent in a terminal that is idle, keeping its conversation: it ends, then comes back resumed on the same session. A toast says so, or why not."),
     cmd("terminal.kill", &[req("terminal")], "End a terminal and its sub-agents."),
     // What you see.
     cmd("space.select", &[opt("index"), opt("id")], "Show a space (by position or id)."),
@@ -251,5 +252,32 @@ mod tests {
         assert_eq!(missing(move_, &json!({ "id": "sp1", "index": 1 })), None);
         // Names are optional: none is HyperOx's automatic one.
         assert_eq!(missing(find("space.new").unwrap(), &json!({})), None);
+    }
+
+    #[test]
+    fn restart_agent_needs_one_terminal_string_and_refuses_anything_else() {
+        let c = find("terminal.restart_agent").unwrap();
+        assert_eq!(c.args.iter().map(|a| (a.name, a.required)).collect::<Vec<_>>(), [("terminal", true)]);
+        // Missing, null, empty or blank: the command stops before it reaches the core.
+        for args in [Value::Null, json!({}), json!({"terminal": null}), json!({"terminal": ""}), json!({"terminal": " \t"})] {
+            assert!(validate_args(c, &args).is_ok(), "{args}");
+            assert_eq!(missing(c, &args), Some("terminal"), "{args}");
+        }
+        // Not a string: refused, naming the command and the argument.
+        for value in [json!(5), json!(true), json!(["t1"]), json!({"address": "t1"})] {
+            let error = validate_args(c, &json!({"terminal": value})).unwrap_err();
+            assert!(error.contains("terminal.restart_agent") && error.contains("argument terminal must be a string"), "{error}");
+        }
+        assert!(validate_args(c, &json!({"terminal": "t1", "on": true})).unwrap_err().contains("unknown argument(s): on"));
+        assert!(validate_args(c, &json!("t1")).is_err());
+        // Any address string is passed on whole: remote, a long machine name, odd characters.
+        let long = format!("{}/t3", "m".repeat(255));
+        for t in ["t1", "remote/t5", long.as_str(), "büro-ü.local/t7", "C:\\Users\\me\\box/t2", "a b/t0"] {
+            assert!(validate_args(c, &json!({"terminal": t})).is_ok(), "{t}");
+            assert_eq!(missing(c, &json!({"terminal": t})), None, "{t}");
+        }
+        // Shorthand fills the terminal, a bare number too (there is no index).
+        assert_eq!(shorthand(c, "remote/t5"), json!({"terminal": "remote/t5"}));
+        assert_eq!(shorthand(c, "3"), json!({"terminal": "3"}));
     }
 }

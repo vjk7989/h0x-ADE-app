@@ -646,7 +646,8 @@ The main ones:
   kept on the terminal as `h0x.pinned`, so every HyperOx client shows it, and
   gone when the terminal ends; read it as `agents()` `pinned`),
   `terminal.resume {terminal, on}` (auto-resume of the terminal's agent session; on by default,
-  `on: false` sets the label `h0x.resume` to `off`, `on: true` removes it; works on any machine). Copy, paste, paste-image and implicit
+  `on: false` sets the label `h0x.resume` to `off`, `on: true` removes it; works on any machine),
+  `terminal.restart_agent {terminal}` (restart the agent in a terminal and resume the same session; only while it is idle). Copy, paste, paste-image and implicit
   right-click targeting follow keyboard focus, including peek and floating terminals;
   with no terminal holding keyboard focus, they use the focused pane or block.
   Dragging a text selection past the terminal's top or bottom scrolls while held;

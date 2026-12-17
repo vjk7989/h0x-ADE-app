@@ -3438,6 +3438,22 @@ impl AppWindow {
                     })
                     .detach();
             }
+            "terminal.restart_agent" => {
+                let t = Self::arg(a, "terminal").unwrap_or_default().to_owned();
+                if !self.live.contains_key(&t) {
+                    return self.fail(format!("no running terminal {t:?}"));
+                }
+                let name = self.program(&t)["name"].as_str().unwrap_or_default().to_owned();
+                let core = self.core.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = cx.background_executor().spawn(async move { core.call("terminal.restart_agent", json!({ "terminal": t })) }).await;
+                    let _ = this.update_in(cx, |this, window, cx| match restart_agent_outcome(&name, result) {
+                        Ok(title) => this.layout_notice(&title, "", window, cx),
+                        Err(error) => this.error_toast(&format!("Couldn't restart {}", restart_agent_text(&name, "the agent")), &error, window, cx),
+                    });
+                })
+                .detach();
+            }
             "terminal.kill" => {
                 let t = Self::arg(a, "terminal").unwrap_or_default();
                 if !self.live.contains_key(t) {
@@ -5382,6 +5398,25 @@ fn resume_params(a: &Value, is_live: impl Fn(&str) -> bool) -> Result<Value, Str
         return Err(format!("no running terminal {t:?}"));
     }
     Ok(json!({ "terminal": t, "labels": { "h0x.resume": if on { "" } else { "off" } } }))
+}
+
+/// What `terminal.restart_agent` answered, as the person reads it: the notice for a
+/// restart, or the core's own message; a core without the method gets the update hint.
+fn restart_agent_outcome(name: &str, result: anyhow::Result<Value>) -> Result<String, String> {
+    match result {
+        Ok(_) => Ok(format!("Restarted {} and resumed its session", restart_agent_text(name, "the agent"))),
+        Err(e) if e.downcast_ref::<crate::core_link::RpcError>().is_some_and(|r| r.0["code"] == -32601) => Err("Update h0x-core to restart agents".into()),
+        Err(e) => Err(restart_agent_text(&e.to_string(), "core call failed")),
+    }
+}
+
+/// A name or message for a restart toast: control characters become spaces, at most 200
+/// characters; a blank one is `blank` instead.
+fn restart_agent_text(text: &str, blank: &str) -> String {
+    if text.trim().is_empty() {
+        return blank.to_owned();
+    }
+    text.chars().take(200).map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 /// `app.start_at_login {on}`: runs `apply(on)` and returns `on` to keep in settings.json only
@@ -8970,6 +9005,74 @@ export default class Probe extends View { render() { return div().child("probe")
         assert!(recheck(Some(&checked(false, true, later)), "/src", false, true), "a repo, a minute on, in front");
         assert!(!recheck(Some(&checked(false, true, later)), "/src", false, false), "not while the window is behind");
         assert!(!recheck(Some(&checked(false, false, later)), "/src", false, true), "not a repo: never on a timer");
+    }
+
+    #[test]
+    fn restart_agent_says_what_happened_in_the_cores_words() {
+        use crate::core_link::RpcError;
+        let rpc = |v: serde_json::Value| anyhow::Error::new(RpcError(v));
+        let ok = super::restart_agent_outcome("Claude Code", Ok(serde_json::json!({ "agent": "claude", "session": "s1" })));
+        assert_eq!(ok, Ok("Restarted Claude Code and resumed its session".into()));
+        let ok = super::restart_agent_outcome("Codex", Ok(serde_json::Value::Null));
+        assert_eq!(ok, Ok("Restarted Codex and resumed its session".into()));
+        let old = super::restart_agent_outcome("Codex", Err(rpc(serde_json::json!({ "code": -32601, "message": "method not found" }))));
+        assert_eq!(old, Err("Update h0x-core to restart agents".into()));
+        for kind in ["no_agent", "status_mismatch", "cannot_resume", "agent_did_not_exit", "restarting", "not_found", "finished", "machine_unknown", "unavailable"] {
+            let err = rpc(serde_json::json!({ "code": -32000, "message": format!("plain {kind}"), "data": { "kind": kind } }));
+            assert_eq!(super::restart_agent_outcome("Codex", Err(err)), Err(format!("plain {kind}")), "{kind}");
+        }
+        let hinted = rpc(serde_json::json!({ "code": -32000, "message": "Claude Code is busy", "data": { "kind": "status_mismatch", "hint": "wait for the turn" } }));
+        assert_eq!(super::restart_agent_outcome("Claude Code", Err(hinted)), Err("Claude Code is busy (wait for the turn)".into()));
+        assert_eq!(super::restart_agent_outcome("Codex", Err(anyhow::anyhow!("no reply from core"))), Err("no reply from core".into()));
+        for blank in ["", "  ", "\n\t"] {
+            assert_eq!(super::restart_agent_outcome(blank, Ok(serde_json::Value::Null)), Ok("Restarted the agent and resumed its session".into()), "{blank:?}");
+            let empty = rpc(serde_json::json!({ "code": -32000, "message": blank }));
+            assert_eq!(super::restart_agent_outcome("Codex", Err(empty)), Err("core call failed".into()), "{blank:?}");
+        }
+        assert_eq!(super::restart_agent_text("", "the agent"), "the agent");
+        assert_eq!(super::restart_agent_text("Co\x1b[31mdex\nx\u{7}", "the agent"), "Co [31mdex x ");
+        let long = "x".repeat(500);
+        assert_eq!(super::restart_agent_text(&long, "b").chars().count(), 200);
+        let noisy = rpc(serde_json::json!({ "code": -32000, "message": format!("a\nb{long}") }));
+        let shown = super::restart_agent_outcome("Codex", Err(noisy)).unwrap_err();
+        assert!(shown.starts_with("a b") && shown.chars().count() == 200, "{shown}");
+    }
+
+    #[test]
+    fn restart_agent_reads_odd_core_replies_and_only_a_numeric_method_not_found_as_an_old_core() {
+        use crate::core_link::RpcError;
+        let rpc = |v: serde_json::Value| anyhow::Error::new(RpcError(v));
+        // Any reply that is not an error is a restart, whatever its shape.
+        for reply in [serde_json::json!("restarting"), serde_json::json!([]), serde_json::json!(0), serde_json::json!(false), serde_json::json!({})] {
+            assert_eq!(super::restart_agent_outcome("Codex", Ok(reply.clone())), Ok("Restarted Codex and resumed its session".into()), "{reply}");
+        }
+        // An error without a message (missing, null or not a string) still says something.
+        for message in [None, Some(serde_json::Value::Null), Some(serde_json::json!(7))] {
+            let mut error = serde_json::json!({ "code": -32000, "data": { "kind": "restarting" } });
+            if let Some(m) = message.clone() {
+                error["message"] = m;
+            }
+            assert_eq!(super::restart_agent_outcome("Codex", Err(rpc(error))), Err("core call failed".into()), "{message:?}");
+        }
+        // Only the numeric -32601 is the update hint: a string code, another code, or the
+        // words alone keep the core's message.
+        for code in [serde_json::json!("-32601"), serde_json::json!(-32602), serde_json::json!(-32600), serde_json::Value::Null] {
+            let error = rpc(serde_json::json!({ "code": code, "message": "method not found: terminal.restart_agent" }));
+            assert_eq!(super::restart_agent_outcome("Codex", Err(error)), Err("method not found: terminal.restart_agent".into()), "{code}");
+        }
+        assert_eq!(super::restart_agent_outcome("Codex", Err(anyhow::anyhow!("-32601 method not found"))), Err("-32601 method not found".into()));
+        // A -32601 that picked up context on the way is still an old core.
+        let wrapped = rpc(serde_json::json!({ "code": -32601, "message": "method not found" })).context("calling terminal.restart_agent");
+        assert_eq!(super::restart_agent_outcome("Codex", Err(wrapped)), Err("Update h0x-core to restart agents".into()));
+        // The state changed after the menu was built: the core refuses, and its words (with the hint) are shown.
+        let busy = rpc(serde_json::json!({ "code": -32000, "message": "Claude Code is working", "data": { "kind": "status_mismatch", "hint": "wait until it is idle" } }));
+        assert_eq!(super::restart_agent_outcome("Claude Code", Err(busy)), Err("Claude Code is working (wait until it is idle)".into()));
+        // A second click while the first restart runs: the core's `restarting` answer, as is.
+        let again = rpc(serde_json::json!({ "code": -32000, "message": "already restarting", "data": { "kind": "restarting" } }));
+        assert_eq!(super::restart_agent_outcome("Codex", Err(again)), Err("already restarting".into()));
+        // A remote machine's error names it in the core's words, Windows path included.
+        let remote = rpc(serde_json::json!({ "code": -32000, "message": "box-01: cannot resume in C:\\Users\\me\\proj", "data": { "kind": "cannot_resume" } }));
+        assert_eq!(super::restart_agent_outcome("Codex", Err(remote)), Err("box-01: cannot resume in C:\\Users\\me\\proj".into()));
     }
 
     #[test]

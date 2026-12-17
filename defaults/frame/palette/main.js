@@ -106,6 +106,11 @@ function entries(agents) {
     const on = term.labels?.["h0x.resume"] !== "off";
     list.push({ name: "terminal.resume", args: { terminal: term.address, on: !on }, group: "Terminal", title: `Auto-resume: ${on ? "turn off" : "turn on"}`, words: "resume session restart agent" });
   }
+  // Restart the agent of the terminal you are in, once it is idle.
+  const agent = here && known.has("terminal.restart_agent") ? terminals().find((t) => t.address === here) : null;
+  if (agent?.program?.agent && agent.status !== "working" && agent.status !== "blocked") {
+    list.push({ name: "terminal.restart_agent", args: { terminal: agent.address }, group: "Terminal", title: "Restart agent", words: "restart agent resume session conversation" });
+  }
   // Anything new in the app shows up too, until it gets a better name here.
   const named = new Set(NAMED.map(([n]) => n));
   for (const c of commands()) {

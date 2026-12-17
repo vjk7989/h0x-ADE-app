@@ -59,6 +59,8 @@ function items(p, git) {
           : []),
         // Checked while the terminal's agent session resumes on its own (the default).
         ...(term ? [["Auto-resume", "terminal.resume", { terminal: term.address, on: !resumeOn }, resumeOn]] : []),
+        // Only for an agent that is idle: not mid-turn, not waiting on the person.
+        ...(term?.program?.agent && term.status !== "working" && term.status !== "blocked" ? [["Restart agent", "terminal.restart_agent", { terminal: term.address }]] : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
         ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
       ];
