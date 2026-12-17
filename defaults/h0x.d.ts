@@ -16,6 +16,9 @@ export function exec(command: string, args?: string[], options?: { cwd?: string;
 /** Runs `h0x-core` with the given arguments. Add "--json" for machine output. */
 export function core(args: string[]): Promise<ExecResult>;
 
+/** Calls a read-only core method ("machine.list", "gate.stats") over the app's own core link, without starting a process. */
+export function rpc(method: string, params?: object): Promise<{ ok: boolean; result?: any; error?: string }>;
+
 /** The user's home directory. */
 export function home(): string;
 /** The app's folder (`~/.config/h0x-ade`, or `$H0X_ADE_HOME`): settings.json, keys.json, layouts/. */

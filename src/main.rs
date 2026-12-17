@@ -285,6 +285,7 @@ pub fn open_gated(core: std::sync::Arc<core_link::Core>, requests: async_channel
 
 /// The main window, on a connected core.
 pub fn open_main(core: std::sync::Arc<core_link::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
+    mods::set_core(core.clone());
             let (window_bounds, display_id) = place::initial(cx);
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
