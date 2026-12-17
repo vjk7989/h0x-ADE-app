@@ -5,7 +5,7 @@ import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
-import { core, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
+import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -874,9 +874,14 @@ export default class Settings extends View {
     if (this.machineLoading) return;
     this.machineLoading = true;
     try {
-      const r = await core(["machine", "ls", "--json"]);
-      if (r.code !== 0) throw new Error(r.stderr || r.stdout || "Couldn't read machines.");
-      const list = JSON.parse(r.stdout).machines;
+      const q = await rpc("machine.list").catch(() => null);
+      let payload = q?.ok ? q.result : null;
+      if (!q?.ok) {
+        const r = await core(["machine", "ls", "--json"]);
+        if (r.code !== 0) throw new Error(r.stderr || r.stdout || "Couldn't read machines.");
+        payload = JSON.parse(r.stdout);
+      }
+      const list = payload?.machines;
       if (!Array.isArray(list)) throw new Error("Couldn't read machines.");
       this.machineList = list.filter((m) => !m.temporary);
       this.machineError = null;
