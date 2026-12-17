@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.1.48] - 2026-12-17
+
+Restart an agent without losing its conversation, desktop notifications that pop up over other windows, and agent cost on Profile. Bundles h0x-core 0.1.28.
+
+### Added
+
+- Restart agent (terminal menu and command palette, for an idle agent): stops the agent and resumes the same session in the same terminal, for example after Claude Code says "Update installed · Restart to update". If it can't be done safely, nothing is typed and HyperOx says why.
+- Settings → Profile: agent cost and tokens per agent and model, off until you turn on "Track agent cost and tokens". The numbers stay on this machine.
+- Settings → Sounds: a "Desktop notifications" switch (on by default).
+
+### Fixed
+
+- When an agent finishes or needs you and HyperOx isn't in front, a system notification now pops up instead of only playing a sound. On Windows this needs the Start-menu shortcut that this installer creates.
+- Settings start fewer h0x-core processes.
+
 ## [0.1.47] - 2026-12-17
 
 Browser login for the web panel. Bundles h0x-core 0.1.26. Also carries everything in 0.1.46, which was tagged but never published.
