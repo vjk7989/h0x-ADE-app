@@ -71,10 +71,11 @@ async function writeTelemetry(on) {
 }
 
 // `telemetry.stats` rows by agent and model: requests, cost and tokens added up, the dearest first. Rows without a
-// usage object are left out; a number that is not a count is 0, and sums stop at the largest finite number.
+// usage object are left out; a number that is not a count is 0, and every figure and sum stops at 1e21 (a 22-digit number; a 300-digit one is too slow to group and draw).
+const USAGE_CAP = 1e21;
 export function aggregateUsage(rows) {
-  const num = (x) => (typeof x === "number" && x > 0 ? Math.min(x, Number.MAX_VALUE) : 0);
-  const add = (a, b) => Math.min(a + b, Number.MAX_VALUE);
+  const num = (x) => (typeof x === "number" && x > 0 ? Math.min(x, USAGE_CAP) : 0);
+  const add = (a, b) => Math.min(a + b, USAGE_CAP);
   const by = new Map();
   for (const r of Array.isArray(rows) ? rows : []) {
     const u = r?.usage;

@@ -15326,7 +15326,9 @@ fn settings_profile_tokens_card_defaults_to_today_and_shows_dashes_without_a_rec
         for id in ["st-prof-tokens", "st-prof-tokens-today", "st-prof-tokens-all"] {
             assert!(tree.contains(id), "{record:?}: {id}: {tree}");
         }
-        assert!(tree.matches("\"\u{2014}\"").count() == 3 && !tree.contains(" tokens"), "{record:?}: {tree}");
+        // The Tokens card's part of the tree: the Agent cost card below it has "tokens" in its label and note.
+        let tokens_part = &tree[..tree.find("st-prof-agentcost").unwrap_or(tree.len())];
+        assert!(tree.matches("\"\u{2014}\"").count() == 3 && !tokens_part.contains(" tokens"), "{record:?}: {tree}");
         assert!(!tree.contains("st-prof-tokens-agent-") && !tree.contains("NaN"), "{record:?}: {tree}");
     }
 }
