@@ -1288,6 +1288,50 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
     }
 }
 
+static CORE: OnceLock<std::sync::Arc<crate::core_link::Core>> = OnceLock::new();
+
+/// Gives mods the app's connected core link (set once, when the main window opens).
+pub fn set_core(core: std::sync::Arc<crate::core_link::Core>) {
+    let _ = CORE.set(core);
+}
+
+/// The read-only core methods a mod may call over the app's own link.
+const RPC_ALLOWED: [&str; 2] = ["machine.list", "gate.stats"];
+
+fn rpc_result(ok: bool, key: &str, value: HostValue) -> HostValue {
+    HostObject::new().field("ok", ok).field(key, value).into()
+}
+
+fn rpc_future(method: String, params: Value, core: Option<std::sync::Arc<crate::core_link::Core>>) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+    let (tx, rx) = async_channel::bounded(1);
+    let early = if !RPC_ALLOWED.contains(&method.as_str()) {
+        Some("method not allowed")
+    } else if core.is_none() {
+        Some("core not connected")
+    } else {
+        None
+    };
+    if let (None, Some(core)) = (early, core) {
+        let run = move || {
+            let _ = tx.send_blocking(core.call_timeout(&method, params, Duration::from_secs(10)));
+        };
+        #[cfg(not(test))]
+        std::thread::spawn(run);
+        #[cfg(test)]
+        run();
+    }
+    async move {
+        if let Some(error) = early {
+            return Ok(rpc_result(false, "error", HostValue::Str(error.to_owned())));
+        }
+        Ok(match rx.recv().await {
+            Ok(Ok(v)) => rpc_result(true, "result", to_host(&v)),
+            Ok(Err(e)) => rpc_result(false, "error", HostValue::Str(format!("{e:#}"))),
+            Err(_) => rpc_result(false, "error", HostValue::Str("the call was lost".into())),
+        })
+    }
+}
+
 const OPEN_FILE_REFUSED: &str = "opening files is for the files panel";
 const INSTALL_REFUSED: &str = "installing OpenCode is for the welcome frame";
 const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames";
@@ -1372,6 +1416,10 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let args = strings(a.get(0));
             pairing_gate(&args, crate::auth::signed_in())?;
             Ok(exec_future("h0x-core".into(), args, None, None, EXEC_LIMIT))
+        })
+        .async_function("rpc", |a| {
+            let params = a.get(1).map_or(Value::Null, from_host);
+            Ok(rpc_future(a.string(0)?.to_owned(), params, CORE.get().cloned()))
         })
         .function("busyVerb", busy_verb_call)
         .function("home", |_| Ok(home().to_string_lossy().into_owned().into()))
@@ -2200,6 +2248,55 @@ mod tests {
         assert!(error.contains("0.03 s"), "{error}");
         let (code, stdout, _) = run_blocking("sh", &args, None, Duration::from_secs(2)).unwrap();
         assert_eq!((code, stdout.as_str()), (0, "done"));
+    }
+
+    #[gpui::test]
+    async fn rpc_refuses_unlisted_methods_and_reports_a_missing_core(_cx: &mut gpui::TestAppContext) {
+        for method in ["", "machine.remove", "gate.stats ", "core.stop"] {
+            let r = rpc_future(method.into(), Value::Null, None).await.unwrap();
+            assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))), "{method}");
+            assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "method not allowed"), "{method}");
+        }
+        for method in RPC_ALLOWED {
+            let r = rpc_future(method.into(), Value::Null, None).await.unwrap();
+            assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))));
+            assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "core not connected"));
+        }
+    }
+
+    // A connected core that fails every call: a refusal must come before it is asked, so the error is
+    // "method not allowed", never the core's own "lost the core".
+    #[gpui::test]
+    async fn rpc_refuses_case_and_whitespace_variants_and_other_core_methods_without_asking_the_core(_cx: &mut gpui::TestAppContext) {
+        let core = crate::core_link::offline();
+        let methods = [
+            "Machine.List", "MACHINE.LIST", "Gate.Stats", " machine.list", "machine.list\n", "\tgate.stats", "gate.stats\r\n",
+            "machine", "gate", "machine.list.", "machine.listx", "machine_list", "machine.list\0",
+            "terminal.list", "machine.exec", "doc.get", "machine.add", "machine.remove", "gate.reset",
+        ];
+        for method in methods {
+            for params in [Value::Null, json!({}), json!({"machine": "remote"})] {
+                let r = rpc_future(method.into(), params, Some(core.clone())).await.unwrap();
+                assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))), "{method:?}");
+                assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "method not allowed"), "{method:?}");
+                assert!(r.get("result").is_none(), "{method:?}");
+            }
+        }
+    }
+
+    // An allowed method on a core that fails resolves (never rejects) to the core's error text, with no result.
+    #[gpui::test]
+    async fn rpc_resolves_an_allowed_method_the_core_fails_to_its_error_text(_cx: &mut gpui::TestAppContext) {
+        let core = crate::core_link::offline();
+        for method in RPC_ALLOWED {
+            for params in [Value::Null, json!({}), json!({"path": "C:\\Users\\me\\proj"}), json!([1, "two"])] {
+                let r = rpc_future(method.into(), params.clone(), Some(core.clone())).await.unwrap();
+                assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))), "{method} {params}");
+                let want = format!("{method}: lost the core");
+                assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if *s == want), "{method} {params}: {:?}", r.get("error"));
+                assert!(r.get("result").is_none(), "{method} {params}");
+            }
+        }
     }
 
     #[cfg(unix)]

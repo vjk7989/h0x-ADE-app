@@ -4,7 +4,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, core, readTextFile, theme } from "h0x";
+import { appHome, core, rpc, readTextFile, theme, windowVisible } from "h0x";
 
 const WEEKS = 53, CELL = 9, GAP = 2, LABELS = 53;
 const MIN_CELL = 6, MAX_CELL = 14, DEFAULT_WIDTH = 634; // the content column at the standard window
@@ -20,8 +20,12 @@ export const SAVED_USD_PER_MILLION_TOKENS = 3;
 // core is too old or answers anything else.
 export async function fetchSaved() {
   try {
-    const r = await core(["gate", "stats", "--json"]);
-    const s = r.code === 0 ? JSON.parse(r.stdout) : null;
+    const q = await rpc("gate.stats").catch(() => null);
+    let s = q?.ok ? q.result : null;
+    if (!q?.ok) {
+      const r = await core(["gate", "stats", "--json"]);
+      s = r.code === 0 ? JSON.parse(r.stdout) : null;
+    }
     return Number.isSafeInteger(s?.tokens_saved) && s.tokens_saved >= 0 && Number.isSafeInteger(s?.outputs) && s.outputs >= 0 ? s : null;
   } catch {
     return null;
@@ -218,7 +222,7 @@ export class ActivityGraph extends View {
     this.shown = Boolean(props?.shown);
     if (this.shown) this.refresh();
     // The record changes while Profile is open (an agent is working): read it again every 5 s, only while shown.
-    cx.timer.every(5000, () => { if (this.shown) this.refresh(); });
+    cx.timer.every(5000, () => { if (this.shown && windowVisible()) this.refresh(); });
   }
 
   // Profile opens or closes: reading the record again when it opens.

@@ -335,6 +335,8 @@ fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> Hos
             Ok(std::future::ready(result))
         });
     }
+    // No core link in the fixture: the same answer production gives before the core connects.
+    module = module.async_function("rpc", |a| Ok(super::rpc_future(a.string(0)?.to_owned(), Value::Null, None)));
     module.declarations(DECLARATIONS)
 }
 
@@ -3648,6 +3650,58 @@ fn settings_profile_live_saved_refreshes_while_shown_and_stops_when_left(cx: &mu
     assert_eq!(gate_stats_calls(&calls), 1, "only the opening; none after leaving: {:?}", calls.borrow().cores);
 }
 
+// Settings opened on `section` with the window shown or hidden, described `presses` + 1 times 150 ms apart:
+// every core and exec call it made, each as one line.
+fn settings_poll_calls(cx: &mut TestAppContext, staged: &Staged, section: &str, visible: bool, presses: usize) -> Vec<String> {
+    let mut p = props();
+    p["section"] = json!(section);
+    let mut values = fixture(true, p, updates("current", "current"));
+    values.insert("windowVisible".into(), json!(visible));
+    let machines = core_ok(json!({"machines":[{"name":"remote","state":"online"}]}));
+    let mut replies = remote_replies(bridge_ls(json!([]), false, ""), json!([]));
+    replies.extend([
+        ("machine ls", machines),
+        ("gate stats --json", gate_stats_reply(0, r#"{"tokens_saved":7000,"outputs":2}"#)),
+        ("safe status", safe_status(true, Value::Null)),
+        ("safe calls", core_ok(json!({"calls":[]}))),
+        ("skills report", skills_report(json!([]), "none", json!([]), json!([]))),
+    ]);
+    let files = [(CORE_CONFIG, ENTERPRISE)];
+    let (_, calls) = describe_pressing_replying(cx, staged, "frame/settings", values, None, &files, &replies, "", presses);
+    let c = calls.borrow();
+    c.cores.iter().map(|a| a.join(" ")).chain(c.execs.iter().map(|a| format!("exec {}", a.join(" ")))).collect()
+}
+
+const POLLED_SECTIONS: [&str; 5] = ["remote", "machines", "modes", "security", "profile"];
+
+// Minimized or hidden: about 10.5 s on each polled page asks the core nothing past what opening the page asked.
+#[gpui::test]
+fn settings_timers_never_ask_the_core_while_the_window_is_hidden(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for section in POLLED_SECTIONS {
+        let opening = settings_poll_calls(cx, &staged, section, false, 2);
+        let after = settings_poll_calls(cx, &staged, section, false, 70);
+        assert_eq!(after, opening, "{section}: hidden, the timers add no call to the opening's");
+    }
+    // 0x Modes as the first page asks only from its timer, so hidden it asks nothing at all.
+    assert!(settings_poll_calls(cx, &staged, "modes", false, 70).is_empty());
+}
+
+// The control: the same pages with the window shown keep asking on their timers.
+#[gpui::test]
+fn settings_timers_still_ask_the_core_while_the_window_is_shown(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for section in POLLED_SECTIONS {
+        let opening = settings_poll_calls(cx, &staged, section, true, 2);
+        let after = settings_poll_calls(cx, &staged, section, true, 70);
+        assert!(after.len() > opening.len(), "{section}: shown, the timers ask again: {opening:?} then {after:?}");
+        let hidden = settings_poll_calls(cx, &staged, section, false, 70);
+        assert!(after.len() > hidden.len(), "{section}: shown asks more than hidden: {after:?} vs {hidden:?}");
+    }
+}
+
 #[gpui::test]
 fn settings_0x_modes_as_the_first_page_and_other_pages_never_ask_the_core_for_stats(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
@@ -6932,6 +6986,7 @@ fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<FilesDisk>>) -
         };
         Ok(std::future::ready(result))
     });
+    module = module.async_function("rpc", |a| Ok(super::rpc_future(a.string(0)?.to_owned(), Value::Null, None)));
     module.async_function("core", move |a| {
         let args: Vec<String> = serde_json::from_value(a.get(0).map(from_host).unwrap_or(Value::Null)).unwrap();
         let mut disk = disk.borrow_mut();
@@ -8707,6 +8762,7 @@ fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefCell<Session
         h.borrow_mut().execs.push(json!([a.get(0).map(from_host), a.get(1).map(from_host)]));
         Ok(std::future::ready(Ok(to_host(&json!({"code":1,"stdout":"","stderr":""})))))
     });
+    module = module.async_function("rpc", |a| Ok(super::rpc_future(a.string(0)?.to_owned(), Value::Null, None)));
     module.async_function("core", move |a| {
         let args: Vec<String> = serde_json::from_value(a.get(0).map(from_host).unwrap_or(Value::Null)).unwrap();
         let mut h = host.borrow_mut();
@@ -11383,6 +11439,7 @@ fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<TodoHost>>) -> 
     for name in ["nextCommand", "watchFolder"] {
         module = module.async_function(name, |_| Ok(std::future::pending::<gpui_shell::HostResult>()));
     }
+    module = module.async_function("rpc", |a| Ok(super::rpc_future(a.string(0)?.to_owned(), Value::Null, None)));
     for name in ["core", "exec"] {
         module = module.async_function(name, |_| Ok(std::future::ready(Ok(to_host(&json!({"code":1,"stdout":"","stderr":"fixture"}))))));
     }
