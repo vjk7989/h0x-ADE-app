@@ -4,7 +4,7 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, core, readTextFile, theme } from "h0x";
+import { appHome, core, readTextFile, theme, windowVisible } from "h0x";
 
 const WEEKS = 53, CELL = 9, GAP = 2, LABELS = 53;
 const MIN_CELL = 6, MAX_CELL = 14, DEFAULT_WIDTH = 634; // the content column at the standard window
@@ -218,7 +218,7 @@ export class ActivityGraph extends View {
     this.shown = Boolean(props?.shown);
     if (this.shown) this.refresh();
     // The record changes while Profile is open (an agent is working): read it again every 5 s, only while shown.
-    cx.timer.every(5000, () => { if (this.shown) this.refresh(); });
+    cx.timer.every(5000, () => { if (this.shown && windowVisible()) this.refresh(); });
   }
 
   // Profile opens or closes: reading the record again when it opens.

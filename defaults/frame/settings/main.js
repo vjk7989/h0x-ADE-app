@@ -5,7 +5,7 @@ import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
-import { core, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove } from "h0x";
+import { core, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -157,7 +157,7 @@ export default class Settings extends View {
     });
     if (this.section === "remote") cx.spawn(async (cx) => { await this.loadRemote(); cx.notify(); });
     cx.timer.every(1000, (cx) => {
-      if (this.section !== "remote") return;
+      if (this.section !== "remote" || !windowVisible()) return;
       if (++this.tick % 3 === 0) {
         cx.spawn(async (cx) => {
           await this.loadRemote();
@@ -166,14 +166,14 @@ export default class Settings extends View {
       } else cx.notify(); // the pairing countdown
     });
     // Tokens saved: live while 0x Modes is the page shown.
-    cx.timer.every(5000, (cx) => { if (this.section === "modes") this.refreshSaved(cx); if (this.section === "security") securityRefresh(this, cx); });
+    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") this.refreshSaved(cx); if (this.section === "security") securityRefresh(this, cx); });
     cx.timer.every(200, (cx) => {
       if (this.section !== "remote" || !this.tokenAt || Date.now() - this.tokenAt < 400) return;
       this.tokenAt = 0;
       if (TOKEN_SHAPE.test(this.tokenInput.value().trim())) this.saveToken(cx);
     });
     cx.timer.every(3000, (cx) => {
-      if (this.section !== "machines") return;
+      if (this.section !== "machines" || !windowVisible()) return;
       cx.spawn(async (cx) => {
         await this.loadMachines();
         cx.notify();
