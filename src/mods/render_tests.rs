@@ -11293,11 +11293,13 @@ fn restart_agent_sends_odd_and_long_remote_addresses_whole_and_every_click_runs(
         let at = tree.find("Restart agent").unwrap_or_else(|| panic!("{address}: no item: {tree}"));
         let index: usize = tree[..at].rsplit(":id[Str(\"mi-").next().unwrap().split('"').next().unwrap().parse().unwrap();
         // Two clicks in a row: two runs, no dedupe here (the core answers `restarting` to the second).
-        let setup = format!("const again = (_e, cx) => {{ this.press = again; this.choose({index}, cx); }}; this.press = again;");
+        // The harness presses whatever `this.press` holds on each tick, so the first click arms
+        // only the second, which arms nothing (as `agents_save` does).
+        let setup = format!("this.press = (_e, cx) => {{ this.choose({index}, cx); this.press = (_e, cx) => this.choose({index}, cx); }};");
         let (_, calls) = describe_pressing(cx, &staged, "mods/menu", values.clone(), None, &setup, 2);
         let one = json!(["terminal.restart_agent", {"terminal": address}]);
         assert_eq!(runs(&calls), [one.clone(), one.clone()], "menu {address}");
-        let palette = "let e = null; const again = (_e, cx) => { this.press = again; e = e || this.rows().map((r) => r.e).find((x) => x.name === 'terminal.restart_agent'); this.go(e); }; this.press = again;";
+        let palette = "this.press = (_e, cx) => { const e = this.rows().map((r) => r.e).find((x) => x.name === 'terminal.restart_agent'); this.go(e); this.press = (_e, cx) => this.go(e); };";
         let (_, calls) = describe_pressing(cx, &staged, "frame/palette", values, None, palette, 2);
         assert_eq!(runs(&calls), [one.clone(), one], "palette {address}");
     }
