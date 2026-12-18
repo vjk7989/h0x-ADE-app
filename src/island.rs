@@ -210,7 +210,10 @@ impl Render for IslandView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `use super::*`: it would bring gpui's `test` macro in over the built-in `#[test]`, which then expands itself without end.
+    use super::{Counts, DONE_FADE_MS, HEIGHT, MARGIN, count, placement, segments, visible, width};
+    use crate::settings::{IslandPosition, IslandShow};
+    use gpui::{Bounds, Pixels, point, px, size};
 
     fn c(needs: usize, working: usize, done: usize) -> Counts {
         Counts { needs, working, done }
