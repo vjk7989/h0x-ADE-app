@@ -6509,6 +6509,171 @@ mod tests {
         }
     }
 
+    /// SEC-SHOW-1: a rise of `h0x.guard` goes through `tend_terminals` to one desktop notice,
+    /// tagged with its terminal, and to the island's "N blocked" (two agents counted apart);
+    /// a click on the notice goes to that agent and marks its blocks seen, not the other's;
+    /// a later block alerts again; an ended terminal drops out of the count.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_guard_block_reaches_one_notice_and_the_island_and_clears_when_looked_at() {
+        in_own_process("guard_round_trip");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn guard_round_trip(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("guard_round_trip") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        cx.update(|_, cx| {
+            cx.set_app_identity(crate::os_notice::APP_ID, "HyperOx");
+            let mut s = (*crate::settings::get()).clone();
+            s.sounds.enabled = false;
+            s.island = crate::settings::Island { on: true, position: crate::settings::IslandPosition::Top, show: crate::settings::IslandShow::NeedsMe };
+            crate::settings::set(s);
+        });
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.model.add_space("sp2", "", "/tmp", crate::model::Tab::new("tb2", "", "p2", "t2"));
+            this.sync(window, cx);
+            this.agent = None;
+            this.live.insert("t1".into(), json!({ "name": "Claude" }));
+            this.live.insert("t2".into(), json!({ "name": "Codex" }));
+        }));
+        let away = |cx: &mut gpui::VisualTestContext| {
+            cx.deactivate_window();
+            cx.run_until_parked();
+            view.update(cx, |this, _| this.window_active = false);
+        };
+        let label = |cx: &mut gpui::VisualTestContext, t: &str, guard: &str| {
+            view.update(cx, |this, _| this.live.get_mut(t).unwrap()["labels"] = json!({ "h0x.guard": guard }));
+        };
+        let tend = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(false, window, cx)));
+        let notices = |cx: &mut gpui::VisualTestContext| {
+            cx.shown_system_notifications().into_iter().filter(|n| n.title.to_string() == "Safe agents blocked a call").map(|n| n.tag.to_string()).collect::<Vec<_>>()
+        };
+        let guard = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.island.counts().map(|c| c.guard));
+        let open = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.island.is_open());
+        away(cx);
+        // The first listing is what was there before HyperOx started: no news.
+        tend(cx);
+        assert!(notices(cx).is_empty());
+        assert!(!open(cx));
+        // One block: one notice for t1 naming the agent, and the island opens with "1 blocked".
+        label(cx, "t1", "1");
+        tend(cx);
+        assert_eq!(notices(cx), ["t1"]);
+        let shown = cx.shown_system_notifications().into_iter().find(|n| n.tag.to_string() == "t1").unwrap();
+        let body = shown.body.to_string();
+        assert!(body.starts_with("Claude (") && body.ends_with("): look at the agent."), "{body}");
+        assert_eq!(guard(cx), Some(1));
+        assert!(open(cx), "only when an agent needs me: an unseen block needs you");
+        // The same count again: no second notice.
+        tend(cx);
+        tend(cx);
+        assert_eq!(notices(cx), ["t1"]);
+        // A second agent's block: its own notice, and the island counts both.
+        label(cx, "t2", "2");
+        tend(cx);
+        assert_eq!(notices(cx), ["t1", "t2"]);
+        assert_eq!(guard(cx), Some(2));
+        // A click on t1's notice goes there and marks its blocks seen; t2's stay.
+        let response = super::SystemNotificationResponse { tag: "t1".into(), action_id: None };
+        cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&response, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(view.update(cx, |this, _| this.agent.clone()), Some("t1".to_owned()));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            assert!(window.is_window_active());
+            this.window_active = true;
+            this.sync(window, cx);
+            this.tend_island(window, cx);
+        }));
+        assert_eq!(guard(cx), Some(1));
+        assert!(open(cx));
+        // Looking at it while it stays the same: no re-alert.
+        tend(cx);
+        assert_eq!(notices(cx), ["t1", "t2"]);
+        assert_eq!(guard(cx), Some(1));
+        // Away again, a new block on t1 alerts again and counts again.
+        away(cx);
+        label(cx, "t1", "2");
+        tend(cx);
+        assert_eq!(notices(cx), ["t1", "t2", "t1"]);
+        assert_eq!(guard(cx), Some(2));
+        // t2 ends with its blocks unseen: it drops out of the count, like a status does.
+        view.update(cx, |this, _| this.live.remove("t2"));
+        cx.update(|window, cx| view.update(cx, |this, cx| this.tend_island(window, cx)));
+        assert_eq!(guard(cx), Some(1));
+    }
+
+    /// SEC-SHOW-1: with the island off a guard block still notifies (and opens no window);
+    /// with desktop notifications off it is an in-app toast only, like the other alerts;
+    /// the island still counts it either way.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_guard_block_notifies_with_the_island_off_and_toasts_only_with_desktop_notices_off() {
+        in_own_process("guard_settings");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn guard_settings(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("guard_settings") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        let configure = |cx: &mut gpui::VisualTestContext, island: bool, desktop: bool| {
+            cx.update(|_, _| {
+                let mut s = (*crate::settings::get()).clone();
+                s.sounds.enabled = false;
+                s.notifications.desktop = desktop;
+                s.island = crate::settings::Island { on: island, position: crate::settings::IslandPosition::Top, show: crate::settings::IslandShow::NeedsMe };
+                crate::settings::set(s);
+            });
+        };
+        cx.update(|_, cx| cx.set_app_identity(crate::os_notice::APP_ID, "HyperOx"));
+        configure(cx, false, true);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.sync(window, cx);
+            this.agent = None;
+            this.live.insert("t1".into(), json!({}));
+        }));
+        cx.deactivate_window();
+        cx.run_until_parked();
+        view.update(cx, |this, _| this.window_active = false);
+        let label = |cx: &mut gpui::VisualTestContext, guard: &str| {
+            view.update(cx, |this, _| this.live.get_mut("t1").unwrap()["labels"] = json!({ "h0x.guard": guard }));
+        };
+        let tend = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(false, window, cx)));
+        let notices = |cx: &mut gpui::VisualTestContext| cx.shown_system_notifications().into_iter().filter(|n| n.title.to_string() == "Safe agents blocked a call").count();
+        let toasts = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count());
+        let windows = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| cx.windows().len());
+        tend(cx);
+        let (before, shown) = (windows(cx), toasts(cx));
+        // Island off: the notice and the toast still come, and no island window.
+        label(cx, "1");
+        tend(cx);
+        assert_eq!(notices(cx), 1);
+        assert_eq!(toasts(cx), shown + 1);
+        assert_eq!(windows(cx), before);
+        assert!(!view.update(cx, |this, _| this.island.is_open()));
+        // Desktop notifications off: no system notice, but the in-app toast, as for "needs you".
+        configure(cx, false, false);
+        label(cx, "2");
+        tend(cx);
+        assert_eq!(notices(cx), 1);
+        assert_eq!(toasts(cx), shown + 2);
+        // The island back on, "only when an agent needs me": the unseen blocks open it.
+        configure(cx, true, false);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.tend_island(window, cx)));
+        assert!(view.update(cx, |this, _| this.island.is_open()));
+        assert_eq!(view.update(cx, |this, _| this.island.counts().map(|c| c.guard)), Some(1));
+    }
+
     #[test]
     fn a_failed_update_names_the_tabs_still_in_the_install_folder() {
         let one = [("2".to_owned(), r"G:\HyperOx\bin".to_owned())];

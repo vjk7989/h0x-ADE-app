@@ -170,6 +170,12 @@ impl Island {
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
+
+    /// The counts it was last tended with (None: never, or no display).
+    #[cfg(test)]
+    pub fn counts(&self) -> Option<Counts> {
+        self.last.as_ref().map(|(_, c, _)| *c)
+    }
 }
 
 struct IslandView {

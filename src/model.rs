@@ -775,6 +775,89 @@ mod tests {
     }
 
     #[test]
+    fn two_agents_keep_their_own_guard_counts_and_seen_state() {
+        let mut m = model_with_one();
+        m.add_tab("p1", Tab::new("c2", "docs", "x2", "t2"));
+        let unseen = |m: &Model| {
+            let mut out = m.agents.iter().filter(|(_, a)| a.guard > a.guard_seen).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+            out.sort();
+            out
+        };
+        assert!(m.set_guard("t1", false, Some("2"), false));
+        assert!(m.set_guard("t2", false, Some("5"), false));
+        assert_eq!(unseen(&m), ["t1", "t2"]);
+        // Looking at one leaves the other unseen.
+        assert!(m.mark_seen(&["t1".into()]));
+        assert_eq!(unseen(&m), ["t2"]);
+        assert_eq!((m.agents["t1"].guard_seen, m.agents["t2"].guard_seen), (2, 0));
+        // A new block on the seen one alerts; the other's repeat does not.
+        assert!(m.set_guard("t1", false, Some("3"), false));
+        assert!(!m.set_guard("t2", false, Some("5"), false));
+        assert_eq!(unseen(&m), ["t1", "t2"]);
+        // Nothing to look at, or a terminal with no agent: nothing changes.
+        assert!(!m.mark_seen(&[]));
+        assert!(!m.mark_seen(&["t9".into()]));
+        assert_eq!(unseen(&m), ["t1", "t2"]);
+    }
+
+    #[test]
+    fn a_guard_count_that_drops_then_climbs_past_the_old_one_alerts_only_on_the_climb() {
+        let mut m = model_with_one();
+        let set = |m: &mut Model, l: Option<&str>| m.set_guard("t1", false, l, false);
+        assert!(set(&mut m, Some("5")));
+        assert!(m.mark_seen(&["t1".into()]));
+        // The terminal restarted: lower, no alert, nothing left unseen.
+        assert!(!set(&mut m, Some("1")));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (1, 1));
+        // Climbing back up to and past the old count: each rise is a new block.
+        assert!(set(&mut m, Some("2")));
+        assert!(set(&mut m, Some("7")));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (7, 1));
+        // The label gone: 0, quietly, and nothing unseen.
+        assert!(!set(&mut m, None));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (0, 0));
+    }
+
+    #[test]
+    fn a_guard_count_at_the_top_of_u64_alerts_and_one_past_it_reads_as_zero() {
+        let mut m = model_with_one();
+        let (below, max) = ((u64::MAX - 1).to_string(), u64::MAX.to_string());
+        assert!(m.set_guard("t1", false, Some(&below), false));
+        assert!(m.set_guard("t1", false, Some(&max), false));
+        assert!(!m.set_guard("t1", false, Some(&max), false), "a repeat at the top is not news");
+        assert_eq!(m.agents["t1"].guard, u64::MAX);
+        // One past u64: unreadable, so 0, quietly, without overflowing.
+        assert!(!m.set_guard("t1", false, Some("18446744073709551616"), false));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (0, 0));
+    }
+
+    #[test]
+    fn a_padded_or_odd_guard_label_is_unreadable_and_reads_as_zero() {
+        let mut m = model_with_one();
+        for l in ["3 ", " 3", "3\n", "\t3", "3.0", "0x3", "1e3", "３"] {
+            assert!(!m.set_guard("t1", false, Some(l), false), "{l:?}");
+            assert_eq!(m.agents["t1"].guard, 0, "{l:?}");
+        }
+        // A padded label after a real count: no alert, and nothing left unseen.
+        assert!(m.set_guard("t1", false, Some("3"), false));
+        assert!(!m.set_guard("t1", false, Some("3 "), false));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (0, 0));
+    }
+
+    #[test]
+    fn a_remote_agent_in_one_of_our_spaces_gets_guard_alerts_like_a_local_one() {
+        let mut m = model_with_one();
+        m.add_space("p2", "api on box", r"C:\Users\me\src\api", Tab::new("c2", "", "x2", "box/t3"));
+        m.spaces.last_mut().unwrap().machine = Some("box".into());
+        assert!(m.set_guard("box/t3", false, Some("1"), false));
+        assert_eq!(m.agents["box/t3"].guard, 1);
+        // The same terminal id on this machine is not that one, and its sub-agents stay quiet.
+        assert!(!m.set_guard("t3", false, Some("1"), false));
+        assert!(!m.set_guard("box/t3", true, Some("2"), false));
+        assert_eq!(m.agents["box/t3"].guard, 1);
+    }
+
+    #[test]
     fn only_our_own_agents_alert() {
         let m = model_with_one();
         // In a space: it rings.
