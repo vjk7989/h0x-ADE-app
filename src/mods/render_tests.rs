@@ -16638,12 +16638,12 @@ fn finding(id: &str, severity: &str, title: &str) -> Value {
 }
 
 #[gpui::test]
-fn skills_section_is_absent_with_the_gate_closed(cx: &mut TestAppContext) {
+fn skills_section_is_present_without_the_enterprise_key(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let (trees, calls) = security_page(cx, &staged, None, &[], "", 1);
-    assert!(!trees[1].contains("SKILLS & MCP CHECK") && !trees[1].contains("st-sk-"), "{}", trees[1]);
-    assert!(calls.borrow().cores.is_empty(), "{:?}", calls.borrow().cores);
+    assert!(trees[1].contains("SKILLS & MCP CHECK") && !trees[1].contains("part of HyperOx Enterprise"), "{}", trees[1]);
+    assert!(calls.borrow().writes.is_empty(), "{:?}", calls.borrow().writes);
 }
 
 #[gpui::test]
@@ -17114,9 +17114,9 @@ fn skills_toggle_is_on_only_for_a_top_level_true(cx: &mut TestAppContext) {
         let id = if on { "st-sec-skillscan-on" } else { "st-sec-skillscan-off" };
         assert!(trees[1].contains(&format!("\"{id}\"")), "{rest:?}: {}", trees[1]);
     }
-    // Closed gate: no switch and no skills call, even with skill_scan on.
-    let (trees, calls) = security_page(cx, &staged, Some("skill_scan = true\n"), &[], "", 1);
-    assert!(!trees[1].contains("st-sec-skillscan") && skills_calls(&calls, "report") == 0, "{}", trees[1]);
+    // No enterprise_preview line at all: the switch is there and reads skill_scan.
+    let (trees, _) = security_page(cx, &staged, Some("skill_scan = true\n"), &[], "", 1);
+    assert!(trees[1].contains("\"st-sec-skillscan-on\""), "{}", trees[1]);
 }
 
 #[gpui::test]
