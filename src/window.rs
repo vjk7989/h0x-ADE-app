@@ -6103,6 +6103,8 @@ mod tests {
                 let shown = toasts(cx);
                 let response = super::SystemNotificationResponse { tag: delivered.tag.clone(), action_id: action.clone() };
                 cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&response, window, cx)));
+                // The platform reports the new active state from a task of its own.
+                cx.run_until_parked();
                 assert_eq!(view.update(cx, |this, _| this.agent.clone()), Some(delivered.tag.to_string()), "{action:?}");
                 assert!(cx.update(|window, _| window.is_window_active()), "{:?} {action:?}", delivered.tag);
                 assert_eq!(toasts(cx), shown);
@@ -6118,6 +6120,8 @@ mod tests {
             let shown = toasts(cx);
             let response = super::SystemNotificationResponse { tag: tag.into(), action_id: None };
             cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&response, window, cx)));
+            // The platform reports the new active state from a task of its own.
+            cx.run_until_parked();
             assert_eq!(view.update(cx, |this, _| this.agent.clone()), None, "{tag:?}");
             assert!(cx.update(|window, _| window.is_window_active()), "{tag:?}");
             assert_eq!(toasts(cx), shown + 1, "{tag:?}");
