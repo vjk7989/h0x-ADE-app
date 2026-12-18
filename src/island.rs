@@ -284,4 +284,79 @@ mod tests {
             assert!(x >= 100.0 && y >= 50.0, "{position:?}: {x} {y}");
         }
     }
+
+    #[test]
+    fn done_fades_at_exactly_ten_minutes_and_odd_clocks_never_panic() {
+        let now = 50 * DONE_FADE_MS;
+        // One ms short of ten minutes still counts; exactly ten and later fade.
+        assert_eq!(count([("done", now - DONE_FADE_MS + 1)], now), c(0, 0, 1));
+        assert_eq!(count([("done", now - DONE_FADE_MS)], now), c(0, 0, 0));
+        assert_eq!(count([("done", now - DONE_FADE_MS - 1)], now), c(0, 0, 0));
+        // since == 0 (changed before the app started) never fades, at any clock.
+        assert_eq!(count([("done", 0)], 0), c(0, 0, 1));
+        assert_eq!(count([("done", 0)], u64::MAX), c(0, 0, 1));
+        // A clock that failed (now_ms gives 0) or went far back keeps it fresh.
+        assert_eq!(count([("done", 5)], 0), c(0, 0, 1));
+        assert_eq!(count([("done", u64::MAX)], 1), c(0, 0, 1));
+        assert_eq!(count([("done", 1)], u64::MAX), c(0, 0, 0));
+        // Blocked and working never fade, however old.
+        assert_eq!(count([("blocked", 1), ("working", 1)], u64::MAX), c(1, 1, 0));
+    }
+
+    #[test]
+    fn the_island_adds_no_timer_or_task_of_its_own() {
+        // It is tended on the window's existing tick; nothing here schedules more work.
+        let full = include_str!("island.rs");
+        let source = &full[..full.find("\nmod tests {").expect("the test module")];
+        for word in ["timer(", "Timer", "spawn(", "sleep(", "Instant::now", "on_next_frame", "request_animation_frame"] {
+            assert!(!source.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn unknown_or_odd_status_words_count_as_nothing() {
+        let now = 1_000_000;
+        // Only the words Model::status gives count; "error" is mapped to "blocked" before it gets here.
+        for word in ["idle", "error", "Blocked", "WORKING", " done", "done ", "need you", "\0"] {
+            assert_eq!(count([(word, now)], now), c(0, 0, 0), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn one_of_each_reads_singular_and_huge_counts_still_fit_a_small_display() {
+        let says = |counts| segments(counts).into_iter().map(|(_, m, t)| format!("{m} {t}")).collect::<Vec<_>>();
+        assert_eq!(says(c(1, 1, 1)), ["● 1 needs you", "◐ 1 working", "✓ 1 done"]);
+        assert_eq!(says(c(0, 1, 0)), ["◐ 1 working"]);
+        assert_eq!(says(c(999, 0, 0)), ["● 999 need you"]);
+        assert_eq!(says(c(1000, 1000, 1000)), ["● 1000 need you", "◐ 1000 working", "✓ 1000 done"]);
+        // More digits never make it narrower, and each segment adds width.
+        assert!(width(c(1000, 0, 0)) > width(c(999, 0, 0)));
+        assert!(width(c(999, 0, 0)) > width(c(9, 0, 0)));
+        assert!(width(c(1, 1, 0)) > width(c(1, 0, 0)));
+        // "all clear" alone still has a capsule wide enough for the icon.
+        assert!(width(c(0, 0, 0)) > 16.0 + 18.0 + 10.0);
+        // Even the largest counts fit a 1280 px display with margins to spare.
+        for counts in [c(999, 999, 999), c(usize::MAX, usize::MAX, usize::MAX)] {
+            let w = width(counts);
+            assert!(w.is_finite() && w < 1280.0 - 2.0 * MARGIN, "{counts:?}: {w}");
+        }
+    }
+
+    #[test]
+    fn a_zero_sized_or_capsule_sized_display_keeps_it_at_or_past_the_area_origin() {
+        // A display reporting no visible area, left of and above the primary one:
+        // never above or left of it; the margin edge keeps its 8 px.
+        let none = area(-2560.0, -1440.0, 0.0, 0.0);
+        assert_eq!(at(IslandPosition::Top, none, 200.0), (-2560.0, -1432.0));
+        assert_eq!(at(IslandPosition::Bottom, none, 200.0), (-2560.0, -1440.0));
+        assert_eq!(at(IslandPosition::Left, none, 200.0), (-2552.0, -1440.0));
+        assert_eq!(at(IslandPosition::Right, none, 200.0), (-2560.0, -1440.0));
+        // Exactly as wide as the capsule: centred means flush with the left edge.
+        let snug = area(-300.0, 0.0, 300.0, 600.0);
+        assert_eq!(at(IslandPosition::Top, snug, 300.0), (-300.0, 8.0));
+        assert_eq!(at(IslandPosition::Bottom, snug, 300.0), (-300.0, 600.0 - 36.0 - 8.0));
+        // Right on a display as wide as capsule plus margin: flush with the left edge, not outside it.
+        let tight = area(0.0, 0.0, 208.0, 100.0);
+        assert_eq!(at(IslandPosition::Right, tight, 200.0), (0.0, 32.0));
+    }
 }

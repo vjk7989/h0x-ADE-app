@@ -1095,6 +1095,52 @@ mod tests {
     }
 
     #[test]
+    fn odd_island_values_reject_the_file_and_unknown_keys_are_ignored() {
+        use super::*;
+        // Not a struct, a flag that is not a bool, or a value in another case or spelling: rejected (the app keeps what it had).
+        for odd in [
+            "null",
+            "true",
+            "\"top\"",
+            r#"{"on":"yes"}"#,
+            r#"{"on":1}"#,
+            r#"{"on":null}"#,
+            r#"{"position":"Top"}"#,
+            r#"{"position":"TOP"}"#,
+            r#"{"position":""}"#,
+            r#"{"position":null}"#,
+            r#"{"position":0}"#,
+            r#"{"show":"needs-me"}"#,
+            r#"{"show":"needsme"}"#,
+            r#"{"show":"NeedsMe"}"#,
+            r#"{"show":"Always"}"#,
+            r#"{"show":true}"#,
+        ] {
+            assert!(parse_person(&format!(r#"{{"zoom":1.5,"island":{odd}}}"#)).is_err(), "{odd}");
+        }
+        // The error names the bad value, so the person can find it.
+        let error = parse_person(r#"{"island":{"position":"middle"}}"#).unwrap_err();
+        assert!(error.contains("middle"), "{error}");
+        // Empty, unknown keys, or a key in another case: the defaults (or the given values) and the rest of the file kept.
+        let empty = parse_person(r#"{"zoom":1.5,"island":{}}"#).unwrap();
+        assert_eq!((empty.island, empty.zoom), (Island::default(), 1.5));
+        let unknown = parse_person(r#"{"island":{"On":true,"notch":"left","position":"bottom","later":{"a":[1]}}}"#).unwrap();
+        assert_eq!(unknown.island, Island { on: false, position: IslandPosition::Bottom, show: IslandShow::NeedsMe });
+        // A byte order mark in front still reads it.
+        assert!(parse_person("\u{feff}{\"island\":{\"on\":true}}").unwrap().island.on);
+        // Every value written out reads back as itself, under its documented name.
+        for position in [IslandPosition::Top, IslandPosition::Bottom, IslandPosition::Left, IslandPosition::Right] {
+            for show in [IslandShow::Always, IslandShow::NeedsMe] {
+                let person = Person { island: Island { on: true, position, show }, ..Person::default() };
+                let text = serde_json::to_string_pretty(&person).unwrap();
+                assert_eq!(parse_person(&text).unwrap().island, person.island, "{text}");
+            }
+        }
+        let written = serde_json::to_string_pretty(&Person::default()).unwrap();
+        assert!(written.contains("\"island\"") && written.contains("\"position\": \"top\"") && written.contains("\"show\": \"needs_me\""), "{written}");
+    }
+
+    #[test]
     fn desktop_notifications_default_on_and_an_old_file_without_the_key_loads() {
         use super::*;
         assert!(Settings::default().notifications.desktop);
