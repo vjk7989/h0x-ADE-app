@@ -218,6 +218,148 @@ mod shortcut {
             let exe = Path::new(EXE);
             assert_eq!(shortcut_action(Some(&info(EXE, false, None)), exe), ShortcutAction::SetId);
         }
+
+        #[test]
+        fn a_unc_exe_spelled_with_the_long_path_prefix_is_still_this_exe() {
+            let exe = Path::new(r"\\Server\Share\HyperOx App\h0x-ade.exe");
+            for spelled in [r"\\server\share\hyperox app\H0X-ADE.EXE\", r"//server/share/HyperOx App/h0x-ade.exe", r"\\?\UNC\Server\Share\HyperOx App\h0x-ade.exe"] {
+                assert_eq!(shortcut_action(Some(&info(spelled, false, Some(APP_ID))), exe), ShortcutAction::Keep, "{spelled}");
+            }
+        }
+
+        #[test]
+        fn a_lookalike_path_that_is_gone_is_not_this_exe() {
+            let exe = Path::new(EXE);
+            let dir = EXE.strip_suffix(r"\h0x-ade.exe").unwrap();
+            for gone in [format!("{EXE}.old"), format!(r"{dir}\h0x-ade"), format!(r"{dir}\h0x-ade.ex"), format!(r"{dir} 2\h0x-ade.exe"), format!(r"\\?\{dir}\x\h0x-ade.exe")] {
+                assert_eq!(shortcut_action(Some(&info(&gone, false, Some(APP_ID))), exe), ShortcutAction::Retarget, "{gone}");
+            }
+        }
+
+        /// A fresh folder with a space, an ampersand, a quote and non-ASCII letters in its name, on a COM thread.
+        fn scratch(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("h0x shortcut & 'Zoë' 日本 {name} {}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            dir
+        }
+
+        /// An executable stand-in at `dir/<folder>/h0x-ade.exe`.
+        fn fake_exe(dir: &Path, folder: &str) -> PathBuf {
+            let exe = dir.join(folder).join("h0x-ade.exe");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(&exe, b"MZ").unwrap();
+            exe
+        }
+
+        fn write_link(path: &Path, target: &Path, args: &str, id: Option<&str>) {
+            let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.unwrap();
+            unsafe {
+                link.SetPath(&HSTRING::from(target.as_os_str())).unwrap();
+                link.SetArguments(&HSTRING::from(args)).unwrap();
+                if let Some(id) = id {
+                    let store: IPropertyStore = link.cast().unwrap();
+                    store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id)).unwrap();
+                    store.Commit().unwrap();
+                }
+                link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(path.as_os_str()), true).unwrap();
+            }
+        }
+
+        /// The same file on disk: a CI temp folder can come back from the shell in its long (not 8.3) spelling.
+        fn same_file(a: &Path, b: &Path) -> bool {
+            same_path(&std::fs::canonicalize(a).unwrap(), &std::fs::canonicalize(b).unwrap())
+        }
+
+        /// What a saved shortcut says, and its arguments.
+        fn read_link(path: &Path) -> (ShortcutInfo, String) {
+            let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.unwrap();
+            let store: IPropertyStore = link.cast().unwrap();
+            unsafe { link.cast::<IPersistFile>().unwrap().Load(&HSTRING::from(path.as_os_str()), STGM_READ) }.unwrap();
+            let mut args = vec![0u16; 4096];
+            unsafe { link.GetArguments(&mut args) }.unwrap();
+            let len = args.iter().position(|&c| c == 0).unwrap_or(args.len());
+            (read(&link, &store).unwrap(), String::from_utf16_lossy(&args[..len]))
+        }
+
+        #[test]
+        fn a_missing_shortcut_is_written_at_this_exe_with_the_app_id_and_other_shortcuts_are_untouched() {
+            let dir = scratch("create");
+            let exe = fake_exe(&dir, "HyperOx App");
+            let other = dir.join("Other.lnk");
+            write_link(&other, &exe, "--other", Some("Other.App"));
+            let before = std::fs::read(&other).unwrap();
+            let link = dir.join("HyperOx.lnk");
+            update(&link, &exe).unwrap();
+            let (info, args) = read_link(&link);
+            assert!(same_file(&info.target, &exe), "{info:?}");
+            assert_eq!(info.app_id.as_deref(), Some(APP_ID));
+            assert_eq!(args, "");
+            assert_eq!(std::fs::read(&other).unwrap(), before);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_wrong_or_missing_id_is_set_and_the_target_and_arguments_are_kept() {
+            let dir = scratch("set id");
+            let exe = fake_exe(&dir, "HyperOx App");
+            let mine = fake_exe(&dir, "D Apps");
+            let args = r#"--folder "C:\a & b\<x>" 'y' 日本"#;
+            for id in [Some("Herdr.Desktop"), Some("hyperox.desktop"), None] {
+                let link = dir.join("HyperOx.lnk");
+                write_link(&link, &mine, args, id);
+                update(&link, &exe).unwrap();
+                let (info, kept) = read_link(&link);
+                assert!(same_file(&info.target, &mine), "{id:?}: {info:?}");
+                assert_eq!(info.app_id.as_deref(), Some(APP_ID), "{id:?}");
+                assert_eq!(kept, args, "{id:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_shortcut_to_an_exe_that_is_gone_is_pointed_here_and_keeps_its_arguments() {
+            let dir = scratch("retarget");
+            let exe = fake_exe(&dir, "HyperOx App");
+            let link = dir.join("HyperOx.lnk");
+            write_link(&link, &dir.join(r"Old Apps\h0x-ade.exe"), "--x", Some(APP_ID));
+            update(&link, &exe).unwrap();
+            let (info, args) = read_link(&link);
+            assert!(same_file(&info.target, &exe), "{info:?}");
+            assert_eq!(info.app_id.as_deref(), Some(APP_ID));
+            assert_eq!(args, "--x");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_correct_shortcut_is_not_written_again() {
+            let dir = scratch("keep");
+            let exe = fake_exe(&dir, "HyperOx App");
+            let link = dir.join("HyperOx.lnk");
+            update(&link, &exe).unwrap();
+            let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+            std::fs::OpenOptions::new().write(true).open(&link).unwrap().set_modified(old).unwrap();
+            let bytes = std::fs::read(&link).unwrap();
+            update(&link, &exe).unwrap();
+            assert_eq!(std::fs::metadata(&link).unwrap().modified().unwrap(), old);
+            assert_eq!(std::fs::read(&link).unwrap(), bytes);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_shortcut_that_cannot_be_saved_or_read_is_an_error_and_nothing_is_written() {
+            let dir = scratch("fail");
+            let exe = fake_exe(&dir, "HyperOx App");
+            let nowhere = dir.join(r"no such folder\HyperOx.lnk");
+            assert!(update(&nowhere, &exe).is_err());
+            assert!(!nowhere.exists());
+            let broken = dir.join("HyperOx.lnk");
+            std::fs::write(&broken, b"not a shortcut").unwrap();
+            assert!(update(&broken, &exe).is_err());
+            assert_eq!(std::fs::read(&broken).unwrap(), b"not a shortcut");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
