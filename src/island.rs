@@ -44,16 +44,20 @@ pub fn visible(on: bool, show: IslandShow, counts: Counts) -> bool {
 }
 
 /// What the capsule says: a dot or mark, the text, and the theme color of the mark.
+fn shown(n: usize) -> String {
+    if n > 999 { "999+".to_owned() } else { n.to_string() }
+}
+
 fn segments(c: Counts) -> Vec<(&'static str, &'static str, String)> {
     let mut out = Vec::new();
     if c.needs > 0 {
-        out.push(("blocked", "●", format!("{} {}", c.needs, if c.needs == 1 { "needs you" } else { "need you" })));
+        out.push(("blocked", "●", format!("{} {}", shown(c.needs), if c.needs == 1 { "needs you" } else { "need you" })));
     }
     if c.working > 0 {
-        out.push(("working", "◐", format!("{} working", c.working)));
+        out.push(("working", "◐", format!("{} working", shown(c.working))));
     }
     if c.done > 0 {
-        out.push(("done", "✓", format!("{} done", c.done)));
+        out.push(("done", "✓", format!("{} done", shown(c.done))));
     }
     if out.is_empty() {
         out.push(("idle", "○", "all clear".to_owned()));
@@ -86,13 +90,14 @@ struct Open {
     handle: WindowHandle<IslandView>,
     position: IslandPosition,
     width: f32,
+    area: Bounds<Pixels>,
 }
 
 /// The island's window and what it last showed, kept by the main window.
 #[derive(Default)]
 pub struct Island {
     open: Option<Open>,
-    last: Option<(settings::Island, Counts)>,
+    last: Option<(settings::Island, Counts, Option<(DisplayId, Bounds<Pixels>)>)>,
     /// No display to put it on, already logged.
     warned: bool,
 }
@@ -102,12 +107,12 @@ impl Island {
     /// updates or closes its window. Does nothing when neither changed.
     /// `display`: the one the main window is on (its id and visible bounds).
     pub fn tend(&mut self, setting: &settings::Island, counts: Counts, display: Option<(DisplayId, Bounds<Pixels>)>, main: WindowHandle<AppWindow>, cx: &mut App) {
-        if self.last.as_ref().is_some_and(|(s, c)| s == setting && *c == counts) {
+        if self.last.as_ref().is_some_and(|(s, c, d)| s == setting && *c == counts && *d == display) {
             return;
         }
         if !visible(setting.on, setting.show, counts) {
             self.close(cx);
-            self.last = Some((setting.clone(), counts));
+            self.last = Some((setting.clone(), counts, display));
             return;
         }
         let Some((id, area)) = display else {
@@ -115,11 +120,12 @@ impl Island {
                 tracing::warn!("the island has no display to open on");
             }
             self.close(cx);
+            self.last = None;
             return;
         };
         self.warned = false;
         let w = width(counts);
-        if let Some(open) = self.open.as_ref().filter(|o| o.position == setting.position && o.width == w) {
+        if let Some(open) = self.open.as_ref().filter(|o| o.position == setting.position && o.width == w && o.area == area) {
             let _ = open.handle.update(cx, |view, _, cx| {
                 view.counts = counts;
                 cx.notify();
@@ -142,11 +148,11 @@ impl Island {
             };
             let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
             match cx.open_window(options, |_, cx| cx.new(|_| IslandView { counts, icon, main })) {
-                Ok(handle) => self.open = Some(Open { handle, position: setting.position, width: w }),
+                Ok(handle) => self.open = Some(Open { handle, position: setting.position, width: w, area }),
                 Err(e) => tracing::warn!("cannot open the island: {e}"),
             }
         }
-        self.last = Some((setting.clone(), counts));
+        self.last = Some((setting.clone(), counts, display));
     }
 
     fn close(&mut self, cx: &mut App) {

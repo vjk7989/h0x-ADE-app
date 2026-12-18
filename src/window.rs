@@ -975,7 +975,10 @@ impl AppWindow {
     pub fn island_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.activate(true);
         window.activate_window();
-        if let Some(addr) = self.island_agents().filter(|(_, status, _)| *status == "blocked").min_by_key(|(_, _, since)| *since).map(|(a, _, _)| a.clone()) {
+        // Ties on the time go to the first in space, tab, pane order, then by address.
+        let order = self.model.all_addresses();
+        let place = |a: &String| order.iter().position(|o| o == a).unwrap_or(usize::MAX);
+        if let Some(addr) = self.island_agents().filter(|(_, status, _)| *status == "blocked").min_by_key(|(a, _, since)| (*since, place(a), (*a).clone())).map(|(a, _, _)| a.clone()) {
             self.run("agent.focus", json!({ "terminal": addr }), window, cx);
         }
     }
