@@ -21,11 +21,8 @@ pub fn show(title: &str, body: &str) -> Option<std::thread::JoinHandle<()>> {
     spawned.inspect_err(|err| tracing::debug!("os notification thread failed: {err}")).ok()
 }
 
-/// Name this process for the Windows toast platform, matching the installer's shortcut.
-#[cfg(windows)]
-pub fn set_app_id() {
-    platform::set_app_id();
-}
+/// The app's identity for the toast platform: the Start-menu shortcut and the installer carry it too.
+pub const APP_ID: &str = "HyperOx.Desktop";
 
 /// Make sure the Start-menu `HyperOx.lnk` carries the app id, so toasts show the HyperOx name and
 /// icon. It runs on its own thread (COM) and never stops startup: a failure is logged once.
@@ -60,7 +57,7 @@ mod shortcut {
         core::{BSTR, HSTRING, Interface},
     };
 
-    use super::platform::APP_ID;
+    use super::APP_ID;
 
     /// What an existing `HyperOx.lnk` says.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,19 +231,17 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
 
+    use super::APP_ID;
     use windows::{
         Data::Xml::Dom::XmlDocument,
         UI::Notifications::{ToastNotification, ToastNotificationManager},
         Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
         core::HSTRING,
     };
-    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegSetValueExW,
     };
-
-    pub(super) const APP_ID: &str = "HyperOx.Desktop";
 
     fn winrt<T>(result: windows::core::Result<T>) -> io::Result<T> {
         result.map_err(io::Error::other)
@@ -254,14 +249,6 @@ mod platform {
 
     fn wide_null(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    pub fn set_app_id() {
-        let id = wide_null(APP_ID);
-        let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
-        if hr != 0 {
-            tracing::warn!("setting the app user model id failed: {hr:#x}");
-        }
     }
 
     /// The toast icon: `h0x-ade.ico` beside the executable when it exists, else the executable.

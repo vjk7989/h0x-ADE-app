@@ -92,8 +92,6 @@ fn attach_console() -> bool {
 fn main() {
     spawn::suppress_error_dialogs();
     #[cfg(windows)]
-    os_notice::set_app_id();
-    #[cfg(windows)]
     os_notice::ensure_start_menu_shortcut();
     events::process_started();
     analytics::install_crash_hook();
@@ -226,6 +224,14 @@ fn main() {
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
         .with_assets(gpui_shell::AppAssets::new(mods::app_dir()).following_links())
         .run(move |cx| {
+            // Before any window or notification: the name and id the OS shows for toasts and the taskbar.
+            cx.set_app_identity(os_notice::APP_ID, "HyperOx");
+            // A click on a desktop notice (or its Open button) goes to that terminal.
+            cx.on_system_notification_response(|response, cx| {
+                if let Some(window) = cx.windows().into_iter().find_map(|w| w.downcast::<window::AppWindow>()) {
+                    let _ = window.update(cx, |this, window, cx| this.notice_answered(&response, window, cx));
+                }
+            });
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 tracing::warn!("bundled fonts not loaded: {e:#}");

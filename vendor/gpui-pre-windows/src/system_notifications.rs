@@ -164,10 +164,21 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
     let binding = document.CreateElement(h!("binding"))?;
     binding.SetAttribute(h!("template"), h!("ToastGeneric"))?;
     visual.AppendChild(&binding)?;
-    for text in [&notification.title, &notification.body] {
+    // HyperOx: an empty body is left out, as a blank line only makes the toast taller.
+    for text in [&notification.title, &notification.body]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+    {
         let element = document.CreateElement(h!("text"))?;
         element.SetInnerText(&text.as_ref().into())?;
         binding.AppendChild(&element)?;
+    }
+    // HyperOx: the app's logo, when its PNG ships beside the executable.
+    if let Some(logo) = logo_uri() {
+        let image = document.CreateElement(h!("image"))?;
+        image.SetAttribute(h!("placement"), h!("appLogoOverride"))?;
+        image.SetAttribute(h!("src"), &logo.into())?;
+        binding.AppendChild(&image)?;
     }
 
     if !notification.actions.is_empty() {
@@ -185,6 +196,18 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
     audio.SetAttribute(h!("silent"), h!("true"))?;
     toast.AppendChild(&audio)?;
     Ok(document)
+}
+
+/// The PNG shown as the toast's logo, shipped beside the executable (`h0x-ade-notify.png`).
+const LOGO_FILE: &str = "h0x-ade-notify.png";
+
+fn logo_uri() -> Option<String> {
+    let logo = std::env::current_exe().ok()?.with_file_name(LOGO_FILE);
+    let logo = logo.to_str()?;
+    let logo = logo.strip_prefix(r"\\?\").unwrap_or(logo);
+    std::path::Path::new(logo)
+        .is_file()
+        .then(|| format!("file:///{}", logo.replace('\\', "/")))
 }
 
 /// Registers the app's AUMID so toasts display correctly for an unpackaged app without a Start Menu shortcut.
