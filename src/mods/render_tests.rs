@@ -215,7 +215,9 @@ fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> Hos
     // The agents knownAgents() finds: a test puts them under "knownAgentsList".
     let known_agents = values.remove("knownAgentsList").unwrap_or_else(|| json!([]));
     for (name, value) in values {
-        module = module.function(name, move |_| Ok(to_host(&value)));
+        // A test changes a value mid-run with setShared("fixture.<name>", ..), e.g. the focused terminal.
+        let (moved, key) = (calls.clone(), format!("fixture.{name}"));
+        module = module.function(name, move |_| Ok(to_host(moved.borrow().shared.get(&key).unwrap_or(&value))));
     }
     module = module.function("feedbackPreview", |a| {
         Ok(to_host(
@@ -16345,6 +16347,286 @@ fn profile_session_result_stays_after_switching_sections_and_back(cx: &mut TestA
     let t = trees.last().unwrap();
     assert!(t.contains("2 findings in 7 steps") && t.contains("st-prof-rv-row-1-medium"), "{t}");
     assert_eq!(safe_calls(&c, "review"), 1, "{:?}", c.borrow().cores);
+}
+
+// "This session" edge cases (sec-review-ui) -----------------------------------------------------------------------
+
+// The Profile page's values: terminal t1 (focused, in `cwd`) and t2 labelled `labels`.
+fn session_values(labels: [&str; 2], cwd: Value) -> BTreeMap<String, Value> {
+    let mut values = profile_values(account_value(&[("u1", "google.com", "vijay")], Some("u1")));
+    for (i, label) in labels.into_iter().enumerate() {
+        values.get_mut("terminals").unwrap()[i]["labels"] = json!({"h0x.session": label});
+    }
+    values.get_mut("focused").unwrap()["cwd"] = cwd;
+    values
+}
+
+// `session_page` for `values` with Safe agents `mode` (None: no config file), the usual replies and then `extra`.
+// The page runs through the "focus" entry, whose `this.focus(f)` moves the focus (setShared "fixture.focused").
+fn session_page_with(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, mode: Option<&str>, extra: &[(&str, Value)], setup: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+    std::fs::create_dir_all(staged.0.join("focus")).unwrap();
+    std::fs::write(
+        staged.0.join("focus").join("main.js"),
+        "import Real from '../frame/settings/main.js';\nimport { setShared } from 'h0x';\n\
+        export default class Focus extends Real { init(props, cx) { super.init(props, cx); this.focus = (f) => setShared('fixture.focused', f); } }\n",
+    )
+    .unwrap();
+    let config = mode.map(|m| format!("safe_agents = \"{m}\"\n"));
+    let files: Vec<(&str, &str)> = config.as_deref().map(|c| (CORE_CONFIG, c)).into_iter().collect();
+    let mut replies = vec![
+        ("safe status", safe_status(true, Value::Null)),
+        ("safe calls", core_ok(json!({"calls":[], "counts":{"block":0, "flag":0, "warn":0}}))),
+        ("skills report", skills_report(json!([]), "none", json!([]), json!([]))),
+    ];
+    replies.extend_from_slice(extra);
+    describe_pressing_replying(cx, staged, "focus", values, None, &files, &replies, setup, presses)
+}
+
+// Runs the JS `steps` in order, each after a fresh draw of the session buttons. In a step, `h.review(cx)` and
+// `h.scrub(cx)` press the buttons as last drawn and `this.focus(f)` moves the focus.
+fn session_steps(steps: &[&str]) -> String {
+    let steps = steps.iter().map(|s| format!("(cx) => {{ {s} }}")).collect::<Vec<_>>().join(", ");
+    format!(
+        "const button = this.button.bind(this); const h = {{}}; let drawn = 0, seen = 0, step = 0; const steps = [{steps}]; \
+        this.button = (t, id, label, onClick, ...rest) => {{ if (id === 'st-prof-rv-review' || id === 'st-prof-rv-scrub') {{ \
+          h[id.slice(11)] = (cx) => onClick(null, cx); drawn++; }} return button(t, id, label, onClick, ...rest); }}; \
+        const go = (_e, cx) => {{ if (drawn > seen) {{ seen = drawn; steps[step++](cx); }} if (step < steps.length) this.press = go; }}; \
+        this.press = go;"
+    )
+}
+
+// A step for `session_steps`: focus terminal t1 or t2, in `cwd`.
+fn focus_on(terminal: &str, cwd: &str) -> String {
+    let n = &terminal[1..];
+    format!("this.focus({});", json!({"space":format!("s{n}"), "tab":format!("tab{n}"), "pane":format!("p{n}"), "terminal":terminal, "agent":terminal, "shown":null, "cwd":cwd}))
+}
+
+// The core's `safe review` arguments, each call.
+fn review_args(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
+    calls.borrow().cores.iter().filter(|a| a.first().map(String::as_str) == Some("safe") && a.get(1).map(String::as_str) == Some("review")).cloned().collect()
+}
+
+#[gpui::test]
+fn profile_session_switching_terminals_shows_each_sessions_own_result(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe review --session aaa", review_reply(2)), ("safe review --session bbb", review_reply(1))];
+    let values = || session_values(["claude:aaa", "claude:bbb"], json!("/fixture/project"));
+    let (to_t1, to_t2) = (focus_on("t1", "/fixture/project"), focus_on("t2", "/remote/project"));
+    // Reviewed on t1, then t2 is focused: t2's own block, still empty.
+    let steps = ["h.review(cx);", "", to_t2.as_str(), ""];
+    let (trees, c) = session_page_with(cx, &staged, values(), Some("log"), &replies, &session_steps(&steps), 12);
+    let t = trees.last().unwrap();
+    assert!(t.contains("st-prof-rv-review") && !t.contains("st-prof-rv-count") && !t.contains("findings in"), "t2 shows no result: {t}");
+    assert_eq!(review_args(&c).len(), 1, "{:?}", c.borrow().cores);
+    // t2 reviewed too, then back to t1: t1's own result, not t2's.
+    let steps = ["h.review(cx);", "", to_t2.as_str(), "", "h.review(cx);", "", to_t1.as_str(), ""];
+    let (trees, c) = session_page_with(cx, &staged, values(), Some("log"), &replies, &session_steps(&steps), 20);
+    let t = trees.last().unwrap();
+    assert!(t.contains("2 findings in 7 steps") && !t.contains("1 finding in"), "t1's result again: {t}");
+    let sessions: Vec<String> = review_args(&c).iter().map(|a| a[3].clone()).collect();
+    assert_eq!(sessions, ["aaa", "bbb"], "{:?}", c.borrow().cores);
+}
+
+#[gpui::test]
+fn profile_session_result_lands_under_the_session_it_was_started_for(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe review --session aaa", review_reply(2)), ("safe review --session bbb", review_reply(1))];
+    let values = || session_values(["claude:aaa", "claude:bbb"], json!("/fixture/project"));
+    // The focus moves to t2 right after the press, before the answer comes.
+    let started = format!("h.review(cx); {}", focus_on("t2", "/remote/project"));
+    let (trees, c) = session_page_with(cx, &staged, values(), Some("log"), &replies, &session_steps(&[started.as_str(), "", ""]), 10);
+    let t = trees.last().unwrap();
+    assert!(t.contains("st-prof-rv-review") && !t.contains("st-prof-rv-count") && !t.contains("Reviewing\u{2026}"), "t2 is untouched: {t}");
+    assert_eq!(review_args(&c), [["safe", "review", "--session", "aaa", "--cwd", "/fixture/project", "--json"]], "{:?}", c.borrow().cores);
+    // Back on t1, the answer is there.
+    let to_t1 = focus_on("t1", "/fixture/project");
+    let (trees, c) = session_page_with(cx, &staged, values(), Some("log"), &replies, &session_steps(&[started.as_str(), "", "", to_t1.as_str(), ""]), 14);
+    let t = trees.last().unwrap();
+    assert!(t.contains("2 findings in 7 steps") && t.contains("st-prof-rv-row-1-medium"), "{t}");
+    assert_eq!(review_args(&c).len(), 1, "{:?}", c.borrow().cores);
+}
+
+// The `safe review` call for the session id `id`, run from the page.
+fn reviewed_id(cx: &mut TestAppContext, staged: &Staged, id: &str) -> (String, Vec<String>) {
+    let label = format!("claude:{id}");
+    let (trees, c) = session_page(cx, staged, Some(&label), &[("safe review", review_reply(1))], &skills_buttons(&["st-prof-rv-review"]), 4);
+    let args = review_args(&c);
+    assert_eq!(args.len(), 1, "{id:?}: {:?}", c.borrow().cores);
+    (trees.last().unwrap().clone(), args[0].clone())
+}
+
+#[gpui::test]
+fn profile_session_id_with_special_characters_is_one_argument(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for id in ["a b", "a\"b'c", "x; rm -rf ~", "abc --json", "{\"a\":1}", r"C:\Users\Jane Doe\s", "\u{fc} \u{65e5}\u{672c} \u{1f600}", "a=b", "$(whoami)"] {
+        let (t, args) = reviewed_id(cx, &staged, id);
+        let split = ["safe", "review", "--session", id, "--cwd", "/fixture/project", "--json"];
+        let joined = format!("--session={id}");
+        let joined = ["safe", "review", joined.as_str(), "--cwd", "/fixture/project", "--json"];
+        assert!(args == split || args == joined, "{id:?} is one element: {args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--json").count(), 1, "{id:?}: {args:?}");
+        assert!(t.contains("1 finding in 7 steps"), "{id:?}: {t}");
+    }
+}
+
+#[gpui::test]
+fn profile_session_id_with_a_leading_dash_is_not_taken_for_a_flag(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // The core (clap) reads `--session -x` as a missing value and a flag; `--session=-x` is the id.
+    for id in ["-x", "--json", "--cwd"] {
+        let (_, args) = reviewed_id(cx, &staged, id);
+        let joined = format!("--session={id}");
+        assert!(args.contains(&joined), "{id:?} must be passed as --session=<id>: {args:?}");
+    }
+}
+
+#[gpui::test]
+fn profile_session_odd_review_answers_say_so_or_draw_clean_rows(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let raw = |stdout: &str| json!({"code":0, "stdout":stdout, "stderr":""});
+    for reply in [core_ok(json!({"findings":{}, "steps":1})), core_ok(json!({"findings":"x"})), core_ok(json!({"steps":3})), core_ok(json!([])), core_ok(Value::Null), raw("oops"), raw("")] {
+        let (trees, _) = session_page(cx, &staged, Some("claude:abc"), &[("safe review", reply.clone())], &skills_buttons(&["st-prof-rv-review"]), 4);
+        let t = trees.last().unwrap();
+        assert!(t.contains("Couldn't review the session. The answer could not be read.") && !t.contains("st-prof-rv-count") && t.contains("st-prof-rv-review"), "{reply}: {t}");
+    }
+    // No steps; entries that are not objects; severity missing, unknown or null; a title on three lines; a 1000
+    // character title; a negative and a fractional step; no title or step.
+    let long = "x".repeat(1000);
+    let findings = json!([null, 1, "x", {"title":"no severity", "step":1}, {"severity":"bogus", "title":"line1\nline2\r\nline3", "step":-3},
+        {"severity":null, "title":long.clone(), "step":2.5}, {"severity":"low"}]);
+    let (trees, _) = session_page(cx, &staged, Some("claude:abc"), &[("safe review", core_ok(json!({"findings":findings})))], &skills_buttons(&["st-prof-rv-review"]), 4);
+    let t = trees.last().unwrap();
+    assert!(t.contains("4 findings in 0 steps"), "{t}");
+    assert_eq!(t.matches("\"st-prof-rv-row-").count(), 4, "{t}");
+    let dim = format!(".text_color[Str({})]", profile_values(Value::Null)["theme"]["dim"]);
+    let lines: Vec<&str> = t.lines().collect();
+    for i in 0..4 {
+        let at = lines.iter().position(|l| l.contains(&format!("\"st-prof-rv-row-{i}-"))).unwrap_or_else(|| panic!("row {i}: {t}"));
+        let text = lines[at + 1];
+        assert!(lines[at].contains(&dim), "row {i} is dim: {}", lines[at]);
+        assert!(text.contains(" \u{b7} ") && text.contains("step"), "row {i} is one line: {text}");
+        for bad in ["undefined", "null", "NaN", "[object"] {
+            assert!(!text.contains(bad), "row {i}: {text}");
+        }
+    }
+    assert!(t.contains("no severity \u{b7} step 1") && t.contains("line1 line2 line3"), "{t}");
+    assert!(!t.contains(&long) && t.contains(&format!("{}\u{2026}", "x".repeat(159))) && !t.contains(&"x".repeat(160)), "clipped to 160: {t}");
+}
+
+#[gpui::test]
+fn profile_session_scrub_counts_in_words_and_needs_a_path(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (reply, want) in [
+        (json!({"path":"/s/a.jsonl", "found":0}), "0 strings masked. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl", "found":1}), "1 string masked. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl", "found":2}), "2 strings masked. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl"}), "0 strings masked. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl", "found":-4}), "0 strings masked. Saved to /s/a.jsonl"),
+    ] {
+        let (trees, _) = session_page(cx, &staged, Some("claude:abc"), &[("safe scrub", core_ok(reply.clone()))], &skills_buttons(&["st-prof-rv-scrub"]), 4);
+        let t = trees.last().unwrap();
+        assert!(t.contains(want) && t.contains("st-prof-rv-open") && !t.contains("st-prof-rv-error"), "{reply}: {t}");
+    }
+    for reply in [json!({"found":1}), json!({"path":"", "found":1}), json!({"path":null, "found":1}), json!({"path":5}), json!({"path":["/x"]})] {
+        let (trees, c) = session_page(cx, &staged, Some("claude:abc"), &[("safe scrub", core_ok(reply.clone()))], &skills_buttons(&["st-prof-rv-scrub", "st-prof-rv-open"]), 6);
+        let t = trees.last().unwrap();
+        assert!(t.contains("Couldn't save a scrubbed copy. The answer could not be read.") && !t.contains("st-prof-rv-open") && !t.contains("masked"), "{reply}: {t}");
+        assert!(c.borrow().effects.iter().all(|(n, _)| n != "openFile"), "{reply}: {:?}", c.borrow().effects);
+    }
+}
+
+#[gpui::test]
+fn profile_session_review_and_scrub_run_side_by_side_each_once(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe review", review_reply(1)), ("safe scrub", core_ok(json!({"path":"/s/a.jsonl", "found":1})))];
+    // Both buttons pressed in the same moment, each twice.
+    let both = session_steps(&["h.review(cx); h.review(cx); h.scrub(cx); h.scrub(cx);", "", ""]);
+    let (trees, c) = session_page_with(cx, &staged, session_values(["claude:abc", "codex:x"], json!("/fixture/project")), Some("log"), &replies, &both, 10);
+    assert_eq!((safe_calls(&c, "review"), safe_calls(&c, "scrub")), (1, 1), "independent, each once: {:?}", c.borrow().cores);
+    let t = trees.last().unwrap();
+    assert!(t.contains("1 finding in 7 steps") && t.contains("1 string masked."), "{t}");
+}
+
+#[gpui::test]
+fn profile_session_block_is_hidden_while_safe_agents_is_off_or_missing(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'calls'"});
+    // Pins today's page: the block is drawn only once the card has its counts, so the off guard hides it even with
+    // the tool installed.
+    for (label, mode, extra, line) in [
+        ("off, installed", None, vec![], "Safe agents is off or not installed."),
+        ("off, installed (config)", Some("off"), vec![], "Safe agents is off or not installed."),
+        ("not installed", Some("log"), vec![("safe status", safe_status(false, Value::Null))], "Safe agents is off or not installed."),
+        ("old core", Some("log"), vec![("safe calls", old)], "Update HyperOx core to see this."),
+    ] {
+        let (trees, c) = session_page_with(cx, &staged, session_values(["claude:abc", "codex:x"], json!("/fixture/project")), mode, &extra, "", 2);
+        let t = trees.last().unwrap();
+        assert!(t.contains(line) && !t.contains("THIS SESSION") && !t.contains("st-prof-rv-"), "{label}: {t}");
+        assert_eq!((safe_calls(&c, "review"), safe_calls(&c, "scrub")), (0, 0), "{label}: {:?}", c.borrow().cores);
+    }
+}
+
+#[gpui::test]
+fn profile_session_passes_the_focused_folder_whole_or_home(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (cwd, want) in [
+        (Some(json!(r"C:\Users\Jane Doe\プロジェクト\ü dir")), r"C:\Users\Jane Doe\プロジェクト\ü dir"),
+        (Some(json!(r"\\?\D:\very long\a;b")), r"\\?\D:\very long\a;b"),
+        (Some(json!("/home/me/my proj/\u{65e5}\u{672c}")), "/home/me/my proj/\u{65e5}\u{672c}"),
+        (Some(Value::Null), "/fixture"),
+        (Some(json!("")), "/fixture"),
+        (None, "/fixture"),
+    ] {
+        let mut values = session_values(["claude:abc", "codex:x"], cwd.clone().unwrap_or(Value::Null));
+        if cwd.is_none() {
+            values.get_mut("focused").unwrap().as_object_mut().unwrap().remove("cwd");
+        }
+        let (_, c) = session_page_with(cx, &staged, values, Some("log"), &[("safe review", review_reply(1))], &skills_buttons(&["st-prof-rv-review"]), 4);
+        assert_eq!(review_args(&c), [["safe", "review", "--session", "abc", "--cwd", want, "--json"]], "{cwd:?}");
+    }
+}
+
+#[gpui::test]
+fn profile_session_more_line_starts_past_20_findings(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (n, more) in [(20, None), (21, Some("+1 more"))] {
+        let (trees, _) = session_page(cx, &staged, Some("claude:abc"), &[("safe review", review_reply(n))], &skills_buttons(&["st-prof-rv-review"]), 4);
+        let t = trees.last().unwrap();
+        assert!(t.contains(&format!("{n} findings in 7 steps")), "{n}: {t}");
+        assert_eq!(t.matches("\"st-prof-rv-row-").count(), 20, "{n}: {t}");
+        assert!(t.contains("\"st-prof-rv-row-19-") && !t.contains("\"st-prof-rv-row-20-"), "{n}: {t}");
+        assert_eq!(t.contains("st-prof-rv-more"), more.is_some(), "{n}: {t}");
+        if let Some(more) = more {
+            assert!(t.contains(more), "{n}: {t}");
+        }
+    }
+}
+
+#[gpui::test]
+fn profile_session_error_clears_when_a_retry_succeeds(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // The same session: the first try (in /a) fails, the retry (in /b) answers.
+    let replies = [("safe review --session abc --cwd /a", core_error("not_found")), ("safe review --session abc --cwd /b", review_reply(1))];
+    let values = || session_values(["claude:abc", "codex:x"], json!("/a"));
+    let (trees, _) = session_page_with(cx, &staged, values(), Some("log"), &replies, &session_steps(&["h.review(cx);", ""]), 8);
+    assert!(trees.last().unwrap().contains("Couldn't review the session. fixture not_found"), "{}", trees.last().unwrap());
+    let to_b = focus_on("t1", "/b");
+    let steps = ["h.review(cx);", "", to_b.as_str(), "", "h.review(cx);", ""];
+    let (trees, c) = session_page_with(cx, &staged, values(), Some("log"), &replies, &session_steps(&steps), 16);
+    let t = trees.last().unwrap();
+    assert!(t.contains("1 finding in 7 steps") && !t.contains("st-prof-rv-error") && !t.contains("Couldn't"), "{t}");
+    assert_eq!(review_args(&c).len(), 2, "{:?}", c.borrow().cores);
 }
 
 // Settings -> Profile: Agent security card edge cases (sec-profile) ----------------------------------------------
