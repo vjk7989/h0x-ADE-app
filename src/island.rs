@@ -279,7 +279,10 @@ mod tests {
         assert!(visible(true, IslandShow::NeedsMe, g(1)));
         assert!(!visible(true, IslandShow::NeedsMe, g(0)));
         assert!(!visible(false, IslandShow::Always, g(3)));
-        assert!(width(g(1)) > width(c(0, 0, 0)));
+        // The blocked segment adds width next to another count. Alone, "⛨ 1 blocked" and
+        // "○ all clear" are both 11 characters, so they are equally wide.
+        assert!(width(Counts { guard: 1, ..c(1, 0, 0) }) > width(c(1, 0, 0)));
+        assert_eq!(width(g(1)), width(c(0, 0, 0)));
     }
 
     fn area(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
