@@ -748,7 +748,7 @@ mod tests {
     fn guard_blocks_alert_once_per_rise_and_clear_when_seen() {
         let mut m = model_with_one();
         let set = |m: &mut Model, l: Option<&str>| m.set_guard("t1", false, l, false);
-        // Nothing, empty, junk, negative and huge values all read as 0: no alert.
+        // Nothing reads as 0; empty, junk, negative and huge values are ignored: no alert.
         for l in [None, Some(""), Some("abc"), Some("-1"), Some("99999999999999999999999999")] {
             assert!(!set(&mut m, l), "{l:?}");
             assert_eq!(m.agents["t1"].guard, 0);
@@ -827,29 +827,45 @@ mod tests {
     }
 
     #[test]
-    fn a_guard_count_at_the_top_of_u64_alerts_and_one_past_it_reads_as_zero() {
+    fn a_guard_count_at_the_top_of_u64_alerts_and_one_past_it_is_ignored() {
         let mut m = model_with_one();
         let (below, max) = ((u64::MAX - 1).to_string(), u64::MAX.to_string());
         assert!(m.set_guard("t1", false, Some(&below), false));
         assert!(m.set_guard("t1", false, Some(&max), false));
         assert!(!m.set_guard("t1", false, Some(&max), false), "a repeat at the top is not news");
         assert_eq!(m.agents["t1"].guard, u64::MAX);
-        // One past u64: unreadable, so 0, quietly, without overflowing.
+        // One past u64: not a count, so ignored, quietly, without overflowing.
         assert!(!m.set_guard("t1", false, Some("18446744073709551616"), false));
-        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (0, 0));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (u64::MAX, 0));
+        // The top again: a repeat, not news.
+        assert!(!m.set_guard("t1", false, Some(&max), false));
     }
 
     #[test]
-    fn a_padded_or_odd_guard_label_is_unreadable_and_reads_as_zero() {
+    fn a_padded_or_odd_guard_label_is_ignored_and_keeps_the_count() {
+        let bad = ["", "+3", "3 ", " 3", "3\n", "\t3", "-1", "abc", "3.0", "0x3", "1e3", "３", "18446744073709551616"];
+        // On a fresh model: no alert and no agent entry.
         let mut m = model_with_one();
-        for l in ["3 ", " 3", "3\n", "\t3", "3.0", "0x3", "1e3", "３"] {
+        for l in bad {
             assert!(!m.set_guard("t1", false, Some(l), false), "{l:?}");
-            assert_eq!(m.agents["t1"].guard, 0, "{l:?}");
+            assert!(!m.agents.contains_key("t1"), "{l:?}");
         }
-        // A padded label after a real count: no alert, and nothing left unseen.
+        // After a real count: no alert, and the count and seen state stay.
         assert!(m.set_guard("t1", false, Some("3"), false));
+        m.agents.get_mut("t1").unwrap().guard_seen = 1;
+        for l in bad {
+            assert!(!m.set_guard("t1", false, Some(l), false), "{l:?}");
+            assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (3, 1), "{l:?}");
+        }
+        // 3, a padded "3 ", then 3 again: the same blocks, no second alert.
         assert!(!m.set_guard("t1", false, Some("3 "), false));
-        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (0, 0));
+        assert!(!m.set_guard("t1", false, Some("3"), false));
+        // "+3" is not a count either, even above the current one.
+        assert!(!m.set_guard("t1", false, Some("+4"), false));
+        assert_eq!(m.agents["t1"].guard, 3);
+        // A plain rise after all that still alerts.
+        assert!(m.set_guard("t1", false, Some("4"), false));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (4, 1));
     }
 
     #[test]
