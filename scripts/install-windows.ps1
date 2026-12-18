@@ -49,6 +49,7 @@ try {
     if ($LASTEXITCODE) { throw "HyperOx build failed (exit $LASTEXITCODE)." }
     $dir = Join-Path $env:LOCALAPPDATA "Programs\h0x-ade"
     Install-H0xAdeFiles "target\release\h0x-ade.exe" "assets\icons\h0x-ade-icon.svg" $dir
+    Copy-Item -LiteralPath "assets\icons\h0x-ade.ico", "assets\icons\h0x-ade-notify.png" -Destination $dir
 } finally {
     Pop-Location
 }

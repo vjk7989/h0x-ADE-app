@@ -27,6 +27,187 @@ pub fn set_app_id() {
     platform::set_app_id();
 }
 
+/// Make sure the Start-menu `HyperOx.lnk` carries the app id, so toasts show the HyperOx name and
+/// icon. It runs on its own thread (COM) and never stops startup: a failure is logged once.
+#[cfg(windows)]
+pub fn ensure_start_menu_shortcut() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let spawned = std::thread::Builder::new().name("start-menu-shortcut".into()).spawn(move || {
+        if let Err(err) = shortcut::ensure(&exe) {
+            tracing::warn!("start menu shortcut not updated: {err}");
+        }
+    });
+    if let Err(err) = spawned {
+        tracing::warn!("start menu shortcut thread failed: {err}");
+    }
+}
+
+/// The Start-menu shortcut that names this app to the toast platform.
+#[cfg(windows)]
+mod shortcut {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use windows::{
+        Win32::{
+            Storage::{EnhancedStorage::PKEY_AppUserModel_ID, FileSystem::WIN32_FIND_DATAW},
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
+                STGM_READ, StructuredStorage::PROPVARIANT,
+            },
+            UI::Shell::{IShellLinkW, PropertiesSystem::IPropertyStore, SLGP_RAWPATH, ShellLink},
+        },
+        core::{BSTR, HSTRING, Interface},
+    };
+
+    use super::platform::APP_ID;
+
+    /// What an existing `HyperOx.lnk` says.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ShortcutInfo {
+        target: PathBuf,
+        target_exists: bool,
+        app_id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ShortcutAction {
+        /// Right id, and the target is this exe or another one that still exists.
+        Keep,
+        Create,
+        SetId,
+        /// The target is gone and is not this exe: point it here (the id is set too).
+        Retarget,
+    }
+
+    fn shortcut_action(current: Option<&ShortcutInfo>, exe: &Path) -> ShortcutAction {
+        let Some(link) = current else { return ShortcutAction::Create };
+        if !link.target_exists && !same_path(&link.target, exe) {
+            ShortcutAction::Retarget
+        } else if link.app_id.as_deref() != Some(APP_ID) {
+            ShortcutAction::SetId
+        } else {
+            ShortcutAction::Keep
+        }
+    }
+
+    /// Windows paths ignore case, slash direction, a trailing separator and the `\\?\` prefix.
+    fn same_path(a: &Path, b: &Path) -> bool {
+        fn key(p: &Path) -> String {
+            let s = p.to_string_lossy().replace('/', "\\");
+            s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\').to_lowercase()
+        }
+        key(a) == key(b)
+    }
+
+    fn com(result: windows::core::Result<()>) -> io::Result<()> {
+        result.map_err(io::Error::other)
+    }
+
+    fn read(link: &IShellLinkW, store: &IPropertyStore) -> io::Result<ShortcutInfo> {
+        let mut buf = vec![0u16; 4096];
+        let mut find = WIN32_FIND_DATAW::default();
+        com(unsafe { link.GetPath(&mut buf, &mut find, SLGP_RAWPATH.0 as u32) })?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let target = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+        let id = unsafe { store.GetValue(&PKEY_AppUserModel_ID) }.map_err(io::Error::other)?;
+        let app_id = BSTR::try_from(&id).ok().map(|s| s.to_string()).filter(|s| !s.is_empty());
+        Ok(ShortcutInfo { target_exists: target.exists(), target, app_id })
+    }
+
+    pub fn ensure(exe: &Path) -> io::Result<()> {
+        let appdata = std::env::var_os("APPDATA").ok_or_else(|| io::Error::other("APPDATA is not set"))?;
+        let path = Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs\HyperOx.lnk");
+        // Never uninitialized: the thread ends right after.
+        com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() })?;
+        let result = update(&path, exe);
+        unsafe { CoUninitialize() };
+        result
+    }
+
+    fn update(path: &Path, exe: &Path) -> io::Result<()> {
+        let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(io::Error::other)?;
+        let file: IPersistFile = link.cast().map_err(io::Error::other)?;
+        let store: IPropertyStore = link.cast().map_err(io::Error::other)?;
+        let path_w = HSTRING::from(path.as_os_str());
+        let current = if path.exists() {
+            com(unsafe { file.Load(&path_w, STGM_READ) })?;
+            Some(read(&link, &store)?)
+        } else {
+            None
+        };
+        let action = shortcut_action(current.as_ref(), exe);
+        if action == ShortcutAction::Keep {
+            return Ok(());
+        }
+        let exe_w = HSTRING::from(exe.as_os_str());
+        unsafe {
+            if matches!(action, ShortcutAction::Create | ShortcutAction::Retarget) {
+                com(link.SetPath(&exe_w))?;
+            }
+            if action == ShortcutAction::Create {
+                let dir = exe.parent().unwrap_or(exe);
+                com(link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str())))?;
+                com(link.SetIconLocation(&exe_w, 0))?;
+            }
+            com(store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(APP_ID)))?;
+            com(store.Commit())?;
+            com(file.Save(&path_w, true))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const EXE: &str = "C:\\Users\\Zoë 日本\\AppData\\Local\\Programs\\HyperOx App\\h0x-ade.exe";
+
+        fn info(target: &str, exists: bool, id: Option<&str>) -> ShortcutInfo {
+            ShortcutInfo { target: PathBuf::from(target), target_exists: exists, app_id: id.map(str::to_owned) }
+        }
+
+        #[test]
+        fn a_missing_shortcut_is_created() {
+            assert_eq!(shortcut_action(None, Path::new(EXE)), ShortcutAction::Create);
+        }
+
+        #[test]
+        fn the_right_id_on_this_exe_is_left_alone() {
+            let exe = Path::new(EXE);
+            assert_eq!(shortcut_action(Some(&info(EXE, true, Some(APP_ID))), exe), ShortcutAction::Keep);
+            // Path spelling does not matter: case, slashes, a trailing slash, the long-path prefix.
+            for spelled in [EXE.to_uppercase(), EXE.replace('\\', "/"), format!("{EXE}\\"), format!(r"\\?\{EXE}")] {
+                assert_eq!(shortcut_action(Some(&info(&spelled, false, Some(APP_ID))), exe), ShortcutAction::Keep, "{spelled}");
+            }
+            // Another exe that still exists is the person's choice.
+            assert_eq!(shortcut_action(Some(&info(r"D:\Apps\h0x-ade.exe", true, Some(APP_ID))), exe), ShortcutAction::Keep);
+        }
+
+        #[test]
+        fn a_wrong_or_missing_id_is_set_and_the_target_kept() {
+            let exe = Path::new(EXE);
+            for id in [Some("Herdr.Desktop"), Some(""), Some("hyperox.desktop"), None] {
+                assert_eq!(shortcut_action(Some(&info(EXE, true, id)), exe), ShortcutAction::SetId, "{id:?}");
+                assert_eq!(shortcut_action(Some(&info(r"D:\Apps\h0x-ade.exe", true, id)), exe), ShortcutAction::SetId, "{id:?}");
+            }
+        }
+
+        #[test]
+        fn a_target_that_is_gone_is_pointed_at_this_exe() {
+            let exe = Path::new(EXE);
+            assert_eq!(shortcut_action(Some(&info(r"D:\Old Apps\h0x-ade.exe", false, Some(APP_ID))), exe), ShortcutAction::Retarget);
+            assert_eq!(shortcut_action(Some(&info(r"D:\Old Apps\h0x-ade.exe", false, None)), exe), ShortcutAction::Retarget);
+            assert_eq!(shortcut_action(Some(&info("", false, None)), exe), ShortcutAction::Retarget);
+        }
+
+        #[test]
+        fn this_exe_counts_as_present_even_when_the_check_says_otherwise() {
+            let exe = Path::new(EXE);
+            assert_eq!(shortcut_action(Some(&info(EXE, false, None)), exe), ShortcutAction::SetId);
+        }
+    }
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn args_for_osascript(title: &str, body: &str) -> Vec<String> {
     vec![
@@ -65,7 +246,7 @@ mod platform {
         RegCreateKeyExW, RegSetValueExW,
     };
 
-    const APP_ID: &str = "HyperOx.Desktop";
+    pub(super) const APP_ID: &str = "HyperOx.Desktop";
 
     fn winrt<T>(result: windows::core::Result<T>) -> io::Result<T> {
         result.map_err(io::Error::other)
@@ -391,5 +572,21 @@ mod tests {
         let (copy, linux) = windows.split_once("; else ").unwrap();
         assert!(copy.contains("assets/icons/h0x-ade.ico") && copy.contains("\"$dir/\""), "{windows}");
         assert!(!linux.contains(".ico"), "only the Windows tarball carries it: {windows}");
+    }
+
+    // The toast logo is h0x-ade-notify.png beside the exe, in the installer and the Windows tarball.
+    #[test]
+    fn the_windows_installer_and_tarball_ship_the_toast_logo_beside_the_exe() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let png = std::fs::read(format!("{root}/assets/icons/h0x-ade-notify.png")).unwrap();
+        assert_eq!(png[..8], [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        let (width, height) = (u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap()));
+        assert_eq!(width, height);
+        assert!((48..=256).contains(&width), "{width}");
+        let iss = std::fs::read_to_string(format!("{root}/distribution/windows/h0x-ade.iss")).unwrap();
+        assert!(iss.contains(r#"Source: "{#SourceDir}\h0x-ade-notify.png"; DestDir: "{app}"; Flags: ignoreversion"#), "{iss}");
+        let package = std::fs::read_to_string(format!("{root}/scripts/package")).unwrap();
+        let windows = package.lines().find(|l| l.contains("if [[ $os == windows ]]; then cp")).unwrap();
+        assert!(windows.split_once("; else ").unwrap().0.contains("assets/icons/h0x-ade-notify.png"), "{windows}");
     }
 }

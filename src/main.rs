@@ -93,6 +93,8 @@ fn main() {
     spawn::suppress_error_dialogs();
     #[cfg(windows)]
     os_notice::set_app_id();
+    #[cfg(windows)]
+    os_notice::ensure_start_menu_shortcut();
     events::process_started();
     analytics::install_crash_hook();
     let args: Vec<String> = std::env::args().collect();
