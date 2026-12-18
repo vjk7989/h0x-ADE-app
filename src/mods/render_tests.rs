@@ -16228,6 +16228,125 @@ fn profile_security_points_to_settings_when_off_not_installed_or_the_core_is_old
     }
 }
 
+// Settings -> Profile: Agent security, "This session" (sec-review-ui) ---------------------------------------------
+
+// The Profile page, Safe agents on, the focused terminal labelled `label`, pressing `buttons` in order.
+fn session_page(cx: &mut TestAppContext, staged: &Staged, label: Option<&str>, extra: &[(&str, Value)], buttons: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+    let mut values = profile_values(account_value(&[("u1", "google.com", "vijay")], Some("u1")));
+    if let Some(label) = label {
+        values.get_mut("terminals").unwrap()[0]["labels"] = json!({"h0x.session": label});
+    }
+    let mut replies = vec![("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[], "counts":{"block":0, "flag":0, "warn":0}})))];
+    replies.extend_from_slice(extra);
+    replies.push(("skills report", skills_report(json!([]), "none", json!([]), json!([]))));
+    describe_pressing_replying(cx, staged, "frame/settings", values, None, &[(CORE_CONFIG, "safe_agents = \"log\"\n")], &replies, buttons, presses)
+}
+
+fn review_reply(n: usize) -> Value {
+    let findings: Vec<Value> = (0..n).map(|i| json!({"id":format!("f{i}"), "severity":["high", "medium", "low", "critical"][i % 4], "title":format!("finding {i}"), "step":i + 1, "line":i + 10})).collect();
+    core_ok(json!({"session":"abc", "steps":7, "skipped_lines":0, "findings":findings}))
+}
+
+#[gpui::test]
+fn profile_session_block_needs_an_active_claude_session_and_runs_nothing_on_open(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for label in [None, Some("codex:abc"), Some("claude:")] {
+        let (trees, c) = session_page(cx, &staged, label, &[], "", 2);
+        assert!(trees[2].contains("Open a Claude Code terminal to review its session.") && !trees[2].contains("st-prof-rv-review"), "{label:?}: {}", trees[2]);
+        assert_eq!((safe_calls(&c, "review"), safe_calls(&c, "scrub")), (0, 0), "{:?}", c.borrow().cores);
+    }
+    let (trees, c) = session_page(cx, &staged, Some("claude:abc"), &[], "", 2);
+    assert!(trees[2].contains("st-prof-rv-review") && trees[2].contains("st-prof-rv-scrub") && !trees[2].contains("st-prof-rv-count"), "{}", trees[2]);
+    assert_eq!((safe_calls(&c, "review"), safe_calls(&c, "scrub")), (0, 0), "only on a press: {:?}", c.borrow().cores);
+}
+
+#[gpui::test]
+fn profile_session_review_shows_the_count_and_at_most_20_rows(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (n, count, rows) in [(0, "0 findings in 7 steps", 0), (3, "3 findings in 7 steps", 3), (25, "25 findings in 7 steps", 20)] {
+        let (trees, c) = session_page(cx, &staged, Some("claude:abc"), &[("safe review", review_reply(n))], &skills_buttons(&["st-prof-rv-review"]), 4);
+        let t = trees.last().unwrap();
+        assert!(t.contains(count), "{n}: {t}");
+        assert_eq!(t.matches("\"st-prof-rv-row-").count(), rows, "{n}: {t}");
+        assert_eq!(t.contains("+5 more"), n == 25, "{n}: {t}");
+        let cores = c.borrow().cores.clone();
+        assert_eq!(cores.iter().find(|a| a.get(1).map(String::as_str) == Some("review")).unwrap(), &["safe", "review", "--session", "abc", "--cwd", "/fixture/project", "--json"]);
+        if n >= 3 {
+            for want in ["st-prof-rv-row-0-high", "st-prof-rv-row-1-medium", "st-prof-rv-row-2-low", "high \u{b7} finding 0 \u{b7} step 1"] {
+                assert!(t.contains(want), "{want}: {t}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn profile_session_errors_are_one_line_each(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'review'"});
+    for (reply, want, other) in [
+        (core_error("unavailable"), "Safe agents is not installed", "Update HyperOx core"),
+        (old, "Update HyperOx core", "Safe agents is not installed"),
+        (core_error("not_found"), "Couldn't review the session. fixture not_found", "Update HyperOx core"),
+    ] {
+        let (trees, _) = session_page(cx, &staged, Some("claude:abc"), &[("safe review", reply)], &skills_buttons(&["st-prof-rv-review"]), 4);
+        let t = trees.last().unwrap();
+        assert!(t.contains(want) && !t.contains(other) && !t.contains("st-prof-rv-count"), "{want}: {t}");
+        assert_eq!(t.contains("st-prof-rv-settings"), want.starts_with("Safe agents"), "{want}: {t}");
+        assert!(t.contains("st-prof-rv-review"), "pressable again: {t}");
+    }
+}
+
+#[gpui::test]
+fn profile_session_double_press_runs_once(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, c) = session_page(cx, &staged, Some("claude:abc"), &[("safe review", review_reply(1)), ("safe scrub", core_ok(json!({"path":"/x", "found":1})))], &skills_buttons(&["st-prof-rv-review!!", "st-prof-rv-scrub!!"]), 6);
+    assert_eq!((safe_calls(&c, "review"), safe_calls(&c, "scrub")), (1, 1), "{:?}", c.borrow().cores);
+    assert!(trees.last().unwrap().contains("1 finding in 7 steps"), "{}", trees.last().unwrap());
+}
+
+#[gpui::test]
+fn profile_session_scrub_saves_a_copy_and_opens_its_folder_even_with_spaces(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let path = r"C:\Users\Jane Doe\.claude\scrubbed\a b.jsonl";
+    let (trees, c) = session_page(cx, &staged, Some("claude:abc"), &[("safe scrub", core_ok(json!({"path":path, "found":3})))], &skills_buttons(&["st-prof-rv-scrub", "st-prof-rv-open"]), 6);
+    let t = trees.last().unwrap();
+    assert!(t.contains("3 strings masked. Saved to") && t.contains("Jane Doe") && t.contains("a b.jsonl") && t.contains("Open folder"), "{t}");
+    assert!(!t.to_lowercase().contains("upload") && !t.to_lowercase().contains("publish"), "{t}");
+    let cores = c.borrow().cores.clone();
+    assert_eq!(cores.iter().find(|a| a.get(1).map(String::as_str) == Some("scrub")).unwrap(), &["safe", "scrub", "--session", "abc", "--cwd", "/fixture/project", "--json"]);
+    let opened: Vec<_> = c.borrow().effects.iter().filter(|(n, _)| n == "openFile").cloned().collect();
+    assert_eq!(opened, [("openFile".to_string(), vec![json!(path), json!({"reveal":true})])]);
+}
+
+#[gpui::test]
+fn profile_session_scrub_error_is_one_line(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, _) = session_page(cx, &staged, Some("claude:abc"), &[("safe scrub", core_error("not_found"))], &skills_buttons(&["st-prof-rv-scrub"]), 4);
+    let t = trees.last().unwrap();
+    assert!(t.contains("Couldn't save a scrubbed copy. fixture not_found") && !t.contains("masked") && !t.contains("st-prof-rv-open"), "{t}");
+}
+
+#[gpui::test]
+fn profile_session_result_stays_after_switching_sections_and_back(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let setup = "const button = this.button.bind(this); let done = false; \
+        this.button = (t, id, label, onClick, ...rest) => { \
+          if (id === 'st-prof-rv-review' && !done) this.press = (e, cx) => { done = true; onClick(e, cx); \
+            this.press = () => { this.press = () => { this.press = (_e, cx) => { this.openSection('info', cx); this.press = (_e, cx) => this.openSection('profile', cx); }; }; }; }; \
+          return button(t, id, label, onClick, ...rest); };";
+    let (trees, c) = session_page(cx, &staged, Some("claude:abc"), &[("safe review", review_reply(2))], setup, 8);
+    let t = trees.last().unwrap();
+    assert!(t.contains("2 findings in 7 steps") && t.contains("st-prof-rv-row-1-medium"), "{t}");
+    assert_eq!(safe_calls(&c, "review"), 1, "{:?}", c.borrow().cores);
+}
+
 // Settings -> Profile: Agent security card edge cases (sec-profile) ----------------------------------------------
 
 // The Profile page for `account` with safe_agents = `mode` (None: no config), `replies` (a skills report added when
