@@ -20,6 +20,8 @@ pub struct Counts {
     pub needs: usize,
     pub working: usize,
     pub done: usize,
+    /// Own agents with Safe-agents blocks the person hasn't seen.
+    pub guard: usize,
 }
 
 /// The counts from each agent's status (`Model::status`) and when it last changed
@@ -40,7 +42,7 @@ pub fn count<'a>(agents: impl IntoIterator<Item = (&'a str, u64)>, now: u64) -> 
 
 /// Whether the island is on screen.
 pub fn visible(on: bool, show: IslandShow, counts: Counts) -> bool {
-    on && (show == IslandShow::Always || counts.needs > 0)
+    on && (show == IslandShow::Always || counts.needs > 0 || counts.guard > 0)
 }
 
 /// What the capsule says: a dot or mark, the text, and the theme color of the mark.
@@ -52,6 +54,9 @@ fn segments(c: Counts) -> Vec<(&'static str, &'static str, String)> {
     let mut out = Vec::new();
     if c.needs > 0 {
         out.push(("blocked", "●", format!("{} {}", shown(c.needs), if c.needs == 1 { "needs you" } else { "need you" })));
+    }
+    if c.guard > 0 {
+        out.push(("blocked", "⛨", format!("{} blocked", shown(c.guard))));
     }
     if c.working > 0 {
         out.push(("working", "◐", format!("{} working", shown(c.working))));
@@ -216,7 +221,7 @@ mod tests {
     use gpui::{Bounds, Pixels, point, px, size};
 
     fn c(needs: usize, working: usize, done: usize) -> Counts {
-        Counts { needs, working, done }
+        Counts { needs, working, done, guard: 0 }
     }
 
     #[test]
@@ -256,6 +261,19 @@ mod tests {
         // both 11 characters, so those two are equally wide, never narrower.
         assert!(width(c(2, 3, 1)) > width(c(0, 3, 0)) && width(c(0, 3, 0)) > width(c(0, 0, 1)));
         assert_eq!(width(c(0, 3, 0)), width(c(0, 0, 0)));
+    }
+
+    #[test]
+    fn unseen_guard_blocks_get_their_own_segment_and_count_as_needing_you() {
+        let g = |guard| Counts { guard, ..c(0, 0, 0) };
+        let says = |counts| segments(counts).into_iter().map(|(color, m, t)| format!("{color} {m} {t}")).collect::<Vec<_>>();
+        assert_eq!(says(g(2)), ["blocked ⛨ 2 blocked"]);
+        assert_eq!(says(Counts { guard: 1, ..c(1, 1, 0) }), ["blocked ● 1 needs you", "blocked ⛨ 1 blocked", "working ◐ 1 working"]);
+        assert_eq!(says(g(1000)), ["blocked ⛨ 999+ blocked"]);
+        assert!(visible(true, IslandShow::NeedsMe, g(1)));
+        assert!(!visible(true, IslandShow::NeedsMe, g(0)));
+        assert!(!visible(false, IslandShow::Always, g(3)));
+        assert!(width(g(1)) > width(c(0, 0, 0)));
     }
 
     fn area(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {

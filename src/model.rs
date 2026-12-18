@@ -56,6 +56,8 @@ pub struct Recent {
 pub enum Alert {
     /// Needs the person (blocked or error).
     Blocked,
+    /// The Safe agents guard blocked a tool call (`h0x.guard` went up).
+    Guard,
     /// Finished while the person wasn't looking.
     Done,
 }
@@ -74,6 +76,10 @@ pub struct Agent {
     /// The last turn a person looked at on any client (`h0x.seen`, docs/labels.md).
     /// None: no client shares it yet, so `seen` decides.
     pub seen_turn: Option<u64>,
+    /// Tool calls the Safe agents guard blocked here (`h0x.guard`; missing or unreadable: 0).
+    pub guard: u64,
+    /// How many of those the person has seen.
+    pub guard_seen: u64,
     /// Bumped on every state change (for "most recent" ordering).
     pub seq: u64,
     /// When the state last changed, ms since the epoch (0: not since the app started).
@@ -536,14 +542,31 @@ impl Model {
         Self::alert(prev, new, looking)
     }
 
+    /// Takes the guard's block count from the `h0x.guard` label (None, empty or
+    /// unreadable: 0). True when it went up on one of our own top-level agents
+    /// the person isn't looking at: one alert. Looking at it counts as seen.
+    /// A lower count (a restarted terminal) is taken as it is, without an alert.
+    pub fn set_guard(&mut self, addr: &str, sub_agent: bool, label: Option<&str>, looking: bool) -> bool {
+        if sub_agent || self.pane_of(addr).is_none() {
+            return false;
+        }
+        let guard = label.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let a = self.agents.entry(addr.to_owned()).or_insert_with(|| Agent { seen: true, ..Default::default() });
+        let rose = guard > a.guard;
+        a.guard = guard;
+        a.guard_seen = if looking { guard } else { a.guard_seen.min(guard) };
+        rose && !looking
+    }
+
     /// Marks what the person is looking at as seen.
     pub fn mark_seen(&mut self, addresses: &[String]) -> bool {
         let mut changed = false;
         for addr in addresses {
             if let Some(a) = self.agents.get_mut(addr)
-                && !a.seen
+                && (!a.seen || a.guard_seen != a.guard)
             {
                 a.seen = true;
+                a.guard_seen = a.guard;
                 changed = true;
             }
         }
@@ -711,6 +734,44 @@ mod tests {
         assert_eq!(alert(Some("working"), Some("idle"), true), None);
         assert_eq!(alert(None, Some("idle"), false), None);
         assert_eq!(alert(Some("working"), None, false), None);
+    }
+
+    #[test]
+    fn guard_blocks_alert_once_per_rise_and_clear_when_seen() {
+        let mut m = model_with_one();
+        let set = |m: &mut Model, l: Option<&str>| m.set_guard("t1", false, l, false);
+        // Nothing, empty, junk, negative and huge values all read as 0: no alert.
+        for l in [None, Some(""), Some("abc"), Some("-1"), Some("99999999999999999999999999")] {
+            assert!(!set(&mut m, l), "{l:?}");
+            assert_eq!(m.agents["t1"].guard, 0);
+        }
+        assert!(set(&mut m, Some("1")));
+        assert!(!set(&mut m, Some("1")), "a repeat is not news");
+        assert!(set(&mut m, Some("3")));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (3, 0));
+        // A decrease neither alerts nor leaves more seen than there is.
+        m.agents.get_mut("t1").unwrap().guard_seen = 3;
+        assert!(!set(&mut m, Some("2")));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (2, 2));
+        // Focusing it marks the blocks seen; a new block alerts again.
+        assert!(set(&mut m, Some("4")));
+        assert!(m.mark_seen(&["t1".into()]));
+        assert_eq!(m.agents["t1"].guard_seen, 4);
+        assert!(!m.mark_seen(&["t1".into()]));
+        assert!(set(&mut m, Some("5")));
+        // Looking at it when the block lands: seen at once, no alert.
+        assert!(!m.set_guard("t1", false, Some("6"), true));
+        assert_eq!((m.agents["t1"].guard, m.agents["t1"].guard_seen), (6, 6));
+    }
+
+    #[test]
+    fn guard_blocks_ignore_sub_agents_and_terminals_that_are_not_ours() {
+        let mut m = model_with_one();
+        assert!(!m.set_guard("t1", true, Some("2"), false));
+        assert!(!m.set_guard("vps/t7", false, Some("2"), false));
+        assert!(!m.set_guard("t9", false, Some("2"), false));
+        assert!(m.agents.get("t1").is_none_or(|a| a.guard == 0));
+        assert!(!m.agents.contains_key("vps/t7") && !m.agents.contains_key("t9"));
     }
 
     #[test]

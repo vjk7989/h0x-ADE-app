@@ -967,6 +967,8 @@ impl AppWindow {
     fn tend_island(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(main) = window.window_handle().downcast::<AppWindow>() else { return };
         let counts = crate::island::count(self.island_agents().map(|(_, status, since)| (status, since)), model::now_ms());
+        let guard = self.model.agents.iter().filter(|(a, g)| g.guard > g.guard_seen && self.model.pane_of(a).is_some()).count();
+        let counts = crate::island::Counts { guard, ..counts };
         let display = window.display(cx).map(|d| (d.id(), d.visible_bounds()));
         self.island.tend(&settings::get().island, counts, display, main, cx);
     }
@@ -2283,6 +2285,9 @@ impl AppWindow {
             if let Some(alert) = self.model.alert_for(addr, child, prev.as_deref(), word.as_deref(), looking) {
                 alerts.push((addr.clone(), alert, looking));
             }
+            if self.model.set_guard(addr, child, rec.pointer("/labels/h0x.guard").and_then(Value::as_str), looking) {
+                alerts.push((addr.clone(), model::Alert::Guard, looking));
+            }
             changed |= self.model.set_word(addr, word, app, looking);
             let turn = rec.get("turn").and_then(Value::as_u64).unwrap_or(0);
             let label = rec.pointer("/labels/h0x.seen").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
@@ -2350,7 +2355,7 @@ impl AppWindow {
     /// looking at that agent, and a system notification when HyperOx isn't in front.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
         if settings::get().sounds.enabled {
-            crate::sound::play(if alert == model::Alert::Blocked { "blocked" } else { "done" });
+            crate::sound::play(if alert == model::Alert::Done { "done" } else { "blocked" });
         }
         // Needing the person brings a settled tab back.
         if let Some(ctx) = self.model.pane_of(&self.root_agent(addr)).and_then(|p| self.model.tab_of(&p)).map(|c| c.id.clone())
@@ -2377,7 +2382,9 @@ impl AppWindow {
         let (title, level) = match alert {
             model::Alert::Blocked => (format!("{name} needs you"), "error"),
             model::Alert::Done => (format!("{name} finished"), "info"),
+            model::Alert::Guard => ("Safe agents blocked a call".to_owned(), "error"),
         };
+        let place = if alert == model::Alert::Guard { Some(guard_notice_body(&name, place.as_deref())) } else { place };
         let notification = json!({
             "title": title, "body": place, "level": level,
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
@@ -5993,6 +6000,14 @@ fn notice_terminal(response: &SystemNotificationResponse) -> Option<&str> {
 
 /// A system notification only when HyperOx isn't the active window (the in-app
 /// toast covers that), they aren't looking at the agent, and the setting is on.
+/// What a guard-block notice says: which agent (and where), and to look at it.
+fn guard_notice_body(name: &str, place: Option<&str>) -> String {
+    match place {
+        Some(place) => format!("{name} ({place}): look at the agent."),
+        None => format!("{name}: look at the agent."),
+    }
+}
+
 fn wants_desktop_notice(window_active: bool, looking: bool, setting: bool) -> bool {
     setting && !window_active && !looking
 }
@@ -6012,6 +6027,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_guard_notice_names_the_agent_and_says_to_look() {
+        assert_eq!(super::guard_notice_body("Claude", Some("api / main")), "Claude (api / main): look at the agent.");
+        assert_eq!(super::guard_notice_body("An agent", None), "An agent: look at the agent.");
     }
 
     #[test]
@@ -6104,7 +6125,7 @@ mod tests {
         let a = gpui::Bounds { origin: point(px(0.0), px(0.0)), size: size(px(1920.0), px(1040.0)) };
         let on = |position| Island { on: true, position, show: IslandShow::Always };
         let off = Island { on: false, ..Island::default() };
-        let one = Counts { needs: 1, working: 1, done: 0 };
+        let one = Counts { needs: 1, working: 1, done: 0, guard: 0 };
         let f = f32::from;
         // Top: centred, 8 px down.
         tend_island_on(&view, cx, &on(IslandPosition::Top), one, Some(a));
@@ -6181,7 +6202,7 @@ mod tests {
         let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
         let before: Vec<gpui::WindowId> = cx.update(|_, cx| cx.windows().iter().map(|h| h.window_id()).collect());
         let on = Island { on: true, position: IslandPosition::Top, show: IslandShow::Always };
-        let one = Counts { needs: 1, working: 0, done: 0 };
+        let one = Counts { needs: 1, working: 0, done: 0, guard: 0 };
         let first = gpui::Bounds { origin: point(px(0.0), px(0.0)), size: size(px(1920.0), px(1040.0)) };
         let second = gpui::Bounds { origin: point(px(-1920.0), px(-200.0)), size: size(px(1920.0), px(1080.0)) };
         tend_island_on(&view, cx, &on, one, Some(first));
@@ -6211,8 +6232,8 @@ mod tests {
         let before: Vec<gpui::WindowId> = cx.update(|_, cx| cx.windows().iter().map(|h| h.window_id()).collect());
         let on = Island { on: true, position: IslandPosition::Top, show: IslandShow::Always };
         let a = gpui::Bounds { origin: point(px(0.0), px(0.0)), size: size(px(1920.0), px(1040.0)) };
-        let one = Counts { needs: 1, working: 0, done: 0 };
-        let two = Counts { needs: 2, working: 0, done: 0 };
+        let one = Counts { needs: 1, working: 0, done: 0, guard: 0 };
+        let two = Counts { needs: 2, working: 0, done: 0, guard: 0 };
         tend_island_on(&view, cx, &on, one, Some(a));
         assert_eq!(new_windows(cx, &before).len(), 1);
         // The display goes away while the counts change: closed.
