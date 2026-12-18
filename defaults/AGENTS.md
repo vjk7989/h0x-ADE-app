@@ -719,6 +719,11 @@ What's about the user, never a look:
   including the Play buttons in Settings > Alerts.
 - `notifications`: `{ "desktop": true }`. Show a system notification when an agent
   finishes or needs you and HyperOx isn't in front (default true).
+- `island`: `{ "on": false, "position": "top", "show": "needs_me" }`. A small
+  capsule above other windows that counts the agents that need you, work or
+  finished. Click it to go to the first agent that needs you. `position`:
+  `top`, `bottom`, `left` or `right`; `show`: `always`, or `needs_me` (only
+  while an agent needs you). Off by default.
 - `core`: the h0x-core binary to use, when it isn't where HyperOx looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
