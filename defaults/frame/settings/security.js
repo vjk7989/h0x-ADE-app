@@ -1,5 +1,5 @@
 // Settings > Security: Safe agents, the guard for the commands Claude Code runs in HyperOx tabs (h0x-core `safe`).
-// Enterprise only: until enterpriseAvailable() says so the page is one line and nothing calls `safe`.
+// Free for everyone: the page always opens and asks `safe` for its status.
 // The two switches live in h0x-core's config.toml as safe_agents = "log" | "block" (no key: off).
 
 import { div } from "gpui-kit";
@@ -25,16 +25,6 @@ export function coreKeyLine(text, key) {
     inside = ['"""', "'''"].find((d) => line.split(d).length % 2 === 0) ?? "";
   }
   return { parts, i: -1 };
-}
-
-/** True only when core's config.toml has `enterprise_preview = true` at the top level. No plan system exists yet. */
-export async function enterpriseAvailable() {
-  try {
-    const { parts, i } = coreKeyLine((await readTextFile(coreConfig())) ?? "", "enterprise_preview");
-    return i >= 0 && /^\s*enterprise_preview\s*=\s*true\s*(#.*)?\r?$/.test(parts[i]);
-  } catch {
-    return false;
-  }
 }
 
 /** "off", "log" or "block", from what config.toml says; anything else is off. */
@@ -64,7 +54,7 @@ const MAX_ROWS = 50; // skill rows drawn; the rest are in the report
 const FLAG = "#fb923c";
 
 export function securityInit(view) {
-  view.sec = { enterprise: null, mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null,
+  view.sec = { mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null,
     skillScan: false, sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, shown: false } };
   // What the page's controls do, by name.
   view.sec.install = (cx) => securityInstall(view, cx);
@@ -80,21 +70,17 @@ export function securityInit(view) {
   sk.showPath = (cx) => { sk.shown = true; cx.notify(); };
 }
 
-/** Reads the gate, the mode, the status and, when installed, the latest calls; one round at a time (like refreshSaved).
- * `safe` is never asked while the gate is closed. */
+/** Reads the mode, the status and, when installed, the latest calls; one round at a time (like refreshSaved). */
 export function securityRefresh(view, cx, withSkills = false) {
   const s = view.sec;
   if (s.loading || s.installing) return;
   s.loading = true;
   cx.spawn(async (cx) => {
     try {
-      s.enterprise = await enterpriseAvailable();
-      if (s.enterprise) {
-        s.mode = await readMode();
-        s.skillScan = await readSkillScan();
-        await read(s);
-        if (withSkills) await readSkills(s.sk);
-      }
+      s.mode = await readMode();
+      s.skillScan = await readSkillScan();
+      await read(s);
+      if (withSkills) await readSkills(s.sk);
     } finally {
       s.loading = false;
     }
@@ -256,10 +242,6 @@ const when = (ms) => {
 export function securityPage(view, t, cx) {
   const s = view.sec;
   const page = v_flex().w_full().child(view.heading(t, "Security"));
-  if (s.enterprise !== true) {
-    return page.child(div().id("st-sec-enterprise").pb(6).text_size(12.5).line_height("18px").text_color(t.dim)
-      .child(s.enterprise === null ? "" : "Agent security is part of HyperOx Enterprise."));
-  }
   return skillsSection(view, t, safeAgents(view, t, page));
 }
 

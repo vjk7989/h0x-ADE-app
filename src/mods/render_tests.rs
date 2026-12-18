@@ -15975,19 +15975,23 @@ fn safe_calls(calls: &Rc<RefCell<Calls>>, sub: &str) -> usize {
 }
 
 #[gpui::test]
-fn security_page_with_the_gate_closed_is_one_line_and_never_asks_the_core(cx: &mut TestAppContext) {
+fn security_page_opens_without_the_enterprise_key_and_shows_install_and_activity(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let replies = [("safe", safe_status(true, Value::Null))];
-    for file in [None, Some(""), Some("enterprise_preview = false\n"), Some("enterprise_preview = \"true\"\n"), Some("# enterprise_preview = true\n"), Some("[bridge]\nenterprise_preview = true\n")] {
-        let (trees, calls) = security_page(cx, &staged, file, &replies, "", 1);
+    let installed = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]})))];
+    let missing = [("safe status", safe_status(false, Value::Null))];
+    // No key at all, an empty file, and the old key set either way: all the same page.
+    for file in [None, Some(""), Some("enterprise_preview = false\n"), Some("enterprise_preview = true\n"), Some("enterprise_preview = \"true\"\n"), Some("[bridge]\nenterprise_preview = true\n")] {
+        let (trees, calls) = security_page(cx, &staged, file, &installed, "", 1);
         let tree = &trees[1];
-        assert!(tree.contains("Agent security is part of HyperOx Enterprise."), "{file:?}: {tree}");
-        for gone in ["st-sec-safe", "st-sec-block", "st-sec-install", "Safe agents", "ACTIVITY"] {
-            assert!(!tree.contains(gone), "{file:?}: {gone}: {tree}");
+        assert!(!tree.contains("part of HyperOx Enterprise"), "{file:?}: {tree}");
+        for want in ["st-sec-safe-off", "Safe agents", "ACTIVITY"] {
+            assert!(tree.contains(want), "{file:?}: {want}: {tree}");
         }
-        let c = calls.borrow();
-        assert!(c.cores.is_empty() && c.writes.is_empty() && c.unexpected.is_empty(), "{file:?}: {:?} {:?}", c.cores, c.writes);
+        assert_eq!(safe_calls(&calls, "status"), 1, "{file:?}: {:?}", calls.borrow().cores);
+        assert!(calls.borrow().writes.is_empty() && calls.borrow().unexpected.is_empty(), "{file:?}: opening never writes: {:?}", calls.borrow().writes);
+        let (trees, _) = security_page(cx, &staged, file, &missing, "", 1);
+        assert!(trees[1].contains("st-sec-install") && !trees[1].contains("part of HyperOx Enterprise"), "{file:?}: {}", trees[1]);
     }
 }
 
@@ -16115,72 +16119,55 @@ fn security_polls_every_five_seconds_and_never_while_a_round_is_running(cx: &mut
 
 // Settings -> Security (SA-5): edge cases ------------------------------------------------------------------------
 
-// Opens only on a top-level `enterprise_preview = true` (spacing, a trailing comment, CRLF, a BOM and no final newline
-// allowed); with duplicate keys the first top-level one decides.
+// The page opens whatever the config holds (spacing, a trailing comment, CRLF, a BOM, no final newline, odd or
+// repeated enterprise_preview lines): the key no longer matters.
 #[gpui::test]
-fn security_gate_opens_only_on_a_top_level_true(cx: &mut TestAppContext) {
+fn security_page_opens_whatever_the_enterprise_key_looks_like(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]})))];
-    let open = [
+    let files = [
         "enterprise_preview=true\n",
         "enterprise_preview = true # x\n",
-        "enterprise_preview = true#x\n",
         "  enterprise_preview\t=\ttrue   \n",
         "\u{feff}enterprise_preview = true\r\n",
         "enterprise_preview = true",
         "# mine\nk = 1\nenterprise_preview = true\n[b]\nx = 1\n",
         "enterprise_preview = true\nenterprise_preview = false\n",
-    ];
-    for file in open {
-        let (trees, calls) = security_page(cx, &staged, Some(file), &replies, "", 1);
-        assert!(trees[1].contains("st-sec-safe-off") && !trees[1].contains("part of HyperOx Enterprise"), "{file:?}: {}", trees[1]);
-        assert_eq!(safe_calls(&calls, "status"), 1, "{file:?}: {:?}", calls.borrow().cores);
-        assert!(calls.borrow().writes.is_empty(), "{file:?}: opening never writes: {:?}", calls.borrow().writes);
-    }
-    let closed = [
         "enterprise_preview = TRUE\n",
-        "enterprise_preview = True\n",
         "enterprise_preview = 'true'\n",
         "enterprise_preview = 1\n",
-        "enterprise_preview = truex\n",
-        "enterprise_preview = true x\n",
         "enterprise_preview =\n",
         "enterprise_preview = false\nenterprise_preview = true\n",
-        "enterprise_preview_x = true\n",
-        "x_enterprise_preview = true\n",
-        "\"enterprise_preview\" = true\n",
         "#enterprise_preview = true\n",
         "[a]\r\nenterprise_preview = true\r\n",
         "[[a]]\nenterprise_preview = true\n",
         "\n\n",
     ];
-    for file in closed {
+    for file in files {
         let (trees, calls) = security_page(cx, &staged, Some(file), &replies, "", 1);
-        assert!(trees[1].contains("Agent security is part of HyperOx Enterprise."), "{file:?}: {}", trees[1]);
-        assert!(!trees[1].contains("st-sec-safe") && !trees[1].contains("Safe agents"), "{file:?}: {}", trees[1]);
-        let c = calls.borrow();
-        assert!(c.cores.is_empty() && c.writes.is_empty(), "{file:?}: {:?} {:?}", c.cores, c.writes);
+        assert!(trees[1].contains("st-sec-safe-off") && !trees[1].contains("part of HyperOx Enterprise"), "{file:?}: {}", trees[1]);
+        assert_eq!(safe_calls(&calls, "status"), 1, "{file:?}: {:?}", calls.borrow().cores);
+        assert!(calls.borrow().writes.is_empty(), "{file:?}: opening never writes: {:?}", calls.borrow().writes);
     }
 }
 
 #[gpui::test]
-fn security_gate_stays_closed_when_the_config_cannot_be_read(cx: &mut TestAppContext) {
+fn security_page_opens_when_the_config_cannot_be_read(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let calls = Rc::new(RefCell::new(Calls::default()));
     {
         let mut c = calls.borrow_mut();
-        // Were the refusal ignored, this file would open the gate.
         c.files.insert(CORE_CONFIG.to_string(), ENTERPRISE.to_string());
         c.replies = [("safe", safe_status(true, Value::Null))].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         c.refusals.insert(format!("readTextFile {CORE_CONFIG}"), vec![Some("access denied".to_string())]);
     }
     let tree = describe_settings_with(cx, &staged, &calls, "security", SECURITY_IDS, "/fixture/app");
-    assert!(tree.contains("Agent security is part of HyperOx Enterprise.") && !tree.contains("st-sec-safe"), "{tree}");
+    assert!(tree.contains("st-sec-safe-off") && !tree.contains("part of HyperOx Enterprise"), "{tree}");
     assert!(!tree.contains("access denied"), "{tree}");
     let c = calls.borrow();
-    assert!(c.cores.is_empty() && c.writes.is_empty(), "{:?} {:?}", c.cores, c.writes);
+    assert!(c.writes.is_empty(), "{:?}", c.writes);
 }
 
 #[gpui::test]
@@ -16399,18 +16386,187 @@ fn security_leaving_the_page_stops_polling(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn security_gate_switched_off_while_open_hides_the_page_on_the_next_round(cx: &mut TestAppContext) {
+fn security_page_stays_open_when_the_enterprise_key_is_removed(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]})))];
-    // About a second in, the gate line goes from the file.
+    // About a second in, the old key goes from the file.
     let setup = "let k = 0; const later = (_e, cx) => { if (++k < 20) { this.press = later; return; } this.setCoreKey('enterprise_preview', null); }; this.press = later;";
     let (trees, calls) = security_page(cx, &staged, Some("enterprise_preview = true\nk = 1\n"), &replies, setup, 50);
     assert!(trees[3].contains("st-sec-safe-off"), "{}", trees[3]);
     assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "k = 1\n".to_string())]);
     let last = trees.last().unwrap();
-    assert!(last.contains("Agent security is part of HyperOx Enterprise.") && !last.contains("st-sec-safe") && !last.contains("ACTIVITY"), "{last}");
-    assert_eq!(safe_calls(&calls, "status"), 1, "no safe call once the gate is shut: {:?}", calls.borrow().cores);
+    assert!(last.contains("st-sec-safe-off") && !last.contains("part of HyperOx Enterprise"), "{last}");
+}
+
+// Taking the old key out starts no round of its own: one status and one list per round, the same count as for an edit
+// of any other key at the same moment.
+#[gpui::test]
+fn security_removing_the_enterprise_key_asks_safe_no_more_than_any_other_edit(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]})))];
+    let edit = |key: &str| format!("let k = 0; const later = (_e, cx) => {{ if (++k < 20) {{ this.press = later; return; }} this.setCoreKey('{key}', null); }}; this.press = later;");
+    let file = "enterprise_preview = true\nk = 1\n";
+    let (_, removed) = security_page(cx, &staged, Some(file), &replies, &edit("enterprise_preview"), 50);
+    let (_, other) = security_page(cx, &staged, Some(file), &replies, &edit("k"), 50);
+    assert_eq!(removed.borrow().writes, vec![(CORE_CONFIG.to_string(), "k = 1\n".to_string())]);
+    assert_eq!(other.borrow().writes, vec![(CORE_CONFIG.to_string(), "enterprise_preview = true\n".to_string())]);
+    let n = safe_calls(&removed, "status");
+    assert!((1..=3).contains(&n), "the opening round and the 5 s polls only: {n}: {:?}", removed.borrow().cores);
+    assert_eq!(n, safe_calls(&other, "status"), "{:?} vs {:?}", removed.borrow().cores, other.borrow().cores);
+    assert_eq!(safe_calls(&removed, "calls"), n, "one list per round: {:?}", removed.borrow().cores);
+    assert!(removed.borrow().unexpected.is_empty(), "{:?}", removed.borrow().unexpected);
+}
+
+// A core without `safe` keeps its "update" state whatever the config holds, the gate key included or not.
+#[gpui::test]
+fn security_old_core_without_the_enterprise_key_still_says_to_update_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = [("safe status", json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'safe'"}))];
+    for file in [None, Some(""), Some("k = 1\r\n"), Some("\u{feff}safe_agents = \"block\"\n"), Some("[a]\nenterprise_preview = true\n")] {
+        let (trees, calls) = security_page(cx, &staged, file, &old, "", 1);
+        let tree = &trees[1];
+        assert!(tree.contains("Update HyperOx core") && !tree.contains("st-sec-install") && !tree.contains("part of HyperOx Enterprise"), "{file:?}: {tree}");
+        assert_eq!(safe_calls(&calls, "status"), 1, "{file:?}: {:?}", calls.borrow().cores);
+        assert_eq!(safe_calls(&calls, "calls"), 0, "{file:?}: no list from a core without safe: {:?}", calls.borrow().cores);
+        assert!(calls.borrow().writes.is_empty(), "{file:?}: {:?}", calls.borrow().writes);
+    }
+}
+
+// An unreadable config: the page still opens with everything off, asks `safe`, and a switch pressed then writes nothing.
+#[gpui::test]
+fn security_switches_on_an_unreadable_config_write_nothing_and_stay_off(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = json!({"code":2, "stdout":"", "stderr":"unknown command: safe"});
+    for (status, want) in [(safe_status(true, Value::Null), "st-sec-safe-off"), (old, "Update HyperOx core")] {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        {
+            let mut c = calls.borrow_mut();
+            c.files.insert(CORE_CONFIG.to_string(), "safe_agents = \"block\"\nskill_scan = true\n".to_string());
+            c.replies = [("safe status", status), ("safe calls", core_ok(json!({"calls":[]}))), ("skills report", skills_report(json!([]), "none", json!([]), json!([])))]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            c.refusals.insert(format!("readTextFile {CORE_CONFIG}"), vec![Some("access denied".to_string())]);
+        }
+        let setup = format!("{SECURITY_IDS} this.sec.set('block', cx); cx.spawn(async (cx) => {{ await this.setCoreKey('skill_scan', 'true'); cx.notify(); }});");
+        let tree = describe_settings_with(cx, &staged, &calls, "security", &setup, "/fixture/app");
+        assert!(tree.contains(want) && tree.contains("st-sec-skillscan-off") && !tree.contains("part of HyperOx Enterprise"), "{want}: {tree}");
+        assert!(!tree.contains("st-sec-block-on") && !tree.contains("st-sec-safe-on"), "{want}: {tree}");
+        let c = calls.borrow();
+        assert!(c.writes.is_empty() && c.attempts.is_empty(), "{want}: {:?}", c.attempts);
+        assert_eq!(c.cores.iter().filter(|a| a.first().map(String::as_str) == Some("safe") && a.get(1).map(String::as_str) == Some("status")).count(), 1, "{want}: {:?}", c.cores);
+    }
+}
+
+// A config of about a megabyte with no gate key: the mode and the skill switch are read from its top, and a switch
+// rewrites only its own line (BOM and CRLF kept, the old key in a table below left alone).
+#[gpui::test]
+fn security_page_reads_and_edits_a_huge_config_without_the_enterprise_key(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]})))];
+    let body: String = (0..60_000).map(|i| format!("key_{i} = \"{i}\"\r\n")).collect();
+    let file = format!("\u{feff}safe_agents = \"block\"\r\nskill_scan = true\r\n{body}[t]\r\nenterprise_preview = true\r\n");
+    assert!(file.len() > 1_000_000);
+    let (trees, calls) = security_page(cx, &staged, Some(&file), &replies, "", 1);
+    let tree = &trees[1];
+    for want in ["st-sec-safe-on", "st-sec-block-on", "st-sec-skillscan-on", "ACTIVITY"] {
+        assert!(tree.contains(want), "{want}");
+    }
+    assert!(!tree.contains("part of HyperOx Enterprise"));
+    assert_eq!(safe_calls(&calls, "status"), 1, "{:?}", calls.borrow().cores);
+    assert!(calls.borrow().writes.is_empty());
+    let (_, calls) = security_page(cx, &staged, Some(&file), &replies, "this.press = (_e, cx) => this.sec.set('log', cx);", 2);
+    let after = file.replacen("safe_agents = \"block\"", "safe_agents = \"log\"", 1);
+    let c = calls.borrow();
+    assert_eq!(c.writes.len(), 1, "one write");
+    assert!(c.writes[0].0 == CORE_CONFIG && c.writes[0].1 == after, "only the first line changes");
+}
+
+// The real switches, pressed once the page shows the state read from the file, with no gate key: log <-> block,
+// Safe agents on and off, and the skills check, through CRLF, a BOM, a missing file, a table and duplicate keys.
+#[gpui::test]
+fn security_switches_and_the_skill_check_toggle_without_the_enterprise_key(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]})))];
+    let cases: &[(Option<&str>, &str, bool, &str)] = &[
+        (Some("k = 1\r\nsafe_agents = \"log\"\r\n"), "st-sec-block", false, "k = 1\r\nsafe_agents = \"block\"\r\n"),
+        (Some("\u{feff}safe_agents = \"block\"\nk = 1\n"), "st-sec-block", true, "\u{feff}safe_agents = \"log\"\nk = 1\n"),
+        (Some("safe_agents = 'block'\n"), "st-sec-safe", true, ""),
+        (Some("k = 1\n"), "st-sec-safe", false, "safe_agents = \"log\"\nk = 1\n"),
+        (None, "st-sec-safe", false, "safe_agents = \"log\"\n"),
+        (Some("enterprise_preview = false\r\n"), "st-sec-safe", false, "safe_agents = \"log\"\r\nenterprise_preview = false\r\n"),
+        (Some("[a]\r\nskill_scan = true\r\n"), "st-sec-skillscan", false, "skill_scan = true\r\n[a]\r\nskill_scan = true\r\n"),
+        (Some("skill_scan = true\nskill_scan = false\n"), "st-sec-skillscan", true, "skill_scan = false\n"),
+        (Some("enterprise_preview = false\nskill_scan = true\n"), "st-sec-skillscan", true, "enterprise_preview = false\n"),
+    ];
+    for &(file, id, on, after) in cases {
+        let setup = format!(
+            "const shown = this.toggle.bind(this); let armed = true; \
+             this.toggle = (t, id, on, f) => {{ if (armed && id === '{id}' && on === {on}) {{ armed = false; this.press = f; }} return shown(t, id, on, f); }};"
+        );
+        let (trees, calls) = security_page(cx, &staged, file, &replies, &setup, 4);
+        assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), after.to_string())], "{file:?} {id}");
+        let last = trees.last().unwrap();
+        let now = format!("{id}-{}", if on { "off" } else { "on" });
+        assert!(last.contains(&now) && !last.contains("part of HyperOx Enterprise"), "{file:?}: {now}: {last}");
+        assert_eq!(safe_calls(&calls, "install"), 0);
+    }
+}
+
+// The install button works with no config file at all: one install, one fresh status after it, the failure's last
+// line shown as is (a Windows path included), and nothing written.
+#[gpui::test]
+fn security_install_without_a_config_file_installs_once_and_reads_the_status_again(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let shown = r"C:\Users\u\AppData\Local\h0x-core\safe\uv.exe: access denied";
+    for (install, error) in [
+        (json!({"code":0, "stdout":"", "stderr":""}), None),
+        (json!({"code":1, "stdout":"", "stderr":format!("fetching uv\r\n{shown}\r\n")}), Some(shown)),
+    ] {
+        let replies = [("safe status", safe_status(false, Value::Null)), ("safe install", install)];
+        let (trees, calls) = security_page(cx, &staged, None, &replies, &skills_later("this.sec.install(cx);"), 6);
+        assert_eq!(safe_calls(&calls, "install"), 1, "{:?}", calls.borrow().cores);
+        assert_eq!(safe_calls(&calls, "status"), 2, "the opening round and one after the install: {:?}", calls.borrow().cores);
+        assert!(calls.borrow().writes.is_empty(), "{:?}", calls.borrow().writes);
+        let last = trees.last().unwrap();
+        assert!(last.contains("\"st-sec-install\"") && !last.contains("part of HyperOx Enterprise"), "{last}");
+        match error {
+            // The tree may quote its text, which doubles each backslash.
+            Some(line) => assert!((last.contains(line) || last.contains(&line.replace('\\', "\\\\"))) && !last.contains("fetching uv"), "{last}"),
+            None => assert!(!last.contains("st-sec-install-error"), "{last}"),
+        }
+    }
+}
+
+// Nothing in the shipped mods or the app's own source still names the removed gate (this file is left out: it says
+// what must be gone).
+#[test]
+fn security_gate_names_are_gone_from_defaults_and_the_app_source() {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { walk(&path, out) } else { out.push(path) }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    walk(&root.join("defaults"), &mut files);
+    walk(&root.join("src"), &mut files);
+    assert!(files.iter().any(|p| p.ends_with("defaults/frame/settings/security.js")), "{files:?}");
+    let gone = [["enterprise", "Available"].concat(), ["st-sec-", "enterprise"].concat(), ["HyperOx ", "Enterprise"].concat(), ["enterprise", "_preview"].concat()];
+    for path in files.iter().filter(|p| !p.ends_with("render_tests.rs")) {
+        let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+        for name in &gone {
+            assert!(!text.contains(name.as_str()), "{}: {name}", path.display());
+        }
+    }
 }
 
 #[gpui::test]
@@ -16425,11 +16581,11 @@ fn security_reads_literal_strings_and_skips_arrays_and_multiline_strings_in_conf
     assert!(trees[1].contains("st-sec-safe-on") && trees[1].contains("st-sec-block-off"), "{}", trees[1]);
     // `[1,2],` inside an array is not a table header: the key after it is still top level.
     let (trees, _) = security_page(cx, &staged, Some("m = [\n  [1,2],\n]\nenterprise_preview = true\n"), &replies, "", 1);
-    assert!(trees[1].contains("st-sec-safe-off"), "the gate is open: {}", trees[1]);
-    // A key inside a multi-line string is not a key.
+    assert!(trees[1].contains("st-sec-safe-off"), "the page is open: {}", trees[1]);
+    // A key inside a multi-line string is not a key: the page is open all the same and the mode stays off.
     for text in ["note = \"\"\"\nenterprise_preview = true\n\"\"\"\n", "note = \'\'\'\nenterprise_preview = true\n\'\'\'\n"] {
         let (trees, calls) = security_page(cx, &staged, Some(text), &replies, "", 1);
-        assert!(trees[1].contains("part of HyperOx Enterprise") && calls.borrow().cores.is_empty(), "{text:?}: {}", trees[1]);
+        assert!(trees[1].contains("st-sec-safe-off") && safe_calls(&calls, "status") == 1 && calls.borrow().writes.is_empty(), "{text:?}: {}", trees[1]);
     }
     // Editing leaves a string that holds the key alone and adds the real one.
     let file = "note = \"\"\"\nsafe_agents = \"x\"\n\"\"\"\nenterprise_preview = true\n";
@@ -16482,12 +16638,12 @@ fn finding(id: &str, severity: &str, title: &str) -> Value {
 }
 
 #[gpui::test]
-fn skills_section_is_absent_with_the_gate_closed(cx: &mut TestAppContext) {
+fn skills_section_is_present_without_the_enterprise_key(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let (trees, calls) = security_page(cx, &staged, None, &[], "", 1);
-    assert!(!trees[1].contains("SKILLS & MCP CHECK") && !trees[1].contains("st-sk-"), "{}", trees[1]);
-    assert!(calls.borrow().cores.is_empty(), "{:?}", calls.borrow().cores);
+    assert!(trees[1].contains("SKILLS & MCP CHECK") && !trees[1].contains("part of HyperOx Enterprise"), "{}", trees[1]);
+    assert!(calls.borrow().writes.is_empty(), "{:?}", calls.borrow().writes);
 }
 
 #[gpui::test]
@@ -16922,7 +17078,7 @@ fn skills_scan_on_an_old_core_says_update(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn skills_gate_closed_during_a_scan_hides_the_section_and_reads_no_more(cx: &mut TestAppContext) {
+fn skills_removing_the_enterprise_key_during_a_scan_changes_nothing(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let report = skills_report(json!([skill("evil", "red", json!([finding("x", "high", "bad")]))]), "none", json!([]), json!([]));
@@ -16930,7 +17086,7 @@ fn skills_gate_closed_during_a_scan_hides_the_section_and_reads_no_more(cx: &mut
     let press = skills_later("this.sec.sk.scan(cx); cx.spawn(async (cx) => { await this.setCoreKey('enterprise_preview', null); this.sec.refresh(cx); });");
     let (trees, calls) = security_page(cx, &staged, Some("enterprise_preview = true\nskill_scan = true\n"), &replies, &press, 3);
     let tree = trees.last().unwrap();
-    assert!(tree.contains("Agent security is part of HyperOx Enterprise.") && !tree.contains("SKILLS & MCP CHECK") && !tree.contains("st-sk-") && !tree.contains("st-sec-skillscan"), "{tree}");
+    assert!(tree.contains("SKILLS & MCP CHECK") && tree.contains("st-sec-skillscan") && !tree.contains("part of HyperOx Enterprise"), "{tree}");
     assert_eq!(skills_calls(&calls, "report"), 1, "{:?}", calls.borrow().cores);
     assert_eq!(skills_calls(&calls, "scan"), 1, "{:?}", calls.borrow().cores);
     assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "skill_scan = true\n".to_string())]);
@@ -16958,9 +17114,9 @@ fn skills_toggle_is_on_only_for_a_top_level_true(cx: &mut TestAppContext) {
         let id = if on { "st-sec-skillscan-on" } else { "st-sec-skillscan-off" };
         assert!(trees[1].contains(&format!("\"{id}\"")), "{rest:?}: {}", trees[1]);
     }
-    // Closed gate: no switch and no skills call, even with skill_scan on.
-    let (trees, calls) = security_page(cx, &staged, Some("skill_scan = true\n"), &[], "", 1);
-    assert!(!trees[1].contains("st-sec-skillscan") && skills_calls(&calls, "report") == 0, "{}", trees[1]);
+    // No enterprise_preview line at all: the switch is there and reads skill_scan.
+    let (trees, _) = security_page(cx, &staged, Some("skill_scan = true\n"), &[], "", 1);
+    assert!(trees[1].contains("\"st-sec-skillscan-on\""), "{}", trees[1]);
 }
 
 #[gpui::test]

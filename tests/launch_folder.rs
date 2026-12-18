@@ -489,8 +489,8 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     let saved = env.command(EXE).arg("shot").arg(&profile_shot).stdin(Stdio::null()).output();
     eprintln!("profile page: settings {:?}, screenshot {} {:?}", opened.map(|o| o.status), profile_shot.display(), saved.map(|o| (o.status, String::from_utf8_lossy(&o.stderr).into_owned())));
 
-    // For a person to look at, not an assertion: Settings > Security with the Enterprise gate closed, then open
-    // with nothing on, then with both switches on (artifact `info-page-<platform>`). The core's config.toml is
+    // For a person to look at, not an assertion: Settings > Security with no config file, then with
+    // nothing on, then with both switches on (artifact `info-page-<platform>`). The core's config.toml is
     // this run's own (XDG_CONFIG_HOME is under the isolated app home). The core is the release archive, so it may not
     // know `safe` or `skills` yet: the page then says "Update HyperOx core", which is what the shot shows.
     let shots_dir = std::env::var_os("RUNNER_TEMP").map(PathBuf::from).unwrap_or_else(|| root.clone());
@@ -513,16 +513,16 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
         let _ = env.command(EXE).args(["do", "app.settings", "--section", "info"]).stdin(Stdio::null()).output();
         std::thread::sleep(Duration::from_secs(1));
     };
-    security("security-gate-closed.png", None);
-    security("security-not-installed.png", Some("enterprise_preview = true\n"));
-    security("security-safe-on.png", Some("enterprise_preview = true\nsafe_agents = \"log\"\nskill_scan = true\n"));
+    security("security-no-config.png", None);
+    security("security-not-installed.png", Some("k = 1\n"));
+    security("security-safe-on.png", Some("safe_agents = \"log\"\nskill_scan = true\n"));
     let _ = std::fs::remove_file(env.home.join("config").join("h0x-core").join("config.toml"));
 
     // Functional: real presses on Settings > Security through `do frame-settings.press:<id>` (H0X_E2E only), each
     // checked on disk. Install is never pressed (no download in CI).
     let config = env.home.join("config").join("h0x-core").join("config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::write(&config, "enterprise_preview = true\n").unwrap();
+    std::fs::write(&config, "k = 1\n").unwrap();
     let _ = env.command(EXE).args(["do", "app.settings", "--section", "security"]).stdin(Stdio::null()).output();
     std::thread::sleep(Duration::from_secs(5));
     let press = |id: &str| {
@@ -546,7 +546,7 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     press("st-sec-block");
     config_becomes("Block on", &|t| t.contains("safe_agents = \"block\""));
     press("st-sec-safe");
-    config_becomes("Safe agents off", &|t| !t.contains("safe_agents") && t.contains("enterprise_preview = true"));
+    config_becomes("Safe agents off", &|t| !t.contains("safe_agents") && t.contains("k = 1"));
     press("st-sec-skillscan");
     config_becomes("Skills check on", &|t| t.contains("skill_scan = true"));
     eprintln!("SECURITY-E2E toggles ok");
