@@ -100,7 +100,12 @@ mod shortcut {
     fn same_path(a: &Path, b: &Path) -> bool {
         fn key(p: &Path) -> String {
             let s = p.to_string_lossy().replace('/', "\\");
-            s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\').to_lowercase()
+            // `\\?\UNC\server\share` is `\\server\share`; any other `\\?\` prefix just goes.
+            let s = match s.strip_prefix(r"\\?\UNC\") {
+                Some(unc) => format!(r"\\{unc}"),
+                None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned(),
+            };
+            s.trim_end_matches('\\').to_lowercase()
         }
         key(a) == key(b)
     }
@@ -482,6 +487,20 @@ mod platform {
         fn texts(xml: &XmlDocument) -> Vec<String> {
             let list = xml.GetElementsByTagName(&HSTRING::from("text")).unwrap();
             (0..list.Length().unwrap()).map(|i| list.Item(i).unwrap().InnerText().unwrap().to_string()).collect()
+        }
+
+        #[test]
+        fn the_logo_uri_is_a_file_uri_with_everything_unsafe_encoded() {
+            for (path, uri) in [
+                (r"C:\Users\a b\x.png", "file:///C:/Users/a%20b/x.png"),
+                (r"\\?\C:\Apps\HyperOx\h0x-ade-notify.png", "file:///C:/Apps/HyperOx/h0x-ade-notify.png"),
+                (r"\\server\share\HyperOx App\x.png", "file://server/share/HyperOx%20App/x.png"),
+                (r"\\?\UNC\server\share\x.png", "file://server/share/x.png"),
+                (r"D:\100% #1 ?\x.png", "file:///D:/100%25%20%231%20%3F/x.png"),
+                ("C:\\Zo\u{eb} \u{65e5}\\x.png", "file:///C:/Zo%C3%AB%20%E6%97%A5/x.png"),
+            ] {
+                assert_eq!(gpui_windows::file_uri(path), uri, "{path}");
+            }
         }
 
         #[test]

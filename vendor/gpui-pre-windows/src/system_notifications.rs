@@ -204,10 +204,27 @@ const LOGO_FILE: &str = "h0x-ade-notify.png";
 fn logo_uri() -> Option<String> {
     let logo = std::env::current_exe().ok()?.with_file_name(LOGO_FILE);
     let logo = logo.to_str()?;
-    let logo = logo.strip_prefix(r"\\?\").unwrap_or(logo);
-    std::path::Path::new(logo)
-        .is_file()
-        .then(|| format!("file:///{}", logo.replace('\\', "/")))
+    std::path::Path::new(logo).is_file().then(|| file_uri(logo))
+}
+
+/// HyperOx: a `file:` URI for a Windows path: `file:///C:/a%20b/x.png`, or `file://server/share/x.png`
+/// for a UNC path. The long-path prefixes are dropped; every byte but a letter, digit, `-._~`, `/` and `:`
+/// goes through as `%XX` of its UTF-8, so spaces, `%`, `#`, `?` and non-ASCII stay inside the path.
+pub fn file_uri(path: &str) -> String {
+    let path = match path.strip_prefix(r"\\?\UNC\") {
+        Some(unc) => format!(r"\\{unc}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    };
+    let path = path.replace('\\', "/");
+    let mut uri = String::from(if path.starts_with("//") { "file:" } else { "file:///" });
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
 }
 
 /// Registers the app's AUMID so toasts display correctly for an unpackaged app without a Start Menu shortcut.
