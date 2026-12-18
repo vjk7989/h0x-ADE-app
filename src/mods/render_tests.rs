@@ -17584,3 +17584,40 @@ fn settings_remote_browser_login_revoked_zero_or_missing_has_no_toast_and_one_is
     assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "off", "--json"]], "{:?}", c.cores);
     assert!(c.effects.iter().all(|(n, _)| n != "notify"), "{:?}", c.effects);
 }
+
+// SEC-SHOW-2: the shield badge on an agent's row, from `guard` / `guard_seen`.
+#[gpui::test]
+fn an_agent_row_shows_a_shield_badge_only_while_calls_were_blocked(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let tree_for = |cx: &mut TestAppContext, guard: Option<u64>, seen: u64, state: Option<&str>| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        if let Some(g) = guard {
+            values.get_mut("agents").unwrap()[0]["guard"] = json!(g);
+            values.get_mut("agents").unwrap()[0]["guard_seen"] = json!(seen);
+        }
+        if let Some(s) = state {
+            values.get_mut("terminals").unwrap()[0]["state"] = json!(s);
+        }
+        describe_with_values(cx, &staged, "mods/agents", values, None).unwrap()
+    };
+    let badge = "\u{26e8} ";
+    // No label, or 0 blocked: no badge.
+    assert!(!tree_for(cx, None, 0, None).contains(badge));
+    assert!(!tree_for(cx, Some(0), 0, None).contains(badge));
+    // Unseen: the badge shows the count; seen == guard: still shown, in another colour.
+    let unseen = tree_for(cx, Some(3), 0, None);
+    let seen = tree_for(cx, Some(3), 3, None);
+    assert!(unseen.contains(":id[Str(\"guard-t1\")]") && unseen.contains(&format!("{badge}3")), "{unseen}");
+    assert!(seen.contains(&format!("{badge}3")), "{seen}");
+    assert_ne!(unseen, seen, "seen blocks are muted");
+    // The biggest count formats without overflow or a panic.
+    assert!(tree_for(cx, Some(u64::MAX), 0, None).contains(badge));
+    // A remote terminal (t2, in the fixture) shows it too, and so does a row whose terminal ended.
+    assert!(tree_for(cx, Some(1), 0, Some("exited")).contains(&format!("{badge}1")));
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("agents").unwrap()[1]["guard"] = json!(2);
+    values.get_mut("agents").unwrap()[1]["guard_seen"] = json!(0);
+    let remote = describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
+    assert!(remote.contains(":id[Str(\"guard-t2\")]") && remote.contains(&format!("{badge}2")), "{remote}");
+}

@@ -220,6 +220,13 @@ export default class Agents extends View {
       .child(this.status(t, { status: st }, compact));
   }
 
+  // SEC-SHOW-2: calls the Safe agents guard blocked here; loud while some are unseen, muted after.
+  guardBadge(t, a) {
+    const n = a.guard ?? 0;
+    if (!(n > 0)) return null;
+    return div().id(`guard-${a.address}`).flex_none().text_size(10.5).text_color(n > (a.guard_seen ?? 0) ? t.blocked : t.dim).tooltip(`${n} calls blocked by Safe agents`).child(`\u26e8 ${n}`);
+  }
+
   // compact: a ! for blocked where a header already says "Needs you".
   status(t, a, compact = false) {
     const color = t[a.status] ?? t.dim;
@@ -391,6 +398,7 @@ export default class Agents extends View {
         .when(this.hovered === a.address, el => el.child(pin))
         .when(a.status === "working", el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyVerb(a.address, workingSince.get(a.tab) ?? null, now))))
         .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+        .when(a.guard > 0, el => el.child(this.guardBadge(t, a)))
         .child(this.status(t, a, byPriority && !isPinned));
     };
 

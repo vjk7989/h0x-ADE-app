@@ -201,6 +201,9 @@ export interface AgentInfo {
   title: string;
   /** Higher = changed more recently. */
   seq: number;
+  /** Tool calls the Safe agents guard blocked here, and how many of them have been seen. */
+  guard: number;
+  guard_seen: number;
   /** Pinned with `terminal.pin`, on any HyperOx client. */
   pinned: boolean;
   focused: boolean;
