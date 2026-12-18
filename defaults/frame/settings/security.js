@@ -456,9 +456,10 @@ export function profileSecurity(view, t) {
   const note = (id, text, color) => noteOf(t, id, text, color);
   if (p.state === null) return card.child(note("st-prof-sec-reading", "Reading…"));
   if (p.state === "off") {
-    return card.child(h_flex().pt(6).gap(10).items_center()
+    card.child(h_flex().pt(6).gap(10).items_center()
       .child(div().flex_1().text_size(12.5).line_height("18px").text_color(t.muted).child("Safe agents is off or not installed."))
       .child(view.button(t, "st-prof-sec-settings", "Open Security", (_e, cx) => view.openSection("security", cx), "arrow-right")));
+    return sessionBlock(view, t, card); // review needs only the tool; a missing one says so on a press
   }
   if (p.state === "unavailable") return card.child(note("st-prof-sec-old", p.err ? `Couldn't read the log. ${p.err}` : "Update HyperOx core to see this."));
   const calls = p.calls;
@@ -497,7 +498,8 @@ function activeSession() {
   const f = focused();
   const label = f?.terminal ? terminals().find((x) => x.address === f.terminal)?.labels?.["h0x.session"] : null;
   const id = typeof label === "string" ? SESSION.exec(label)?.[1] : null;
-  return id ? { id, cwd: f.cwd || home() } : null;
+  if (!id) return null;
+  return f.terminal.includes("/") ? { remote: true } : { id, cwd: f.cwd || home() }; // a remote address has a machine/ prefix
 }
 
 // A failed `safe review|scrub`: the kind of error and its message.
@@ -513,13 +515,13 @@ function sessionFailure(r) {
 
 // One `safe review|scrub` for a session; a second press while it runs does nothing.
 function sessionRun(view, cx, what, session) {
-  const rec = (view.sec.rev[session.id] ??= { busy: null, review: null, scrub: null, err: null });
-  if (rec.busy) return;
-  rec.busy = what;
-  rec.err = null;
+  const rec = (view.sec.rev[session.id] ??= { busy: {}, review: null, scrub: null, err: null });
+  if (rec.busy[what]) return;
+  rec.busy[what] = true;
+  if (rec.err?.what === what) rec.err = null;
   cx.spawn(async (cx) => {
     try {
-      const r = await core(["safe", what, "--session", session.id, "--cwd", session.cwd, "--json"]);
+      const r = await core(["safe", what, `--session=${session.id}`, `--cwd=${session.cwd}`, "--json"]);
       if (r.code !== 0) rec.err = { what, ...sessionFailure(r) };
       else {
         const json = JSON.parse(r.stdout);
@@ -531,7 +533,7 @@ function sessionRun(view, cx, what, session) {
     } catch (e) {
       rec.err = { what, kind: "other", message: e instanceof SyntaxError ? "The answer could not be read." : String(e?.message ?? e) };
     } finally {
-      rec.busy = null;
+      rec.busy[what] = false;
     }
     cx.notify();
   });
@@ -545,8 +547,9 @@ function sessionBlock(view, t, card) {
   const session = activeSession();
   card.child(div().pt(14).pb(4).text_size(12).font_semibold().text_color(t.dim).child("THIS SESSION"));
   if (!session) return card.child(note("st-prof-rv-none", "Open a Claude Code terminal to review its session.", t.muted));
+  if (session.remote) return card.child(note("st-prof-rv-remote", "Session review works on this computer's terminals only.", t.muted));
   const rec = view.sec.rev[session.id] ?? {};
-  const act = (id, label, busy, what) => (rec.busy === what ? note(`${id}-busy`, busy, t.working) : view.button(t, id, label, (_e, cx) => sessionRun(view, cx, what, session)));
+  const act = (id, label, busy, what) => (rec.busy?.[what] ? note(`${id}-busy`, busy, t.working) : view.button(t, id, label, (_e, cx) => sessionRun(view, cx, what, session)));
   card.child(h_flex().pt(6).gap(10).items_center().child(act("st-prof-rv-review", "Review session", "Reviewing\u2026", "review")).child(act("st-prof-rv-scrub", "Save a scrubbed copy", "Saving\u2026", "scrub")));
   const err = rec.err;
   if (err?.kind === "unavailable") {
@@ -561,8 +564,8 @@ function sessionBlock(view, t, card) {
   if (rv) {
     const color = (v) => (v === "high" || v === "critical" ? t.blocked : v === "medium" ? t.ansi3 : t.dim);
     card.child(note("st-prof-rv-count", `${plural(rv.findings.length, "finding")} in ${plural(rv.steps, "step")}`, t.foreground));
-    rv.findings.slice(0, LIMIT).forEach((f, i) => card.child(div().id(`st-prof-rv-row-${i}-${f.severity}`).pt(4).text_size(12.5).text_color(color(f.severity))
-      .child(`${clip(f.severity, 12)} \u00b7 ${clip(f.title, 160)} \u00b7 step ${clip(f.step, 8)}`)));
+    rv.findings.slice(0, LIMIT).forEach((f, i) => card.child(div().id(`st-prof-rv-row-${i}-${f.severity ?? "none"}`).pt(4).text_size(12.5).text_color(color(f.severity))
+      .child([clip(f.severity, 12), clip(f.title, 160) || "(no title)", Number.isInteger(f.step) && f.step >= 0 ? `step ${f.step}` : ""].filter(Boolean).join(" \u00b7 "))));
     if (rv.findings.length > LIMIT) card.child(note("st-prof-rv-more", `+${rv.findings.length - LIMIT} more`));
   }
   const sc = rec.scrub;
