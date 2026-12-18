@@ -16160,7 +16160,7 @@ fn profile_security_dropdown_lists_newest_first_with_subjects_and_the_skills_gro
         sec_call(1700000000000, json!("claude"), json!({"kind":"package", "name":"left-pad"}), "block", "C:\\Users\\me\\.ssh\\id_rsa read"),
         sec_call(1700000300000, Value::Null, json!({"kind":"mcp", "name":"github"}), "flag", "unpinned"),
         sec_call(1700000200000, json!("claude"), json!({"kind":"skill", "name":"pdf"}), "warn", "new skill"),
-        sec_call(1700000100000, json!("claude"), json!({"kind":"gizmo", "name":long}), "warn", "\u{1f600}".repeat(200))], "counts":{"block":1, "flag":1, "warn":2}});
+        sec_call(1700000100000, json!("claude"), json!({"kind":"gizmo", "name":long}), "warn", &"\u{1f600}".repeat(200))], "counts":{"block":1, "flag":1, "warn":2}});
     let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(calls))];
     let (trees, c) = profile_security(cx, &staged, Some("block"), &replies, &["st-prof-sec-all", "st-prof-sec-all"], 2);
     let open = &trees[1];
