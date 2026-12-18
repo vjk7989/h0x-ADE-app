@@ -486,6 +486,7 @@ pub struct AppWindow {
     tab_shown: bool,
     pane_history: Vec<String>,
     window_active: bool,
+    island: crate::island::Island,
     /// Whether the platform presents the window's frames (not minimized or hidden).
     window_visible: bool,
     /// The system's appearance; a layout with a light and a dark theme follows it.
@@ -599,6 +600,7 @@ impl AppWindow {
             tab_shown: true,
             pane_history: Vec::new(),
             window_active: true,
+            island: Default::default(),
             window_visible: true,
             system_dark: is_dark(window.appearance()),
             file_events,
@@ -949,6 +951,32 @@ impl AppWindow {
             mods::apply_theme(cx);
             self.refresh_mods(cx);
             window.refresh();
+        }
+        self.tend_island(window, cx);
+    }
+
+    /// Our own agents (not sub-agents, not another machine's app): address, status, since when.
+    fn island_agents(&self) -> impl Iterator<Item = (&String, &'static str, u64)> {
+        self.live
+            .iter()
+            .filter(|(a, r)| r.get("parent").and_then(Value::as_str).is_none_or(str::is_empty) && self.model.pane_of(a).is_some())
+            .filter_map(|(a, _)| Some((a, self.model.status(a)?, self.model.agents.get(a)?.since)))
+    }
+
+    /// Brings the island's window in line with the setting and the agents' states.
+    fn tend_island(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(main) = window.window_handle().downcast::<AppWindow>() else { return };
+        let counts = crate::island::count(self.island_agents().map(|(_, status, since)| (status, since)), model::now_ms());
+        let display = window.display(cx).map(|d| (d.id(), d.visible_bounds()));
+        self.island.tend(&settings::get().island, counts, display, main, cx);
+    }
+
+    /// The island was clicked: HyperOx comes forward, at the agent that has waited longest for the person, if any.
+    pub fn island_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.activate(true);
+        window.activate_window();
+        if let Some(addr) = self.island_agents().filter(|(_, status, _)| *status == "blocked").min_by_key(|(_, _, since)| *since).map(|(a, _, _)| a.clone()) {
+            self.run("agent.focus", json!({ "terminal": addr }), window, cx);
         }
     }
 
@@ -2276,6 +2304,7 @@ impl AppWindow {
             }
         }
         self.track_folders(cx);
+        self.tend_island(window, cx);
         for t in self.terms.values() {
             if self.live.get(&t.address).is_some_and(|r| r["pid"].as_u64().is_some()) {
                 t.view.update(cx, |v, cx| v.reattach_if_needed(self.core.clone(), cx));
@@ -5990,6 +6019,52 @@ mod tests {
         for other in ["", "Open", "yes", "no"] {
             assert_eq!(super::notice_terminal(&answer(Some(other))), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_island_opens_one_extra_window_when_on_and_closes_it_when_off() {
+        in_own_process("island_window");
+    }
+
+    #[gpui::test]
+    fn island_window(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("island_window") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        let set = |cx: &mut gpui::VisualTestContext, on: bool, show: settings::IslandShow| {
+            cx.update(|_, _| {
+                let mut s = (*settings::get()).clone();
+                s.island = settings::Island { on, position: settings::IslandPosition::Top, show };
+                settings::set(s);
+            });
+            cx.update(|window, cx| view.update(cx, |this, cx| this.tend_island(window, cx)));
+        };
+        let windows = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| cx.windows().len());
+        let before = windows(cx);
+        // Off: no window, whatever the agents do.
+        set(cx, false, settings::IslandShow::Always);
+        assert_eq!(windows(cx), before);
+        // On and always: exactly one more, and no more however often it is tended.
+        set(cx, true, settings::IslandShow::Always);
+        set(cx, true, settings::IslandShow::Always);
+        assert_eq!(windows(cx), before + 1);
+        assert!(view.update(cx, |this, _| this.island.is_open()));
+        // Only when an agent needs me, and none does: closed. One blocked: open again.
+        set(cx, true, settings::IslandShow::NeedsMe);
+        assert_eq!(windows(cx), before);
+        view.update(cx, |this, _| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.live.insert("t1".into(), json!({}));
+            this.model.set_word("t1", Some("blocked".into()), None, false);
+        });
+        set(cx, true, settings::IslandShow::NeedsMe);
+        assert_eq!(windows(cx), before + 1);
+        // Turned off: closed.
+        set(cx, false, settings::IslandShow::NeedsMe);
+        assert_eq!(windows(cx), before);
+        assert!(!view.update(cx, |this, _| this.island.is_open()));
     }
 
     #[test]

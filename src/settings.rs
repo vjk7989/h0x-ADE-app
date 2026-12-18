@@ -387,6 +387,7 @@ pub struct Person {
     pub zoom: f32,
     pub sounds: Sounds,
     pub notifications: Notifications,
+    pub island: Island,
     /// The h0x-core to use, when it isn't where HyperOx looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -597,6 +598,7 @@ impl Default for Person {
             zoom: 1.0,
             sounds: Sounds::default(),
             notifications: Notifications::default(),
+            island: Island::default(),
             core: None,
             font: None,
             font_size: None,
@@ -661,6 +663,7 @@ pub struct Settings {
     pub option_as_alt: OptionAsAlt,
     pub sounds: Sounds,
     pub notifications: Notifications,
+    pub island: Island,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -696,6 +699,40 @@ impl Default for Notifications {
     }
 }
 
+/// The island: a small always-on-top capsule counting the agents that need you,
+/// work or are done. `show`: always, or only while one needs you.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Island {
+    pub on: bool,
+    pub position: IslandPosition,
+    pub show: IslandShow,
+}
+
+impl Default for Island {
+    fn default() -> Self {
+        Island { on: false, position: IslandPosition::Top, show: IslandShow::NeedsMe }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IslandPosition {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandShow {
+    Always,
+    #[default]
+    NeedsMe,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -724,6 +761,7 @@ impl Default for Settings {
             option_as_alt: OptionAsAlt::Auto,
             sounds: Sounds::default(),
             notifications: Notifications::default(),
+            island: Island::default(),
         }
     }
 }
@@ -760,6 +798,7 @@ impl Settings {
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
             notifications: person.notifications.clone(),
+            island: person.island.clone(),
             clipboard_write: person.clipboard_write,
             check_updates: person.check_updates,
             share_analytics: person.share_analytics,
@@ -1038,6 +1077,23 @@ pub const DEFAULT_FONT: &str = "JetBrains Mono";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn island_is_off_by_default_and_an_old_file_without_it_loads() {
+        let old: Person = serde_json::from_str(r#"{"zoom":1.5,"notifications":{"desktop":false}}"#).unwrap();
+        assert_eq!(old.island, Island { on: false, position: IslandPosition::Top, show: IslandShow::NeedsMe });
+        assert_eq!(old.island, Island::default());
+        assert!(!Settings::compose(&old, &crate::layout::Look::default(), true).island.on);
+        let partial: Person = serde_json::from_str(r#"{"island":{"on":true}}"#).unwrap();
+        assert_eq!(partial.island, Island { on: true, ..Island::default() });
+        let set: Person = serde_json::from_str(r#"{"island":{"on":true,"position":"left","show":"always"}}"#).unwrap();
+        let island = Settings::compose(&set, &crate::layout::Look::default(), true).island;
+        assert_eq!((island.on, island.position, island.show), (true, IslandPosition::Left, IslandShow::Always));
+        let back: Person = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(back.island, set.island);
+        assert!(serde_json::from_str::<Person>(r#"{"island":{"position":"middle"}}"#).is_err());
+        assert!(serde_json::from_str::<Person>(r#"{"island":{"show":"never"}}"#).is_err());
+    }
+
     #[test]
     fn desktop_notifications_default_on_and_an_old_file_without_the_key_loads() {
         use super::*;
