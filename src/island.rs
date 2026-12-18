@@ -334,9 +334,13 @@ mod tests {
         assert_eq!(says(c(1, 1, 1)), ["● 1 needs you", "◐ 1 working", "✓ 1 done"]);
         assert_eq!(says(c(0, 1, 0)), ["◐ 1 working"]);
         assert_eq!(says(c(999, 0, 0)), ["● 999 need you"]);
-        assert_eq!(says(c(1000, 1000, 1000)), ["● 1000 need you", "◐ 1000 working", "✓ 1000 done"]);
-        // More digits never make it narrower, and each segment adds width.
-        assert!(width(c(1000, 0, 0)) > width(c(999, 0, 0)));
+        // Past 999 each count reads "999+".
+        assert_eq!(says(c(1000, 1000, 1000)), ["● 999+ need you", "◐ 999+ working", "✓ 999+ done"]);
+        assert_eq!(says(c(usize::MAX, usize::MAX, usize::MAX)), ["● 999+ need you", "◐ 999+ working", "✓ 999+ done"]);
+        // The cap keeps the width fixed past 999; more digits never make it narrower; each segment adds width.
+        assert_eq!(width(c(1000, 0, 0)), width(c(9999, 0, 0)));
+        assert_eq!(width(c(1000, 0, 0)), width(c(usize::MAX, 0, 0)));
+        assert!(width(c(999, 0, 0)) <= width(c(1000, 0, 0)));
         assert!(width(c(999, 0, 0)) > width(c(9, 0, 0)));
         assert!(width(c(1, 1, 0)) > width(c(1, 0, 0)));
         // "all clear" alone still has a capsule wide enough for the icon.
