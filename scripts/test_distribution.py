@@ -409,7 +409,7 @@ printf 'dev PATH added' >> "$3"''')
         checkout = self.bin / "checkout"
         for path in [
             "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES", "scripts/package",
-            "assets/icons/h0x-ade-icon.svg", "assets/icons/h0x-ade.ico", "assets/icons/HyperOx.icns",
+            "assets/icons/h0x-ade-icon.svg", "assets/icons/h0x-ade.ico", "assets/icons/h0x-ade-notify.png", "assets/icons/HyperOx.icns",
         ]:
             destination = checkout / path
             destination.parent.mkdir(parents=True, exist_ok=True)

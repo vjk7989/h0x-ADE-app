@@ -2351,9 +2351,32 @@ impl AppWindow {
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
         if wants_desktop_notice(window.is_window_active(), looking, settings::get().notifications.desktop) {
-            crate::os_notice::show(&title, place.as_deref().unwrap_or(""));
+            let body = place.as_deref().unwrap_or("");
+            // macOS keeps osascript: GPUI's notifications there need an app bundle and the person's OK.
+            #[cfg(target_os = "macos")]
+            crate::os_notice::show(&title, body);
+            // The tag is the terminal: a newer notice for it replaces the older, and a click comes back to `notice_answered`.
+            #[cfg(not(target_os = "macos"))]
+            cx.show_system_notification(SystemNotification {
+                tag: addr.to_owned().into(),
+                title: title.clone().into(),
+                body: body.to_owned().into(),
+                actions: vec![SystemNotificationAction { id: NOTICE_OPEN.into(), label: "Open".into() }],
+            });
         }
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
+    }
+
+    /// A desktop notice was clicked or its Open pressed: HyperOx comes forward and goes to that terminal.
+    pub fn notice_answered(&mut self, response: &SystemNotificationResponse, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(addr) = notice_terminal(response) else { return };
+        cx.activate(true);
+        window.activate_window();
+        if self.live.contains_key(addr) {
+            self.run("agent.focus", json!({ "terminal": addr }), window, cx);
+        } else {
+            self.layout_notice("That terminal has ended", "", window, cx);
+        }
     }
 
     /// Keeps the model true to core, on every listing: drops panes whose terminal
@@ -5928,6 +5951,14 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
     }
 }
 
+/// The id of a desktop notice's button.
+const NOTICE_OPEN: &str = "open";
+
+/// The terminal a response is about: a click on the notice or its Open button; anything else is not ours.
+fn notice_terminal(response: &SystemNotificationResponse) -> Option<&str> {
+    matches!(response.action_id.as_deref(), None | Some(NOTICE_OPEN)).then_some(response.tag.as_ref())
+}
+
 /// A system notification only when HyperOx isn't the active window (the in-app
 /// toast covers that), they aren't looking at the agent, and the setting is on.
 fn wants_desktop_notice(window_active: bool, looking: bool, setting: bool) -> bool {
@@ -5948,6 +5979,152 @@ mod tests {
                     assert_eq!(super::wants_desktop_notice(active, looking, setting), want, "{active} {looking} {setting}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_notice_and_its_open_button_are_the_same_and_other_buttons_are_not_ours() {
+        let answer = |action: Option<&str>| super::SystemNotificationResponse { tag: "t1".into(), action_id: action.map(|a| a.to_owned().into()) };
+        assert_eq!(super::notice_terminal(&answer(None)), Some("t1"));
+        assert_eq!(super::notice_terminal(&answer(Some("open"))), Some("t1"));
+        for other in ["", "Open", "yes", "no"] {
+            assert_eq!(super::notice_terminal(&answer(Some(other))), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn an_answered_notice_raises_the_window_and_goes_to_its_terminal_or_says_it_ended() {
+        in_own_process("notice_answered");
+    }
+
+    #[gpui::test]
+    fn notice_answered(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("notice_answered") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.sync(window, cx);
+            this.live.insert("t1".into(), json!({}));
+        }));
+        let answer = |tag: &str, action: Option<&str>| super::SystemNotificationResponse { tag: tag.to_owned().into(), action_id: action.map(|a| a.to_owned().into()) };
+        let toasts = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count());
+        let before = toasts(cx);
+        // The notice and its Open button go to the terminal, the same way, with no toast.
+        for action in [None, Some("open")] {
+            view.update(cx, |this, _| this.agent = None);
+            cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&answer("t1", action), window, cx)));
+            assert_eq!(view.update(cx, |this, _| this.agent.clone()), Some("t1".to_owned()), "{action:?}");
+            assert_eq!(toasts(cx), before, "{action:?}");
+        }
+        // A terminal that ended: nowhere to go, and a toast says so.
+        for action in [None, Some("open")] {
+            view.update(cx, |this, _| this.agent = None);
+            let shown = toasts(cx);
+            cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&answer("t9", action), window, cx)));
+            assert_eq!(view.update(cx, |this, _| this.agent.clone()), None, "{action:?}");
+            assert_eq!(toasts(cx), shown + 1, "{action:?}");
+        }
+        // A button that is not ours does nothing.
+        let shown = toasts(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&answer("t9", Some("yes")), window, cx)));
+        assert_eq!(toasts(cx), shown);
+    }
+
+    #[test]
+    fn a_notice_hands_back_any_terminal_address_as_is_and_only_the_exact_open_id_counts() {
+        let answer = |tag: &str, action: Option<&str>| super::SystemNotificationResponse { tag: tag.to_owned().into(), action_id: action.map(|a| a.to_owned().into()) };
+        let long = "t".repeat(10_000);
+        for tag in ["machine/t3", "", "t\"1' <&>", "Zoë/日本-🦀", r"\\?\UNC\host\t1", long.as_str()] {
+            assert_eq!(super::notice_terminal(&answer(tag, None)), Some(tag), "{tag:?}");
+            assert_eq!(super::notice_terminal(&answer(tag, Some("open"))), Some(tag), "{tag:?}");
+            for other in ["OPEN", " open", "open ", "open\0", tag] {
+                if other != "open" {
+                    assert_eq!(super::notice_terminal(&answer(tag, Some(other))), None, "{tag:?} {other:?}");
+                }
+            }
+        }
+    }
+
+    /// N-2: a desktop notice carries its terminal as the tag, the in-app toast's title and body
+    /// and one Open button; a newer one for the same terminal replaces it; answering it raises
+    /// the window and goes to that terminal, remote or oddly named. macOS keeps osascript.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_desktop_notice_is_tagged_with_its_terminal_and_its_answer_comes_back_there() {
+        in_own_process("desktop_notice_round_trip");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn desktop_notice_round_trip(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("desktop_notice_round_trip") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        let (remote, odd) = ("machine/t3", "machine/t\"4' 日本 <&>");
+        let name = format!("Claude & <Co> \"x\" 'y' {}", "n".repeat(2_000));
+        cx.update(|_, cx| {
+            cx.set_app_identity(crate::os_notice::APP_ID, "HyperOx");
+            let mut quiet = (*crate::settings::get()).clone();
+            quiet.sounds.enabled = false;
+            crate::settings::set(quiet);
+        });
+        view.update(cx, |this, _| {
+            this.model.add_space("sp1", "Zoë & <co>", "/tmp", crate::model::Tab::new("tb1", "Fix \"it\" 'now'", "p1", remote));
+            this.live.insert(remote.into(), json!({ "name": name }));
+            this.live.insert(odd.into(), json!({}));
+        });
+        cx.deactivate_window();
+        let toasts = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count());
+        let before = toasts(cx);
+        for (addr, kind) in [(remote, crate::model::Alert::Blocked), (remote, crate::model::Alert::Done), (odd, crate::model::Alert::Done)] {
+            cx.update(|window, cx| view.update(cx, |this, cx| this.alert(addr, kind, false, window, cx)));
+        }
+        // The in-app toast still shows for each.
+        assert_eq!(toasts(cx), before + 3);
+        let open = vec![super::SystemNotificationAction { id: "open".into(), label: "Open".into() }];
+        let notice = |tag: &str, title: String, body: &str| super::SystemNotification { tag: tag.to_owned().into(), title: title.into(), body: body.to_owned().into(), actions: open.clone() };
+        let place = "Zoë & <co> / Fix \"it\" 'now'";
+        assert_eq!(
+            cx.shown_system_notifications(),
+            [notice(remote, format!("{name} needs you"), place), notice(remote, format!("{name} finished"), place), notice(odd, "An agent finished".into(), "")]
+        );
+        // One per terminal: the newer notice replaced the older under the same tag.
+        assert_eq!(cx.delivered_system_notifications(), [notice(remote, format!("{name} finished"), place), notice(odd, "An agent finished".into(), "")]);
+        // Answering hands the tag back: the window comes forward at that terminal, with no extra toast.
+        for delivered in cx.delivered_system_notifications() {
+            for action in [None, Some(delivered.actions[0].id.clone())] {
+                cx.deactivate_window();
+                view.update(cx, |this, _| this.agent = None);
+                let shown = toasts(cx);
+                let response = super::SystemNotificationResponse { tag: delivered.tag.clone(), action_id: action.clone() };
+                cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&response, window, cx)));
+                // The platform reports the new active state from a task of its own.
+                cx.run_until_parked();
+                assert_eq!(view.update(cx, |this, _| this.agent.clone()), Some(delivered.tag.to_string()), "{action:?}");
+                assert!(cx.update(|window, _| window.is_window_active()), "{:?} {action:?}", delivered.tag);
+                assert_eq!(toasts(cx), shown);
+            }
+        }
+        // The remote terminal ended, or an empty tag: the window still comes forward, and a toast says so.
+        view.update(cx, |this, _| {
+            this.live.remove(remote);
+        });
+        for tag in [remote, ""] {
+            cx.deactivate_window();
+            view.update(cx, |this, _| this.agent = None);
+            let shown = toasts(cx);
+            let response = super::SystemNotificationResponse { tag: tag.into(), action_id: None };
+            cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&response, window, cx)));
+            // The platform reports the new active state from a task of its own.
+            cx.run_until_parked();
+            assert_eq!(view.update(cx, |this, _| this.agent.clone()), None, "{tag:?}");
+            assert!(cx.update(|window, _| window.is_window_active()), "{tag:?}");
+            assert_eq!(toasts(cx), shown + 1, "{tag:?}");
         }
     }
 
