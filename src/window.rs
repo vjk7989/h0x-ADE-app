@@ -6003,7 +6003,7 @@ mod tests {
         if !running_alone("notice_answered") {
             return;
         }
-        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
         cx.update(|window, cx| view.update(cx, |this, cx| {
             this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
             this.sync(window, cx);
@@ -6064,7 +6064,7 @@ mod tests {
         if !running_alone("desktop_notice_round_trip") {
             return;
         }
-        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
         let (remote, odd) = ("machine/t3", "machine/t\"4' 日本 <&>");
         let name = format!("Claude & <Co> \"x\" 'y' {}", "n".repeat(2_000));
         cx.update(|_, cx| {

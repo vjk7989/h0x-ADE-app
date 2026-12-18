@@ -53,7 +53,7 @@ mod shortcut {
             Storage::{EnhancedStorage::PKEY_AppUserModel_ID, FileSystem::WIN32_FIND_DATAW},
             System::Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
-                STGM_READ, StructuredStorage::PROPVARIANT,
+                STGM_READWRITE, StructuredStorage::PROPVARIANT,
             },
             UI::Shell::{IShellLinkW, PropertiesSystem::IPropertyStore, SLGP_RAWPATH, ShellLink},
         },
@@ -141,7 +141,7 @@ mod shortcut {
         let store: IPropertyStore = link.cast().map_err(io::Error::other)?;
         let path_w = HSTRING::from(path.as_os_str());
         let current = if path.exists() {
-            com(unsafe { file.Load(&path_w, STGM_READ) })?;
+            com(unsafe { file.Load(&path_w, STGM_READWRITE) })?;
             Some(read(&link, &store)?)
         } else {
             None
@@ -169,6 +169,7 @@ mod shortcut {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use windows::Win32::System::Com::STGM_READ;
 
         const EXE: &str = "C:\\Users\\Zoë 日本\\AppData\\Local\\Programs\\HyperOx App\\h0x-ade.exe";
 
