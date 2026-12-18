@@ -55,7 +55,8 @@ const FLAG = "#fb923c";
 
 export function securityInit(view) {
   view.sec = { mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null,
-    skillScan: false, sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, shown: false } };
+    skillScan: false, prof: { state: null, calls: [], counts: null, open: false, loading: false, skills: false },
+    sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, shown: false } };
   // What the page's controls do, by name.
   view.sec.install = (cx) => securityInstall(view, cx);
   view.sec.refresh = (cx) => securityRefresh(view, cx);
@@ -367,6 +368,12 @@ function skillsSection(view, t, page) {
       : view.button(t, "st-sk-install", "Install SkillSpector", (_e, cx) => k.install(cx))));
   }
   if (!r) return page.child(k.error ? div() : note("st-sk-reading", "Reading skills report…"));
+  return skillRows(view, t, page, r);
+}
+
+// The skill rows, the MCP row and the report notes, under a section that already read `r`.
+function skillRows(view, t, page, r) {
+  const note = (id, text, color) => noteOf(t, id, text, color);
   // At most MAX_ROWS skill rows, red first, then yellow, then the rest (by name); ids keep the report's own index.
   const rank = (c) => (c === "red" ? 0 : c === "yellow" ? 1 : 2);
   const all = (Array.isArray(r.skills) ? r.skills : []).map((sk, i) => ({ sk, i, name: String(sk?.name ?? "") }));
@@ -376,4 +383,96 @@ function skillsSection(view, t, page) {
   page.child(skillRow(view, t, "mcp", "MCP servers", r.mcp?.color ?? "none", r.mcp?.findings, null));
   for (const n of Array.isArray(r.notes) ? r.notes : []) page.child(note(`st-sk-note-${n?.id ?? ""}`, String(n?.title ?? "")));
   return page;
+}
+
+// Settings > Profile: "Agent security", the counts of what was blocked and, in a drop-down, every logged call.
+const PROFILE_ROWS = 200;
+const COUNT_KEYS = [["block", "blocked"], ["flag", "flagged"], ["warn", "suspicious"]];
+// At most `n` characters (code points), then an ellipsis.
+const clip = (v, n) => { const a = Array.from(String(v ?? "")); return a.length > n ? `${a.slice(0, n - 1).join("")}\u2026` : a.join(""); };
+
+/** Reads the mode, the status and the latest calls for the Profile card; the drop-down (`withSkills`) also reads the skills report. */
+export function profileSecurityLoad(view, cx, withSkills = false) {
+  const p = view.sec.prof;
+  if (p.loading) { p.skills = p.skills || withSkills; return; } // the round under way also reads the skills when the drop-down opened meanwhile
+  p.loading = true;
+  p.skills = withSkills;
+  cx.spawn(async (cx) => {
+    try {
+      let state = "off";
+      const mode = await readMode();
+      let installed = false;
+      if (mode !== "off") {
+        try {
+          const r = await core(["safe", "status", "--json"]);
+          if (r.code === 0) installed = JSON.parse(r.stdout)?.installed === true;
+        } catch {}
+      }
+      if (installed) {
+        state = "unavailable"; // a core without `safe calls`, or an unreadable answer
+        try {
+          const r = await core(["safe", "calls", "--json", "--limit", String(PROFILE_ROWS)]);
+          const json = r.code === 0 ? JSON.parse(r.stdout) : null;
+          if (Array.isArray(json?.calls)) {
+            p.calls = json.calls.filter((c) => c !== null && typeof c === "object");
+            p.counts = json.counts !== null && typeof json.counts === "object" ? json.counts : null; // an older core sends none
+            state = "ok";
+          }
+        } catch {}
+        if (p.skills && state === "ok") await readSkills(view.sec.sk);
+      }
+      p.state = state;
+    } finally {
+      p.loading = false;
+    }
+    cx.notify();
+  });
+}
+
+const SUBJECT = { mcp: "mcp", skill: "skill", program: "program", package: "package", host: "host", tool: "tool" };
+const subjectOf = (c) => {
+  const s = c.subject;
+  if (s === null || typeof s !== "object" || !s.name) return "";
+  return `${SUBJECT[s.kind] ?? clip(s.kind, 12)} ${clip(s.name, 40)}`.trim();
+};
+
+/** The Profile card; `p` is view.sec.prof. */
+export function profileSecurity(view, t) {
+  const p = view.sec.prof;
+  const card = v_flex().id("st-prof-sec").w_full().child(view.subheading(t, "Agent security"));
+  const note = (id, text, color) => noteOf(t, id, text, color);
+  if (p.state === null) return card.child(note("st-prof-sec-reading", "Reading…"));
+  if (p.state === "off") {
+    return card.child(h_flex().pt(6).gap(10).items_center()
+      .child(div().flex_1().text_size(12.5).line_height("18px").text_color(t.muted).child("Safe agents is off or not installed."))
+      .child(view.button(t, "st-prof-sec-settings", "Open Security", (_e, cx) => view.openSection("security", cx), "arrow-right")));
+  }
+  if (p.state === "unavailable") return card.child(note("st-prof-sec-old", "Update HyperOx core to see this."));
+  const calls = p.calls;
+  const counted = (k) => (p.counts ? Number(p.counts[k]) || 0 : calls.filter((c) => c.verdict === k).length);
+  card.child(div().id("st-prof-sec-counts").pt(6).text_size(13).text_color(t.foreground)
+    .child(COUNT_KEYS.map(([k, name]) => `${counted(k)} ${name}`).join(" \u00b7 ") + (p.counts ? "" : " (recent)")));
+  card.child(h_flex().pt(6).child(view.button(t, "st-prof-sec-all", p.open ? "Hide all" : "Show all", (_e, cx) => {
+    p.open = !p.open;
+    if (p.open) profileSecurityLoad(view, cx, true);
+    cx.notify();
+  })));
+  if (!p.open) return card;
+  if (!calls.length) card.child(note("st-prof-sec-empty", "Nothing logged yet"));
+  const color = (v) => (v === "block" ? t.blocked : v === "flag" ? FLAG : t.ansi3);
+  [...calls].sort((a, b) => (Number(b.time_ms) || 0) - (Number(a.time_ms) || 0)).slice(0, PROFILE_ROWS).forEach((c, i) => {
+    card.child(v_flex().id(`st-prof-sec-row-${i}-${c.verdict}`).py(6).gap(2).border_b(1).border_color(t.border)
+      .child(h_flex().gap(8).text_size(12.5)
+        .child(div().text_color(t.dim).child(when(c.time_ms)))
+        .child(div().text_color(t.foreground).child(clip(c.agent ?? "Claude Code", 24)))
+        .child(div().text_color(t.foreground).child(subjectOf(c)))
+        .child(div().text_color(t.muted).child(clip(c.tool, 24)))
+        .child(div().font_semibold().text_color(color(c.verdict)).child(String(c.verdict ?? ""))))
+      .child(div().text_size(12.5).text_color(t.dim).child(clip(c.finding, 160))));
+  });
+  card.child(div().pt(14).pb(4).text_size(12).font_semibold().text_color(t.dim).child("SKILLS & MCP CHECK"));
+  const k = view.sec.sk;
+  if (k.old) return card.child(note("st-prof-sk-old", "Update HyperOx core"));
+  if (k.error) return card.child(note("st-prof-sk-error", k.error, t.blocked));
+  return k.report ? skillRows(view, t, card, k.report) : card.child(note("st-prof-sk-reading", "Reading skills report\u2026"));
 }

@@ -16117,6 +16117,113 @@ fn security_polls_every_five_seconds_and_never_while_a_round_is_running(cx: &mut
     assert_eq!(safe_calls(&calls, "status"), 2, "{:?}", calls.borrow().cores);
 }
 
+// Settings -> Profile: the Agent security card (sec-profile) --------------------------------------------------------
+
+fn profile_security(cx: &mut TestAppContext, staged: &Staged, mode: Option<&str>, replies: &[(&str, Value)], buttons: &[&str], presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+    let one = account_value(&[("u1", "google.com", "vijay")], Some("u1"));
+    let mut values = profile_values(one);
+    let config = mode.map(|m| format!("safe_agents = \"{m}\"\n"));
+    let files: Vec<(&str, &str)> = config.as_deref().map(|f| (CORE_CONFIG, f)).into_iter().collect();
+    let mut replies = replies.to_vec();
+    if !replies.iter().any(|(k, _)| k.starts_with("skills")) {
+        replies.push(("skills report", skills_report(json!([skill("pdf", "red", json!([{"id":"x","severity":"high","title":"runs a download"}]))]), "none", json!([]), json!([]))));
+    }
+    describe_pressing_replying(cx, staged, "frame/settings", values, None, &files, &replies, &skills_buttons(buttons), presses)
+}
+
+fn sec_call(time_ms: i64, agent: Value, subject: Value, verdict: &str, finding: &str) -> Value {
+    json!({"time_ms":time_ms, "terminal":"t1", "agent":agent, "tool":"Bash", "command":"masked", "verdict":verdict, "finding":finding, "subject":subject})
+}
+
+#[gpui::test]
+fn profile_security_shows_the_counts_closed_and_reads_the_calls_once(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let calls = json!({"calls":[sec_call(1700000000000, json!("claude"), json!({"kind":"package", "name":"left-pad"}), "block", "bad package")], "counts":{"block":2, "flag":1, "warn":3}});
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(calls))];
+    let (trees, c) = profile_security(cx, &staged, Some("log"), &replies, &[], 1);
+    for want in ["Agent security", "st-prof-sec-counts", "2 blocked \u{b7} 1 flagged \u{b7} 3 suspicious", "st-prof-sec-all", "Show all"] {
+        assert!(trees[1].contains(want), "{want}: {}", trees[1]);
+    }
+    assert!(!trees[1].contains("(recent)") && !trees[1].contains("st-prof-sec-row-") && !trees[1].contains("SKILLS & MCP CHECK"), "closed by default: {}", trees[1]);
+    assert_eq!(safe_calls(&c, "calls"), 1, "{:?}", c.borrow().cores);
+    assert!(c.borrow().cores.iter().any(|a| a == &["safe", "calls", "--json", "--limit", "200"]), "{:?}", c.borrow().cores);
+    assert_eq!(skills_calls(&c, "report"), 0, "{:?}", c.borrow().cores);
+}
+
+#[gpui::test]
+fn profile_security_dropdown_lists_newest_first_with_subjects_and_the_skills_group(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = "n".repeat(80);
+    let calls = json!({"calls":[
+        sec_call(1700000000000, json!("claude"), json!({"kind":"package", "name":"left-pad"}), "block", "C:\\Users\\me\\.ssh\\id_rsa read"),
+        sec_call(1700000300000, Value::Null, json!({"kind":"mcp", "name":"github"}), "flag", "unpinned"),
+        sec_call(1700000200000, json!("claude"), json!({"kind":"skill", "name":"pdf"}), "warn", "new skill"),
+        sec_call(1700000100000, json!("claude"), json!({"kind":"gizmo", "name":long}), "warn", "\u{1f600}".repeat(200))], "counts":{"block":1, "flag":1, "warn":2}});
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(calls))];
+    let (trees, c) = profile_security(cx, &staged, Some("block"), &replies, &["st-prof-sec-all", "st-prof-sec-all"], 2);
+    let open = &trees[1];
+    for want in ["Hide all", "package left-pad", "mcp github", "skill pdf", "gizmo ", "Claude Code", "Users", "id_rsa read", "SKILLS & MCP CHECK", "runs a download", "\u{2026}"] {
+        assert!(open.contains(want), "{want}: {open}");
+    }
+    assert!(!open.contains(&long) && !open.contains(&"\u{1f600}".repeat(200)), "long text is cut: {open}");
+    let at = |id: &str| open.find(id).unwrap_or_else(|| panic!("{id}: {open}"));
+    assert!(at("mcp github") < at("skill pdf") && at("skill pdf") < at("gizmo ") && at("gizmo ") < at("package left-pad"), "newest first: {open}");
+    assert_eq!(safe_calls(&c, "calls"), 2, "read again when it opens: {:?}", c.borrow().cores);
+    assert_eq!(skills_calls(&c, "report"), 1, "{:?}", c.borrow().cores);
+    assert!(!trees[2].contains("st-prof-sec-row-") && trees[2].contains("Show all") && trees[2].contains("1 blocked"), "closes again: {}", trees[2]);
+}
+
+#[gpui::test]
+fn profile_security_counts_from_the_list_for_an_old_core_and_says_when_empty(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // No counts and no subject: counted from the list and labelled.
+    let old = json!({"calls":[
+        {"time_ms":1700000000000i64, "terminal":null, "agent":null, "tool":"Bash", "command":"x", "verdict":"block", "finding":"f"},
+        {"time_ms":1700000001000i64, "terminal":null, "agent":null, "tool":"Bash", "command":"x", "verdict":"warn", "finding":"g"}]});
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(old))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    assert!(trees[1].contains("1 blocked \u{b7} 0 flagged \u{b7} 1 suspicious (recent)") && trees[1].contains("st-prof-sec-row-1-block"), "{}", trees[1]);
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[], "counts":{"block":0, "flag":0, "warn":0}})))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    assert!(trees[1].contains("0 blocked \u{b7} 0 flagged \u{b7} 0 suspicious") && trees[1].contains("Nothing logged yet"), "{}", trees[1]);
+}
+
+#[gpui::test]
+fn profile_security_caps_the_rows_at_200(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let list: Vec<Value> = (0..230).map(|i| sec_call(1700000000000 + i, json!("claude"), json!({"kind":"host", "name":"example.com"}), "flag", "f")).collect();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":230, "warn":0}})))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    assert!(trees[1].contains("230 flagged"), "{}", trees[1]);
+    assert_eq!(trees[1].matches("\"st-prof-sec-row-").count(), 200, "{}", trees[1]);
+    assert!(trees[1].contains("st-prof-sec-row-199-flag") && !trees[1].contains("st-prof-sec-row-200-flag"));
+}
+
+#[gpui::test]
+fn profile_security_points_to_settings_when_off_not_installed_or_the_core_is_old(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let installed = safe_status(true, Value::Null);
+    let missing = safe_status(false, Value::Null);
+    let no_calls = json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'calls'"});
+    for (label, mode, replies, line) in [
+        ("off", None, vec![("safe status", installed.clone()), ("safe calls", core_ok(json!({"calls":[]})))], "st-prof-sec-settings"),
+        ("not installed", Some("log"), vec![("safe status", missing)], "st-prof-sec-settings"),
+        ("old core", Some("log"), vec![("safe status", installed), ("safe calls", no_calls)], "Update HyperOx core to see this."),
+    ] {
+        let (trees, c) = profile_security(cx, &staged, mode, &replies, &[], 1);
+        assert!(trees[1].contains("Agent security") && trees[1].contains(line), "{label}: {}", trees[1]);
+        assert!(!trees[1].contains("Show all") && !trees[1].contains("st-prof-sec-counts"), "{label}: {}", trees[1]);
+        if mode.is_none() {
+            assert_eq!(safe_calls(&c, "status") + safe_calls(&c, "calls"), 0, "off asks nothing: {:?}", c.borrow().cores);
+        }
+    }
+}
+
 // Settings -> Security (SA-5): edge cases ------------------------------------------------------------------------
 
 // The page opens whatever the config holds (spacing, a trailing comment, CRLF, a BOM, no final newline, odd or
