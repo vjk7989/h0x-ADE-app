@@ -252,7 +252,10 @@ mod tests {
         assert_eq!(says(c(1, 0, 0)), ["● 1 needs you"]);
         assert_eq!(says(c(0, 0, 4)), ["✓ 4 done"]);
         assert_eq!(says(c(0, 0, 0)), ["○ all clear"]);
-        assert!(width(c(2, 3, 1)) > width(c(0, 3, 0)) && width(c(0, 3, 0)) > width(c(0, 0, 0)));
+        // More segments, or longer text, make it wider. "◐ 3 working" and "○ all clear" are
+        // both 11 characters, so those two are equally wide, never narrower.
+        assert!(width(c(2, 3, 1)) > width(c(0, 3, 0)) && width(c(0, 3, 0)) > width(c(0, 0, 1)));
+        assert_eq!(width(c(0, 3, 0)), width(c(0, 0, 0)));
     }
 
     fn area(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
