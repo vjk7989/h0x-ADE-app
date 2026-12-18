@@ -91,8 +91,6 @@ fn attach_console() -> bool {
 
 fn main() {
     spawn::suppress_error_dialogs();
-    #[cfg(windows)]
-    os_notice::ensure_start_menu_shortcut();
     events::process_started();
     analytics::install_crash_hook();
     let args: Vec<String> = std::env::args().collect();
@@ -220,6 +218,9 @@ fn main() {
         eprintln!("h0x-ade: cannot write {}: {e}", mods::app_dir().display());
     }
 
+    // Only a window launch: never a subcommand, and never a second launch that just raises the first.
+    #[cfg(windows)]
+    os_notice::ensure_start_menu_shortcut();
     gpui_platform::application()
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
         .with_assets(gpui_shell::AppAssets::new(mods::app_dir()).following_links())

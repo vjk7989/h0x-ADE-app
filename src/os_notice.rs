@@ -28,6 +28,9 @@ pub const APP_ID: &str = "HyperOx.Desktop";
 /// icon. It runs on its own thread (COM) and never stops startup: a failure is logged once.
 #[cfg(windows)]
 pub fn ensure_start_menu_shortcut() {
+    if shortcut::isolated(std::env::var_os("H0X_ADE_HOME").as_deref()) {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let spawned = std::thread::Builder::new().name("start-menu-shortcut".into()).spawn(move || {
         if let Err(err) = shortcut::ensure(&exe) {
@@ -75,6 +78,11 @@ mod shortcut {
         SetId,
         /// The target is gone and is not this exe: point it here (the id is set too).
         Retarget,
+    }
+
+    /// A run with its own home (dev, tests) must not touch the person's real Start menu.
+    pub fn isolated(home: Option<&std::ffi::OsStr>) -> bool {
+        home.is_some_and(|h| !h.is_empty())
     }
 
     fn shortcut_action(current: Option<&ShortcutInfo>, exe: &Path) -> ShortcutAction {
@@ -161,6 +169,14 @@ mod shortcut {
 
         fn info(target: &str, exists: bool, id: Option<&str>) -> ShortcutInfo {
             ShortcutInfo { target: PathBuf::from(target), target_exists: exists, app_id: id.map(str::to_owned) }
+        }
+
+        #[test]
+        fn an_isolated_home_leaves_the_start_menu_alone() {
+            use std::ffi::OsStr;
+            assert!(isolated(Some(OsStr::new(r"G:\scratch\n 1"))));
+            assert!(!isolated(Some(OsStr::new(""))));
+            assert!(!isolated(None));
         }
 
         #[test]
