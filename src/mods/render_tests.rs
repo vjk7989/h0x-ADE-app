@@ -16224,6 +16224,327 @@ fn profile_security_points_to_settings_when_off_not_installed_or_the_core_is_old
     }
 }
 
+// Settings -> Profile: Agent security card edge cases (sec-profile) ----------------------------------------------
+
+// The Profile page for `account` with safe_agents = `mode` (None: no config), `replies` (a skills report added when
+// none is given) and `setup` run after init.
+fn profile_security_with(cx: &mut TestAppContext, staged: &Staged, account: Value, mode: Option<&str>, replies: &[(&str, Value)], setup: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+    let config = mode.map(|m| format!("safe_agents = \"{m}\"\n"));
+    let files: Vec<(&str, &str)> = config.as_deref().map(|f| (CORE_CONFIG, f)).into_iter().collect();
+    let mut replies = replies.to_vec();
+    if !replies.iter().any(|(k, _)| k.starts_with("skills")) {
+        replies.push(("skills report", skills_report(json!([skill("pdf", "red", json!([{"id":"x","severity":"high","title":"runs a download"}]))]), "none", json!([]), json!([]))));
+    }
+    describe_pressing_replying(cx, staged, "frame/settings", profile_values(account), None, &files, &replies, setup, presses)
+}
+
+fn safe_unexpected(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
+    calls.borrow().unexpected.iter().filter(|m| m.contains("\"safe\"") || m.contains("\"skills\"")).cloned().collect()
+}
+
+#[gpui::test]
+fn profile_security_asks_the_core_only_what_the_mode_needs_and_never_polls(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // No core config: off, nothing asked.
+    let (trees, c) = profile_security(cx, &staged, None, &[], &[], 1);
+    assert!(trees[1].contains("st-prof-sec-settings") && trees[1].contains("Safe agents is off or not installed."), "{}", trees[1]);
+    assert_eq!(safe_calls(&c, "status") + safe_calls(&c, "calls") + skills_calls(&c, "report"), 0, "{:?}", c.borrow().cores);
+    assert!(safe_unexpected(&c).is_empty(), "{:?}", c.borrow().unexpected);
+    // Log mode whose status cannot be read: the one status probe, then off; no calls, no skills report.
+    let (trees, c) = profile_security(cx, &staged, Some("log"), &[], &[], 1);
+    assert!(trees[1].contains("st-prof-sec-settings") && !trees[1].contains("st-prof-sec-counts"), "{}", trees[1]);
+    assert_eq!((safe_calls(&c, "status"), safe_calls(&c, "calls"), skills_calls(&c, "report")), (1, 0, 0), "{:?}", c.borrow().cores);
+    assert_eq!(safe_unexpected(&c).len(), 1, "only the status probe: {:?}", c.borrow().unexpected);
+    // Block mode, installed: status and calls once each, nothing unscripted, and no polling over six seconds.
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[], "counts":{"block":0, "flag":0, "warn":0}})))];
+    let (trees, c) = profile_security(cx, &staged, Some("block"), &replies, &[], 40);
+    assert!(trees[40].contains("st-prof-sec-counts") && trees[40].contains("Show all"), "{}", trees[40]);
+    assert_eq!((safe_calls(&c, "status"), safe_calls(&c, "calls"), skills_calls(&c, "report")), (1, 1, 0), "{:?}", c.borrow().cores);
+    assert!(safe_unexpected(&c).is_empty(), "{:?}", c.borrow().unexpected);
+}
+
+#[gpui::test]
+fn profile_security_card_shows_signed_in_and_signed_out(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[], "counts":{"block":4, "flag":0, "warn":1}})))];
+    for (label, account) in [("signed in", account_value(&[("u1", "google.com", "vijay")], Some("u1"))), ("signed out", account_value(&[], None))] {
+        let (trees, c) = profile_security_with(cx, &staged, account, Some("log"), &replies, "", 1);
+        assert!(trees[1].contains("st-prof-sec") && trees[1].contains("Agent security"), "{label}: {}", trees[1]);
+        assert!(trees[1].contains("4 blocked \u{b7} 0 flagged \u{b7} 1 suspicious"), "{label}: {}", trees[1]);
+        assert_eq!(safe_calls(&c, "calls"), 1, "{label}: {:?}", c.borrow().cores);
+    }
+}
+
+#[gpui::test]
+fn profile_security_dropdown_opened_while_the_first_read_runs_reads_once_and_keeps_every_row(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let calls = json!({"calls":[sec_call(1700000000000, json!("claude"), json!({"kind":"host", "name":"example.com"}), "block", "first"),
+        sec_call(1700000001000, json!("claude"), json!({"kind":"host", "name":"example.org"}), "flag", "second")], "counts":{"block":1, "flag":1, "warn":0}});
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(calls))];
+    // The opening read is under way when the drop-down opens (the page's own section switch, as the button does).
+    let setup = "this.sec.prof.open = true; this.openSection('profile', cx);";
+    let (trees, c) = profile_security_with(cx, &staged, account_value(&[("u1", "google.com", "vijay")], Some("u1")), Some("log"), &replies, setup, 2);
+    let open = &trees[2];
+    for want in ["Hide all", "st-prof-sec-row-0-flag", "st-prof-sec-row-1-block", "example.org", "example.com", "SKILLS & MCP CHECK", "st-sk-row-0-red", "runs a download"] {
+        assert!(open.contains(want), "{want}: {open}");
+    }
+    assert_eq!(open.matches("\"st-prof-sec-row-").count(), 2, "{open}");
+    assert_eq!((safe_calls(&c, "status"), safe_calls(&c, "calls"), skills_calls(&c, "report")), (1, 1, 1), "one round, skills included: {:?}", c.borrow().cores);
+}
+
+#[gpui::test]
+fn profile_security_switching_away_and_back_never_stacks_reads(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[], "counts":{"block":0, "flag":0, "warn":0}})))];
+    let account = || account_value(&[("u1", "google.com", "vijay")], Some("u1"));
+    // Back and forth while the opening read runs: that one read only.
+    let quick = "this.openSection('info', cx); this.openSection('profile', cx); this.openSection('info', cx); this.openSection('profile', cx);";
+    let (trees, c) = profile_security_with(cx, &staged, account(), Some("log"), &replies, quick, 10);
+    assert!(trees[10].contains("st-prof-sec-counts"), "{}", trees[10]);
+    assert_eq!((safe_calls(&c, "status"), safe_calls(&c, "calls")), (1, 1), "{:?}", c.borrow().cores);
+    // Back and forth one step per tick: one read per return to Profile, and none in between.
+    let slow = "const steps = ['info', 'profile', 'info', 'profile']; let i = 0; \
+        const go = (_e, cx) => { this.openSection(steps[i++], cx); if (i < steps.length) this.press = go; }; this.press = go;";
+    let (trees, c) = profile_security_with(cx, &staged, account(), Some("log"), &replies, slow, 10);
+    assert!(trees[10].contains("st-prof-sec-counts"), "{}", trees[10]);
+    assert_eq!((safe_calls(&c, "status"), safe_calls(&c, "calls")), (3, 3), "{:?}", c.borrow().cores);
+    assert_eq!(skills_calls(&c, "report"), 0, "closed: no skills report: {:?}", c.borrow().cores);
+}
+
+#[gpui::test]
+fn profile_security_dropdown_stays_open_after_leaving_and_coming_back(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let calls = json!({"calls":[sec_call(1700000000000, json!("claude"), json!({"kind":"tool", "name":"Bash"}), "warn", "kept row")], "counts":{"block":0, "flag":0, "warn":1}});
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(calls))];
+    let setup = "const button = this.button.bind(this); let clicked = false; \
+        this.button = (t, id, label, onClick, ...rest) => { \
+          if (id === 'st-prof-sec-all' && !clicked) this.press = (e, cx) => { clicked = true; onClick(e, cx); \
+            this.press = () => { this.press = (_e, cx) => { this.openSection('info', cx); this.press = () => { this.press = (_e, cx) => this.openSection('profile', cx); }; }; }; }; \
+          return button(t, id, label, onClick, ...rest); };";
+    let (trees, c) = profile_security_with(cx, &staged, account_value(&[("u1", "google.com", "vijay")], Some("u1")), Some("log"), &replies, setup, 3);
+    let back = &trees[3];
+    assert!(back.contains("Hide all") && back.contains("st-prof-sec-row-0-warn") && back.contains("kept row") && back.contains("SKILLS & MCP CHECK"), "{back}");
+    assert_eq!(safe_calls(&c, "calls"), 3, "opening, the drop-down, coming back: {:?}", c.borrow().cores);
+    assert_eq!(skills_calls(&c, "report"), 2, "the drop-down and coming back with it open: {:?}", c.borrow().cores);
+}
+
+#[gpui::test]
+fn profile_security_a_failing_or_odd_calls_answer_shows_a_note_and_not_a_crash(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let raw = |stdout: &str| json!({"code":0, "stdout":stdout, "stderr":""});
+    for (label, reply) in [
+        ("error exit", Some(core_error("internal"))),
+        ("rejected", None),
+        ("not json", Some(raw("not json"))),
+        ("empty", Some(raw(""))),
+        ("null", Some(raw("null"))),
+        ("calls null", Some(raw("{\"calls\":null}"))),
+        ("calls an object", Some(raw("{\"calls\":{}}"))),
+    ] {
+        let mut replies = vec![("safe status", safe_status(true, Value::Null))];
+        replies.extend(reply.map(|r| ("safe calls", r)));
+        let (trees, c) = profile_security(cx, &staged, Some("log"), &replies, &[], 1);
+        let tree = &trees[1];
+        assert!(tree.contains("Agent security") && tree.contains("st-prof-sec-old"), "{label}: {tree}");
+        assert!(!tree.contains("st-prof-sec-counts") && !tree.contains("Show all") && !tree.contains("st-prof-sec-row-"), "{label}: {tree}");
+        assert!(tree.contains("Included with your account"), "{label}: the rest of the page still draws: {tree}");
+        assert_eq!((safe_calls(&c, "calls"), skills_calls(&c, "report")), (1, 0), "{label}: {:?}", c.borrow().cores);
+    }
+}
+
+#[gpui::test]
+fn profile_security_sorts_by_time_newest_first_keeping_ties_and_missing_times_last(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let subject = json!({"kind":"host", "name":"example.com"});
+    let calls = json!({"calls":[
+        {"terminal":null, "agent":"claude", "tool":"Bash", "command":"x", "verdict":"block", "finding":"find-a", "subject":subject},
+        sec_call(1700000300000, json!("claude"), subject.clone(), "warn", "find-b"),
+        sec_call(1700000100000, json!("claude"), subject.clone(), "warn", "find-c"),
+        sec_call(1700000300000, json!("claude"), subject.clone(), "flag", "find-d"),
+        {"time_ms":"1700000200000", "terminal":null, "agent":"claude", "tool":"Bash", "command":"x", "verdict":"warn", "finding":"find-e", "subject":subject},
+        {"time_ms":"soon", "terminal":null, "agent":"claude", "tool":"Bash", "command":"x", "verdict":"warn", "finding":"find-f", "subject":subject}],
+        "counts":{"block":1, "flag":1, "warn":4}});
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(calls))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    let open = &trees[1];
+    assert_eq!(open.matches("\"st-prof-sec-row-").count(), 6, "{open}");
+    let at = |id: &str| open.find(id).unwrap_or_else(|| panic!("{id}: {open}"));
+    // b and d share a time and keep the core's order; e's time is a numeric string; a (none) and f (not a number) go last.
+    let order = [at("find-b"), at("find-d"), at("find-e"), at("find-c"), at("find-a"), at("find-f")];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}: {open}");
+    assert!(open.contains("st-prof-sec-row-0-warn") && open.contains("st-prof-sec-row-1-flag") && open.contains("st-prof-sec-row-4-block"), "{open}");
+}
+
+#[gpui::test]
+fn profile_security_rows_without_a_usable_subject_still_draw_without_one(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut list: Vec<Value> = [
+        Value::Null,
+        json!("package left-pad"),
+        json!(5),
+        json!([]),
+        json!({"kind":"mcp", "name":""}),
+        json!({"kind":"mcp"}),
+        json!({"name":"kindless-name"}),
+        json!({"kind":null, "name":"nullkind-name"}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, s)| sec_call(1700000000000 + i as i64, json!("claude"), s, "warn", &format!("subject-{i}")))
+    .collect();
+    // No subject key at all, as an older core sends.
+    list.push(json!({"time_ms":1700000000100i64, "terminal":null, "agent":"claude", "tool":"Bash", "command":"x", "verdict":"flag", "finding":"subject-none"}));
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":1, "warn":8}})))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    let open = &trees[1];
+    assert_eq!(open.matches("\"st-prof-sec-row-").count(), 9, "{open}");
+    for want in ["subject-0", "subject-7", "subject-none", "text \"kindless-name\"", "text \"nullkind-name\""] {
+        assert!(open.contains(want), "{want}: {open}");
+    }
+    assert!(!open.contains("text \"mcp\"") && !open.contains("text \"package left-pad\""), "no kind without a name, no string subject: {open}");
+}
+
+#[gpui::test]
+fn profile_security_odd_counts_are_zero_and_a_non_object_counts_from_the_list(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let list = json!([sec_call(1700000000000, json!("claude"), Value::Null, "block", "f"), sec_call(1700000000001, json!("claude"), Value::Null, "flag", "f"), sec_call(1700000000002, json!("claude"), Value::Null, "flag", "f")]);
+    for (label, counts, want) in [
+        ("no keys", json!({}), "0 blocked \u{b7} 0 flagged \u{b7} 0 suspicious"),
+        ("odd values", json!({"block":"abc", "flag":null, "warn":"7"}), "0 blocked \u{b7} 0 flagged \u{b7} 7 suspicious"),
+        ("other keys only", json!({"blocked":9, "flagged":9}), "0 blocked \u{b7} 0 flagged \u{b7} 0 suspicious"),
+        ("a string", json!("5"), "1 blocked \u{b7} 2 flagged \u{b7} 0 suspicious (recent)"),
+        ("a number", json!(5), "1 blocked \u{b7} 2 flagged \u{b7} 0 suspicious (recent)"),
+        ("null", Value::Null, "1 blocked \u{b7} 2 flagged \u{b7} 0 suspicious (recent)"),
+    ] {
+        let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":counts})))];
+        let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &[], 1);
+        assert!(trees[1].contains(want), "{label}: {}", trees[1]);
+        assert!(!trees[1].contains("NaN"), "{label}: {}", trees[1]);
+        if !want.ends_with("(recent)") {
+            assert!(!trees[1].contains("(recent)"), "{label}: {}", trees[1]);
+        }
+    }
+}
+
+#[gpui::test]
+fn profile_security_never_shows_a_negative_count(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[], "counts":{"block":-2, "flag":-0.5, "warn":3}})))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &[], 1);
+    assert!(trees[1].contains("0 blocked \u{b7} 0 flagged \u{b7} 3 suspicious"), "{}", trees[1]);
+    assert!(!trees[1].contains("-2 blocked") && !trees[1].contains("-0.5 flagged"), "{}", trees[1]);
+}
+
+#[gpui::test]
+fn profile_security_shows_exactly_200_rows_and_drops_the_oldest_of_201(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for n in [200i64, 201] {
+        let list: Vec<Value> = (0..n).map(|i| sec_call(1700000000000 + i, json!("claude"), json!({"kind":"host", "name":"example.com"}), "warn", &format!("f{i}"))).collect();
+        let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":0, "warn":n}})))];
+        let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+        let open = &trees[1];
+        assert!(open.contains(&format!("{n} suspicious")), "{n}: {open}");
+        assert_eq!(open.matches("\"st-prof-sec-row-").count(), 200, "{n}: {open}");
+        assert!(open.contains("st-prof-sec-row-199-warn") && !open.contains("st-prof-sec-row-200-"), "{n}: {open}");
+        assert!(open.contains(&format!("text \"f{}\"", n - 1)), "{n}: newest shown: {open}");
+        assert_eq!(open.contains("text \"f0\""), n == 200, "{n}: the oldest is shown only when it fits: {open}");
+    }
+}
+
+#[gpui::test]
+fn profile_security_clips_findings_past_160_and_names_past_40_with_an_ellipsis(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let list = json!([
+        sec_call(1700000000000, json!("claude"), json!({"kind":"package", "name":"p".repeat(40)}), "warn", &"a".repeat(160)),
+        sec_call(1700000000001, json!("claude"), json!({"kind":"package", "name":"q".repeat(41)}), "warn", &"b".repeat(161)),
+        sec_call(1700000000002, json!("claude"), json!({"kind":"package", "name":"ok"}), "warn", ""),
+    ]);
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list})))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    let open = &trees[1];
+    assert!(open.contains(&format!("text \"{}\"", "a".repeat(160))), "160 is whole: {open}");
+    assert!(open.contains(&format!("text \"{}\u{2026}\"", "b".repeat(159))) && !open.contains(&"b".repeat(160)), "161 is cut to 159 and an ellipsis: {open}");
+    assert!(open.contains(&format!("text \"package {}\"", "p".repeat(40))), "a 40-character name is whole: {open}");
+    assert!(open.contains(&format!("text \"package {}\u{2026}\"", "q".repeat(39))) && !open.contains(&"q".repeat(40)), "{open}");
+    assert_eq!(open.matches("\"st-prof-sec-row-").count(), 3, "an empty finding still draws its row: {open}");
+}
+
+#[gpui::test]
+fn profile_security_shows_markup_and_bidi_names_as_text(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let list = json!([
+        sec_call(1700000000000, json!("claude"), json!({"kind":"package", "name":"<script>alert(1)</script>"}), "block", "<b>bold</b>"),
+        sec_call(1700000000001, json!("\u{202e}agent"), json!({"kind":"skill", "name":"\u{202e}evil\u{200b}name"}), "flag", "\u{200f}rtl"),
+    ]);
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":1, "flag":1, "warn":0}})))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    let open = &trees[1];
+    assert!(open.contains("text \"package <script>alert(1)</script>\"") && open.contains("text \"<b>bold</b>\""), "{open}");
+    assert!(open.contains("st-prof-sec-row-0-flag") && open.contains("st-prof-sec-row-1-block") && open.contains("evil"), "{open}");
+    assert!(open.contains("1 blocked \u{b7} 1 flagged"), "{open}");
+}
+
+#[gpui::test]
+fn profile_security_keeps_a_name_or_finding_with_a_newline_on_one_line(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let list = json!([sec_call(1700000000000, json!("cla\nude"), json!({"kind":"package", "name":"line1\nline2"}), "warn", "first\r\nsecond")]);
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":0, "warn":1}})))];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    let open = &trees[1];
+    assert!(open.contains("st-prof-sec-row-0-warn") && open.contains("line1") && open.contains("second"), "{open}");
+    for broken in ["line1\\nline2", "cla\\nude", "first\\r\\nsecond", "first\\nsecond", "line1\nline2"] {
+        assert!(!open.contains(broken), "{broken:?} breaks the row: {open}");
+    }
+}
+
+#[gpui::test]
+fn security_page_skill_rows_keep_their_ids_order_and_text_and_profile_reuses_them(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut skills = vec![
+        skill("zeta", "yellow", json!([{"id":"y","severity":"medium","title":"odd hook"}])),
+        skill("alpha", "none", json!([])),
+        skill("beta", "red", json!([{"id":"r","severity":"high","title":"runs curl"}])),
+    ];
+    skills.extend((0..50).map(|i| skill(&format!("f{i:02}"), "none", json!([]))));
+    let report = skills_report(json!(skills), "red", json!([{"id":"m","severity":"high","title":"unpinned server"}]), json!([{"id":"n1","title":"Note one"}]));
+    let ids = ["st-sk-row-2-red", "st-sk-row-0-yellow", "st-sk-row-1-none", "st-sk-row-3-none", "st-sk-more", "st-sk-row-mcp-red", "st-sk-note-n1"];
+    let texts = ["runs curl", "odd hook", "No known issues found", "+3 more \u{2014} see the report", "MCP servers", "unpinned server", "Note one", "st-sk-toggle-2", "st-sk-quarantine-2", "st-sk-quarantine-0", "st-sk-toggle-mcp"];
+    let check = |label: &str, tree: &str| {
+        let at: Vec<usize> = ids.iter().map(|id| tree.find(id).unwrap_or_else(|| panic!("{label}: {id}: {tree}"))).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{label}: red, yellow, by name, more, MCP, notes: {at:?}");
+        for want in texts {
+            assert!(tree.contains(want), "{label}: {want}: {tree}");
+        }
+        assert_eq!(tree.matches("\"st-sk-row-").count(), 51, "{label}: 50 skills and MCP: {tree}");
+        assert!(!tree.contains("st-sk-row-50-") && !tree.contains("st-sk-quarantine-1") && !tree.contains("st-sk-quarantine-mcp"), "{label}: {tree}");
+    };
+    let replies = [("safe status", safe_status(false, Value::Null)), ("skills report", report.clone())];
+    let (trees, _) = security_page(cx, &staged, None, &replies, "", 1);
+    check("security", &trees[1]);
+    for want in ["SKILLS & MCP CHECK", "st-sec-skillscan", "Check skills when an agent starts", "st-sk-scan", "Scan now", "st-sk-report", "Open report"] {
+        assert!(trees[1].contains(want), "security: {want}: {}", trees[1]);
+    }
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]}))), ("skills report", report)];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    check("profile", &trees[1]);
+    assert!(!trees[1].contains("st-sk-scan") && !trees[1].contains("st-sec-skillscan") && !trees[1].contains("st-sk-report"), "profile: rows only: {}", trees[1]);
+}
+
 // Settings -> Security (SA-5): edge cases ------------------------------------------------------------------------
 
 // The page opens whatever the config holds (spacing, a trailing comment, CRLF, a BOM, no final newline, odd or
