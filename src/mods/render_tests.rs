@@ -16147,7 +16147,7 @@ fn profile_security_shows_the_counts_closed_and_reads_the_calls_once(cx: &mut Te
     }
     assert!(!trees[1].contains("(recent)") && !trees[1].contains("st-prof-sec-row-") && !trees[1].contains("SKILLS & MCP CHECK"), "closed by default: {}", trees[1]);
     assert_eq!(safe_calls(&c, "calls"), 1, "{:?}", c.borrow().cores);
-    assert!(c.borrow().cores.iter().any(|a| a == &["safe", "calls", "--json", "--limit", "200"]), "{:?}", c.borrow().cores);
+    assert!(c.borrow().cores.iter().any(|a| a == &["safe", "calls", "--json", "--limit", "100"]), "{:?}", c.borrow().cores);
     assert_eq!(skills_calls(&c, "report"), 0, "{:?}", c.borrow().cores);
 }
 
@@ -16192,19 +16192,19 @@ fn profile_security_counts_from_the_list_for_an_old_core_and_says_when_empty(cx:
 }
 
 #[gpui::test]
-fn profile_security_caps_the_rows_at_200(cx: &mut TestAppContext) {
+fn profile_security_caps_the_rows_at_100(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let list: Vec<Value> = (0..230).map(|i| sec_call(1700000000000 + i, json!("claude"), json!({"kind":"host", "name":"example.com"}), "flag", "f")).collect();
-    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":230, "warn":0}})))];
-    let more = ["st-prof-sec-all", "st-prof-sec-more", "st-prof-sec-more", "st-prof-sec-more"];
-    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &more, 4);
-    assert!(trees[1].contains("230 flagged"), "{}", trees[1]);
-    // First open: the newest 50 and a Show more button; three presses of it load everything up to the cap of 200.
+    let list: Vec<Value> = (0..130).map(|i| sec_call(1700000000000 + i, json!("claude"), json!({"kind":"host", "name":"example.com"}), "flag", "f")).collect();
+    let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":130, "warn":0}})))];
+    let more = ["st-prof-sec-all", "st-prof-sec-more"];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &more, 2);
+    assert!(trees[1].contains("130 flagged"), "{}", trees[1]);
+    // First open: the newest 50 and a Show more button; one press of it loads everything up to the cap of 100.
     assert_eq!(trees[1].matches("\"st-prof-sec-row-").count(), 50, "{}", trees[1]);
     assert!(trees[1].contains("st-prof-sec-row-49-flag") && !trees[1].contains("st-prof-sec-row-50-flag") && trees[1].contains("st-prof-sec-more"));
-    assert_eq!(trees[4].matches("\"st-prof-sec-row-").count(), 200, "{}", trees[4]);
-    assert!(trees[4].contains("st-prof-sec-row-199-flag") && !trees[4].contains("st-prof-sec-row-200-flag") && !trees[4].contains("st-prof-sec-more"));
+    assert_eq!(trees[2].matches("\"st-prof-sec-row-").count(), 100, "{}", trees[2]);
+    assert!(trees[2].contains("st-prof-sec-row-99-flag") && !trees[2].contains("st-prof-sec-row-100-flag") && !trees[2].contains("st-prof-sec-more"));
 }
 
 #[gpui::test]
@@ -16410,10 +16410,10 @@ fn profile_security_rows_without_a_usable_subject_still_draw_without_one(cx: &mu
     let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
     let open = &trees[1];
     assert_eq!(open.matches("\"st-prof-sec-row-").count(), 9, "{open}");
-    for want in ["subject-0", "subject-7", "subject-none", "text \"kindless-name\"", "text \"nullkind-name\""] {
+    for want in ["subject-0", "subject-7", "subject-none", "\u{b7} kindless-name \u{b7}", "\u{b7} nullkind-name \u{b7}"] {
         assert!(open.contains(want), "{want}: {open}");
     }
-    assert!(!open.contains("text \"mcp\"") && !open.contains("text \"package left-pad\""), "no kind without a name, no string subject: {open}");
+    assert!(!open.contains("\u{b7} mcp \u{b7}") && !open.contains("package left-pad"), "no kind without a name, no string subject: {open}");
 }
 
 #[gpui::test]
@@ -16450,22 +16450,22 @@ fn profile_security_never_shows_a_negative_count(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn profile_security_shows_exactly_200_rows_and_drops_the_oldest_of_201(cx: &mut TestAppContext) {
+fn profile_security_shows_exactly_100_rows_and_drops_the_oldest_of_101(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    for n in [200i64, 201] {
+    for n in [100i64, 101] {
         let list: Vec<Value> = (0..n).map(|i| sec_call(1700000000000 + i, json!("claude"), json!({"kind":"host", "name":"example.com"}), "warn", &format!("f{i}"))).collect();
         let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":0, "warn":n}})))];
-        let more = ["st-prof-sec-all", "st-prof-sec-more", "st-prof-sec-more", "st-prof-sec-more"];
-        let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &more, 4);
+        let more = ["st-prof-sec-all", "st-prof-sec-more"];
+        let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &more, 2);
         assert_eq!(trees[1].matches("\"st-prof-sec-row-").count(), 50, "{n}: {}", trees[1]);
-        let open = &trees[4];
+        let open = &trees[2];
         assert!(open.contains(&format!("{n} suspicious")), "{n}: {open}");
-        assert!(!open.contains("st-prof-sec-more"), "{n}: nothing more to show at 200: {open}");
-        assert_eq!(open.matches("\"st-prof-sec-row-").count(), 200, "{n}: {open}");
-        assert!(open.contains("st-prof-sec-row-199-warn") && !open.contains("st-prof-sec-row-200-"), "{n}: {open}");
+        assert!(!open.contains("st-prof-sec-more"), "{n}: nothing more to show at 100: {open}");
+        assert_eq!(open.matches("\"st-prof-sec-row-").count(), 100, "{n}: {open}");
+        assert!(open.contains("st-prof-sec-row-99-warn") && !open.contains("st-prof-sec-row-100-"), "{n}: {open}");
         assert!(open.contains(&format!("text \"f{}\"", n - 1)), "{n}: newest shown: {open}");
-        assert_eq!(open.contains("text \"f0\""), n == 200, "{n}: the oldest is shown only when it fits: {open}");
+        assert_eq!(open.contains("text \"f0\""), n == 100, "{n}: the oldest is shown only when it fits: {open}");
     }
 }
 
@@ -16483,8 +16483,8 @@ fn profile_security_clips_findings_past_160_and_names_past_40_with_an_ellipsis(c
     let open = &trees[1];
     assert!(open.contains(&format!("text \"{}\"", "a".repeat(160))), "160 is whole: {open}");
     assert!(open.contains(&format!("text \"{}\u{2026}\"", "b".repeat(159))) && !open.contains(&"b".repeat(160)), "161 is cut to 159 and an ellipsis: {open}");
-    assert!(open.contains(&format!("text \"package {}\"", "p".repeat(40))), "a 40-character name is whole: {open}");
-    assert!(open.contains(&format!("text \"package {}\u{2026}\"", "q".repeat(39))) && !open.contains(&"q".repeat(40)), "{open}");
+    assert!(open.contains(&format!("\u{b7} package {} \u{b7}", "p".repeat(40))), "a 40-character name is whole: {open}");
+    assert!(open.contains(&format!("\u{b7} package {}\u{2026} \u{b7}", "q".repeat(39))) && !open.contains(&"q".repeat(40)), "{open}");
     assert_eq!(open.matches("\"st-prof-sec-row-").count(), 3, "an empty finding still draws its row: {open}");
 }
 
@@ -16499,7 +16499,7 @@ fn profile_security_shows_markup_and_bidi_names_as_text(cx: &mut TestAppContext)
     let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":1, "flag":1, "warn":0}})))];
     let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
     let open = &trees[1];
-    assert!(open.contains("text \"package <script>alert(1)</script>\"") && open.contains("text \"<b>bold</b>\""), "{open}");
+    assert!(open.contains("\u{b7} package <script>alert(1)</script> \u{b7}") && open.contains("text \"<b>bold</b>\""), "{open}");
     assert!(open.contains("st-prof-sec-row-0-flag") && open.contains("st-prof-sec-row-1-block") && open.contains("evil"), "{open}");
     assert!(open.contains("1 blocked \u{b7} 1 flagged"), "{open}");
 }
