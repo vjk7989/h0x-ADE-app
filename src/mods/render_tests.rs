@@ -17865,3 +17865,21 @@ fn the_shield_tooltip_says_call_for_one_and_calls_for_more(cx: &mut TestAppConte
     let one = badge(cx, 1);
     assert!(one.contains(":tooltip[Str(\"1 call blocked by Safe agents\")]"), "singular for one: {one}");
 }
+
+// SEC-SHOW-2: the narrow rail row carries the shield glyph (no count) while calls were blocked.
+#[gpui::test]
+fn the_narrow_agent_row_shows_a_shield_glyph_only_while_calls_were_blocked(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut tree_for = |guard: u64| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.get_mut("layout").unwrap()["children"][0]["size"]["px"] = json!(44);
+        values.get_mut("agents").unwrap()[0]["guard"] = json!(guard);
+        values.get_mut("agents").unwrap()[0]["guard_seen"] = json!(0);
+        describe_with_values(cx, &staged, "mods/agents", values, None).unwrap()
+    };
+    let on = tree_for(5);
+    assert!(on.contains(":id[Str(\"guard-t1\")]") && on.contains("\u{26e8}"), "{on}");
+    assert!(!on.contains("\u{26e8} 5"), "the narrow row has no number: {on}");
+    assert!(!tree_for(0).contains("\u{26e8}"));
+}
