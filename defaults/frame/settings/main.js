@@ -1899,7 +1899,7 @@ export default class Settings extends View {
       .when(this.signingIn, (el) => el.child(h_flex().w_full().pt(12).child(this.waitingLine(t)))))
       .child(div().id("st-prof-activity").w_full().child(this.graph))
       .child(this.tokenRow(t))
-        .child(profileSecurity(this, t))
+      .child(profileSecurity(this, t))
       .child(this.subheading(t, "Included with your account"))
       .children(FEATURES.map(([id, title, about, icon]) => this.profileRow(t, id, title, about, this.stateTag(t, true, "included"), icon)))
       .child(pairing(this.button(t, "st-prof-remote", "Set up in Remote", (_e, cx) => this.openSection("remote", cx), "arrow-right")))

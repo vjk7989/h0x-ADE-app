@@ -55,7 +55,7 @@ const FLAG = "#fb923c";
 
 export function securityInit(view) {
   view.sec = { mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null,
-    skillScan: false, prof: { state: null, calls: [], counts: null, open: false, loading: false, skills: false },
+    skillScan: false, prof: { state: null, calls: [], counts: null, open: false, loading: false, skills: false, err: null },
     sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, shown: false } };
   // What the page's controls do, by name.
   view.sec.install = (cx) => securityInstall(view, cx);
@@ -389,7 +389,7 @@ function skillRows(view, t, page, r) {
 const PROFILE_ROWS = 200;
 const COUNT_KEYS = [["block", "blocked"], ["flag", "flagged"], ["warn", "suspicious"]];
 // At most `n` characters (code points), then an ellipsis.
-const clip = (v, n) => { const a = Array.from(String(v ?? "")); return a.length > n ? `${a.slice(0, n - 1).join("")}\u2026` : a.join(""); };
+const clip = (v, n) => { const a = Array.from(String(v ?? "").replace(/[\r\n\u2028\u2029]+/g, " ")); return a.length > n ? `${a.slice(0, n - 1).join("")}\u2026` : a.join(""); };
 
 /** Reads the mode, the status and the latest calls for the Profile card; the drop-down (`withSkills`) also reads the skills report. */
 export function profileSecurityLoad(view, cx, withSkills = false) {
@@ -399,7 +399,7 @@ export function profileSecurityLoad(view, cx, withSkills = false) {
   p.skills = withSkills;
   cx.spawn(async (cx) => {
     try {
-      let state = "off";
+      let state = "off", err = null;
       const mode = await readMode();
       let installed = false;
       if (mode !== "off") {
@@ -412,16 +412,20 @@ export function profileSecurityLoad(view, cx, withSkills = false) {
         state = "unavailable"; // a core without `safe calls`, or an unreadable answer
         try {
           const r = await core(["safe", "calls", "--json", "--limit", String(PROFILE_ROWS)]);
+          if (r.code !== 0 && !OLD.test(`${r.stderr}\n${r.stdout}`)) err = lastLine(r.stderr);
           const json = r.code === 0 ? JSON.parse(r.stdout) : null;
           if (Array.isArray(json?.calls)) {
             p.calls = json.calls.filter((c) => c !== null && typeof c === "object");
-            p.counts = json.counts !== null && typeof json.counts === "object" ? json.counts : null; // an older core sends none
+            p.counts = json.counts !== null && typeof json.counts === "object" && !Array.isArray(json.counts) ? json.counts : null; // an older core sends none
             state = "ok";
           }
-        } catch {}
+        } catch (e) {
+          if (err === null && !(e instanceof SyntaxError)) err = lastLine(e?.message);
+        }
         if (p.skills && state === "ok") await readSkills(view.sec.sk);
       }
       p.state = state;
+      p.err = err;
     } finally {
       p.loading = false;
     }
@@ -429,10 +433,13 @@ export function profileSecurityLoad(view, cx, withSkills = false) {
   });
 }
 
+// The last non-empty line, cut short.
+const lastLine = (v) => clip(String(v ?? "").trim().split("\n").pop().trim(), 160);
+
 const SUBJECT = { mcp: "mcp", skill: "skill", program: "program", package: "package", host: "host", tool: "tool" };
 const subjectOf = (c) => {
   const s = c.subject;
-  if (s === null || typeof s !== "object" || !s.name) return "";
+  if (s === null || typeof s !== "object" || s.name === null || s.name === undefined || s.name === "") return "";
   return `${SUBJECT[s.kind] ?? clip(s.kind, 12)} ${clip(s.name, 40)}`.trim();
 };
 
@@ -447,9 +454,9 @@ export function profileSecurity(view, t) {
       .child(div().flex_1().text_size(12.5).line_height("18px").text_color(t.muted).child("Safe agents is off or not installed."))
       .child(view.button(t, "st-prof-sec-settings", "Open Security", (_e, cx) => view.openSection("security", cx), "arrow-right")));
   }
-  if (p.state === "unavailable") return card.child(note("st-prof-sec-old", "Update HyperOx core to see this."));
+  if (p.state === "unavailable") return card.child(note("st-prof-sec-old", p.err ? `Couldn't read the log. ${p.err}` : "Update HyperOx core to see this."));
   const calls = p.calls;
-  const counted = (k) => (p.counts ? Number(p.counts[k]) || 0 : calls.filter((c) => c.verdict === k).length);
+  const counted = (k) => (p.counts ? Math.max(0, Math.trunc(Number(p.counts[k])) || 0) : calls.filter((c) => c.verdict === k).length);
   card.child(div().id("st-prof-sec-counts").pt(6).text_size(13).text_color(t.foreground)
     .child(COUNT_KEYS.map(([k, name]) => `${counted(k)} ${name}`).join(" \u00b7 ") + (p.counts ? "" : " (recent)")));
   card.child(h_flex().pt(6).child(view.button(t, "st-prof-sec-all", p.open ? "Hide all" : "Show all", (_e, cx) => {
@@ -463,7 +470,7 @@ export function profileSecurity(view, t) {
   [...calls].sort((a, b) => (Number(b.time_ms) || 0) - (Number(a.time_ms) || 0)).slice(0, PROFILE_ROWS).forEach((c, i) => {
     card.child(v_flex().id(`st-prof-sec-row-${i}-${c.verdict}`).py(6).gap(2).border_b(1).border_color(t.border)
       .child(h_flex().gap(8).text_size(12.5)
-        .child(div().text_color(t.dim).child(when(c.time_ms)))
+        .child(div().text_color(t.dim).child(c.time_ms === null || c.time_ms === undefined ? "" : when(c.time_ms)))
         .child(div().text_color(t.foreground).child(clip(c.agent ?? "Claude Code", 24)))
         .child(div().text_color(t.foreground).child(subjectOf(c)))
         .child(div().text_color(t.muted).child(clip(c.tool, 24)))
