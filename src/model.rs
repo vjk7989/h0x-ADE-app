@@ -542,16 +542,24 @@ impl Model {
         Self::alert(prev, new, looking)
     }
 
-    /// Takes the guard's block count from the `h0x.guard` label (None, empty or
-    /// unreadable: 0). True when it went up on one of our own top-level agents
+    /// Takes the guard's block count from the `h0x.guard` label (plain digits;
+    /// missing: 0; present but unreadable, empty included: ignored, the count
+    /// and seen state stay). True when it went up on one of our own top-level agents
     /// the person isn't looking at: one alert. Looking at it counts as seen.
     /// A lower count (a restarted terminal) is taken as it is, without an alert.
     pub fn set_guard(&mut self, addr: &str, sub_agent: bool, label: Option<&str>, looking: bool) -> bool {
         if sub_agent || self.pane_of(addr).is_none() {
             return false;
         }
-        let guard = label.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let a = self.agents.entry(addr.to_owned()).or_insert_with(|| Agent { seen: true, ..Default::default() });
+        let guard = match label {
+            None => 0,
+            Some(s) if s.bytes().all(|b| b.is_ascii_digit()) => match s.parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => return false,
+            },
+            Some(_) => return false,
+        };
+        let a =self.agents.entry(addr.to_owned()).or_insert_with(|| Agent { seen: true, ..Default::default() });
         let rose = guard > a.guard;
         a.guard = guard;
         a.guard_seen = if looking { guard } else { a.guard_seen.min(guard) };

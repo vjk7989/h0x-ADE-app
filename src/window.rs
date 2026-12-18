@@ -967,7 +967,8 @@ impl AppWindow {
     fn tend_island(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(main) = window.window_handle().downcast::<AppWindow>() else { return };
         let counts = crate::island::count(self.island_agents().map(|(_, status, since)| (status, since)), model::now_ms());
-        let guard = self.model.agents.iter().filter(|(a, g)| g.guard > g.guard_seen && self.model.pane_of(a).is_some()).count();
+        let own = |a: &String, r: &Value| r.get("parent").and_then(Value::as_str).is_none_or(str::is_empty) && self.model.pane_of(a).is_some();
+        let guard = self.live.iter().filter(|(a, r)| own(a, r) && self.model.agents.get(*a).is_some_and(|g| g.guard > g.guard_seen)).count();
         let counts = crate::island::Counts { guard, ..counts };
         let display = window.display(cx).map(|d| (d.id(), d.visible_bounds()));
         self.island.tend(&settings::get().island, counts, display, main, cx);
@@ -5998,8 +5999,6 @@ fn notice_terminal(response: &SystemNotificationResponse) -> Option<&str> {
     matches!(response.action_id.as_deref(), None | Some(NOTICE_OPEN)).then_some(response.tag.as_ref())
 }
 
-/// A system notification only when HyperOx isn't the active window (the in-app
-/// toast covers that), they aren't looking at the agent, and the setting is on.
 /// What a guard-block notice says: which agent (and where), and to look at it.
 fn guard_notice_body(name: &str, place: Option<&str>) -> String {
     match place {
@@ -6008,6 +6007,8 @@ fn guard_notice_body(name: &str, place: Option<&str>) -> String {
     }
 }
 
+/// A system notification only when HyperOx isn't the active window (the in-app
+/// toast covers that), they aren't looking at the agent, and the setting is on.
 fn wants_desktop_notice(window_active: bool, looking: bool, setting: bool) -> bool {
     setting && !window_active && !looking
 }
