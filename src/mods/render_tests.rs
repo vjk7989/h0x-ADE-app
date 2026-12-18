@@ -16245,7 +16245,7 @@ fn session_page(cx: &mut TestAppContext, staged: &Staged, label: Option<&str>, e
 }
 
 fn review_reply(n: usize) -> Value {
-    let findings: Vec<Value> = (0..n).map(|i| json!({"id":format!("f{i}"), "severity":["high", "medium", "low", "critical"][i % 4], "title":format!("finding {i}"), "step":i + 1, "line":i + 10})).collect();
+    let findings: Vec<Value> = (0..n).map(|i| json!({"id":format!("f{i}"), "severity":(["high", "medium", "low", "critical"][i % 4]), "title":format!("finding {i}"), "step":i + 1, "line":i + 10})).collect();
     core_ok(json!({"session":"abc", "steps":7, "skipped_lines":0, "findings":findings}))
 }
 
