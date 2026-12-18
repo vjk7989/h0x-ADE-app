@@ -55,7 +55,7 @@ const FLAG = "#fb923c";
 
 export function securityInit(view) {
   view.sec = { mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null,
-    skillScan: false, prof: { state: null, calls: [], counts: null, open: false, loading: false, skills: false, err: null },
+    skillScan: false, prof: { state: null, calls: [], counts: null, open: false, loading: false, skills: false, err: null, rows: [], shown: PAGE },
     sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, shown: false } };
   // What the page's controls do, by name.
   view.sec.install = (cx) => securityInstall(view, cx);
@@ -387,6 +387,7 @@ function skillRows(view, t, page, r) {
 
 // Settings > Profile: "Agent security", the counts of what was blocked and, in a drop-down, every logged call.
 const PROFILE_ROWS = 200;
+const PAGE = 50; // rows drawn at first and per "Show more"
 const COUNT_KEYS = [["block", "blocked"], ["flag", "flagged"], ["warn", "suspicious"]];
 // At most `n` characters (code points), then an ellipsis.
 const clip = (v, n) => { const a = Array.from(String(v ?? "").replace(/[\r\n\u2028\u2029]+/g, " ")); return a.length > n ? `${a.slice(0, n - 1).join("")}\u2026` : a.join(""); };
@@ -416,6 +417,10 @@ export function profileSecurityLoad(view, cx, withSkills = false) {
           const json = r.code === 0 ? JSON.parse(r.stdout) : null;
           if (Array.isArray(json?.calls)) {
             p.calls = json.calls.filter((c) => c !== null && typeof c === "object");
+            // Drawn rows are made here, once, so a render only lays them out.
+            p.rows = [...p.calls].sort((a, b) => (Number(b.time_ms) || 0) - (Number(a.time_ms) || 0)).slice(0, PROFILE_ROWS).map((c) => ({
+              verdict: c.verdict, time: c.time_ms === null || c.time_ms === undefined ? "" : when(c.time_ms), agent: clip(c.agent ?? "Claude Code", 24),
+              subject: subjectOf(c), tool: clip(c.tool, 24), finding: clip(c.finding, 160) }));
             p.counts = json.counts !== null && typeof json.counts === "object" && !Array.isArray(json.counts) ? json.counts : null; // an older core sends none
             state = "ok";
           }
@@ -461,22 +466,24 @@ export function profileSecurity(view, t) {
     .child(COUNT_KEYS.map(([k, name]) => `${counted(k)} ${name}`).join(" \u00b7 ") + (p.counts ? "" : " (recent)")));
   card.child(h_flex().pt(6).child(view.button(t, "st-prof-sec-all", p.open ? "Hide all" : "Show all", (_e, cx) => {
     p.open = !p.open;
+    p.shown = PAGE;
     if (p.open) profileSecurityLoad(view, cx, true);
     cx.notify();
   })));
   if (!p.open) return card;
   if (!calls.length) card.child(note("st-prof-sec-empty", "Nothing logged yet"));
   const color = (v) => (v === "block" ? t.blocked : v === "flag" ? FLAG : t.ansi3);
-  [...calls].sort((a, b) => (Number(b.time_ms) || 0) - (Number(a.time_ms) || 0)).slice(0, PROFILE_ROWS).forEach((c, i) => {
+  p.rows.slice(0, p.shown).forEach((c, i) => {
     card.child(v_flex().id(`st-prof-sec-row-${i}-${c.verdict}`).py(6).gap(2).border_b(1).border_color(t.border)
       .child(h_flex().gap(8).text_size(12.5)
-        .child(div().text_color(t.dim).child(c.time_ms === null || c.time_ms === undefined ? "" : when(c.time_ms)))
-        .child(div().text_color(t.foreground).child(clip(c.agent ?? "Claude Code", 24)))
-        .child(div().text_color(t.foreground).child(subjectOf(c)))
-        .child(div().text_color(t.muted).child(clip(c.tool, 24)))
+        .child(div().text_color(t.dim).child(c.time))
+        .child(div().text_color(t.foreground).child(c.agent))
+        .child(div().text_color(t.foreground).child(c.subject))
+        .child(div().text_color(t.muted).child(c.tool))
         .child(div().font_semibold().text_color(color(c.verdict)).child(String(c.verdict ?? ""))))
-      .child(div().text_size(12.5).text_color(t.dim).child(clip(c.finding, 160))));
+      .child(div().text_size(12.5).text_color(t.dim).child(c.finding)));
   });
+  if (p.rows.length > p.shown) card.child(h_flex().pt(6).child(view.button(t, "st-prof-sec-more", "Show more", (_e, cx) => { p.shown += PAGE; cx.notify(); })));
   card.child(div().pt(14).pb(4).text_size(12).font_semibold().text_color(t.dim).child("SKILLS & MCP CHECK"));
   const k = view.sec.sk;
   if (k.old) return card.child(note("st-prof-sk-old", "Update HyperOx core"));

@@ -16197,10 +16197,14 @@ fn profile_security_caps_the_rows_at_200(cx: &mut TestAppContext) {
     let staged = Staged::new();
     let list: Vec<Value> = (0..230).map(|i| sec_call(1700000000000 + i, json!("claude"), json!({"kind":"host", "name":"example.com"}), "flag", "f")).collect();
     let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":230, "warn":0}})))];
-    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
+    let more = ["st-prof-sec-all", "st-prof-sec-more", "st-prof-sec-more", "st-prof-sec-more"];
+    let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &more, 4);
     assert!(trees[1].contains("230 flagged"), "{}", trees[1]);
-    assert_eq!(trees[1].matches("\"st-prof-sec-row-").count(), 200, "{}", trees[1]);
-    assert!(trees[1].contains("st-prof-sec-row-199-flag") && !trees[1].contains("st-prof-sec-row-200-flag"));
+    // First open: the newest 50 and a Show more button; three presses of it load everything up to the cap of 200.
+    assert_eq!(trees[1].matches("\"st-prof-sec-row-").count(), 50, "{}", trees[1]);
+    assert!(trees[1].contains("st-prof-sec-row-49-flag") && !trees[1].contains("st-prof-sec-row-50-flag") && trees[1].contains("st-prof-sec-more"));
+    assert_eq!(trees[4].matches("\"st-prof-sec-row-").count(), 200, "{}", trees[4]);
+    assert!(trees[4].contains("st-prof-sec-row-199-flag") && !trees[4].contains("st-prof-sec-row-200-flag") && !trees[4].contains("st-prof-sec-more"));
 }
 
 #[gpui::test]
@@ -16452,9 +16456,12 @@ fn profile_security_shows_exactly_200_rows_and_drops_the_oldest_of_201(cx: &mut 
     for n in [200i64, 201] {
         let list: Vec<Value> = (0..n).map(|i| sec_call(1700000000000 + i, json!("claude"), json!({"kind":"host", "name":"example.com"}), "warn", &format!("f{i}"))).collect();
         let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":list, "counts":{"block":0, "flag":0, "warn":n}})))];
-        let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &["st-prof-sec-all"], 1);
-        let open = &trees[1];
+        let more = ["st-prof-sec-all", "st-prof-sec-more", "st-prof-sec-more", "st-prof-sec-more"];
+        let (trees, _) = profile_security(cx, &staged, Some("log"), &replies, &more, 4);
+        assert_eq!(trees[1].matches("\"st-prof-sec-row-").count(), 50, "{n}: {}", trees[1]);
+        let open = &trees[4];
         assert!(open.contains(&format!("{n} suspicious")), "{n}: {open}");
+        assert!(!open.contains("st-prof-sec-more"), "{n}: nothing more to show at 200: {open}");
         assert_eq!(open.matches("\"st-prof-sec-row-").count(), 200, "{n}: {open}");
         assert!(open.contains("st-prof-sec-row-199-warn") && !open.contains("st-prof-sec-row-200-"), "{n}: {open}");
         assert!(open.contains(&format!("text \"f{}\"", n - 1)), "{n}: newest shown: {open}");
