@@ -2201,6 +2201,34 @@ fn keep_awake_row_sits_under_terminal_after_scrollback(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_long_app_update_error_wraps_beside_check_now_and_never_pushes_it_out(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let error = format!("curl: [path] (23) failure writing output to destination {}", "C:\\Users\\someone\\AppData\\Local\\Programs\\h0x-ade.download\\app.tar.gz".repeat(3));
+    let error: String = error.chars().take(160).collect();
+    assert_eq!(error.chars().count(), 160);
+    let mut p = props();
+    p["section"] = json!("updates");
+    let mut u = updates("error", "current");
+    u["app"]["error"] = json!(error);
+    let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap();
+    let lines: Vec<&str> = tree.lines().collect();
+    let at = lines.iter().position(|l| l.contains("Update couldn't download: curl: [path] (23)")).unwrap_or_else(|| panic!("{tree}"));
+    let column = lines[..at].iter().rev().find(|l| l.contains(".min_w[Number(0.0)]")).unwrap_or_else(|| panic!("{tree}"));
+    assert!(column.contains(".flex_1"), "the note's column gives way to the button: {column}");
+    let check = lines[at..].iter().position(|l| l.contains("st-check-app")).unwrap_or_else(|| panic!("Check now follows the note: {tree}"));
+    assert!(lines[at..at + check].iter().any(|l| l.contains(".flex_none")), "the button keeps its size: {tree}");
+    assert!(lines[at + check..].iter().any(|l| l.contains("Check now")), "{tree}");
+    // An empty error is no note: the row reads as a normal check.
+    let mut p = props();
+    p["section"] = json!("updates");
+    let mut u = updates("error", "current");
+    u["app"]["error"] = json!("");
+    let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap();
+    assert!(!tree.contains("Update couldn't download") && tree.contains("st-check-app"), "{tree}");
+}
+
+#[gpui::test]
 fn settings_sections_and_updates(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let start = Instant::now();
