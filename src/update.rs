@@ -337,10 +337,6 @@ pub fn ready() -> Option<String> {
 /// Why the last app update check or download failed (one masked line); a later success clears it.
 static APP_ERROR: Mutex<Option<(&'static str, String)>> = Mutex::new(None);
 
-/// Set when the latest attempt failed to fetch or read the manifest (nothing was downloaded);
-/// the error is then of kind "check", else "download".
-static MANIFEST_FAILED: AtomicBool = AtomicBool::new(false);
-
 fn app_error() -> Option<String> {
     APP_ERROR.lock().unwrap().as_ref().map(|(_, text)| text.clone())
 }
@@ -352,9 +348,14 @@ fn app_error_kind() -> Option<&'static str> {
 /// Longest note the frame shows.
 const NOTE_MAX: usize = 160;
 
-fn set_app_error(result: &Result<Option<String>, String>) {
-    let kind = if MANIFEST_FAILED.load(Ordering::Relaxed) { "check" } else { "download" };
+/// "check": the manifest couldn't be fetched or read (nothing downloaded); "download": anything after.
+fn set_app_error_kind(kind: &'static str, result: &Result<Option<String>, String>) {
     *APP_ERROR.lock().unwrap() = result.as_ref().err().map(|e| (kind, crate::analytics::one_line(e, NOTE_MAX)));
+}
+
+#[cfg(test)]
+fn set_app_error(result: &Result<Option<String>, String>) {
+    set_app_error_kind("download", result);
 }
 
 /// The core the app runs, from its `server.status`, and a newer release waiting.
@@ -518,8 +519,8 @@ pub fn start() {
             let mut wait = EVERY;
             let mut succeeded = true;
             if let Some(root) = &app {
-                let checked = check(root);
-                set_app_error(&checked);
+                let (checked, kind) = check(root);
+                set_app_error_kind(kind, &checked);
                 match checked {
                     Ok(found) => {
                         crate::events::update_checked("app");
@@ -1105,17 +1106,35 @@ fn known(version: Option<&str>) -> &str {
 }
 
 /// Downloads the latest release if it's newer. Ok(Some): a version is ready.
-fn check(root: &Path) -> Result<Option<String>, String> {
-    first_ok(&releases(), |source| check_from(root, source))
+/// With the kind of the error that is returned ("check" or "download", see `check_inner`).
+fn check(root: &Path) -> (Result<Option<String>, String>, &'static str) {
+    let mut first_kind = None;
+    let result = first_ok(&releases(), |source| {
+        check_inner(root, source).map_err(|(kind, e)| {
+            first_kind.get_or_insert(kind);
+            e
+        })
+    });
+    (result, first_kind.unwrap_or("download"))
 }
 
 fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
+    check_inner(root, releases).map_err(|(_, e)| e)
+}
+
+/// `check_from`, with the error's kind: "check" when the manifest couldn't be fetched or read
+/// (nothing was downloaded), "download" for anything after.
+fn check_inner(root: &Path, releases: &str) -> Result<Option<String>, (&'static str, String)> {
     let path = "latest/download/latest.json";
-    MANIFEST_FAILED.store(true, Ordering::Relaxed);
-    let text = curl_text(&format!("{releases}/{path}"))?;
-    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    MANIFEST_FAILED.store(false, Ordering::Relaxed);
-    let version = manifest["version"].as_str().ok_or(format!("{path}: no version"))?;
+    let manifest = curl_text(&format!("{releases}/{path}"))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).map_err(|e| format!("{path}: {e}")))
+        .and_then(|manifest| if manifest["version"].is_string() { Ok(manifest) } else { Err(format!("{path}: no version")) })
+        .map_err(|e| ("check", e))?;
+    download_update(root, releases, &manifest).map_err(|e| ("download", e))
+}
+
+fn download_update(root: &Path, releases: &str, manifest: &serde_json::Value) -> Result<Option<String>, String> {
+    let version = manifest["version"].as_str().unwrap_or_default();
     if !newer(version, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
@@ -4770,6 +4789,44 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert_eq!(std::fs::read_to_string(beside(&root, ".new.json")).unwrap(), r#"{"version":"98.0.0"}"#);
         assert!(!beside(&root, ".download").exists(), "the work folder is cleaned up");
         assert_eq!(version_of(&root).as_deref(), Some(env!("CARGO_PKG_VERSION")), "the install is untouched");
+    }
+
+    #[test]
+    fn the_error_kind_comes_back_with_the_error() {
+        if !in_own_home("the_error_kind_comes_back_with_the_error") {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let root = crate::mods::app_dir().join("install").join("h0x-ade");
+        std::fs::create_dir_all(&root).unwrap();
+        let latest = "/latest/download/latest.json";
+        let file = "/download/v99.0.0/h0x-ade.tar.gz";
+        let routes = Routes::default();
+        let _asked = release_server(listener, routes.clone());
+        let serve = |path: &str, body: Option<Vec<u8>>| {
+            routes.lock().unwrap().insert(path.to_owned(), body);
+        };
+        let kind = |root: &Path| check_inner(root, &url).unwrap_err().0;
+        // A manifest that is empty, garbage, has no version, or is missing: the check failed.
+        for body in [Some(Vec::new()), Some(b"not json".to_vec()), Some(b"{}".to_vec()), None] {
+            serve(latest, body.clone());
+            assert_eq!(kind(&root), "check", "{body:?}");
+        }
+        // A damaged tarball: the check worked and the download did not.
+        let at = format!("{url}{file}");
+        serve(file, Some(b"a release file".to_vec()));
+        serve(latest, latest_json("99.0.0", &at, &sha256(b"another release file")));
+        assert_eq!(kind(&root), "download");
+        // Too little space is a download error too.
+        let space = ensure_space_with(Some(1), &beside(&root, ".download"), "99.0.0");
+        set_app_error_kind("download", &space.map(|()| None));
+        assert_eq!(app_error_kind(), Some("download"));
+        set_app_error_kind("check", &Err("offline".into()));
+        assert_eq!(app_error_kind(), Some("check"));
+        assert_eq!(status()["app"]["error_kind"], "check");
+        set_app_error_kind("check", &Ok(None));
+        assert_eq!(app_error_kind(), None);
     }
 
     #[test]
