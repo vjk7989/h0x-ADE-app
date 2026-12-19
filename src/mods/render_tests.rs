@@ -157,7 +157,7 @@ struct Calls {
 
 fn updates(app: &str, core: &str) -> Value {
     json!({
-        "app": {"version":"0.1.0", "updates":app != "source", "ready": (app == "ready").then_some("0.1.1")},
+        "app": {"version":"0.1.0", "updates":app != "source", "ready": (app == "ready").then_some("0.1.1"), "error": (app == "error").then_some("not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free")},
         "core": {"version":"0.1.5", "ready":(core == "ready").then_some("0.1.6"), "managed":(core == "managed").then_some("homebrew"), "error":(core == "error").then_some("offline"), "updating":core == "updating"},
         "checked":1700000000, "checks":app != "source", "checking":false
     })
@@ -2219,12 +2219,18 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
             );
         }
     }
-    for app in ["source", "current", "ready"] {
+    for app in ["source", "current", "ready", "error"] {
         for core in ["current", "ready", "error", "managed", "updating"] {
             let mut p = props();
             p["section"] = json!("updates");
             let tree = describe(cx, &staged, "frame/settings", true, p, updates(app, core), None)
                 .unwrap_or_else(|e| panic!("updates/{app}/{core}: {e:#}"));
+            if app == "error" {
+                assert!(tree.contains("Update couldn't download: not enough space on G:"), "a failed app update says why: {tree}");
+                assert!(tree.contains("check-app"), "and stays retryable: {tree}");
+            } else {
+                assert!(!tree.contains("Update couldn't download"), "no note without an error: {tree}");
+            }
             if app == "current" && core == "current" {
                 assert!(
                     tree.contains("check-app") && tree.contains("check-core"),

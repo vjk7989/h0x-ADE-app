@@ -244,6 +244,11 @@ fn scrub_text_max(s: &str, home: &str, max: usize) -> String {
     line.chars().take(max).collect()
 }
 
+/// `s` as one scrubbed line of at most `max` characters, for text shown on this machine.
+pub(crate) fn one_line(s: &str, max: usize) -> String {
+    scrub_text_max(s, &crate::mods::home().to_string_lossy(), max)
+}
+
 fn scrub_text(s: &str, home: &str) -> String {
     scrub_text_max(s, home, STRING_MAX)
 }

@@ -334,6 +334,20 @@ pub fn ready() -> Option<String> {
     READY.lock().unwrap().clone()
 }
 
+/// Why the last app update check or download failed (one masked line); a later success clears it.
+static APP_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn app_error() -> Option<String> {
+    APP_ERROR.lock().unwrap().clone()
+}
+
+/// Longest note the frame shows.
+const NOTE_MAX: usize = 160;
+
+fn set_app_error(result: &Result<Option<String>, String>) {
+    *APP_ERROR.lock().unwrap() = result.as_ref().err().map(|e| crate::analytics::one_line(e, NOTE_MAX));
+}
+
 /// The core the app runs, from its `server.status`, and a newer release waiting.
 #[derive(Clone, Default, PartialEq, serde::Serialize)]
 pub struct CoreInfo {
@@ -427,7 +441,7 @@ fn checks_core() -> bool {
 
 /// Everything `status` reads that can change while the app runs: the poll
 /// rebuilds the status only when this moves.
-pub type StatusKey = (Option<String>, CoreInfo, Option<u64>, bool, bool, u64);
+pub type StatusKey = (Option<String>, CoreInfo, Option<u64>, bool, bool, u64, Option<String>);
 
 pub fn status_key() -> StatusKey {
     (
@@ -437,13 +451,14 @@ pub fn status_key() -> StatusKey {
         RUNNING.load(Ordering::Relaxed),
         CHECKING.load(Ordering::Relaxed),
         crate::update_notes::generation(),
+        app_error(),
     )
 }
 
 /// For the settings screen: both programs, what's waiting, when we last looked.
 pub fn status() -> serde_json::Value {
     serde_json::json!({
-        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some() },
+        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some(), "error": app_error() },
         "notes": crate::update_notes::notes(ready().as_deref()),
         "core": core(),
         "checked": *CHECKED.lock().unwrap(),
@@ -493,7 +508,9 @@ pub fn start() {
             let mut wait = EVERY;
             let mut succeeded = true;
             if let Some(root) = &app {
-                match check(root) {
+                let checked = check(root);
+                set_app_error(&checked);
+                match checked {
                     Ok(found) => {
                         crate::events::update_checked("app");
                         if let Some(version) = found {
@@ -1112,7 +1129,7 @@ fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
     let work = beside(root, ".download");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let result = unpack(url, sha, &work).and_then(|unpacked| {
+    let result = ensure_space(&work, version).and_then(|()| unpack(url, sha, &work)).and_then(|unpacked| {
         if version_of(&unpacked).as_deref() != Some(version) {
             return Err(format!("the download doesn't run as {version}"));
         }
@@ -1124,6 +1141,59 @@ fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
     });
     let _ = std::fs::remove_dir_all(&work);
     result.map(|()| Some(version.to_owned()))
+}
+
+/// What a download needs on its volume when the release doesn't say how big it is. The packed
+/// app is a few hundred MB at most, and it exists three times at once: the tarball, the sealed
+/// copy of its checked bytes, and the unpacked app; 600 MB covers that with room to spare.
+const SPACE_FLOOR: u64 = 600 * 1024 * 1024;
+
+/// Free bytes for this user on the volume holding `dir` (an existing folder); None if unknown.
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the other two outputs may be null.
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(unix)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `stat` is a valid out value.
+    let ok = unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0;
+    ok.then(|| (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// How the volume of `dir` reads in a message: the drive ("G:") on Windows, else the top folder
+/// ("/home"), which names the mount well enough without reading the mount table.
+fn volume_label(dir: &Path) -> String {
+    let text = dir.to_string_lossy();
+    let b = text.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return text[..2].to_ascii_uppercase();
+    }
+    let top = text.trim_start_matches(['/', '\\']).split(['/', '\\']).next().unwrap_or("");
+    format!("/{top}")
+}
+
+/// Err with a plain message when `free` is known and under `need`. Unknown free space never blocks.
+fn space_decision(free: Option<u64>, need: u64, volume: &str, version: &str) -> Result<(), String> {
+    match free {
+        Some(free) if free < need => {
+            let mb = |n: u64| n / (1024 * 1024);
+            Err(format!("not enough space on {volume} to download HyperOx {version}: needs about {} MB, {} MB free", mb(need), mb(free)))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn ensure_space(work: &Path, version: &str) -> Result<(), String> {
+    space_decision(free_space(work), SPACE_FLOOR, &volume_label(work), version)
 }
 
 /// Downloads, checks and unpacks a release into `work`; returns the app inside.
@@ -1928,6 +1998,55 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MB: u64 = 1024 * 1024;
+
+    #[test]
+    fn space_decision_covers_enough_short_equal_empty_and_unknown() {
+        assert!(space_decision(Some(2000 * MB), SPACE_FLOOR, "G:", "0.1.49").is_ok());
+        assert!(space_decision(Some(SPACE_FLOOR), SPACE_FLOOR, "G:", "0.1.49").is_ok(), "exactly equal is enough");
+        assert_eq!(
+            space_decision(Some(SPACE_FLOOR - 1), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
+            "not enough space on G: to download HyperOx 0.1.49: needs about 599 MB, 599 MB free"
+        );
+        assert_eq!(
+            space_decision(Some(0), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
+            "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 0 MB free"
+        );
+        assert!(space_decision(None, SPACE_FLOOR, "G:", "0.1.49").is_ok(), "unknown free space never blocks an update");
+    }
+
+    #[test]
+    fn space_message_names_the_drive_or_the_mount() {
+        assert_eq!(volume_label(Path::new("g:/Users/me/AppData/Local/Programs/h0x-ade.download")), "G:");
+        assert_eq!(volume_label(Path::new("C:\\Users\\me\\h0x-ade.download")), "C:");
+        assert_eq!(volume_label(Path::new("/home/me/.local/share/h0x-ade.download")), "/home");
+        assert_eq!(volume_label(Path::new("/Applications/HyperOx.app.download")), "/Applications");
+        let text = space_decision(Some(12 * MB), 600 * MB, &volume_label(Path::new("/home/me/x")), "0.1.49").unwrap_err();
+        assert_eq!(text, "not enough space on /home to download HyperOx 0.1.49: needs about 600 MB, 12 MB free");
+    }
+
+    #[test]
+    fn free_space_of_an_existing_folder_is_known() {
+        assert!(free_space(&std::env::temp_dir()).is_some());
+    }
+
+    #[test]
+    fn app_error_is_set_on_failure_masked_to_one_line_and_cleared_on_success() {
+        let long = format!("not enough space on G: to download HyperOx 0.1.49:\n{}", "x".repeat(400));
+        set_app_error(&Err(long));
+        let shown = app_error().unwrap();
+        assert!(shown.starts_with("not enough space on G: to download HyperOx 0.1.49: xxx"), "{shown}");
+        assert!(!shown.contains('\n') && shown.chars().count() <= NOTE_MAX, "{shown}");
+        set_app_error(&Err("curl: C:\\Users\\me\\h0x-ade.download\\app.tar.gz: boom".into()));
+        assert!(!app_error().unwrap().contains("Users"), "paths are masked");
+        set_app_error(&Ok(Some("0.1.49".into())));
+        assert_eq!(app_error(), None);
+        set_app_error(&Err("offline".into()));
+        set_app_error(&Ok(None));
+        assert_eq!(app_error(), None, "a check that finds nothing new also clears it");
+        assert_eq!(status()["app"]["error"], serde_json::Value::Null);
+    }
 
     #[test]
     fn inside_install_means_the_folder_itself_or_below_it() {
