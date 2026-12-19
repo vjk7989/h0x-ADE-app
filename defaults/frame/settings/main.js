@@ -3,7 +3,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { agentsInit, loadAgents, agentsPage } from "./agents.js";
-import { coreKeyLine, securityInit, securityRefresh, securityPage } from "./security.js";
+import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
 import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
@@ -137,6 +137,7 @@ export default class Settings extends View {
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
     if (this.section === "agents") loadAgents(this, cx);
     if (this.section === "security") securityRefresh(this, cx, true);
+    if (this.section === "profile") profileSecurityLoad(this, cx);
     this.handle = cx.focus_handle();
     this.handle.focus();
     // `frame-settings.section:<id>` (app.settings --section while open) switches the section.
@@ -195,6 +196,7 @@ export default class Settings extends View {
     if (id === "modes") this.refreshSaved(cx);
     if (id === "agents") loadAgents(this, cx);
     if (id === "security") securityRefresh(this, cx, true);
+    if (id === "profile") profileSecurityLoad(this, cx, this.sec.prof.open);
     this.graph.set_props({ shown: id === "profile" });
     cx.notify();
   }
@@ -1879,6 +1881,7 @@ export default class Settings extends View {
             .when(acct.accounts.length > 0 && !this.signingIn, (el) => el.child(h_flex().pt(6).child(this.acctBusy ? busy : this.switchButton(t)))))))
         .child(div().id("st-prof-activity").w_full().child(this.graph))
         .child(this.tokenRow(t))
+        .child(profileSecurity(this, t))
         .child(this.subheading(t, "Turned on when you sign in"))
         .children(FEATURES.map(([id, title, about, icon]) => this.profileRow(t, id, title, about, this.stateTag(t, false, "off"), icon)))
         .child(pairing(this.stateTag(t, false, "needs sign-in")));
@@ -1896,6 +1899,7 @@ export default class Settings extends View {
       .when(this.signingIn, (el) => el.child(h_flex().w_full().pt(12).child(this.waitingLine(t)))))
       .child(div().id("st-prof-activity").w_full().child(this.graph))
       .child(this.tokenRow(t))
+      .child(profileSecurity(this, t))
       .child(this.subheading(t, "Included with your account"))
       .children(FEATURES.map(([id, title, about, icon]) => this.profileRow(t, id, title, about, this.stateTag(t, true, "included"), icon)))
       .child(pairing(this.button(t, "st-prof-remote", "Set up in Remote", (_e, cx) => this.openSection("remote", cx), "arrow-right")))
