@@ -335,21 +335,26 @@ pub fn ready() -> Option<String> {
 }
 
 /// Why the last app update check or download failed (one masked line); a later success clears it.
-static APP_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static APP_ERROR: Mutex<Option<(&'static str, String)>> = Mutex::new(None);
+
+/// Set when the latest attempt failed to fetch or read the manifest (nothing was downloaded);
+/// the error is then of kind "check", else "download".
+static MANIFEST_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn app_error() -> Option<String> {
-    APP_ERROR.lock().unwrap().clone()
+    APP_ERROR.lock().unwrap().as_ref().map(|(_, text)| text.clone())
 }
 
-/// Starts an error from the manifest check, where nothing was downloaded; the frame shows it as is,
-/// and puts "Update couldn't download:" before any other.
-const CHECK_FAILED: &str = "Couldn't check for updates: ";
+fn app_error_kind() -> Option<&'static str> {
+    APP_ERROR.lock().unwrap().as_ref().map(|(kind, _)| *kind)
+}
 
 /// Longest note the frame shows.
 const NOTE_MAX: usize = 160;
 
 fn set_app_error(result: &Result<Option<String>, String>) {
-    *APP_ERROR.lock().unwrap() = result.as_ref().err().map(|e| crate::analytics::one_line(e, NOTE_MAX));
+    let kind = if MANIFEST_FAILED.load(Ordering::Relaxed) { "check" } else { "download" };
+    *APP_ERROR.lock().unwrap() = result.as_ref().err().map(|e| (kind, crate::analytics::one_line(e, NOTE_MAX)));
 }
 
 /// The core the app runs, from its `server.status`, and a newer release waiting.
@@ -445,7 +450,7 @@ fn checks_core() -> bool {
 
 /// Everything `status` reads that can change while the app runs: the poll
 /// rebuilds the status only when this moves.
-pub type StatusKey = (Option<String>, CoreInfo, Option<u64>, bool, bool, u64, Option<String>);
+pub type StatusKey = (Option<String>, CoreInfo, Option<u64>, bool, bool, u64, Option<String>, Option<&'static str>);
 
 pub fn status_key() -> StatusKey {
     (
@@ -456,13 +461,14 @@ pub fn status_key() -> StatusKey {
         CHECKING.load(Ordering::Relaxed),
         crate::update_notes::generation(),
         app_error(),
+        app_error_kind(),
     )
 }
 
 /// For the settings screen: both programs, what's waiting, when we last looked.
 pub fn status() -> serde_json::Value {
     serde_json::json!({
-        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some(), "error": app_error() },
+        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some(), "error": app_error(), "error_kind": app_error_kind() },
         "notes": crate::update_notes::notes(ready().as_deref()),
         "core": core(),
         "checked": *CHECKED.lock().unwrap(),
@@ -1105,8 +1111,10 @@ fn check(root: &Path) -> Result<Option<String>, String> {
 
 fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
     let path = "latest/download/latest.json";
-    let text = curl_text(&format!("{releases}/{path}")).map_err(|e| format!("{CHECK_FAILED}{e}"))?;
-    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{CHECK_FAILED}{path}: {e}"))?;
+    MANIFEST_FAILED.store(true, Ordering::Relaxed);
+    let text = curl_text(&format!("{releases}/{path}"))?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    MANIFEST_FAILED.store(false, Ordering::Relaxed);
     let version = manifest["version"].as_str().ok_or(format!("{path}: no version"))?;
     if !newer(version, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
@@ -2027,7 +2035,7 @@ mod tests {
         assert!(space_decision(Some(SPACE_FLOOR), SPACE_FLOOR, "G:", "0.1.49").is_ok(), "exactly equal is enough");
         assert_eq!(
             space_decision(Some(SPACE_FLOOR - 1), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 599 MB, 599 MB free"
+            "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 599 MB free"
         );
         assert_eq!(
             space_decision(Some(0), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),

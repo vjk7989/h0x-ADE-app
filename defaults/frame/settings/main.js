@@ -1716,7 +1716,7 @@ export default class Settings extends View {
       ? ["A build from source: it updates with git, not here.", null]
       : u.app.ready
         ? [`${u.app.ready} is ready. Restart to switch now; it also switches when you quit.`, primary("st-app-update", "Restart to update", () => run("app.update"))]
-        : [u.app.error ? (u.app.error.startsWith("Couldn't check for updates") ? u.app.error : `Update couldn't download: ${u.app.error}`) : result, check("st-check-app")];
+        : [u.app.error ? `${u.app.error_kind === "check" ? "Couldn't check for updates" : "Update couldn't download"}: ${u.app.error}` : result, check("st-check-app")];
     const c = u.core;
     const coreRow = c.managed
       ? [`Managed by ${c.managed}: update it there.${c.ready ? ` ${c.ready} is available.` : ""}`, u.checks ? check("st-check-core") : null]
