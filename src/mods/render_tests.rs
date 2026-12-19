@@ -16351,7 +16351,7 @@ fn profile_session_scrub_saves_a_copy_and_opens_its_folder_even_with_spaces(cx: 
     let path = r"C:\Users\Jane Doe\.claude\scrubbed\a b.jsonl";
     let (trees, c) = session_page(cx, &staged, Some("claude:abc"), &[("safe scrub", core_ok(json!({"path":path, "found":3})))], &skills_buttons(&["st-prof-rv-scrub", "st-prof-rv-open"]), 6);
     let t = trees.last().unwrap();
-    assert!(t.contains("3 strings masked. Saved to") && t.contains("Jane Doe") && t.contains("a b.jsonl") && t.contains("Open folder"), "{t}");
+    assert!(t.contains("Masked in 3 places. Saved to") && t.contains("Jane Doe") && t.contains("a b.jsonl") && t.contains("Open folder"), "{t}");
     assert!(!t.to_lowercase().contains("upload") && !t.to_lowercase().contains("publish"), "{t}");
     let cores = c.borrow().cores.clone();
     assert_eq!(cores.iter().find(|a| a.get(1).map(String::as_str) == Some("scrub")).unwrap(), &["safe", "scrub", "--session=abc", "--cwd=/fixture/project", "--json"]);
@@ -16556,11 +16556,11 @@ fn profile_session_scrub_counts_in_words_and_needs_a_path(cx: &mut TestAppContex
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     for (reply, want) in [
-        (json!({"path":"/s/a.jsonl", "found":0}), "0 strings masked. Saved to /s/a.jsonl"),
-        (json!({"path":"/s/a.jsonl", "found":1}), "1 string masked. Saved to /s/a.jsonl"),
-        (json!({"path":"/s/a.jsonl", "found":2}), "2 strings masked. Saved to /s/a.jsonl"),
-        (json!({"path":"/s/a.jsonl"}), "0 strings masked. Saved to /s/a.jsonl"),
-        (json!({"path":"/s/a.jsonl", "found":-4}), "0 strings masked. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl", "found":0}), "Nothing found to mask. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl", "found":1}), "Masked in 1 place. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl", "found":2}), "Masked in 2 places. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl"}), "Nothing found to mask. Saved to /s/a.jsonl"),
+        (json!({"path":"/s/a.jsonl", "found":-4}), "Nothing found to mask. Saved to /s/a.jsonl"),
     ] {
         let (trees, _) = session_page(cx, &staged, Some("claude:abc"), &[("safe scrub", core_ok(reply.clone()))], &skills_buttons(&["st-prof-rv-scrub"]), 4);
         let t = trees.last().unwrap();
@@ -16584,7 +16584,7 @@ fn profile_session_review_and_scrub_run_side_by_side_each_once(cx: &mut TestAppC
     let (trees, c) = session_page_with(cx, &staged, session_values(["claude:abc", "codex:x"], json!("/fixture/project")), Some("log"), &replies, &both, 10);
     assert_eq!((safe_calls(&c, "review"), safe_calls(&c, "scrub")), (1, 1), "independent, each once: {:?}", c.borrow().cores);
     let t = trees.last().unwrap();
-    assert!(t.contains("1 finding in 7 steps") && t.contains("1 string masked."), "{t}");
+    assert!(t.contains("1 finding in 7 steps") && t.contains("Masked in 1 place."), "{t}");
 }
 
 #[gpui::test]
