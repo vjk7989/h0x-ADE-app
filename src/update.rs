@@ -341,6 +341,10 @@ fn app_error() -> Option<String> {
     APP_ERROR.lock().unwrap().clone()
 }
 
+/// Starts an error from the manifest check, where nothing was downloaded; the frame shows it as is,
+/// and puts "Update couldn't download:" before any other.
+const CHECK_FAILED: &str = "Couldn't check for updates: ";
+
 /// Longest note the frame shows.
 const NOTE_MAX: usize = 160;
 
@@ -1101,8 +1105,8 @@ fn check(root: &Path) -> Result<Option<String>, String> {
 
 fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
     let path = "latest/download/latest.json";
-    let text = curl_text(&format!("{releases}/{path}"))?;
-    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let text = curl_text(&format!("{releases}/{path}")).map_err(|e| format!("{CHECK_FAILED}{e}"))?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{CHECK_FAILED}{path}: {e}"))?;
     let version = manifest["version"].as_str().ok_or(format!("{path}: no version"))?;
     if !newer(version, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
@@ -1172,19 +1176,31 @@ fn free_space(dir: &Path) -> Option<u64> {
 /// How the volume of `dir` reads in a message: the drive ("G:") on Windows, else the top folder
 /// ("/home"), which names the mount well enough without reading the mount table.
 fn volume_label(dir: &Path) -> String {
-    let text = dir.to_string_lossy();
+    // The install root is canonical, so on Windows it starts `\\?\`.
+    let (text, _) = unverbatim(dir);
     let b = text.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         return text[..2].to_ascii_uppercase();
+    }
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return format!(r"\\{server}\{share}");
+        }
     }
     let top = text.trim_start_matches(['/', '\\']).split(['/', '\\']).next().unwrap_or("");
     format!("/{top}")
 }
 
-/// Err with a plain message when `free` is known and under `need`. Unknown free space never blocks.
+/// Whether `need` bytes fit in `free`; unknown free space never blocks.
+fn space_ok(free: Option<u64>, need: u64) -> bool {
+    free.is_none_or(|free| free >= need)
+}
+
+/// Err with a plain message when `free` is known and under `need`.
 fn space_decision(free: Option<u64>, need: u64, volume: &str, version: &str) -> Result<(), String> {
     match free {
-        Some(free) if free < need => {
+        Some(free) if !space_ok(Some(free), need) => {
             let mb = |n: u64| n / (1024 * 1024);
             Err(format!("not enough space on {volume} to download HyperOx {version}: needs about {} MB, {} MB free", mb(need), mb(free)))
         }
@@ -1193,7 +1209,11 @@ fn space_decision(free: Option<u64>, need: u64, volume: &str, version: &str) -> 
 }
 
 fn ensure_space(work: &Path, version: &str) -> Result<(), String> {
-    space_decision(free_space(work), SPACE_FLOOR, &volume_label(work), version)
+    ensure_space_with(free_space(work), work, version)
+}
+
+fn ensure_space_with(free: Option<u64>, work: &Path, version: &str) -> Result<(), String> {
+    space_decision(free, SPACE_FLOOR, &volume_label(work), version)
 }
 
 /// Downloads, checks and unpacks a release into `work`; returns the app inside.
@@ -2085,6 +2105,16 @@ mod tests {
             assert!(free_space(&long).is_some(), "a canonical install root still reads its free space");
             let _ = free_space(Path::new("a\0b"));
         }
+    }
+
+    #[test]
+    fn too_little_free_space_stops_before_anything_is_created() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-short-{}", std::process::id()));
+        let work = root.join("h0x-ade.download");
+        let error = ensure_space_with(Some(1), &work, "0.1.49").unwrap_err();
+        assert!(error.starts_with("not enough space on ") && error.contains("to download HyperOx 0.1.49"), "{error}");
+        assert!(!space_ok(Some(1), SPACE_FLOOR) && space_ok(None, SPACE_FLOOR) && space_ok(Some(SPACE_FLOOR), SPACE_FLOOR));
+        assert!(!work.exists() && !root.exists() && !beside(&root, ".new").exists(), "the check only reads");
     }
 
     #[test]

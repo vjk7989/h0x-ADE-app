@@ -246,7 +246,9 @@ fn scrub_text_max(s: &str, home: &str, max: usize) -> String {
 
 /// `s` as one scrubbed line of at most `max` characters, for text shown on this machine.
 pub(crate) fn one_line(s: &str, max: usize) -> String {
-    scrub_text_max(s, &crate::mods::home().to_string_lossy(), max)
+    // A link's query can carry a signature or token: cut each link at its `?`.
+    let s = s.split_whitespace().map(|w| if w.contains("://") { w.split('?').next().unwrap_or(w) } else { w }).collect::<Vec<_>>().join(" ");
+    scrub_text_max(&s, &crate::mods::home().to_string_lossy(), max)
 }
 
 fn scrub_text(s: &str, home: &str) -> String {
