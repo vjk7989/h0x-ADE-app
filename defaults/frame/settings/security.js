@@ -570,7 +570,7 @@ function sessionBlock(view, t, card) {
   }
   const sc = rec.scrub;
   if (sc) {
-    card.child(note("st-prof-rv-scrub-done", `${plural(sc.found, "string")} masked. Saved to ${sc.path}`, t.foreground));
+    card.child(note("st-prof-rv-scrub-done", `${sc.found ? `Masked in ${plural(sc.found, "place")}` : "Nothing found to mask"}. Saved to ${sc.path}`, t.foreground));
     card.child(h_flex().pt(6).child(view.button(t, "st-prof-rv-open", "Open folder", () => openFile(sc.path, { reveal: true }))));
   }
   return card;
