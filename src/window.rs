@@ -1913,6 +1913,7 @@ impl AppWindow {
                         "tab": ctx.id, "tab_index": ci + 1, "tab_name": Model::tab_name(pr, ctx),
                         "status": status, "app": a.and_then(|a| a.app.clone()), "program": self.program(addr), "title": title.unwrap_or_default(),
                         "seq": a.map(|a| a.seq).unwrap_or(0),
+                        "guard": a.map(|a| a.guard).unwrap_or(0), "guard_seen": a.map(|a| a.guard_seen).unwrap_or(0),
                         "pinned": self.live.get(addr).and_then(|r| r.pointer("/labels/h0x.pinned")).and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
                         "focused": m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str()),
                     }));

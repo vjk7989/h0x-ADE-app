@@ -220,6 +220,15 @@ export default class Agents extends View {
       .child(this.status(t, { status: st }, compact));
   }
 
+  // SEC-SHOW-2: calls the Safe agents guard blocked here; loud while some are unseen, muted after.
+  // glyph: only the shield, for the narrow row. Counts past 999 read "999+" (a JSON number loses precision above 2^53).
+  guardBadge(t, a, glyph = false) {
+    const n = a.guard ?? 0;
+    if (!(n > 0)) return null;
+    const shown = n > 999 ? "999+" : String(n);
+    return div().id(`guard-${a.address}`).flex_none().text_size(10.5).text_color(n > (a.guard_seen ?? 0) ? t.blocked : t.dim).tooltip(`${shown} ${n === 1 ? "call" : "calls"} blocked by Safe agents`).child(glyph ? "\u26e8" : `\u26e8 ${shown}`);
+  }
+
   // compact: a ! for blocked where a header already says "Needs you".
   status(t, a, compact = false) {
     const color = t[a.status] ?? t.dim;
@@ -334,6 +343,7 @@ export default class Agents extends View {
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
+          .children([this.guardBadge(t, a, true)].filter(Boolean))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
       const when = this.since(a);
@@ -391,6 +401,7 @@ export default class Agents extends View {
         .when(this.hovered === a.address, el => el.child(pin))
         .when(a.status === "working", el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyVerb(a.address, workingSince.get(a.tab) ?? null, now))))
         .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+        .children([this.guardBadge(t, a)].filter(Boolean))
         .child(this.status(t, a, byPriority && !isPinned));
     };
 

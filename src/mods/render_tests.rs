@@ -18019,3 +18019,302 @@ fn settings_remote_browser_login_revoked_zero_or_missing_has_no_toast_and_one_is
     assert_eq!(login_calls(&calls), vec![vec!["bridge", "login", "off", "--json"]], "{:?}", c.cores);
     assert!(c.effects.iter().all(|(n, _)| n != "notify"), "{:?}", c.effects);
 }
+
+// SEC-SHOW-2: the shield badge on an agent's row, from `guard` / `guard_seen`.
+#[gpui::test]
+fn an_agent_row_shows_a_shield_badge_only_while_calls_were_blocked(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let tree_for = |cx: &mut TestAppContext, guard: Option<u64>, seen: u64, state: Option<&str>| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        if let Some(g) = guard {
+            values.get_mut("agents").unwrap()[0]["guard"] = json!(g);
+            values.get_mut("agents").unwrap()[0]["guard_seen"] = json!(seen);
+        }
+        if let Some(s) = state {
+            values.get_mut("terminals").unwrap()[0]["state"] = json!(s);
+        }
+        describe_with_values(cx, &staged, "mods/agents", values, None).unwrap()
+    };
+    let badge = "\u{26e8} ";
+    // No label, or 0 blocked: no badge.
+    assert!(!tree_for(cx, None, 0, None).contains(badge));
+    assert!(!tree_for(cx, Some(0), 0, None).contains(badge));
+    // Unseen: the badge shows the count; seen == guard: still shown, in another colour.
+    let unseen = tree_for(cx, Some(3), 0, None);
+    let seen = tree_for(cx, Some(3), 3, None);
+    assert!(unseen.contains(":id[Str(\"guard-t1\")]") && unseen.contains(&format!("{badge}3")), "{unseen}");
+    assert!(seen.contains(&format!("{badge}3")), "{seen}");
+    assert_ne!(unseen, seen, "seen blocks are muted");
+    // The biggest count formats without overflow or a panic.
+    assert!(tree_for(cx, Some(u64::MAX), 0, None).contains(badge));
+    // A remote terminal (t2, in the fixture) shows it too, and so does a row whose terminal ended.
+    assert!(tree_for(cx, Some(1), 0, Some("exited")).contains(&format!("{badge}1")));
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("agents").unwrap()[1]["guard"] = json!(2);
+    values.get_mut("agents").unwrap()[1]["guard_seen"] = json!(0);
+    let remote = describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
+    assert!(remote.contains(":id[Str(\"guard-t2\")]") && remote.contains(&format!("{badge}2")), "{remote}");
+}
+
+// SEC-SHOW-2 edge cases: the fixture's agents with `guard` / `guard_seen` set per agent index.
+// t1 is idle, so no busy verb (it turns every 4 s) makes two trees differ.
+fn guard_fixture(guards: &[(usize, Value, Value)]) -> BTreeMap<String, Value> {
+    let mut values = fixture(true, props(), updates("current", "current"));
+    let agents = values.get_mut("agents").unwrap().as_array_mut().unwrap();
+    agents[0]["status"] = json!("idle");
+    for (i, guard, seen) in guards {
+        agents[*i]["guard"] = guard.clone();
+        agents[*i]["guard_seen"] = seen.clone();
+    }
+    values
+}
+
+// The badge of `address`: its own line and every line under it.
+fn guard_badge(tree: &str, address: &str) -> Option<String> {
+    let lines: Vec<&str> = tree.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let at = lines.iter().position(|l| l.contains(&format!(":id[Str(\"guard-{address}\")]")))?;
+    let end = lines[at + 1..].iter().position(|l| indent(l) <= indent(lines[at])).map_or(lines.len(), |n| at + 1 + n);
+    Some(lines[at..end].join("\n"))
+}
+
+#[gpui::test]
+fn a_zero_missing_or_null_guard_leaves_every_agent_row_exactly_as_before(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let tree = |cx: &mut TestAppContext, values| describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
+    // An older Rust side sends no guard keys at all.
+    let before = tree(cx, guard_fixture(&[]));
+    assert!(before.contains(":id[Str(\"ag-t1\")]") && before.contains(":id[Str(\"ag-t2\")]"), "{before}");
+    let cases = [
+        ("zero", guard_fixture(&[(0, json!(0), json!(0)), (1, json!(0), json!(0))])),
+        ("null", guard_fixture(&[(0, Value::Null, Value::Null), (1, Value::Null, json!(2))])),
+        ("seen only", {
+            let mut values = guard_fixture(&[]);
+            values.get_mut("agents").unwrap()[0]["guard_seen"] = json!(3);
+            values
+        }),
+    ];
+    for (label, values) in cases {
+        let after = tree(cx, values);
+        assert!(!after.contains(":id[Str(\"guard-") &&!after.contains("\u{26e8}") && !after.contains("blocked by Safe agents"), "{label}: {after}");
+        assert_eq!(after, before, "{label}: same rows, ids, order and child count");
+    }
+    // A count with no seen count (null) is all unseen: the loud badge, the same as seen 0.
+    let no_seen = tree(cx, guard_fixture(&[(0, json!(3), Value::Null)]));
+    let zero_seen = tree(cx, guard_fixture(&[(0, json!(3), json!(0))]));
+    assert_eq!(guard_badge(&no_seen, "t1"), guard_badge(&zero_seen, "t1"), "{no_seen}");
+    assert!(guard_badge(&no_seen, "t1").is_some_and(|b| b.contains("\u{26e8} 3")), "{no_seen}");
+}
+
+#[gpui::test]
+fn a_shield_badge_adds_only_itself_and_keeps_every_other_id_in_order(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let ids = |tree: &str| -> Vec<String> {
+        tree.match_indices(":id[Str(\"").map(|(i, m)| {
+            let rest = &tree[i + m.len()..];
+            rest[..rest.find('"').unwrap()].to_owned()
+        }).collect()
+    };
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let plain = describe_with_values(cx, &staged, "mods/agents", guard_fixture(&[]), None).unwrap();
+    let badged = describe_with_values(cx, &staged, "mods/agents", guard_fixture(&[(0, json!(3), json!(1))]), None).unwrap();
+    // The ids are the same ones in the same order, with only guard-t1 added, inside ag-t1's row.
+    let (want, got) = (ids(&plain), ids(&badged));
+    let at = got.iter().position(|id| id == "guard-t1").unwrap_or_else(|| panic!("{badged}"));
+    let mut without = got.clone();
+    without.remove(at);
+    assert_eq!(without, want, "{badged}");
+    let row = got.iter().position(|id| id == "ag-t1").unwrap();
+    let next = got.iter().position(|id| id == "ag-t2").unwrap();
+    assert!(row < at && (at < next || next < row), "the badge is inside t1's row: {got:?}");
+    // Take the badge's lines out and the tree is the plain one: status, name and the rest are untouched.
+    let badge = guard_badge(&badged, "t1").unwrap();
+    let first = badged.lines().position(|l| l.contains(":id[Str(\"guard-t1\")]")).unwrap();
+    let rest: Vec<&str> = badged.lines().enumerate().filter(|(i, _)| *i < first || *i >= first + badge.lines().count()).map(|(_, l)| l).collect();
+    assert_eq!(rest, plain.lines().collect::<Vec<_>>(), "{badged}");
+    // The badge is a sibling of the row's other children, one level under the row.
+    let row_line = badged.lines().find(|l| l.contains(":id[Str(\"ag-t1\")]")).unwrap();
+    assert_eq!(indent(badge.lines().next().unwrap()), indent(row_line) + 2, "{badged}");
+    assert!(!badge.contains(":on_click(fn)"), "no click action: {badge}");
+}
+
+#[gpui::test]
+fn a_stale_guard_seen_above_guard_counts_as_seen_and_never_shows_a_negative(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let values = guard_fixture(&[]);
+    let (blocked, dim) = (format!(".text_color[Str({})]", values["theme"]["blocked"]), format!(".text_color[Str({})]", values["theme"]["dim"]));
+    let badge = |cx: &mut TestAppContext, guard: u64, seen: u64| {
+        let tree = describe_with_values(cx, &staged, "mods/agents", guard_fixture(&[(0, json!(guard), json!(seen))]), None).unwrap();
+        guard_badge(&tree, "t1").unwrap_or_else(|| panic!("{guard}/{seen}: {tree}"))
+    };
+    let seen = badge(cx, 2, 2);
+    let stale = badge(cx, 2, 5);
+    assert_eq!(stale, seen, "a seen count above the count is all seen");
+    assert!(stale.contains(&dim) && !stale.contains(&blocked), "{stale}");
+    assert!(stale.contains("\u{26e8} 2") && !stale.contains("\u{26e8} -") && !stale.contains("Str(\"-"), "{stale}");
+    assert!(stale.contains(":tooltip[Str(\"2 calls blocked by Safe agents\")]"), "{stale}");
+    // One unseen is enough to be loud, and the colour is the theme's blocked one.
+    let loud = badge(cx, 2, 1);
+    assert!(loud.contains(&blocked) && !loud.contains(&dim), "{loud}");
+    assert_eq!(badge(cx, 2, 0), loud, "partly or wholly unseen look the same");
+}
+
+#[gpui::test]
+fn a_huge_guard_count_shows_an_exact_or_capped_whole_number_never_a_float(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let badge = |cx: &mut TestAppContext, guard: u64| {
+        let tree = describe_with_values(cx, &staged, "mods/agents", guard_fixture(&[(0, json!(guard), json!(0))]), None).unwrap();
+        guard_badge(&tree, "t1").unwrap_or_else(|| panic!("{guard}: {tree}"))
+    };
+    // Below the cap: exact.
+    let b = badge(cx, 999);
+    assert!(b.contains("\u{26e8} 999") && !b.contains("\u{26e8} 999+"), "{b}");
+    assert!(b.contains(":tooltip[Str(\"999 calls blocked by Safe agents\")]"), "{b}");
+    let b = badge(cx, 1000);
+    assert!(b.contains("\u{26e8} 1000") || b.contains("\u{26e8} 999+"), "{b}");
+    // Past 2^53 a JS number cannot hold the count, so only a capped form is right.
+    for guard in [(1u64 << 53) + 1, u64::MAX] {
+        let b = badge(cx, guard);
+        let exact = format!("\u{26e8} {guard}");
+        assert!(b.contains(&exact) || b.contains("\u{26e8} 999+"), "{guard}: an exact or capped count: {b}");
+        assert!(!b.contains("e+") && !b.contains("18446744073709552000") && !b.contains("9007199254740992"), "{guard}: a rounded float: {b}");
+        let tip = b.lines().flat_map(|l| l.split(":tooltip[Str(\"").nth(1)).next().unwrap_or_else(|| panic!("{b}"));
+        assert!(tip.starts_with(&format!("{guard} calls")) || tip.starts_with("999+ calls"), "{guard}: tooltip {tip}");
+    }
+}
+
+#[gpui::test]
+fn a_shield_badge_follows_a_rising_guard_on_the_next_refresh(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = guard_fixture(&[]);
+    let agents = Rc::new(RefCell::new(values.remove("agents").unwrap()));
+    let live = agents.clone();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let host = module(values, calls.clone()).function("agents", move |_| Ok(to_host(&live.borrow())));
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store-guard-refresh.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(host)
+        .unwrap();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let root = staged.0.join("mods/agents");
+    let window = cx.add_window(|_, _| Empty);
+    // One view stays loaded while the counts change under it, as a visible row does.
+    let steps = [(0u64, 0u64), (1, 0), (4, 0), (4, 4), (6, 4)];
+    let trees = window
+        .update(cx, |_, window, cx| {
+            let mut session = DescriptionSession::load(runtime, root, policy, window, cx).unwrap();
+            steps.iter().map(|(guard, seen)| {
+                agents.borrow_mut()[0]["guard"] = json!(guard);
+                agents.borrow_mut()[0]["guard_seen"] = json!(seen);
+                session.describe(window, cx).unwrap();
+                session.describe(window, cx).unwrap()
+            }).collect::<Vec<_>>()
+        })
+        .unwrap();
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+    assert!(guard_badge(&trees[0], "t1").is_none(), "{}", trees[0]);
+    let badges: Vec<String> = trees[1..].iter().map(|t| guard_badge(t, "t1").unwrap_or_else(|| panic!("{t}"))).collect();
+    assert!(badges[0].contains("\u{26e8} 1"), "{}", badges[0]);
+    assert!(badges[1].contains("\u{26e8} 4") && !badges[1].contains("\u{26e8} 1"), "{}", badges[1]);
+    assert!(badges[2].contains("\u{26e8} 4") && badges[2] != badges[1], "seen now, so muted: {}", badges[2]);
+    assert!(badges[3].contains("\u{26e8} 6") && badges[3].replace("\u{26e8} 6", "\u{26e8} 4").replace("\"6 calls", "\"4 calls") == badges[1], "loud again on a new block: {}", badges[3]);
+}
+
+#[gpui::test]
+fn only_agents_with_blocked_calls_get_a_badge_and_each_badge_id_is_its_own(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let count = |tree: &str, address: &str| tree.matches(&format!(":id[Str(\"guard-{address}\")]")).count();
+    // A third agent on another machine, beside t2 in the remote space.
+    let mut values = guard_fixture(&[(0, json!(0), json!(0)), (1, json!(2), json!(0))]);
+    let mut far = values["agents"][1].clone();
+    far["address"] = json!("vps/t7");
+    far["pane"] = json!("p7");
+    far["title"] = json!("Far task");
+    far["seq"] = json!(3);
+    far["guard"] = json!(5);
+    far["guard_seen"] = json!(5);
+    values.get_mut("agents").unwrap().as_array_mut().unwrap().push(far);
+    let mut pane = values["panes"][1].clone();
+    pane["pane"] = json!("p7");
+    pane["terminal"] = json!("vps/t7");
+    values.get_mut("panes").unwrap().as_array_mut().unwrap().push(pane);
+    let mut term = values["terminals"][1].clone();
+    term["address"] = json!("vps/t7");
+    term["name"] = json!("Far task");
+    values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(term);
+    let tree = describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
+    assert!(tree.contains(":id[Str(\"ag-vps/t7\")]"), "{tree}");
+    assert_eq!((count(&tree, "t1"), count(&tree, "t2"), count(&tree, "vps/t7")), (0, 1, 1), "{tree}");
+    assert_eq!(tree.matches("\u{26e8} ").count(), 2, "{tree}");
+    assert!(guard_badge(&tree, "t2").is_some_and(|b| b.contains("\u{26e8} 2")), "{tree}");
+    assert!(guard_badge(&tree, "vps/t7").is_some_and(|b| b.contains("\u{26e8} 5")), "{tree}");
+    // Both local and remote at once: one badge each, never shared.
+    let tree = describe_with_values(cx, &staged, "mods/agents", guard_fixture(&[(0, json!(1), json!(0)), (1, json!(1), json!(0))]), None).unwrap();
+    assert_eq!((count(&tree, "t1"), count(&tree, "t2")), (1, 1), "{tree}");
+}
+
+#[gpui::test]
+fn a_kept_sub_agent_s_sub_row_has_no_badge_and_its_parent_keeps_its_own(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for pinned in [false, true] {
+        let mut values = guard_fixture(&[(0, json!(2), json!(0))]);
+        let program = values["agents"][0]["program"].clone();
+        values.get_mut("agents").unwrap().as_array_mut().unwrap().push(json!({"address":"t3","pane":"p3","space":"s1","space_name":"Local","tab":"tab1","tab_index":1,"tab_name":"Build","status":"idle","app":"pi","program":program,"title":"Helper","seq":3,"focused":false,"pinned":pinned,"guard":5,"guard_seen":0}));
+        values.get_mut("panes").unwrap().as_array_mut().unwrap().push(json!({"pane":"p3","terminal":"t3","tab":"tab1","title":"Helper","cwd":"/fixture/project","branch":"main","status":"idle","app":"pi","program":program,"focused":false,"zoomed":false}));
+        values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"t3","name":"Helper","title":"Helper","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"idle","report":{"app":"pi"},"program":program,"cwd":"/fixture/project"}));
+        let tree = describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
+        assert!(tree.contains(":id[Str(\"sub-t3\")]"), "pinned {pinned}: {tree}");
+        // The parent shows its own count, not its sub-agent's added to it.
+        let parent = guard_badge(&tree, "t1").unwrap_or_else(|| panic!("pinned {pinned}: {tree}"));
+        assert!(parent.contains("\u{26e8} 2") && !parent.contains("\u{26e8} 7"), "pinned {pinned}: {parent}");
+        // The sub-row carries none; a pinned one's own row does.
+        let sub = guard_badge(&tree, "t3");
+        assert_eq!(sub.is_some(), pinned, "pinned {pinned}: {tree}");
+        assert_eq!(tree.matches("\u{26e8} 5").count(), usize::from(pinned), "pinned {pinned}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn the_shield_tooltip_says_call_for_one_and_calls_for_more(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let badge = |cx: &mut TestAppContext, guard: u64| {
+        let tree = describe_with_values(cx, &staged, "mods/agents", guard_fixture(&[(0, json!(guard), json!(0))]), None).unwrap();
+        guard_badge(&tree, "t1").unwrap_or_else(|| panic!("{guard}: {tree}"))
+    };
+    for guard in [2, 3, 10] {
+        let b = badge(cx, guard);
+        assert!(b.contains(&format!(":tooltip[Str(\"{guard} calls blocked by Safe agents\")]")), "{b}");
+    }
+    let one = badge(cx, 1);
+    assert!(one.contains(":tooltip[Str(\"1 call blocked by Safe agents\")]"), "singular for one: {one}");
+}
+
+// SEC-SHOW-2: the narrow rail row carries the shield glyph (no count) while calls were blocked.
+#[gpui::test]
+fn the_narrow_agent_row_shows_a_shield_glyph_only_while_calls_were_blocked(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut tree_for = |guard: u64| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.get_mut("layout").unwrap()["children"][0]["size"]["px"] = json!(44);
+        values.get_mut("agents").unwrap()[0]["guard"] = json!(guard);
+        values.get_mut("agents").unwrap()[0]["guard_seen"] = json!(0);
+        describe_with_values(cx, &staged, "mods/agents", values, None).unwrap()
+    };
+    let on = tree_for(5);
+    assert!(on.contains(":id[Str(\"guard-t1\")]") && on.contains("\u{26e8}"), "{on}");
+    assert!(!on.contains("\u{26e8} 5"), "the narrow row has no number: {on}");
+    assert!(!tree_for(0).contains("\u{26e8}"));
+}
