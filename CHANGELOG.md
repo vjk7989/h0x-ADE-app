@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.1.49] - 2026-12-20
+
+Agent security for everyone, a notch island with agent counts, notifications that open the right terminal, and an updater that tells you why an update couldn't download. Bundles h0x-core 0.1.29.
+
+### Added
+
+- Agent security is free for everyone: the Security page no longer needs an enterprise plan.
+- When the Safe agents guard blocks a call, the agent shows a shield badge with the number of blocked calls (⛨ N, up to 999+), the island counts it, and a notification says so.
+- Settings → Profile: a security card with blocked, flagged and warned counts and a "Show all" list of every logged call, with the skill, package, program or website each call touched.
+- Settings → Profile, "This session": review the active Claude Code session with atif-scan's detectors, or save a copy with keys, emails and home folders masked before you share it. Both run offline on this machine.
+- The collapsed notch island shows agent counts at a glance.
+
+### Fixed
+
+- Desktop notifications carry the HyperOx logo, and clicking one opens HyperOx at that terminal.
+- The updater checks for free disk space before it downloads (it needs about 600 MB on the install drive). Settings → Updates now says why an update couldn't be checked or downloaded instead of failing silently.
+
 ## [0.1.48] - 2026-12-17
 
 Restart an agent without losing its conversation, desktop notifications that pop up over other windows, and agent cost on Profile. Bundles h0x-core 0.1.28.
