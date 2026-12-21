@@ -370,8 +370,8 @@ fn mod_copies_share_code_without_sharing_props_state_or_lifetime(cx: &mut TestAp
     std::fs::write(root.join("main.js"), r#"
 import { View, div } from 'gpui-kit';
 import { props, mark, next } from 'copy';
-pub(super) const evaluation = mark();
-pub(super) const row = globalThis.__template(value => div().child(value));
+const evaluation = mark();
+const row = globalThis.__template(value => div().child(value));
 export default class Panel extends View {
   init(_, cx) {
     if (props() === 'bad') throw Error('bad props');
@@ -509,7 +509,7 @@ fn different_mods_never_share_module_state_and_a_copy_of_each_shares_its_own(cx:
 import { View, div } from 'gpui-kit';
 import { mark } from 'copy';
 import { tag } from './part.js';
-pub(super) const evaluation = mark();
+const evaluation = mark();
 export default class Panel extends View {
   render() { return div().child(tag + ':' + evaluation); }
 }
@@ -1013,8 +1013,8 @@ fn transferring_the_bytes_of_a_read_file_never_crashes_and_detaches_the_old_view
     std::fs::write(root.join("main.js"), r#"
 import { View, div } from 'gpui-kit';
 import { readFile, writeFile } from 'fs/promises';
-pub(super) const dir = __DIR__;
-pub(super) const bytes = buffer => Array.from(new Uint8Array(buffer)).join(',');
+const dir = __DIR__;
+const bytes = buffer => Array.from(new Uint8Array(buffer)).join(',');
 export default class Panel extends View {
   init(_, cx) {
     this.log = [];
@@ -1088,8 +1088,8 @@ fn a_mod_that_runs_out_of_memory_compiling_regexps_fails_cleanly_and_loads_again
     std::fs::write(root.join("main.js"), r#"
 import { View, div } from 'gpui-kit';
 import { hog } from 'copy';
-pub(super) const sizes = [1 << 24, 1 << 20, 1 << 16, 1 << 12, 1 << 8, 1 << 6];
-pub(super) const patterns = Array.from({ length: 32 }, (_, n) => '(?:' + Array.from({ length: n + 2 }, (_, i) => 'a' + i).join('|') + ')+$');
+const sizes = [1 << 24, 1 << 20, 1 << 16, 1 << 12, 1 << 8, 1 << 6];
+const patterns = Array.from({ length: 32 }, (_, n) => '(?:' + Array.from({ length: n + 2 }, (_, i) => 'a' + i).join('|') + ')+$');
 function exhaust() {
   const held = [];
   let failure = null;
@@ -1223,7 +1223,7 @@ fn identical_mods_in_prefix_related_or_renamed_folders_never_share_code(cx: &mut
 import { View, div } from 'gpui-kit';
 import { mark } from 'copy';
 import { tag } from './part.js';
-pub(super) const evaluation = mark();
+const evaluation = mark();
 export default class Panel extends View {
   render() { return div().child(tag + ':' + evaluation); }
 }
@@ -1331,7 +1331,7 @@ fn shared_module_code_reaches_only_the_calling_copys_storage(cx: &mut TestAppCon
 import { View, div } from 'gpui-kit';
 import { props } from 'copy';
 sessionStorage.setItem('module', props());
-pub(super) const read = key => sessionStorage.getItem(key) ?? 'none';
+const read = key => sessionStorage.getItem(key) ?? 'none';
 export default class Panel extends View {
   init() {
     const before = read('who');
@@ -9034,7 +9034,7 @@ fn sessions_panel_asks_core_only_while_it_is_shown(cx: &mut TestAppContext) {
 // The cx a view is given, with each notify through it (or through the cx its
 // tasks and timers get) reported to `seen`.
 pub(super) const COUNTED: &str = r#"
-pub(super) const counted = (c, seen) => ({
+const counted = (c, seen) => ({
   ...c,
   notify: (...a) => { seen(); return c.notify(...a); },
   spawn: (f, o) => c.spawn((t) => f(counted(t, seen)), o),
