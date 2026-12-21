@@ -6,7 +6,7 @@
 use super::render_tests::{Calls, Empty, Staged, account_value, advance, agents_fixture, fixture, module, props, updates, written};
 use super::{from_host, to_host};
 use gpui::TestAppContext;
-use gpui_shell::{Capabilities, HostError, HostModule, ShellRuntime, plugin::DescriptionSession, policy::Policy};
+use gpui_shell::{Capabilities, HostError, HostModule, HostValue, ShellRuntime, plugin::DescriptionSession, policy::Policy};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -123,7 +123,16 @@ impl<'a> Click<'a> {
                 .replace("__DOUBLE__", if self.double { "true" } else { "false" }),
             self.setup
         );
-        let root = staged.wrapper(self.entry, &setup);
+        // As `Staged::wrapper`, for mods with no init of their own too (the toast).
+        let root = staged.0.clone();
+        std::fs::write(
+            root.join("main.js"),
+            format!(
+                "import Real from './{}/main.js'; export default class Scenario extends Real {{ init(props, cx) {{ if (super.init) super.init(props, cx); {setup} }} }}",
+                self.entry
+            ),
+        )
+        .unwrap();
         let window = cx.add_window(|_, _| Empty);
         let mut session = window
             .update(cx, |_, window, cx| DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx))
@@ -779,8 +788,10 @@ fn machine_add_button_adds_the_host_once_and_the_mac_card_opens_its_privacy_sett
         );
         assert_eq!(adds(&p.calls), ["box"], "{id} double={double}: one add");
         assert!(p.trees[1].contains("text \"Added\"") && p.trees[1].contains("box is a Mac: allow its folders once"), "{id}: {}", p.trees[1]);
+        // Each click on "Open the setting" opens it (on the Mac, where its h0x-core runs).
         let execs = p.calls.borrow().execs.clone();
-        assert_eq!(execs.iter().filter(|e| e[0] == "open").cloned().collect::<Vec<_>>(), [vec!["open".to_owned(), "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles".to_owned()]]);
+        let open = vec!["open".to_owned(), "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles".to_owned()];
+        assert_eq!(execs.iter().filter(|e| e[0] == "open").cloned().collect::<Vec<_>>(), vec![open; if double { 2 } else { 1 }], "{id} double={double}");
         assert!(p.last().contains("It's open on the Mac's screen."), "{}", p.last());
         assert_eq!(p.closes(), 0, "{id}: adding keeps the dialog open");
     }
@@ -905,6 +916,20 @@ fn peek_close_closes_without_moving_the_terminal(cx: &mut TestAppContext) {
 
 // ---------------------------------------------------------------- context menus
 
+// `run` as the app has it: a command the app knows must get valid arguments; any other name (`sessions.pin`) is
+// for the mod that listens for it.
+fn mod_run(m: HostModule, calls: &Rc<RefCell<Calls>>) -> HostModule {
+    let calls = calls.clone();
+    m.function("run", move |a| {
+        let args = a.get(1).map(from_host).unwrap_or(Value::Null);
+        if let Some(command) = crate::commands::find(a.string(0)?) {
+            crate::commands::validate_args(command, &args).unwrap();
+        }
+        calls.borrow_mut().effects.push(("run".into(), (0..2).filter_map(|i| a.get(i).map(from_host)).collect()));
+        Ok(HostValue::Null)
+    })
+}
+
 fn menu_ids(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("mi-{i}")).collect()
 }
@@ -915,7 +940,7 @@ fn press_menu(cx: &mut TestAppContext, staged: &Staged, label: &str, values: BTr
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut calls = Calls::default();
     calls.replies.extend(replies.iter().map(|(k, v)| (k.to_string(), v.clone())));
-    let p = Click { note: "this.git", ..Click::new("mods/menu", &ids) }.run_with(cx, staged, values, calls, |m, _| m);
+    let p = Click { note: "this.git", ..Click::new("mods/menu", &ids) }.run_with(cx, staged, values, calls, mod_run);
     let done = p.done();
     let want: Vec<(String, Value)> = want.iter().map(|(c, a)| (c.to_string(), a.clone())).collect();
     assert_eq!(done, want, "{label}");
