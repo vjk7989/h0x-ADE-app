@@ -81,9 +81,9 @@ fn mod_text_selection_stays_in_its_shell_root(cx: &mut TestAppContext) {
     }
 }
 
-struct Staged(PathBuf);
+pub(super) struct Staged(pub(super) PathBuf);
 impl Staged {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = PathBuf::from(format!(
             "/var/tmp/h0x-render-{}-{}",
@@ -101,7 +101,7 @@ impl Staged {
         }
         staged
     }
-    fn entries(&self) -> Vec<String> {
+    pub(super) fn entries(&self) -> Vec<String> {
         let mut entries = Vec::new();
         for folder in ["mods", "frame"] {
             for entry in std::fs::read_dir(self.0.join(folder)).unwrap() {
@@ -113,7 +113,7 @@ impl Staged {
         entries.sort();
         entries
     }
-    fn wrapper(&self, entry: &str, setup: &str) -> PathBuf {
+    pub(super) fn wrapper(&self, entry: &str, setup: &str) -> PathBuf {
         let dir = self.0.clone();
         std::fs::write(dir.join("main.js"), format!(
             "import Real from './{entry}/main.js'; export default class Scenario extends Real {{ init(props, cx) {{ super.init(props, cx); {setup} }} }}"
@@ -128,34 +128,34 @@ impl Drop for Staged {
 }
 
 #[derive(Default)]
-struct Calls {
-    unexpected: Vec<String>,
-    effects: Vec<(String, Vec<Value>)>,
-    shared: BTreeMap<String, Value>,
+pub(super) struct Calls {
+    pub(super) unexpected: Vec<String>,
+    pub(super) effects: Vec<(String, Vec<Value>)>,
+    pub(super) shared: BTreeMap<String, Value>,
     /// Scripted `core` answers by the start of the joined arguments; with none, nothing is scripted.
-    replies: BTreeMap<String, Value>,
-    cores: Vec<Vec<String>>,
+    pub(super) replies: BTreeMap<String, Value>,
+    pub(super) cores: Vec<Vec<String>>,
     /// `exec` calls (program, then its arguments) while replies are scripted; they answer like `core`.
-    execs: Vec<Vec<String>>,
-    writes: Vec<(String, String)>,
+    pub(super) execs: Vec<Vec<String>>,
+    pub(super) writes: Vec<(String, String)>,
     /// Paths passed to `removeAppFile`, and the files a script of writes and removes leaves behind.
-    removes: Vec<String>,
-    files: BTreeMap<String, String>,
+    pub(super) removes: Vec<String>,
+    pub(super) files: BTreeMap<String, String>,
     /// Scripted read and write outcomes by "<host function> <path>", taken in order (the last repeats):
     /// None lets the call through, Some(message) rejects it.
-    refusals: BTreeMap<String, Vec<Option<String>>>,
+    pub(super) refusals: BTreeMap<String, Vec<Option<String>>>,
     /// With `cas`, a `writeTextFile` whose `expected` is not what `files` holds rejects, as the host's does.
-    cas: bool,
+    pub(super) cas: bool,
     /// Every `writeTextFile` call as (path, text, expected), rejected ones included.
-    attempts: Vec<(String, String, Value)>,
+    pub(super) attempts: Vec<(String, String, Value)>,
     /// Scripted `rpc` answers by method (the whole `{ok, result}` or `{ok, error}` object); a method with none answers
     /// "core not connected", as production does before the core connects.
-    rpcs: BTreeMap<String, Value>,
+    pub(super) rpcs: BTreeMap<String, Value>,
     /// Every method passed to `rpc`, in order.
-    rpc_calls: Vec<String>,
+    pub(super) rpc_calls: Vec<String>,
 }
 
-fn updates(app: &str, core: &str) -> Value {
+pub(super) fn updates(app: &str, core: &str) -> Value {
     json!({
         "app": {"version":"0.1.0", "updates":app != "source", "ready": (app == "ready").then_some("0.1.1"), "error": (app == "error").then_some("not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free")},
         "core": {"version":"0.1.5", "ready":(core == "ready").then_some("0.1.6"), "managed":(core == "managed").then_some("homebrew"), "error":(core == "error").then_some("offline"), "updating":core == "updating"},
@@ -171,7 +171,7 @@ fn account_value(accounts: &[(&str, &str, &str)], current: Option<&str>) -> Valu
     json!({"current": list.iter().find(|a| Some(a["uid"].as_str().unwrap()) == current).cloned(), "accounts": list})
 }
 
-fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Value> {
+pub(super) fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Value> {
     let program =
         json!({"key":"pi", "name":"Pi", "icon":null, "tint":true, "tile":"#334455", "color":"#aabbcc", "shell":false, "agent":true});
     let mut values = BTreeMap::from([
@@ -210,7 +210,7 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
     values
 }
 
-fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
+pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
     let mut module = HostModule::new("h0x");
     // The agents knownAgents() finds: a test puts them under "knownAgentsList".
     let known_agents = values.remove("knownAgentsList").unwrap_or_else(|| json!([]));
@@ -1468,7 +1468,7 @@ impl gpui::Render for Empty {
     }
 }
 
-fn describe(
+pub(super) fn describe(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -1480,7 +1480,7 @@ fn describe(
     describe_with_values(cx, staged, entry, fixture(populated, props, update), setup)
 }
 
-fn describe_with_values(
+pub(super) fn describe_with_values(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -1511,7 +1511,7 @@ fn describe_with_values(
     result
 }
 
-fn props() -> Value {
+pub(super) fn props() -> Value {
     json!({"overlay":"o1","pane":"p1","terminal":"t1","space":"s1","tab":"pane","target":{"pane":"p1","terminal":"t1","id":"s1","space":"s1"},"title":"Fixture","value":"Name","message":"A prefilled message","command":{"name":"space.rename","args":{"id":"s1"}},"notification":{"title":"Finished","body":"Build done","action":{"name":"app.help"}},"action":"new"})
 }
 
@@ -2631,7 +2631,7 @@ fn welcome_names_the_real_guide_path_under_a_moved_home(cx: &mut TestAppContext)
     assert!(trees[0].contains("Read ~/app/AGENTS.md,"), "{}", trees[0]);
 }
 
-fn press_button(id: &str) -> String {
+pub(super) fn press_button(id: &str) -> String {
     format!("const real = this.button.bind(this); this.button = (t, id, label, onClick) => {{ if (id === '{id}') this.press = onClick; return real(t, id, label, onClick); }};")
 }
 
@@ -2893,12 +2893,12 @@ fn settings_profile_without_a_name_shows_the_email_and_without_either_says_accou
 }
 
 // The Remote page with the bridge answering `ls`, and `account` replaced.
-fn describe_remote_account(cx: &mut TestAppContext, staged: &Staged, account: Value, ls: Value) -> String {
+pub(super) fn describe_remote_account(cx: &mut TestAppContext, staged: &Staged, account: Value, ls: Value) -> String {
     describe_remote_account_themed(cx, staged, account, ls, &[])
 }
 
 // The same, with some theme colours replaced (a light theme, say).
-fn describe_remote_account_themed(cx: &mut TestAppContext, staged: &Staged, account: Value, ls: Value, colors: &[(&str, &str)]) -> String {
+pub(super) fn describe_remote_account_themed(cx: &mut TestAppContext, staged: &Staged, account: Value, ls: Value, colors: &[(&str, &str)]) -> String {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies = remote_replies(ls, json!([])).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     let mut p = props();
@@ -3333,7 +3333,7 @@ fn logo_menu_signed_out_offers_sign_in_that_opens_settings_profile(cx: &mut Test
 // `entry` with settings.json in `values`' app home holding `settings` (None: missing) and `setup` run after its
 // init. A press is what `setup` leaves in `this.press`: a timer runs it with a live cx, as a click would. Describes
 // the entry once its tasks have finished, then again after each of `presses` presses; returns each description.
-fn describe_pressing(
+pub(super) fn describe_pressing(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -3347,7 +3347,7 @@ fn describe_pressing(
 
 // `describe_pressing` with more files on the disk (path, text).
 #[allow(clippy::too_many_arguments)]
-fn describe_pressing_files(
+pub(super) fn describe_pressing_files(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -3362,7 +3362,7 @@ fn describe_pressing_files(
 
 // `describe_pressing_files` where `replies` (a core or exec command line prefix, its reply) are answered too.
 #[allow(clippy::too_many_arguments)]
-fn describe_pressing_replying(
+pub(super) fn describe_pressing_replying(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -4269,7 +4269,7 @@ const FOUND_VIA: [(&str, &str, &str); 6] = [
 ];
 
 // The welcome on its last page, pressing its button `id`.
-fn welcome_pressing(id: &str) -> String {
+pub(super) fn welcome_pressing(id: &str) -> String {
     format!(
         "this.page = 4; const button = this.button.bind(this); \
         this.button = (t, id, label, primary, onClick, icon) => {{ if (id === '{id}') this.press = onClick; return button(t, id, label, primary, onClick, icon); }};"
@@ -4559,12 +4559,12 @@ fn scripted(calls: &Rc<RefCell<Calls>>, name: &str, first: &Value, text: Option<
 }
 
 // The Remote page as it looks once its tasks have finished: `replies` answer core, `setup` runs after init.
-fn describe_remote(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_remote(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str) -> (String, Rc<RefCell<Calls>>) {
     describe_remote_in(cx, staged, replies, setup, "/fixture/app")
 }
 
 // The Remote page with the app folder at `app_home`.
-fn describe_remote_in(
+pub(super) fn describe_remote_in(
     cx: &mut TestAppContext,
     staged: &Staged,
     replies: &[(&str, Value)],
@@ -4575,7 +4575,7 @@ fn describe_remote_in(
 }
 
 // The Remote page with `files` already on disk.
-fn describe_remote_with(
+pub(super) fn describe_remote_with(
     cx: &mut TestAppContext,
     staged: &Staged,
     replies: &[(&str, Value)],
@@ -4591,7 +4591,7 @@ fn describe_remote_with(
 }
 
 // Settings → `section` with `calls` prepared by the caller, once its tasks have finished.
-fn describe_settings_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, section: &str, setup: &str, app_home: &str) -> String {
+pub(super) fn describe_settings_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, section: &str, setup: &str, app_home: &str) -> String {
     let mut p = props();
     p["section"] = json!(section);
     let mut values = fixture(true, p, updates("current", "current"));
@@ -4614,7 +4614,7 @@ fn describe_settings_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<R
 }
 
 // `entry` on the populated fixture with `props`, once its tasks have finished: `replies` answer core and exec.
-fn describe_scripted(cx: &mut TestAppContext, staged: &Staged, entry: &str, props: Value, replies: &[(&str, Value)]) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_scripted(cx: &mut TestAppContext, staged: &Staged, entry: &str, props: Value, replies: &[(&str, Value)]) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies = replies.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     let policy = Policy::new()
@@ -5005,7 +5005,7 @@ fn settings_remote_token_file_sits_in_a_windows_app_home(cx: &mut TestAppContext
 }
 
 // The Remote page after `ms` more of the clock (its timers run), as describe_remote.
-fn describe_remote_after(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str, ms: u64) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_remote_after(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str, ms: u64) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies = replies.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     let mut p = props();
@@ -5367,7 +5367,7 @@ fn signed_in() -> Value {
 }
 
 // Presses each button of `ids` once, in order, as clicks would; `double` presses each twice in one frame (a double-click).
-fn press_each(ids: &[&str], double: bool) -> String {
+pub(super) fn press_each(ids: &[&str], double: bool) -> String {
     let press = if double { "(e, cx) => { onClick(e, cx); onClick(e, cx); }" } else { "onClick" };
     format!(
         "const realButton = this.button.bind(this); const want = {}; \
@@ -5377,7 +5377,7 @@ fn press_each(ids: &[&str], double: bool) -> String {
 }
 
 // Settings → `section` as `account`, with `setup` and the presses it arranges; the descriptions before and after each press.
-fn describe_pair(
+pub(super) fn describe_pair(
     cx: &mut TestAppContext,
     staged: &Staged,
     section: &str,
@@ -7220,7 +7220,7 @@ fn idle_agent() -> Value {
     json!([{"address":"idle1","space":"s1","status":"idle"}])
 }
 
-fn describe_files(
+pub(super) fn describe_files(
     cx: &mut TestAppContext,
     staged: &Staged,
     values: BTreeMap<String, Value>,
@@ -8932,7 +8932,7 @@ fn advance(cx: &mut TestAppContext, ms: u64) {
 }
 
 // Loads `entry` (with `setup` run after its init), lets its tasks finish, then describes it.
-fn describe_sessions(
+pub(super) fn describe_sessions(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -9555,7 +9555,7 @@ fn one_tab(cwd: &str) -> Value {
     json!([{"name":"", "root":{"cwd":cwd}}])
 }
 
-fn describe_ws(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, host: &Rc<RefCell<SessionsHost>>, setup: &str) -> String {
+pub(super) fn describe_ws(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, host: &Rc<RefCell<SessionsHost>>, setup: &str) -> String {
     describe_sessions(cx, staged, "mods/workspaces", values, host, setup)
 }
 
@@ -14461,11 +14461,11 @@ fn files_panel_reveals_a_linked_program_and_open_again_never_forces_a_reveal(cx:
 }
 
 // Settings > Profile's agent activity graph: the real mod, with the record on a faked disk.
-fn describe_activity(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, record: Option<&str>, scenario: Option<&str>, setup: Option<&str>) -> String {
+pub(super) fn describe_activity(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, record: Option<&str>, scenario: Option<&str>, setup: Option<&str>) -> String {
     describe_activity_with(cx, staged, &Rc::new(RefCell::new(Calls::default())), values, record, scenario, setup)
 }
 
-fn describe_activity_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, record: Option<&str>, scenario: Option<&str>, setup: Option<&str>) -> String {
+pub(super) fn describe_activity_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, record: Option<&str>, scenario: Option<&str>, setup: Option<&str>) -> String {
     if let Some(text) = record {
         // Scripted replies are on, so a file put on the fake disk reads back.
         calls.borrow_mut().replies.insert("fixture-unused".into(), Value::Null);
@@ -14545,7 +14545,7 @@ fn civil(z: i64) -> (i64, i64, i64) {
 
 // The activity graph is a retained nested view of its own (so Profile's render stays under the 50 ms budget): it is
 // described as its own entry, with `setup` run after its init.
-fn describe_graph(cx: &mut TestAppContext, staged: &Staged, record: Option<&str>, setup: &str) -> String {
+pub(super) fn describe_graph(cx: &mut TestAppContext, staged: &Staged, record: Option<&str>, setup: &str) -> String {
     let scenario = format!(
         "import {{ ActivityGraph }} from './frame/settings/activity.js';\nexport default class Scenario extends ActivityGraph {{ init(props, cx) {{ super.init({{ shown: true }}, cx); {setup} }} }}\n"
     );
@@ -14590,7 +14590,7 @@ fn settings_profile_draws_the_53_by_7_activity_grid_with_its_empty_state_and_no_
 
 // The graph with core's config.toml (`file`) on the fake disk and `telemetry.stats` answered with `reply` (the whole
 // `{ok, result}` / `{ok, error}` object; None leaves the fixture's "core not connected"); `setup` runs after init.
-fn describe_agent_cost(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, reply: Option<Value>, setup: &str) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_agent_cost(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, reply: Option<Value>, setup: &str) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     {
         let mut c = calls.borrow_mut();
@@ -14729,7 +14729,7 @@ fn settings_profile_agent_cost_switch_writes_and_removes_telemetry_in_core_confi
 }
 
 // The graph with a test's own `calls` (files, refusals, cas, rpc answers) and `values`; `setup` runs after init.
-fn describe_agent_cost_in(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, setup: &str) -> String {
+pub(super) fn describe_agent_cost_in(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, setup: &str) -> String {
     calls.borrow_mut().replies.insert("fixture-unused".into(), Value::Null);
     let scenario = format!(
         "import {{ ActivityGraph }} from './frame/settings/activity.js';\nexport default class Scenario extends ActivityGraph {{ init(props, cx) {{ super.init({{ shown: true }}, cx); {setup} }} }}\n"
@@ -15292,7 +15292,7 @@ fn settings_profile_and_info_keep_every_id(cx: &mut TestAppContext) {
 
 // The Tokens card under the activity graph. `days` is a JS list of [days ago, day] pairs, dated by the scenario with
 // the local clock (like the app) and read through the same parser as the file; `period` is the card's period.
-fn describe_tokens(cx: &mut TestAppContext, staged: &Staged, days: &str, period: &str) -> String {
+pub(super) fn describe_tokens(cx: &mut TestAppContext, staged: &Staged, days: &str, period: &str) -> String {
     let scenario = format!(
         "import {{ ActivityGraph, parseActivity }} from './frame/settings/activity.js';\n\
          const p = (x) => String(x).padStart(2, '0');\n\
@@ -15360,7 +15360,7 @@ fn settings_profile_tokens_card_reads_saved_total_at_from_the_file(cx: &mut Test
 }
 
 // `describe_tokens` with the live lifetime total `live` (a JS value) as the last read left it.
-fn describe_tokens_live(cx: &mut TestAppContext, staged: &Staged, days: &str, period: &str, live: &str) -> String {
+pub(super) fn describe_tokens_live(cx: &mut TestAppContext, staged: &Staged, days: &str, period: &str, live: &str) -> String {
     let scenario = format!(
         "import {{ ActivityGraph, parseActivity }} from './frame/settings/activity.js';\n\
          const p = (x) => String(x).padStart(2, '0');\n\
@@ -15376,7 +15376,7 @@ fn describe_tokens_live(cx: &mut TestAppContext, staged: &Staged, days: &str, pe
 // The real graph (its own refresh) with `record` as the activity file (None: no file) and `gate` as the answer to
 // `gate stats --json` (None: the core rejects the call); `shown` and `setup` go to its init. Returns the description
 // and the calls made.
-fn describe_graph_replying(cx: &mut TestAppContext, staged: &Staged, record: Option<&str>, gate: Option<Value>, shown: bool, setup: &str) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_graph_replying(cx: &mut TestAppContext, staged: &Staged, record: Option<&str>, gate: Option<Value>, shown: bool, setup: &str) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies.insert("fixture-unused".into(), Value::Null);
     // None: the core rejects the call (the mock's own default would answer 0 saved).
