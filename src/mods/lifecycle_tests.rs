@@ -4,9 +4,9 @@ use std::ops::Deref;
 use gpui_shell::{ShellRoot, ShellRuntime, policy::Policy};
 use std::{cell::Cell, rc::Rc, sync::atomic::{AtomicU64, Ordering}, time::Instant};
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 impl Fixture {
-    fn new(source: &str) -> Self {
+    pub(super) fn new(source: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = PathBuf::from(format!("/var/tmp/h0x-lifecycle-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -17,14 +17,14 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
-struct Empty;
+pub(super) struct Empty;
 impl Render for Empty {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
         gpui::div()
     }
 }
 
-struct Mounted(gpui::Entity<ShellRoot>);
+pub(super) struct Mounted(pub(super) gpui::Entity<ShellRoot>);
 impl Render for Mounted {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
         self.0.clone()
