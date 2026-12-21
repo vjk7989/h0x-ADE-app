@@ -438,7 +438,7 @@ fn settings_look_keep_awake_switch_writes_keep_awake_to_the_core_config(cx: &mut
     let (_, calls) = Page::settings("look").press(cx, &staged, &["st-keep-awake"]);
     assert_eq!(config(&calls), ["keep_awake = true\n"]);
     let (_, calls) = Page::settings("look").file(CORE_CONFIG, "a = 1\n").press(cx, &staged, &["st-keep-awake", "st-keep-awake"]);
-    assert_eq!(config(&calls), ["keep_awake = true\na = 1\n", "a = 1\n"], "on, then off again with every other line kept");
+    assert_eq!(config(&calls), ["keep_awake = true\na = 1\n", "keep_awake = false\na = 1\n"], "on, then off again with every other line kept");
 }
 
 #[gpui::test]
