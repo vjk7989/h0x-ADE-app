@@ -31,3 +31,75 @@ pub fn action(name: &str) -> Option<Box<dyn Action>> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Action, OwnedMenuItem, TestAppContext};
+
+    #[test]
+    fn the_app_menu_items_run_their_actions() {
+        let temp = std::env::temp_dir();
+        let home = temp.join(format!("h0x-menu-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "macos::tests::app_menu_clicks", "--nocapture", "--test-threads=1"])
+            .env("H0X_ADE_HOME", &home)
+            .env("H0X_ADE_TEST_WINDOW", "app_menu_clicks")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    /// Each item of the HyperOx menu, chosen: it carries the action its `app.*` command names
+    /// (a key bound to the command does the same); Settings asks the window for Settings; Quit
+    /// returns (the test platform doesn't quit); Hide, Hide Others and Show All reach the system
+    /// (the test platform has none, so the call panics there: that panic is the proof).
+    /// Alone in its own process: the request channel is process-wide.
+    #[gpui::test]
+    fn app_menu_clicks(cx: &mut TestAppContext) {
+        if std::env::var("H0X_ADE_TEST_WINDOW").as_deref() != Ok("app_menu_clicks") {
+            return;
+        }
+        cx.update(crate::mods::init);
+        let requests = crate::mods::install_policy();
+        cx.update(super::init);
+        let menus = cx.update(|cx| cx.get_menus()).expect("the menu bar is set");
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0].name.as_ref(), "HyperOx");
+        let item = |label: &str| -> Box<dyn Action> {
+            menus[0]
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    OwnedMenuItem::Action { name, action, .. } if name == label => Some(action.boxed_clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {label} item"))
+        };
+        for (label, command) in [("Settings", "app.settings"), ("Hide HyperOx", "app.hide"), ("Hide Others", "app.hide_others"), ("Show All", "app.show_all"), ("Quit HyperOx", "app.quit")] {
+            assert!(item(label).partial_eq(super::action(command).unwrap().as_ref()), "{label} runs {command}");
+        }
+        for unknown in ["", "app.nope", "App.Quit", "app.quit "] {
+            assert!(super::action(unknown).is_none(), "{unknown:?}");
+        }
+
+        cx.update(|cx| cx.dispatch_action(item("Settings").as_ref()));
+        match requests.try_recv() {
+            Ok(crate::mods::Request::Run { name, args }) => {
+                assert_eq!(name, "app.settings");
+                assert!(args.is_null());
+            }
+            _ => panic!("Settings asked the window for nothing"),
+        }
+        cx.update(|cx| cx.dispatch_action(item("Quit HyperOx").as_ref()));
+        assert!(requests.try_recv().is_err(), "Quit is not a window request");
+
+        for label in ["Hide HyperOx", "Hide Others", "Show All"] {
+            let action = item(label);
+            let reached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cx.update(|cx| cx.dispatch_action(action.as_ref())))).is_err();
+            assert!(reached, "{label} reaches the system");
+        }
+    }
+}
