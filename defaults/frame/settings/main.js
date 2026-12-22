@@ -1548,48 +1548,7 @@ export default class Settings extends View {
       )
       .child(this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked"))))
       .child(this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done"))))
-      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3."))
-      .child(this.islandSection(t));
-  }
-
-  islandSection(t) {
-    const island = this.person.island ?? {};
-    const on = island.on === true;
-    const set = (key, value) => (p) => { p.island = { ...(p.island ?? {}), [key]: value }; };
-    const choices = (key, now, list) =>
-      v_flex().children(list.map(([value, label]) => {
-        const picked = now === value;
-        return h_flex()
-          .id(`st-island-${key}-${value}`)
-          .gap(10)
-          .px(12)
-          .py(8)
-          .rounded(7)
-          .items_center()
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.change(set(key, value), cx))
-          .child(div().text_color(picked ? t.accent : t.muted).child(picked ? "◉" : "○"))
-          .child(div().text_size(14).text_color(t.foreground).child(label));
-      }));
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Island"))
-      .child(
-        this.row(
-          t,
-          "Show the island",
-          "A small capsule above your windows that counts the agents that need you, are working or are done. Click it to go to the first one that needs you.",
-          this.toggle(t, "st-island", on, (_e, cx) => this.change(set("on", !on), cx)),
-        ),
-      )
-      .when(on, (s) =>
-        s
-          .child(div().px(12).pt(8).text_size(13).text_color(t.dim).child("Where"))
-          .child(choices("position", island.position ?? "top", [["top", "Top"], ["bottom", "Bottom"], ["left", "Left"], ["right", "Right"]]))
-          .child(div().px(12).pt(8).text_size(13).text_color(t.dim).child("When"))
-          .child(choices("show", island.show ?? "needs_me", [["needs_me", "Only when an agent needs me"], ["always", "Always"]])),
-      );
+      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3."));
   }
 
   // 0x Modes -------------------------------------------------------------
