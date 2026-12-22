@@ -3857,6 +3857,105 @@ mod tests {
         assert_eq!(selected_row(cx), vec![2]);
     }
 
+    // `find-close`, the last control of the bar: it closes the bar and gives the keys back to the
+    // terminal; a second press where it was finds nothing to close.
+    #[gpui::test]
+    fn find_bar_close_button_closes_the_bar(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        struct Root(Entity<super::TerminalView>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        cx.update(gpui_base::init);
+        let (root, cx) = cx.add_window_view(|_, cx| Root(cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "t1".into(), (40, 5), cx))));
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            root.update(app, |root, app| {
+                root.0.update(app, |terminal, cx| terminal.open_search(window, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a l p h a");
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("find-bar").expect("the find bar is laid out");
+        // The close button: 26 px wide, inside the bar's 1 px border and 4 px padding.
+        let close = point(bar.right() - px(18.0), bar.center().y);
+        let press = |cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(close, None, Modifiers::default());
+            cx.simulate_mouse_down(close, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(close, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+        };
+        press(cx);
+        root.read_with(cx, |root, cx| assert!(!root.0.read(cx).search_open, "the x closes the find bar"));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("find-bar").is_none(), "the bar is gone");
+        let focused = cx.update(|window, app| root.read(app).0.read(app).focus.is_focused(window));
+        assert!(focused, "the keys go back to the terminal");
+        press(cx);
+        root.read_with(cx, |root, cx| assert!(!root.0.read(cx).search_open, "a second press opens nothing"));
+    }
+
+    // Right-click asks for the pane menu where it was pressed (also with right-clicks sent to the
+    // program, when the program doesn't take the mouse); middle-click pastes the primary selection
+    // on Linux and the clipboard on Windows, and does nothing on macOS.
+    #[gpui::test]
+    fn right_click_asks_for_the_pane_menu_and_middle_click_pastes_where_the_platform_does(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Root(Entity<super::TerminalView>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        cx.update(gpui_base::init);
+        let menus: Rc<RefCell<Vec<Point<Pixels>>>> = Rc::default();
+        let seen = menus.clone();
+        let (root, cx) = cx.add_window_view(move |_, cx| {
+            let terminal = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "t1".into(), (40, 5), cx));
+            cx.subscribe(&terminal, move |_, _, event: &super::TerminalEvent, _| {
+                if let super::TerminalEvent::ContextMenu(at) = event {
+                    seen.borrow_mut().push(*at);
+                }
+            })
+            .detach();
+            Root(terminal)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = cx.update(|window, _| {
+            let viewport = window.viewport_size();
+            point(viewport.width / 2.0, viewport.height / 2.0)
+        });
+        let press = |cx: &mut VisualTestContext, button: MouseButton| {
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.simulate_mouse_down(at, button, Modifiers::default());
+            cx.simulate_mouse_up(at, button, Modifiers::default());
+            cx.run_until_parked();
+        };
+
+        press(cx, MouseButton::Right);
+        assert_eq!(*menus.borrow(), vec![at], "the pane menu, where the click was");
+        root.update(cx, |root, cx| root.0.update(cx, |terminal, _| terminal.right_click_to_program = true));
+        press(cx, MouseButton::Right);
+        assert_eq!(menus.borrow().len(), 2, "a program that doesn't take the mouse leaves the menu to HyperOx");
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        cx.update(|_, cx| cx.write_to_primary(ClipboardItem::new_string("echo primary".into())));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("echo clipboard".into())));
+        press(cx, MouseButton::Middle);
+        let typed = root.read_with(cx, |root, cx| root.0.read(cx).typed_at.get().is_some());
+        assert_eq!(typed, cfg!(any(target_os = "linux", target_os = "freebsd", windows)), "middle-click pastes where the platform does");
+        assert_eq!(menus.borrow().len(), 2, "a middle-click is no menu");
+    }
+
     #[gpui::test]
     fn input_methods_follow_keyboard_focus_while_the_find_bar_is_open(cx: &mut gpui::TestAppContext) {
         use gpui::*;

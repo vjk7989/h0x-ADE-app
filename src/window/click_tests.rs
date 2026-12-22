@@ -1,0 +1,593 @@
+//! Click tests for the window's own controls (drawn in Rust, not by a mod):
+//! each is pressed with pointer events where it is drawn, then its effect is
+//! checked. Every window runs alone in a test process of its own (see
+//! `tests::in_own_process`): it takes the app home and the request channel.
+
+use super::OverlayKind;
+use super::tests::{open_window, running_alone};
+use crate::layout::{Align, Edge};
+use gpui::{Bounds, Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
+use serde_json::{Value, json};
+
+/// The one mod every test draws: an 80 x 60 box.
+const FIXTURE: &str = r#"import { View, div } from "gpui-kit";
+export default class Fixture extends View { render() { return div().w(80).h(60); } }
+"#;
+
+/// Runs `window::click_tests::<name>` alone in a test process of its own, on a fresh app home.
+fn in_own_process(name: &str) {
+    let temp = if cfg!(target_os = "linux") { std::path::PathBuf::from("/var/tmp") } else { std::env::temp_dir() };
+    let home = temp.join(format!("h0x-click-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("window::click_tests::{name}"), "--nocapture", "--test-threads=1"])
+        .env("H0X_ADE_HOME", &home)
+        .env("H0X_ADE_TEST_WINDOW", name)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && log.contains("1 passed"), "{log}");
+}
+
+fn none() -> Modifiers {
+    Modifiers::default()
+}
+
+/// Lets the window settle, then draws a frame.
+fn frame(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+/// The window at 1000 x 700 showing `layout`, with the fixture mod, drawn twice (floats and windows measure first).
+fn open(cx: &mut TestAppContext, layout: Value) -> (Entity<super::AppWindow>, &mut VisualTestContext) {
+    let (view, cx) = open_window(cx, "fixture", FIXTURE, layout);
+    cx.simulate_resize(size(px(1000.0), px(700.0)));
+    frame(cx);
+    frame(cx);
+    (view, cx)
+}
+
+/// A plain layout: one block, toasts drawn by the fixture.
+fn plain() -> Value {
+    json!({"id": "root", "type": "row", "toast": "fixture", "children": [{"id": "main", "type": "block", "content": {"mod": "fixture"}}]})
+}
+
+/// Where the window last laid out `id` (a node, `float:<id>` or `overlay:<id>`).
+fn bounds_of(view: &Entity<super::AppWindow>, cx: &mut VisualTestContext, id: &str) -> Bounds<Pixels> {
+    view.update(cx, |this, _| this.bounds.borrow().get(id).copied()).unwrap_or_else(|| panic!("{id} is not laid out"))
+}
+
+/// A left click the way a person makes one: the pointer moves there, then presses and releases.
+fn click(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    press(cx, at, MouseButton::Left);
+}
+
+fn press(cx: &mut VisualTestContext, at: Point<Pixels>, button: MouseButton) {
+    cx.simulate_mouse_move(at, None, none());
+    cx.simulate_mouse_down(at, button, none());
+    cx.simulate_mouse_up(at, button, none());
+    cx.run_until_parked();
+}
+
+/// Every quad of the last frame, in window px: its bounds and its top-left corner radius.
+fn quads(cx: &mut VisualTestContext) -> Vec<(Bounds<Pixels>, f32)> {
+    cx.update(|window, _| {
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .into_iter()
+            .map(|q| {
+                let b = q.bounds;
+                let origin = point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale));
+                (Bounds::new(origin, size(px(b.size.width.0 / scale), px(b.size.height.0 / scale))), q.corner_radii.top_left.0 / scale)
+            })
+            .collect()
+    })
+}
+
+fn zoom() -> f32 {
+    crate::settings::zoom()
+}
+
+fn overlay_ids(view: &Entity<super::AppWindow>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.update(cx, |this, _| this.overlays.iter().map(|o| o.id.clone()).collect())
+}
+
+/// The titles of the toasts on screen.
+fn toast_titles(view: &Entity<super::AppWindow>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.update(cx, |this, _| {
+        this.overlays
+            .iter()
+            .filter(|o| o.kind == OverlayKind::Toast)
+            .map(|o| this.copies.get(&o.slot).and_then(|c| c.inst.props.get("title")).and_then(Value::as_str).unwrap_or_default().to_owned())
+            .collect()
+    })
+}
+
+#[test]
+fn the_stack_tab_strip_selects_the_pressed_tab() {
+    in_own_process("stack_tabs");
+}
+
+/// `tab-<child>` (window.rs builtin_tabs): a press runs `layout.select` for that child; the
+/// selected tab pressed again and the empty strip past the last tab change nothing.
+#[gpui::test]
+fn stack_tabs(cx: &mut TestAppContext) {
+    if !running_alone("stack_tabs") {
+        return;
+    }
+    let block = |id: &str, title: &str| json!({"id": id, "type": "block", "title": title, "content": {"mod": "fixture"}});
+    let long = "A much longer second tab title, the longest a person might type";
+    let layout = json!({"id": "root", "type": "row", "toast": "fixture", "children": [
+        {"id": "stack", "type": "stack", "header": {"content": "tabs"}, "children": [block("one", "One"), block("two", long)]}
+    ]});
+    let (view, cx) = open(cx, layout);
+    let active = |cx: &mut VisualTestContext| view.update(cx, |this, _| this.chrome.find("stack").and_then(|s| s.active_child()).map(|c| c.id.clone()));
+    assert_eq!(active(cx).as_deref(), Some("one"));
+    let stack = bounds_of(&view, cx, "stack");
+    let y = stack.top() + px(15.0 * zoom());
+    // Left to right along the strip until a press selects the second tab.
+    let mut x = stack.left() + px(2.0);
+    let mut second = None;
+    while x < stack.right() {
+        click(cx, point(x, y));
+        if active(cx).as_deref() == Some("two") {
+            second = Some(x);
+            break;
+        }
+        x = x + px(6.0);
+    }
+    assert!(second.is_some(), "no press on the tab strip selected tab-two");
+    assert!(view.update(cx, |this, _| this.chrome.find("two").is_some_and(|n| n.title.as_deref() == Some(long))));
+    click(cx, point(stack.left() + px(4.0), y));
+    assert_eq!(active(cx).as_deref(), Some("one"), "tab-one selects the first child again");
+    click(cx, point(stack.left() + px(4.0), y));
+    assert_eq!(active(cx).as_deref(), Some("one"), "the selected tab pressed twice stays selected");
+    click(cx, point(stack.right() - px(4.0), y));
+    assert_eq!(active(cx).as_deref(), Some("one"), "the strip past the last tab selects nothing");
+    assert_eq!(toast_titles(&view, cx), Vec::<String>::new(), "no layout.select failed");
+}
+
+#[test]
+fn the_split_separator_drag_resizes_the_blocks_beside_it() {
+    in_own_process("separator_drag");
+}
+
+/// The separator between two blocks of a row (window.rs separator): a press, a move with the
+/// button held and a release resize the left block by the move; the size stays inside the
+/// 24 px minimum; a move with the button up ends the drag without resizing.
+#[gpui::test]
+fn separator_drag(cx: &mut TestAppContext) {
+    if !running_alone("separator_drag") {
+        return;
+    }
+    let layout = json!({"id": "root", "type": "row", "toast": "fixture", "children": [
+        {"id": "left", "type": "block", "size": {"px": 300}, "content": {"mod": "fixture"}},
+        {"id": "right", "type": "block", "content": {"mod": "fixture"}}
+    ]});
+    let (view, cx) = open(cx, layout);
+    let width = |cx: &mut VisualTestContext| {
+        view.update(cx, |this, _| match this.chrome.find("left").and_then(|n| n.size) {
+            Some(super::Span::Px { px }) => px,
+            _ => panic!("the left block lost its px size"),
+        })
+    };
+    let dragging = |cx: &mut VisualTestContext| view.update(cx, |this, _| this.drag.is_some());
+    let edge = |cx: &mut VisualTestContext| {
+        let b = bounds_of(&view, cx, "left");
+        point(b.right() - px(2.0), b.center().y)
+    };
+
+    let start = edge(cx);
+    let left = bounds_of(&view, cx, "left").left();
+    let to = start + point(px(100.0), px(0.0));
+    cx.simulate_mouse_move(start, None, none());
+    cx.simulate_mouse_down(start, MouseButton::Left, none());
+    assert!(dragging(cx), "the press lands on the separator");
+    cx.simulate_mouse_move(to, MouseButton::Left, none());
+    cx.simulate_mouse_up(to, MouseButton::Left, none());
+    frame(cx);
+    assert!(!dragging(cx), "the release ends the drag");
+    let want = f32::from(to.x - left) / zoom();
+    assert!((width(cx) - want).abs() <= 1.0, "dragged to {want}, got {}", width(cx));
+
+    // The button comes up outside the window: the next move ends the drag, nothing resizes.
+    let before = width(cx);
+    let start = edge(cx);
+    cx.simulate_mouse_down(start, MouseButton::Left, none());
+    cx.simulate_mouse_move(start - point(px(150.0), px(0.0)), None, none());
+    assert!(!dragging(cx), "a move with no button held ends the drag");
+    cx.simulate_mouse_move(start - point(px(150.0), px(0.0)), MouseButton::Left, none());
+    cx.simulate_mouse_up(start - point(px(150.0), px(0.0)), MouseButton::Left, none());
+    frame(cx);
+    assert_eq!(width(cx), before, "no resize after the drag ended");
+
+    // Far past the window's left edge: the block keeps the 24 px minimum.
+    let start = edge(cx);
+    cx.simulate_mouse_down(start, MouseButton::Left, none());
+    cx.simulate_mouse_move(point(px(-500.0), start.y), MouseButton::Left, none());
+    cx.simulate_mouse_up(point(px(-500.0), start.y), MouseButton::Left, none());
+    frame(cx);
+    assert_eq!(width(cx), 24.0, "the left block keeps its minimum");
+
+    // Far past the right edge: the right block keeps the 24 px minimum.
+    let start = edge(cx);
+    cx.simulate_mouse_down(start, MouseButton::Left, none());
+    cx.simulate_mouse_move(point(px(5000.0), start.y), MouseButton::Left, none());
+    cx.simulate_mouse_up(point(px(5000.0), start.y), MouseButton::Left, none());
+    frame(cx);
+    let right = bounds_of(&view, cx, "right");
+    assert!(f32::from(right.size.width) >= 24.0 * zoom() - 1.0, "the right block keeps its minimum: {right:?}");
+}
+
+#[test]
+fn a_press_beside_a_dialog_or_popup_closes_it_unless_it_is_modal() {
+    in_own_process("overlay_backdrop");
+}
+
+/// The overlay backdrop (window.rs render_overlays): a left press beside a dialog closes it, a
+/// press inside it doesn't; a modal dialog stays; a popup closes on a left or right press beside it.
+#[gpui::test]
+fn overlay_backdrop(cx: &mut TestAppContext) {
+    if !running_alone("overlay_backdrop") {
+        return;
+    }
+    let (view, cx) = open(cx, plain());
+    let show = |cx: &mut VisualTestContext, id: &str, spec: Value| {
+        view.update_in(cx, |this, window, cx| this.open_overlay(id.into(), spec, window, cx));
+        frame(cx);
+        assert!(overlay_ids(&view, cx).iter().any(|o| o == id), "{id} opened");
+    };
+    let is_open = |cx: &mut VisualTestContext, id: &str| overlay_ids(&view, cx).iter().any(|o| o == id);
+    let beside = point(px(20.0), px(20.0));
+    let middle = point(px(500.0), px(350.0));
+    let dialog = json!({"kind": "dialog", "mod": "fixture", "width": 300, "height": 200});
+
+    show(cx, "dialog", dialog.clone());
+    click(cx, middle);
+    assert!(is_open(cx, "dialog"), "a press inside the dialog keeps it");
+    click(cx, beside);
+    assert!(!is_open(cx, "dialog"), "a press beside the dialog closes it");
+    frame(cx);
+    click(cx, beside);
+    assert!(overlay_ids(&view, cx).is_empty(), "a second press beside it finds nothing to close");
+
+    let mut modal = dialog;
+    modal["modal"] = json!(true);
+    show(cx, "modal", modal);
+    click(cx, beside);
+    assert!(is_open(cx, "modal"), "a modal dialog stays open");
+    view.update_in(cx, |this, window, cx| this.close_overlay("modal", window, cx));
+    frame(cx);
+
+    for button in [MouseButton::Left, MouseButton::Right] {
+        show(cx, "popup", json!({"kind": "popup", "mod": "fixture", "at": {"x": 100, "y": 100}, "width": 120, "height": 80}));
+        press(cx, point(px(900.0), px(600.0)), button);
+        assert!(!is_open(cx, "popup"), "a {button:?} press beside the popup closes it");
+        frame(cx);
+    }
+}
+
+#[test]
+fn the_core_update_error_opens_updates_and_its_x_dismisses_it() {
+    in_own_process("core_update_error");
+}
+
+/// `core-update-error` and `core-update-error-dismiss` (window.rs render_overlays): the message
+/// opens Settings at Updates; the x hides that error; a second press there does nothing.
+#[gpui::test]
+fn core_update_error(cx: &mut TestAppContext) {
+    if !running_alone("core_update_error") {
+        return;
+    }
+    crate::update::set_for_test(None, Some("disk full".into()));
+    let (view, cx) = open(cx, plain());
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let z = zoom();
+    // The card: an 8 px-corner box at the bottom right.
+    let card = |cx: &mut VisualTestContext| {
+        quads(cx)
+            .into_iter()
+            .filter(|(b, r)| (r - 8.0 * z).abs() < 1.0 && b.right() > viewport.width - px(64.0) && b.bottom() > viewport.height - px(96.0) && b.size.height >= px(24.0 * z))
+            .map(|(b, _)| b)
+            .max_by(|a, b| a.size.width.partial_cmp(&b.size.width).unwrap())
+    };
+    let shown = card(cx).expect("the core update error card is drawn");
+
+    click(cx, point(shown.left() + px(12.0 * z + 16.0), shown.center().y));
+    assert!(overlay_ids(&view, cx).iter().any(|o| o == "settings"), "the message opens Settings");
+    view.update_in(cx, |this, window, cx| this.close_overlay("settings", window, cx));
+    frame(cx);
+    let shown = card(cx).expect("opening Settings keeps the card");
+
+    let x = point(shown.right() - px(24.0 * z), shown.center().y);
+    click(cx, x);
+    assert_eq!(view.update(cx, |this, _| this.core_update_error_dismissed.clone()).as_deref(), Some("disk full"));
+    frame(cx);
+    assert!(card(cx).is_none(), "the x hides the card");
+    click(cx, x);
+    assert_eq!(view.update(cx, |this, _| this.core_update_error_dismissed.clone()).as_deref(), Some("disk full"));
+    assert!(!overlay_ids(&view, cx).iter().any(|o| o == "settings"), "a second press where the card was opens nothing");
+}
+
+/// The update pill's frame: 34 px high, at the bottom right.
+fn pill(cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let z = zoom();
+    quads(cx).into_iter().map(|(b, _)| b).find(|b| (f32::from(b.size.height) - 34.0 * z).abs() < 0.5 && b.bottom() > viewport.height - px(96.0) && b.right() > viewport.width - px(64.0))
+}
+
+#[test]
+fn the_update_pill_restart_notes_and_x_each_do_their_part() {
+    in_own_process("update_pill");
+}
+
+/// `update-restart`, `update-notes`, `update-dismiss` (window.rs render_update_pill), with an
+/// app update said to be ready but none staged on disk: Restart reports that instead of quitting;
+/// What changed opens Settings at Updates; the x hides the pill; a second press does nothing.
+#[gpui::test]
+fn update_pill(cx: &mut TestAppContext) {
+    if !running_alone("update_pill") {
+        return;
+    }
+    crate::update::set_for_test(Some("9.9.9".into()), None);
+    let (view, cx) = open(cx, plain());
+    view.update(cx, |this, cx| {
+        this.update_versions = (Some("9.9.9".into()), None);
+        this.update_ready = super::AppWindow::update_label(&this.update_versions);
+        cx.notify();
+    });
+    frame(cx);
+    let z = zoom();
+    let shown = pill(cx).expect("the update pill is drawn");
+    let restart = quads(cx)
+        .into_iter()
+        .map(|(b, _)| b)
+        .find(|b| (f32::from(b.size.height) - 24.0 * z).abs() < 0.5 && b.size.width > px(30.0 * z) && shown.contains(&b.center()))
+        .expect("the Restart button is drawn in the pill");
+
+    click(cx, restart.center());
+    assert!(toast_titles(&view, cx).iter().any(|t| t == "app.update failed"), "Restart without a staged update says so: {:?}", toast_titles(&view, cx));
+    frame(cx);
+    assert!(pill(cx).is_some(), "the app keeps running and the pill stays");
+
+    let shown = pill(cx).unwrap();
+    let notes = point(shown.right() - px(44.0 * z), shown.center().y);
+    click(cx, notes);
+    assert!(overlay_ids(&view, cx).iter().any(|o| o == "settings"), "What changed opens Settings");
+    view.update_in(cx, |this, window, cx| this.close_overlay("settings", window, cx));
+    frame(cx);
+
+    let shown = pill(cx).expect("the pill stays after What changed");
+    let x = point(shown.right() - px(19.0 * z), shown.center().y);
+    click(cx, x);
+    assert_eq!(view.update(cx, |this, _| this.update_dismissed.clone()).as_deref(), Some("app:9.9.9"));
+    frame(cx);
+    assert!(pill(cx).is_none(), "the x hides the pill");
+    let before = overlay_ids(&view, cx);
+    click(cx, x);
+    assert_eq!(overlay_ids(&view, cx), before, "a second press where the x was does nothing");
+}
+
+#[test]
+fn after_an_update_what_changed_opens_updates_and_retires_the_pill() {
+    in_own_process("updated_pill");
+}
+
+/// The pill after a finished update ("Updated to …", no app update waiting): no Restart, and What
+/// changed opens Settings at Updates and retires the pill.
+#[gpui::test]
+fn updated_pill(cx: &mut TestAppContext) {
+    if !running_alone("updated_pill") {
+        return;
+    }
+    crate::update::set_for_test(None, None);
+    let (view, cx) = open(cx, plain());
+    view.update(cx, |this, cx| {
+        this.update_success = true;
+        cx.notify();
+    });
+    frame(cx);
+    let z = zoom();
+    let shown = pill(cx).expect("the updated pill is drawn");
+    let restart = quads(cx).into_iter().map(|(b, _)| b).any(|b| (f32::from(b.size.height) - 24.0 * z).abs() < 0.5 && b.size.width > px(30.0 * z) && shown.contains(&b.center()));
+    assert!(!restart, "nothing to restart for");
+    click(cx, point(shown.right() - px(44.0 * z), shown.center().y));
+    assert!(overlay_ids(&view, cx).iter().any(|o| o == "settings"), "What changed opens Settings");
+    assert!(!view.update(cx, |this, _| this.update_success), "the pill is retired");
+    view.update_in(cx, |this, window, cx| this.close_overlay("settings", window, cx));
+    frame(cx);
+    assert!(pill(cx).is_none());
+}
+
+#[test]
+fn a_pressed_mod_window_comes_to_the_front_and_a_drag_moves_it() {
+    in_own_process("window_press");
+}
+
+/// A mod window (window/movable.rs render_window): a press raises it; a press and release in
+/// place leaves it there; a drag moves it by the drag; a move with the button up ends the drag.
+#[gpui::test]
+fn window_press(cx: &mut TestAppContext) {
+    if !running_alone("window_press") {
+        return;
+    }
+    let (view, cx) = open(cx, plain());
+    for (id, x, y) in [("w1", 40.0, 40.0), ("w2", 500.0, 300.0)] {
+        let spec = json!({"kind": "window", "mod": "fixture", "width": 200, "height": 150, "at": {"x": x, "y": y}});
+        view.update_in(cx, |this, window, cx| this.open_overlay(id.into(), spec, window, cx));
+    }
+    frame(cx);
+    frame(cx);
+    let place = |cx: &mut VisualTestContext, id: &str| view.update(cx, |this, _| this.overlays.iter().find(|o| o.id == id).and_then(|o| o.place));
+    let pressed = |cx: &mut VisualTestContext| view.update(cx, |this, _| this.win_drag.is_some());
+    assert_eq!(overlay_ids(&view, cx), ["w1", "w2"]);
+    let at = bounds_of(&view, cx, "overlay:w1").center();
+
+    click(cx, at);
+    assert_eq!(overlay_ids(&view, cx), ["w2", "w1"], "the pressed window comes to the front");
+    assert_eq!(place(cx, "w1"), Some(point(px(40.0), px(40.0))), "a press in place doesn't move it");
+    assert!(!pressed(cx));
+
+    let to = at + point(px(60.0), px(30.0));
+    cx.simulate_mouse_down(at, MouseButton::Left, none());
+    assert!(pressed(cx), "the press lands on the window");
+    cx.simulate_mouse_move(to, MouseButton::Left, none());
+    cx.simulate_mouse_up(to, MouseButton::Left, none());
+    cx.run_until_parked();
+    let moved = place(cx, "w1").expect("the dragged window has a place");
+    assert!((f32::from(moved.x) - 100.0).abs() <= 0.5 && (f32::from(moved.y) - 70.0).abs() <= 0.5, "moved to {moved:?}");
+    assert!(!pressed(cx));
+    frame(cx);
+
+    let at = bounds_of(&view, cx, "overlay:w1").center();
+    cx.simulate_mouse_down(at, MouseButton::Left, none());
+    cx.simulate_mouse_move(at + point(px(80.0), px(0.0)), None, none());
+    assert!(!pressed(cx), "a move with no button held ends the drag");
+    cx.simulate_mouse_up(at + point(px(80.0), px(0.0)), MouseButton::Left, none());
+    cx.run_until_parked();
+    assert_eq!(place(cx, "w1"), Some(moved), "no move after the drag ended");
+
+    let other = bounds_of(&view, cx, "overlay:w2").center();
+    click(cx, other);
+    assert_eq!(overlay_ids(&view, cx), ["w1", "w2"], "pressing the other window raises it");
+}
+
+#[test]
+fn a_floating_block_dragged_across_the_window_snaps_to_the_far_edge() {
+    in_own_process("float_drag");
+}
+
+/// A floating block (window/floats.rs render_floats): a press and release in place is a click and
+/// leaves it; a press, a move with the button held to the other side and a release snap it there.
+#[gpui::test]
+fn float_drag(cx: &mut TestAppContext) {
+    if !running_alone("float_drag") {
+        return;
+    }
+    let layout = json!({"id": "root", "type": "row", "toast": "fixture",
+        "children": [{"id": "main", "type": "block", "content": {"mod": "fixture"}}],
+        "floating": [{"id": "drawer", "content": {"mod": "fixture"}, "edge": "left"}]});
+    let (view, cx) = open(cx, layout);
+    let placement = |cx: &mut VisualTestContext| view.update(cx, |this, _| this.chrome.walk().iter().flat_map(|n| &n.floating).find(|f| f.id == "drawer").map(|f| (f.edge, f.align)));
+    let start = placement(cx).expect("the layout has the drawer");
+    assert_eq!(start.0, Edge::Left);
+    let at = bounds_of(&view, cx, "float:drawer").center();
+    let root = bounds_of(&view, cx, "root");
+
+    click(cx, at);
+    assert_eq!(placement(cx), Some(start), "a press in place is a click");
+    assert!(view.update(cx, |this, _| this.float_drag.is_none()), "the release ends the press");
+
+    let to = point(root.right() - px(30.0), root.center().y);
+    cx.simulate_mouse_move(at, None, none());
+    cx.simulate_mouse_down(at, MouseButton::Left, none());
+    cx.simulate_mouse_move(at + point(px(10.0), px(0.0)), MouseButton::Left, none());
+    cx.simulate_mouse_move(to, MouseButton::Left, none());
+    cx.simulate_mouse_up(to, MouseButton::Left, none());
+    cx.run_until_parked();
+    assert_eq!(placement(cx), Some((Edge::Right, Align::Center)), "dropped at the right edge's middle");
+    assert!(view.update(cx, |this, _| this.float_drag.is_none()));
+}
+
+#[test]
+fn the_pane_grip_drags_a_pane_onto_another_and_swaps_them() {
+    in_own_process("pane_grip");
+}
+
+/// The pane grip (window/pane_drag.rs pane_grip): it shows on the top strip of a pane in a tab
+/// of two; a press and release in place moves nothing; a drag onto the other pane's middle swaps them.
+#[gpui::test]
+fn pane_grip(cx: &mut TestAppContext) {
+    if !running_alone("pane_grip") {
+        return;
+    }
+    let layout = json!({"id": "root", "type": "row", "toast": "fixture", "children": [{"id": "panes", "type": "block", "content": {"tab": "active"}}]});
+    let (view, cx) = open(cx, layout);
+    view.update(cx, |this, cx| {
+        this.model.add_space("space", "space", "", crate::model::Tab::new("tab", "", "p1", "t1"));
+        assert!(this.model.split("p1", crate::layout::Axis::Row, "p2", "t2"));
+        cx.notify();
+    });
+    frame(cx);
+    let panes = |cx: &mut VisualTestContext| {
+        view.update(cx, |this, _| this.model.active_tab().map(|t| t.root.panes().iter().map(|n| n.id.clone()).collect::<Vec<_>>()).unwrap_or_default())
+    };
+    let dragging = |cx: &mut VisualTestContext| view.update(cx, |this, _| this.pane_drag.is_some());
+    assert_eq!(panes(cx), ["p1", "p2"]);
+    let (p1, p2) = (bounds_of(&view, cx, "p1"), bounds_of(&view, cx, "p2"));
+
+    cx.simulate_mouse_move(point(p1.center().x, p1.top() + px(4.0)), None, none());
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |this, _| this.pane_grip_hover.clone()).as_deref(), Some("p1"), "the top strip shows p1's grip");
+    let grip = point(p1.center().x, p1.top() + px(9.0 * zoom()));
+
+    cx.simulate_mouse_move(grip, None, none());
+    cx.simulate_mouse_down(grip, MouseButton::Left, none());
+    assert!(dragging(cx), "the press lands on the grip");
+    cx.simulate_mouse_up(grip, MouseButton::Left, none());
+    cx.run_until_parked();
+    assert!(!dragging(cx));
+    assert_eq!(panes(cx), ["p1", "p2"], "a press in place moves nothing");
+
+    cx.simulate_mouse_move(grip, None, none());
+    cx.simulate_mouse_down(grip, MouseButton::Left, none());
+    assert!(dragging(cx), "the grip is pressed again");
+    cx.simulate_mouse_move(p2.center(), MouseButton::Left, none());
+    cx.simulate_mouse_up(p2.center(), MouseButton::Left, none());
+    cx.run_until_parked();
+    assert!(!dragging(cx));
+    assert_eq!(panes(cx), ["p2", "p1"], "dropped on p2's middle, the panes swap");
+}
+
+#[test]
+fn a_press_on_a_window_drag_node_arms_the_window_move_and_a_release_disarms_it() {
+    in_own_process("titlebar_press");
+}
+
+/// A `window_drag` node (window/titlebar.rs window_drag): a left press arms the window move at
+/// the pointer, a move with the button up disarms it, a press elsewhere arms nothing. A right
+/// press there is the system's window menu on Linux only. A double click (macOS here: the test
+/// platform has no zoom elsewhere) disarms the move and hands the click to the system.
+#[gpui::test]
+fn titlebar_press(cx: &mut TestAppContext) {
+    if !running_alone("titlebar_press") {
+        return;
+    }
+    let layout = json!({"id": "root", "type": "column", "toast": "fixture", "children": [
+        {"id": "bar", "type": "block", "size": {"px": 40}, "window_drag": true, "content": {"mod": "fixture"}},
+        {"id": "body", "type": "block", "content": {"mod": "fixture"}}
+    ]});
+    let (view, cx) = open(cx, layout);
+    let armed = |cx: &mut VisualTestContext| view.update(cx, |this, _| this.drag_from);
+    let bar = bounds_of(&view, cx, "bar");
+    let at = point(bar.center().x + px(200.0), bar.center().y);
+
+    cx.simulate_mouse_move(at, None, none());
+    cx.simulate_mouse_down(at, MouseButton::Left, none());
+    assert_eq!(armed(cx), Some(at), "a press on the bar arms the window move");
+    cx.simulate_mouse_move(at + point(px(2.0), px(0.0)), None, none());
+    assert_eq!(armed(cx), None, "a move with no button held disarms it");
+    cx.simulate_mouse_up(at, MouseButton::Left, none());
+
+    let body = bounds_of(&view, cx, "body").center();
+    cx.simulate_mouse_down(body, MouseButton::Left, none());
+    assert_eq!(armed(cx), None, "a node without window_drag arms nothing");
+    cx.simulate_mouse_up(body, MouseButton::Left, none());
+
+    if cfg!(any(target_os = "macos", windows)) {
+        press(cx, at, MouseButton::Right);
+        assert_eq!(armed(cx), None, "a right press arms nothing");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        cx.simulate_mouse_down(at, MouseButton::Left, none());
+        assert_eq!(armed(cx), Some(at));
+        cx.simulate_event(gpui::MouseDownEvent { position: at, modifiers: none(), button: MouseButton::Left, click_count: 2, first_mouse: false });
+        assert_eq!(armed(cx), None, "a double click is the system's, not a move");
+        cx.simulate_mouse_up(at, MouseButton::Left, none());
+    }
+}
