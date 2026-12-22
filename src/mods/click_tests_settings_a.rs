@@ -982,6 +982,17 @@ fn settings_info_a_link_the_app_cannot_open_is_said_in_an_error_note(cx: &mut Te
     );
 }
 
+// The notices line is plain text: nothing the app may open exists for it, so it must not look or act like a link.
+#[gpui::test]
+fn settings_info_open_source_notices_is_plain_text_not_a_dead_link(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, calls) = Page::settings("info").press(cx, &staged, &[]);
+    let holder = holder(trees.last().unwrap(), &text("open-source notices"));
+    assert!(!holder.contains("accent") && !holder.contains(":id[") && !holder.contains("cursor_pointer"), "it looks or acts like a link: {holder}");
+    assert!(actions(&calls).is_empty(), "{:?}", actions(&calls));
+}
+
 #[gpui::test]
 fn settings_info_the_i_button_opens_the_data_note_and_a_second_click_closes_it(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);

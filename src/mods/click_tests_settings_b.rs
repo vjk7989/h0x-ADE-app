@@ -221,7 +221,29 @@ fn machines_update_runs_machine_update_and_reports_the_new_version(cx: &mut Test
     // An old core without the command: the failure is shown, never a crash or a silent nothing.
     let old = machines(two_machines(), &[("machine update old", json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'update'"}))]);
     let (trees, _) = clicking(cx, &staged, "frame/settings", section_values("machines", signed_in()), &[], &old, &["st-m-update-old"], 0);
-    assert!(trees.last().unwrap().contains("unrecognized subcommand 'update'"), "{}", trees.last().unwrap());
+    let last = trees.last().unwrap();
+    assert!(last.contains("Update h0x-core to manage machines.") && !last.contains("unrecognized subcommand"), "{last}");
+}
+
+// A refusal reads as a sentence: no "Error: " prefix from the exception, and an old core says to update.
+#[gpui::test]
+fn machines_a_failed_update_shows_the_message_without_an_error_prefix(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let refused = machines(two_machines(), &[("machine update old", failed("{\"error\":{\"message\":\"old is offline\"}}"))]);
+    let (trees, _) = clicking(cx, &staged, "frame/settings", section_values("machines", signed_in()), &[], &refused, &["st-m-update-old"], 0);
+    let last = trees.last().unwrap();
+    assert!(last.contains("\"old is offline\"") && !last.contains("Error: old is offline"), "{last}");
+}
+
+#[gpui::test]
+fn machines_an_old_core_without_machine_rm_says_to_update_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = machines(two_machines(), &[("machine rm old", json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'rm'"}))]);
+    let (trees, _) = clicking(cx, &staged, "frame/settings", section_values("machines", signed_in()), &[], &old, &["st-m-rm-old", "st-m-confirm-old"], 0);
+    let last = trees.last().unwrap();
+    assert!(last.contains("Update h0x-core to manage machines.") && !last.contains("unrecognized subcommand"), "{last}");
 }
 
 #[gpui::test]

@@ -24,6 +24,12 @@ const SECTIONS = [
   { id: "info", title: "Info", icon: "info" },
 ];
 
+// A machine command's failure as a sentence: no "Error: " prefix, and an old core without the command says to update.
+function machineProblem(e) {
+  const text = String(e?.message ?? e).replace(/^Error:\s*/, "");
+  return /unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command/i.test(text) ? "Update h0x-core to manage machines." : text;
+}
+
 const LOOKS = { main: "HyperOx", terminals: "Terminals", win98: "HyperOx 98" };
 // Relative luminance of a "#rrggbb" colour (null for any other form).
 function luminance(hex) {
@@ -256,6 +262,7 @@ export default class Settings extends View {
   // only if nobody changed it meanwhile (else read again and redo).
   change(edit, cx) {
     cx.spawn(async (cx) => {
+      let last = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         await this.load();
         if (this.unreadable) {
@@ -268,9 +275,13 @@ export default class Settings extends View {
         try {
           await writeTextFile(this.file(), JSON.stringify(next, null, 2) + "\n", this.raw);
           this.person = next;
+          last = null;
           break;
-        } catch {}
+        } catch (e) {
+          last = e;
+        }
       }
+      if (last) this.error = `settings.json couldn't be saved: ${last.message ?? last}`;
       cx.notify();
     });
   }
@@ -568,10 +579,12 @@ export default class Settings extends View {
             )
             .child(
               h_flex()
+                .w_full()
+                .min_w(0)
                 .gap(5)
                 .items_center()
-                .child(div().text_size(12.5).text_color(on ? t.foreground : t.muted).child(LOOKS[name] ?? name))
-                .when(on, (el) => el.child(svg(I("check")).size(12).text_color(t.accent))),
+                .child(div().min_w(0).truncate().tooltip(LOOKS[name] ?? name).text_size(12.5).text_color(on ? t.foreground : t.muted).child(LOOKS[name] ?? name))
+                .when(on, (el) => el.child(svg(I("check")).size(12).flex_none().text_color(t.accent))),
             );
         }),
       );
@@ -685,7 +698,7 @@ export default class Settings extends View {
         else this.handle.focus();
         cx.notify();
       })
-      .child(div().font_family(family).text_size(13.5).text_color(t.foreground).child(family));
+      .child(div().font_family(family).truncate().tooltip(family).text_size(13.5).text_color(t.foreground).child(family));
     return Popup.new(`st-fp-${which}`, trigger)
       .when(open, (el) => el.content(this.fontList(t, which, def)));
   }
@@ -711,7 +724,7 @@ export default class Settings extends View {
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click(onClick)
-        .child(div().font_family(family).text_size(13.5).text_color(t.foreground).child(label));
+        .child(div().font_family(family).truncate().tooltip(label).text_size(13.5).text_color(t.foreground).child(label));
     return v_flex()
       .id(`st-font-list-${which}`)
       .w(360)
@@ -888,7 +901,7 @@ export default class Settings extends View {
       this.machineList = list.filter((m) => !m.temporary);
       this.machineError = null;
     } catch (e) {
-      this.machineError = String(e);
+      this.machineError = machineProblem(e);
     } finally {
       this.machineLoading = false;
     }
@@ -916,7 +929,7 @@ export default class Settings extends View {
         if (action === "update") this.machineResults[machine] = { message, ok: true };
         else this.machineNotice = message;
       } catch (e) {
-        this.machineResults[machine] = { message: String(e), ok: false };
+        this.machineResults[machine] = { message: machineProblem(e), ok: false };
       } finally {
         delete this.machineBusy[machine];
       }
@@ -1385,7 +1398,7 @@ export default class Settings extends View {
       .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
       .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
       .when(this.reach === "vps", (el) => el.child(v_flex().pb(8).gap(6)
-        .child(h_flex().gap(6).children(machines))
+        .child(h_flex().gap(6).flex_wrap().children(machines))
         .when(machines.length === 0, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Add a machine first (Machines page)."))
         )
         .child(Input.new(this.publicHost).w_full().h(32).px(10).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground))))
@@ -1967,7 +1980,7 @@ export default class Settings extends View {
         .child(div().child("Currently closed source (open source soon)"))
         .child(h_flex().gap(6).font_family(DEFAULT_FONT)
           .child(div().child(`v${u.app.version} \u00b7 core ${u.core.version || "unknown"} \u00b7`))
-          .child(div().text_color(t.accent).child("open-source notices"))));
+          .child(div().child("open-source notices"))));
   }
 
   // "Share usage analytics": the switch (settings.json share_analytics), and an "i" that opens what is sent.
