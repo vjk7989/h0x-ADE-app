@@ -14,7 +14,6 @@ mod control;
 mod core_bin;
 mod files;
 mod core_link;
-mod island;
 mod keys;
 mod launch;
 mod layout;

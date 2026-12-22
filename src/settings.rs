@@ -387,7 +387,6 @@ pub struct Person {
     pub zoom: f32,
     pub sounds: Sounds,
     pub notifications: Notifications,
-    pub island: Island,
     /// The h0x-core to use, when it isn't where HyperOx looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -598,7 +597,6 @@ impl Default for Person {
             zoom: 1.0,
             sounds: Sounds::default(),
             notifications: Notifications::default(),
-            island: Island::default(),
             core: None,
             font: None,
             font_size: None,
@@ -663,7 +661,6 @@ pub struct Settings {
     pub option_as_alt: OptionAsAlt,
     pub sounds: Sounds,
     pub notifications: Notifications,
-    pub island: Island,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -699,40 +696,6 @@ impl Default for Notifications {
     }
 }
 
-/// The island: a small always-on-top capsule counting the agents that need you,
-/// work or are done. `show`: always, or only while one needs you.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Island {
-    pub on: bool,
-    pub position: IslandPosition,
-    pub show: IslandShow,
-}
-
-impl Default for Island {
-    fn default() -> Self {
-        Island { on: false, position: IslandPosition::Top, show: IslandShow::NeedsMe }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum IslandPosition {
-    #[default]
-    Top,
-    Bottom,
-    Left,
-    Right,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IslandShow {
-    Always,
-    #[default]
-    NeedsMe,
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -761,7 +724,6 @@ impl Default for Settings {
             option_as_alt: OptionAsAlt::Auto,
             sounds: Sounds::default(),
             notifications: Notifications::default(),
-            island: Island::default(),
         }
     }
 }
@@ -798,7 +760,6 @@ impl Settings {
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
             notifications: person.notifications.clone(),
-            island: person.island.clone(),
             clipboard_write: person.clipboard_write,
             check_updates: person.check_updates,
             share_analytics: person.share_analytics,
@@ -1077,69 +1038,6 @@ pub const DEFAULT_FONT: &str = "JetBrains Mono";
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn island_is_off_by_default_and_an_old_file_without_it_loads() {
-        let old: Person = serde_json::from_str(r#"{"zoom":1.5,"notifications":{"desktop":false}}"#).unwrap();
-        assert_eq!(old.island, Island { on: false, position: IslandPosition::Top, show: IslandShow::NeedsMe });
-        assert_eq!(old.island, Island::default());
-        assert!(!Settings::compose(&old, &crate::layout::Look::default(), true).island.on);
-        let partial: Person = serde_json::from_str(r#"{"island":{"on":true}}"#).unwrap();
-        assert_eq!(partial.island, Island { on: true, ..Island::default() });
-        let set: Person = serde_json::from_str(r#"{"island":{"on":true,"position":"left","show":"always"}}"#).unwrap();
-        let island = Settings::compose(&set, &crate::layout::Look::default(), true).island;
-        assert_eq!((island.on, island.position, island.show), (true, IslandPosition::Left, IslandShow::Always));
-        let back: Person = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
-        assert_eq!(back.island, set.island);
-        assert!(serde_json::from_str::<Person>(r#"{"island":{"position":"middle"}}"#).is_err());
-        assert!(serde_json::from_str::<Person>(r#"{"island":{"show":"never"}}"#).is_err());
-    }
-
-    #[test]
-    fn odd_island_values_reject_the_file_and_unknown_keys_are_ignored() {
-        use super::*;
-        // Not a struct, a flag that is not a bool, or a value in another case or spelling: rejected (the app keeps what it had).
-        for odd in [
-            "null",
-            "true",
-            "\"top\"",
-            r#"{"on":"yes"}"#,
-            r#"{"on":1}"#,
-            r#"{"on":null}"#,
-            r#"{"position":"Top"}"#,
-            r#"{"position":"TOP"}"#,
-            r#"{"position":""}"#,
-            r#"{"position":null}"#,
-            r#"{"position":0}"#,
-            r#"{"show":"needs-me"}"#,
-            r#"{"show":"needsme"}"#,
-            r#"{"show":"NeedsMe"}"#,
-            r#"{"show":"Always"}"#,
-            r#"{"show":true}"#,
-        ] {
-            assert!(parse_person(&format!(r#"{{"zoom":1.5,"island":{odd}}}"#)).is_err(), "{odd}");
-        }
-        // The error names the bad value, so the person can find it.
-        let error = parse_person(r#"{"island":{"position":"middle"}}"#).unwrap_err();
-        assert!(error.contains("middle"), "{error}");
-        // Empty, unknown keys, or a key in another case: the defaults (or the given values) and the rest of the file kept.
-        let empty = parse_person(r#"{"zoom":1.5,"island":{}}"#).unwrap();
-        assert_eq!((empty.island, empty.zoom), (Island::default(), 1.5));
-        let unknown = parse_person(r#"{"island":{"On":true,"notch":"left","position":"bottom","later":{"a":[1]}}}"#).unwrap();
-        assert_eq!(unknown.island, Island { on: false, position: IslandPosition::Bottom, show: IslandShow::NeedsMe });
-        // A byte order mark in front still reads it.
-        assert!(parse_person("\u{feff}{\"island\":{\"on\":true}}").unwrap().island.on);
-        // Every value written out reads back as itself, under its documented name.
-        for position in [IslandPosition::Top, IslandPosition::Bottom, IslandPosition::Left, IslandPosition::Right] {
-            for show in [IslandShow::Always, IslandShow::NeedsMe] {
-                let person = Person { island: Island { on: true, position, show }, ..Person::default() };
-                let text = serde_json::to_string_pretty(&person).unwrap();
-                assert_eq!(parse_person(&text).unwrap().island, person.island, "{text}");
-            }
-        }
-        let written = serde_json::to_string_pretty(&Person::default()).unwrap();
-        assert!(written.contains("\"island\"") && written.contains("\"position\": \"top\"") && written.contains("\"show\": \"needs_me\""), "{written}");
-    }
-
     #[test]
     fn desktop_notifications_default_on_and_an_old_file_without_the_key_loads() {
         use super::*;
