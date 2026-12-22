@@ -46,7 +46,7 @@ export default class Welcome extends View {
     this.page = 1;
     this.machines = [];
     this.copied = null;
-    this.fold = false; // "Coming from h0x?" open
+    this.fold = false; // "Coming from h0x" open
     this.appearance = null;
     this.foundVia = true; // settings.json found_via; null (not yet asked) shows the question
     this.openCodeInstalled = false;
@@ -363,7 +363,7 @@ export default class Welcome extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { this.fold = !this.fold; cx.notify(); })
           .child(svg(I(this.fold ? "chevron-down" : "chevron-right")).size(14).text_color(t.muted))
-          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Coming from h0x?")),
+          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Coming from h0x")),
       )
       .when(this.fold, (el) =>
         el.child(
