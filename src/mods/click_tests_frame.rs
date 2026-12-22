@@ -378,6 +378,16 @@ fn welcome_add_a_machine_opens_the_machine_dialog_over_the_welcome(cx: &mut Test
     assert_eq!(page_of(p.last()), 2);
 }
 
+#[gpui::test]
+fn welcome_security_card_says_it_is_off_and_opens_the_security_settings(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let p = Click::new("frame/welcome", &["w-security-open"]).run(cx, &staged, values_with(props()));
+    assert!(p.trees[0].contains("w-security") && p.trees[0].contains("Off until you turn it on"), "{}", p.trees[0]);
+    assert_eq!(p.runs(), [("app.settings".to_owned(), json!({"section":"security"}))]);
+    assert_eq!(p.closes(), 1, "the welcome closes so Settings shows");
+}
+
 // ---------------------------------------------------------------- what's new
 
 #[gpui::test]
