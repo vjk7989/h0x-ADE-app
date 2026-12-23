@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.1.50] - 2026-12-23
+
+The notch island is set aside for now. Everything else from 0.1.49 stays. Bundles h0x-core 0.1.29.
+
+### Changed
+
+- The sign-in screen and Settings → Profile now mark the observability engine and blockchain security for PII masking as coming soon. They were listed as part of an account, but neither is built yet.
+
+### Removed
+
+- The collapsed notch island and its settings. It will come back in a later release. Blocked agent calls still show on the agent's shield badge and in a notification.
+
 ## [0.1.49] - 2026-12-20
 
 Agent security for everyone, a notch island with agent counts, notifications that open the right terminal, and an updater that tells you why an update couldn't download. Bundles h0x-core 0.1.29.

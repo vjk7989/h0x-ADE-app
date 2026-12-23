@@ -69,8 +69,8 @@ Signing in adds features that run through the HyperOx account:
 | Feature | What it does |
 |---|---|
 | Token saving | Prompt caching to cut the tokens your agents spend. |
-| Observability | Logs, traces and evals for your agent runs. |
-| PII masking | Blockchain-backed masking of personal data. |
+| Observability (coming soon) | Logs, traces and evals for your agent runs. |
+| PII masking (coming soon) | Blockchain-backed masking of personal data. |
 
 The full app is in beta and invite-only. See the [documentation](https://pavii.tech/products/dev-tools/docs/) for how to get access.
 

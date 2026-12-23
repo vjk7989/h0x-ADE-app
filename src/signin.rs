@@ -35,17 +35,17 @@ const SPIN_ARC: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const TAGLINE: &str = "Your one-stop ADE for development, security and observability.";
 const SIGN_IN: &str = "Sign in with your browser";
 const TRY_AGAIN: &str = "Try again";
-const PERKS_LEAD: &str = "Signing in turns on";
+const PERKS_LEAD: &str = "Coming soon";
 /// The line layer of each perk's icon and its name; `PERK_FILLS` holds the fill layers, `PERK_IDS` the tile ids.
 const PERKS: [(&[u8], &str); 2] = [(OBSERVE_LINE, "Observability engine"), (PII_LINE, "Blockchain security for PII masking")];
 const PERK_FILLS: [&[u8]; 2] = [OBSERVE_FILL, PII_FILL];
 const PERK_IDS: [&str; 2] = ["feat-observe", "feat-pii"];
 /// One line under each perk (the owner has seen them), in the same order.
 const BENEFITS: [&str; 2] =
-    ["See what each agent ran, changed and spent.", "Personal data is masked before it leaves this computer."];
+    ["For seeing what each agent ran, changed and spent.", "For masking personal data before it leaves this computer."];
 const CONTINUE: &str = "Continue";
 const SKIP: &str = "Skip sign-in";
-const SKIP_NOTE: [&str; 2] = ["Skipping turns these off.", "Sign in later in Settings \u{2192} Profile."];
+const SKIP_NOTE: [&str; 2] = ["You can skip this for now.", "Sign in later in Settings \u{2192} Profile."];
 const SIGN_IN_NOTE: &str = "Opens pavii.tech. Use Google, GitHub or email.";
 const WAITING_TITLE: &str = "Finish signing in using your browser";
 const WAITING_BODY: &str = "Then come back to this window.";
@@ -1206,7 +1206,7 @@ impl Render for SignIn {
                 )
         };
 
-        // "Signing in turns on" and the two features.
+        // "Coming soon" and the two features.
         let features = (0..2).map(|i| {
             let tile = feature(i, s, compact, tint, light);
             if compact { tile.flex_1().min_w(px(0.0)).h(px(122.0)) } else { tile.flex_none().w(z(FEATURE_W, s)).h(z(FEATURE_H, s)) }
@@ -1749,8 +1749,8 @@ mod tests {
             assert!(source.contains(id), "{id}");
         }
         assert_eq!(BENEFITS.len(), PERKS.len());
-        assert_eq!(BENEFITS[0], "See what each agent ran, changed and spent.");
-        assert_eq!(BENEFITS[1], "Personal data is masked before it leaves this computer.");
+        assert_eq!(BENEFITS[0], "For seeing what each agent ran, changed and spent.");
+        assert_eq!(BENEFITS[1], "For masking personal data before it leaves this computer.");
     }
 
     #[test]
@@ -1781,14 +1781,14 @@ mod tests {
 
     #[test]
     fn the_perks_come_in_the_owners_words_and_order() {
-        assert_eq!(PERKS_LEAD, "Signing in turns on");
+        assert_eq!(PERKS_LEAD, "Coming soon", "neither feature is built yet, so the screen must not say signing in turns them on");
         let labels: Vec<&str> = PERKS.iter().map(|(_, l)| *l).collect();
         assert_eq!(labels, ["Observability engine", "Blockchain security for PII masking"], "Token saving is on by default, so it is not a sign-in perk");
     }
 
     #[test]
     fn the_skip_note_points_to_settings_profile() {
-        assert_eq!(SKIP_NOTE[0], "Skipping turns these off.");
+        assert_eq!(SKIP_NOTE[0], "You can skip this for now.");
         assert!(SKIP_NOTE[1].starts_with("Sign in later in Settings") && SKIP_NOTE[1].ends_with("Profile."));
     }
 

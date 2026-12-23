@@ -56,7 +56,7 @@ const TUNNEL_MINUTES = 1440; // the core's maximum; the ADR keeps an auto-stop t
 const PROVIDERS = { "google.com": "Google", "github.com": "GitHub", password: "Email" };
 const accountName = (a) => a.name || a.email || "Account";
 
-// What signing in turns on (Token saving is on for everyone, so it has its own row): [row id, title, what it is for]. The wording says what each is for, not that it already works.
+// Features that are not built yet, shown as "coming soon" whoever is signed in: [row id, title, what it is for, icon].
 const FEATURES = [
   ["st-prof-observe", "Observability engine", "For seeing what your agents and machines did, and when.", "activity"],
   ["st-prof-pii", "Blockchain security for PII masking", "For masking personal data before it leaves this computer.", "shield-check"],
@@ -1842,7 +1842,7 @@ export default class Settings extends View {
         .child(this.tokenRow(t))
         .child(profileSecurity(this, t))
         .child(this.subheading(t, "Turned on when you sign in"))
-        .children(FEATURES.map(([id, title, about, icon]) => this.profileRow(t, id, title, about, this.stateTag(t, false, "off"), icon)))
+        .children(FEATURES.map(([id, title, about, icon]) => this.profileRow(t, id, title, about, this.stateTag(t, false, "coming soon"), icon)))
         .child(pairing(this.stateTag(t, false, "needs sign-in")));
     }
     return menu(v_flex().w_full()
@@ -1860,7 +1860,7 @@ export default class Settings extends View {
       .child(this.tokenRow(t))
       .child(profileSecurity(this, t))
       .child(this.subheading(t, "Included with your account"))
-      .children(FEATURES.map(([id, title, about, icon]) => this.profileRow(t, id, title, about, this.stateTag(t, true, "included"), icon)))
+      .children(FEATURES.map(([id, title, about, icon]) => this.profileRow(t, id, title, about, this.stateTag(t, false, "coming soon"), icon)))
       .child(pairing(this.button(t, "st-prof-remote", "Set up in Remote", (_e, cx) => this.openSection("remote", cx), "arrow-right")))
       .child(this.subheading(t, "This computer"))
       .child(this.acctConfirm === cur.uid
