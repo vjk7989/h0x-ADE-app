@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
-## [0.1.50] - 2026-12-22
+## [0.1.50] - 2026-12-23
 
 The notch island is set aside for now. Everything else from 0.1.49 stays. Bundles h0x-core 0.1.29.
+
+### Changed
+
+- The sign-in screen and Settings → Profile now mark the observability engine and blockchain security for PII masking as coming soon. They were listed as part of an account, but neither is built yet.
 
 ### Removed
 
