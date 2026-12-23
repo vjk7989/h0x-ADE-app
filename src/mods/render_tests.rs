@@ -1461,6 +1461,49 @@ fn editing_a_mod_many_times_keeps_one_cached_version_and_one_registration(cx: &m
     cx.run_until_parked();
 }
 
+// Two describes of one session whose every render counts itself in `n`, runs `body`, then shows the count.
+fn describe_twice_counting(cx: &mut TestAppContext, body: &str) -> [Result<String, String>; 2] {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), format!(
+        "import {{ View, div }} from 'gpui-kit'; let n = 0; export default class Panel extends View {{ render() {{ n += 1; {body} return div().child('attempt ' + n); }} }}"
+    )).unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let answers = window.update(cx, |_, window, cx| {
+        let mut session = DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), &staged.0, Policy::new(), window, cx).unwrap();
+        [(); 2].map(|_| session.describe(window, cx).map_err(|error| format!("{error:#}")))
+    }).unwrap();
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    answers
+}
+
+// The slow renders below never end by themselves, so only the sandbox's time limit stops them.
+#[gpui::test]
+fn a_describe_retries_a_render_the_sandbox_stopped(cx: &mut TestAppContext) {
+    let [first, _] = describe_twice_counting(cx, "while (n === 1) {}");
+    let tree = first.unwrap();
+    assert!(tree.contains("\"attempt 2\""), "{tree}");
+}
+
+#[gpui::test]
+fn a_describe_gives_up_after_five_stopped_renders(cx: &mut TestAppContext) {
+    let [first, second] = describe_twice_counting(cx, "while (n <= 5) {}");
+    let error = first.unwrap_err();
+    assert!(error.starts_with("interrupted"), "{error}");
+    let tree = second.unwrap();
+    assert!(tree.contains("\"attempt 6\""), "five attempts, then this one: {tree}");
+}
+
+#[gpui::test]
+fn a_describe_does_not_retry_a_script_error_that_mentions_interrupted(cx: &mut TestAppContext) {
+    let [first, second] = describe_twice_counting(cx, "if (n === 1) throw new Error('upload interrupted');");
+    let error = first.unwrap_err();
+    assert!(error.starts_with("upload interrupted"), "{error}");
+    let tree = second.unwrap();
+    assert!(tree.contains("\"attempt 2\""), "one attempt, then this one: {tree}");
+}
+
 pub(super) struct Empty;
 impl gpui::Render for Empty {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
