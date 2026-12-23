@@ -113,8 +113,6 @@ impl AppWindow {
         };
         let (raise, press) = (o.id.clone(), o.id.clone());
         let body = body
-            .relative()
-            .child(measure)
             // Pressed anywhere, even on the mod's own controls: to the front.
             .capture_any_mouse_down(cx.listener(move |this, _, _, cx| this.raise_window(&raise, cx)))
             .on_mouse_down(
@@ -124,7 +122,8 @@ impl AppWindow {
                     this.window_press(&press, ev.position, cx);
                 }),
             );
-        div().absolute().left(x).top(y).when(measured.is_none(), |d| d.opacity(0.0)).child(body).into_any_element()
+        // The outer box is what's measured and placed: inside `body` is in by its border.
+        div().absolute().left(x).top(y).when(measured.is_none(), |d| d.opacity(0.0)).child(measure).child(body).into_any_element()
     }
 
     fn raise_window(&mut self, id: &str, cx: &mut Context<Self>) {
