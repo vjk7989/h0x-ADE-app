@@ -488,7 +488,6 @@ pub struct AppWindow {
     tab_shown: bool,
     pane_history: Vec<String>,
     window_active: bool,
-    island: crate::island::Island,
     /// Whether the platform presents the window's frames (not minimized or hidden).
     window_visible: bool,
     /// The system's appearance; a layout with a light and a dark theme follows it.
@@ -602,7 +601,6 @@ impl AppWindow {
             tab_shown: true,
             pane_history: Vec::new(),
             window_active: true,
-            island: Default::default(),
             window_visible: true,
             system_dark: is_dark(window.appearance()),
             file_events,
@@ -953,38 +951,6 @@ impl AppWindow {
             mods::apply_theme(cx);
             self.refresh_mods(cx);
             window.refresh();
-        }
-        self.tend_island(window, cx);
-    }
-
-    /// Our own agents (not sub-agents, not another machine's app): address, status, since when.
-    fn island_agents(&self) -> impl Iterator<Item = (&String, &'static str, u64)> {
-        self.live
-            .iter()
-            .filter(|(a, r)| r.get("parent").and_then(Value::as_str).is_none_or(str::is_empty) && self.model.pane_of(a).is_some())
-            .filter_map(|(a, _)| Some((a, self.model.status(a)?, self.model.agents.get(a)?.since)))
-    }
-
-    /// Brings the island's window in line with the setting and the agents' states.
-    fn tend_island(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(main) = window.window_handle().downcast::<AppWindow>() else { return };
-        let counts = crate::island::count(self.island_agents().map(|(_, status, since)| (status, since)), model::now_ms());
-        let own = |a: &String, r: &Value| r.get("parent").and_then(Value::as_str).is_none_or(str::is_empty) && self.model.pane_of(a).is_some();
-        let guard = self.live.iter().filter(|(a, r)| own(a, r) && self.model.agents.get(*a).is_some_and(|g| g.guard > g.guard_seen)).count();
-        let counts = crate::island::Counts { guard, ..counts };
-        let display = window.display(cx).map(|d| (d.id(), d.visible_bounds()));
-        self.island.tend(&settings::get().island, counts, display, main, cx);
-    }
-
-    /// The island was clicked: HyperOx comes forward, at the agent that has waited longest for the person, if any.
-    pub fn island_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.activate(true);
-        window.activate_window();
-        // Ties on the time go to the first in space, tab, pane order, then by address.
-        let order = self.model.all_addresses();
-        let place = |a: &String| order.iter().position(|o| o == a).unwrap_or(usize::MAX);
-        if let Some(addr) = self.island_agents().filter(|(_, status, _)| *status == "blocked").min_by_key(|(a, _, since)| (*since, place(a), (*a).clone())).map(|(a, _, _)| a.clone()) {
-            self.run("agent.focus", json!({ "terminal": addr }), window, cx);
         }
     }
 
@@ -2316,7 +2282,6 @@ impl AppWindow {
             }
         }
         self.track_folders(cx);
-        self.tend_island(window, cx);
         for t in self.terms.values() {
             if self.live.get(&t.address).is_some_and(|r| r["pid"].as_u64().is_some()) {
                 t.view.update(cx, |v, cx| v.reattach_if_needed(self.core.clone(), cx));
@@ -6050,334 +6015,6 @@ mod tests {
     }
 
     #[test]
-    fn the_island_opens_one_extra_window_when_on_and_closes_it_when_off() {
-        in_own_process("island_window");
-    }
-
-    #[gpui::test]
-    fn island_window(cx: &mut gpui::TestAppContext) {
-        use serde_json::json;
-        if !running_alone("island_window") {
-            return;
-        }
-        use crate::settings;
-        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
-        let set = |cx: &mut gpui::VisualTestContext, on: bool, show: settings::IslandShow| {
-            cx.update(|_, _| {
-                let mut s = (*settings::get()).clone();
-                s.island = settings::Island { on, position: settings::IslandPosition::Top, show };
-                settings::set(s);
-            });
-            cx.update(|window, cx| view.update(cx, |this, cx| this.tend_island(window, cx)));
-        };
-        let windows = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| cx.windows().len());
-        let before = windows(cx);
-        // Off: no window, whatever the agents do.
-        set(cx, false, settings::IslandShow::Always);
-        assert_eq!(windows(cx), before);
-        // On and always: exactly one more, and no more however often it is tended.
-        set(cx, true, settings::IslandShow::Always);
-        set(cx, true, settings::IslandShow::Always);
-        assert_eq!(windows(cx), before + 1);
-        assert!(view.update(cx, |this, _| this.island.is_open()));
-        // Only when an agent needs me, and none does: closed. One blocked: open again.
-        set(cx, true, settings::IslandShow::NeedsMe);
-        assert_eq!(windows(cx), before);
-        view.update(cx, |this, _| {
-            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
-            this.live.insert("t1".into(), json!({}));
-            this.model.set_word("t1", Some("blocked".into()), None, false);
-        });
-        set(cx, true, settings::IslandShow::NeedsMe);
-        assert_eq!(windows(cx), before + 1);
-        // Turned off: closed.
-        set(cx, false, settings::IslandShow::NeedsMe);
-        assert_eq!(windows(cx), before);
-        assert!(!view.update(cx, |this, _| this.island.is_open()));
-    }
-
-    /// Tends the island as if the main window were on display 1 with these
-    /// visible bounds (None: on no display).
-    fn tend_island_on(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext, setting: &crate::settings::Island, counts: crate::island::Counts, area: Option<gpui::Bounds<gpui::Pixels>>) {
-        cx.update(|window, cx| {
-            let main = window.window_handle().downcast::<super::AppWindow>().unwrap();
-            view.update(cx, |this, cx| this.island.tend(setting, counts, area.map(|a| (gpui::DisplayId::new(1), a)), main, cx));
-        });
-    }
-
-    /// The windows that are not in `before` (the island's, if open): id and bounds.
-    fn new_windows(cx: &mut gpui::VisualTestContext, before: &[gpui::WindowId]) -> Vec<(gpui::WindowId, gpui::Bounds<gpui::Pixels>)> {
-        let handles = cx.update(|_, cx| cx.windows());
-        handles.into_iter().filter(|h| !before.contains(&h.window_id())).map(|h| (h.window_id(), h.update(cx, |_, w, _| w.bounds()).unwrap())).collect()
-    }
-
-    #[test]
-    fn the_island_moves_with_its_position_and_toggling_never_leaves_two_windows() {
-        in_own_process("island_moves");
-    }
-
-    #[gpui::test]
-    fn island_moves(cx: &mut gpui::TestAppContext) {
-        use crate::island::Counts;
-        use crate::settings::{Island, IslandPosition, IslandShow};
-        use serde_json::json;
-        if !running_alone("island_moves") {
-            return;
-        }
-        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
-        let before: Vec<gpui::WindowId> = cx.update(|_, cx| cx.windows().iter().map(|h| h.window_id()).collect());
-        let a = gpui::Bounds { origin: point(px(0.0), px(0.0)), size: size(px(1920.0), px(1040.0)) };
-        let on = |position| Island { on: true, position, show: IslandShow::Always };
-        let off = Island { on: false, ..Island::default() };
-        let one = Counts { needs: 1, working: 1, done: 0, guard: 0 };
-        let f = f32::from;
-        // Top: centred, 8 px down.
-        tend_island_on(&view, cx, &on(IslandPosition::Top), one, Some(a));
-        let w = new_windows(cx, &before);
-        assert_eq!(w.len(), 1);
-        let (first, b) = w[0];
-        assert_eq!((f(b.origin.y), f(b.origin.x) + f(b.size.width) / 2.0), (8.0, 960.0), "{b:?}");
-        // Tended again unchanged, and with a count of the same width: the same window, not a new one.
-        tend_island_on(&view, cx, &on(IslandPosition::Top), one, Some(a));
-        tend_island_on(&view, cx, &on(IslandPosition::Top), Counts { working: 2, ..one }, Some(a));
-        assert_eq!(new_windows(cx, &before).iter().map(|(id, _)| *id).collect::<Vec<_>>(), [first]);
-        // Each other edge: moved, still exactly one window.
-        for position in [IslandPosition::Bottom, IslandPosition::Left, IslandPosition::Right, IslandPosition::Top] {
-            tend_island_on(&view, cx, &on(position), one, Some(a));
-            let w = new_windows(cx, &before);
-            assert_eq!(w.len(), 1, "{position:?}");
-            let b = w[0].1;
-            let (x, y, wd, ht) = (f(b.origin.x), f(b.origin.y), f(b.size.width), f(b.size.height));
-            match position {
-                IslandPosition::Top => assert_eq!((y, x + wd / 2.0), (8.0, 960.0), "{b:?}"),
-                IslandPosition::Bottom => assert_eq!((y + ht, x + wd / 2.0), (1032.0, 960.0), "{b:?}"),
-                IslandPosition::Left => assert_eq!((x, y + ht / 2.0), (8.0, 520.0), "{b:?}"),
-                IslandPosition::Right => assert_eq!((x + wd, y + ht / 2.0), (1912.0, 520.0), "{b:?}"),
-            }
-        }
-        // On and off over and over: one window at most, none left behind.
-        for _ in 0..5 {
-            tend_island_on(&view, cx, &on(IslandPosition::Top), one, Some(a));
-            tend_island_on(&view, cx, &on(IslandPosition::Top), one, Some(a));
-            assert_eq!(new_windows(cx, &before).len(), 1);
-            tend_island_on(&view, cx, &off, one, Some(a));
-            tend_island_on(&view, cx, &off, one, Some(a));
-            assert_eq!(new_windows(cx, &before).len(), 0);
-        }
-        assert!(!view.update(cx, |this, _| this.island.is_open()));
-        // A display left of and above the primary one (negative origin).
-        let left = gpui::Bounds { origin: point(px(-1920.0), px(-200.0)), size: size(px(1920.0), px(1080.0)) };
-        tend_island_on(&view, cx, &on(IslandPosition::Top), one, Some(left));
-        let b = new_windows(cx, &before)[0].1;
-        assert_eq!((f(b.origin.y), f(b.origin.x) + f(b.size.width) / 2.0), (-192.0, -960.0), "{b:?}");
-        tend_island_on(&view, cx, &off, one, Some(left));
-        // A display smaller than the capsule: it stays inside the display's origin, never above or left of it.
-        let tiny = gpui::Bounds { origin: point(px(100.0), px(50.0)), size: size(px(150.0), px(30.0)) };
-        for position in [IslandPosition::Top, IslandPosition::Bottom, IslandPosition::Left, IslandPosition::Right] {
-            tend_island_on(&view, cx, &on(position), one, Some(tiny));
-            let w = new_windows(cx, &before);
-            assert_eq!(w.len(), 1, "{position:?}");
-            assert!(f(w[0].1.origin.x) >= 100.0 && f(w[0].1.origin.y) >= 50.0, "{position:?}: {:?}", w[0].1);
-        }
-        tend_island_on(&view, cx, &off, one, Some(tiny));
-        // No display: no window, however often it is tended; one comes on the first tick with a display.
-        tend_island_on(&view, cx, &on(IslandPosition::Top), Counts { needs: 3, ..one }, None);
-        tend_island_on(&view, cx, &on(IslandPosition::Top), Counts { needs: 3, ..one }, None);
-        assert_eq!(new_windows(cx, &before).len(), 0);
-        tend_island_on(&view, cx, &on(IslandPosition::Top), Counts { needs: 3, ..one }, Some(a));
-        assert_eq!(new_windows(cx, &before).len(), 1);
-        tend_island_on(&view, cx, &off, one, None);
-        assert_eq!(new_windows(cx, &before).len(), 0);
-    }
-
-    #[test]
-    fn the_island_follows_the_main_window_to_another_display() {
-        in_own_process("island_follows_display");
-    }
-
-    #[gpui::test]
-    fn island_follows_display(cx: &mut gpui::TestAppContext) {
-        use crate::island::Counts;
-        use crate::settings::{Island, IslandPosition, IslandShow};
-        use serde_json::json;
-        if !running_alone("island_follows_display") {
-            return;
-        }
-        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
-        let before: Vec<gpui::WindowId> = cx.update(|_, cx| cx.windows().iter().map(|h| h.window_id()).collect());
-        let on = Island { on: true, position: IslandPosition::Top, show: IslandShow::Always };
-        let one = Counts { needs: 1, working: 0, done: 0, guard: 0 };
-        let first = gpui::Bounds { origin: point(px(0.0), px(0.0)), size: size(px(1920.0), px(1040.0)) };
-        let second = gpui::Bounds { origin: point(px(-1920.0), px(-200.0)), size: size(px(1920.0), px(1080.0)) };
-        tend_island_on(&view, cx, &on, one, Some(first));
-        assert_eq!(f32::from(new_windows(cx, &before)[0].1.origin.y), 8.0);
-        // The main window moved to a display left of and above the first; nothing else changed.
-        tend_island_on(&view, cx, &on, one, Some(second));
-        let w = new_windows(cx, &before);
-        assert_eq!(w.len(), 1);
-        let b = w[0].1;
-        assert_eq!((f32::from(b.origin.y), f32::from(b.origin.x) + f32::from(b.size.width) / 2.0), (-192.0, -960.0), "{b:?}");
-    }
-
-    #[test]
-    fn the_island_comes_back_when_its_display_returns_with_the_counts_it_last_showed() {
-        in_own_process("island_display_back");
-    }
-
-    #[gpui::test]
-    fn island_display_back(cx: &mut gpui::TestAppContext) {
-        use crate::island::Counts;
-        use crate::settings::{Island, IslandPosition, IslandShow};
-        use serde_json::json;
-        if !running_alone("island_display_back") {
-            return;
-        }
-        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
-        let before: Vec<gpui::WindowId> = cx.update(|_, cx| cx.windows().iter().map(|h| h.window_id()).collect());
-        let on = Island { on: true, position: IslandPosition::Top, show: IslandShow::Always };
-        let a = gpui::Bounds { origin: point(px(0.0), px(0.0)), size: size(px(1920.0), px(1040.0)) };
-        let one = Counts { needs: 1, working: 0, done: 0, guard: 0 };
-        let two = Counts { needs: 2, working: 0, done: 0, guard: 0 };
-        tend_island_on(&view, cx, &on, one, Some(a));
-        assert_eq!(new_windows(cx, &before).len(), 1);
-        // The display goes away while the counts change: closed.
-        tend_island_on(&view, cx, &on, two, None);
-        assert_eq!(new_windows(cx, &before).len(), 0);
-        // It comes back with the counts it showed last: open again.
-        tend_island_on(&view, cx, &on, one, Some(a));
-        assert_eq!(new_windows(cx, &before).len(), 1);
-    }
-
-    #[test]
-    fn the_island_counts_only_our_own_top_level_agents_in_a_pane() {
-        in_own_process("island_agents_counted");
-    }
-
-    #[gpui::test]
-    fn island_agents_counted(cx: &mut gpui::TestAppContext) {
-        use serde_json::json;
-        if !running_alone("island_agents_counted") {
-            return;
-        }
-        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
-        let counted = |cx: &mut gpui::VisualTestContext| {
-            view.update(cx, |this, _| {
-                let mut out = this.island_agents().map(|(a, s, _)| format!("{a}:{s}")).collect::<Vec<_>>();
-                out.sort();
-                out
-            })
-        };
-        // Nothing at all.
-        assert!(counted(cx).is_empty());
-        view.update(cx, |this, _| {
-            for (i, t) in ["t1", "t2", "t3", "t4", "t6", "t7", "t8", "t9"].iter().enumerate() {
-                this.model.add_space(&format!("sp{i}"), "", "/tmp", crate::model::Tab::new(&format!("tb{i}"), "", &format!("p{i}"), t));
-            }
-            // t9's space is on another machine.
-            this.model.spaces.last_mut().unwrap().machine = Some("box".into());
-            // Ours, top level (no parent, an empty one, or a null one).
-            this.live.insert("t1".into(), json!({}));
-            this.live.insert("t3".into(), json!({ "parent": "" }));
-            this.live.insert("t8".into(), json!({ "parent": null }));
-            // A sub-agent, though it has a pane of its own.
-            this.live.insert("t2".into(), json!({ "parent": "t1" }));
-            // In no pane: another app's.
-            this.live.insert("t5".into(), json!({}));
-            // A plain shell: no status.
-            this.live.insert("t6".into(), json!({}));
-            // t4 ended: no longer live.
-            // On another machine, in one of our spaces.
-            this.live.insert("box/t9".into(), json!({}));
-            this.live.insert("t9".into(), json!({}));
-            for t in ["t1", "t2", "t4", "t5"] {
-                this.model.set_word(t, Some("blocked".into()), None, false);
-            }
-            this.model.set_word("t3", Some("working".into()), None, false);
-            this.model.set_word("t8", Some("error".into()), None, false);
-            this.model.set_word("t9", Some("working".into()), None, false);
-            this.model.set_word("box/t9", Some("working".into()), None, false);
-        });
-        // A remote machine's agent in one of our spaces counts like a local one (Model::alert_for treats it the same).
-        assert_eq!(counted(cx), ["t1:blocked", "t3:working", "t8:blocked", "t9:working"]);
-        // Only sub-agents: nothing to count.
-        view.update(cx, |this, _| {
-            for t in ["t1", "t3", "t8", "t9"] {
-                this.live.insert(t.into(), json!({ "parent": "t2" }));
-            }
-        });
-        assert!(counted(cx).is_empty());
-    }
-
-    #[test]
-    fn clicking_the_island_raises_hyperox_and_goes_to_the_agent_that_waited_longest() {
-        in_own_process("island_click");
-    }
-
-    #[gpui::test]
-    fn island_click(cx: &mut gpui::TestAppContext) {
-        use serde_json::json;
-        if !running_alone("island_click") {
-            return;
-        }
-        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
-        let names: Vec<String> = (1..=8).map(|i| format!("t{i}")).collect();
-        cx.update(|window, cx| view.update(cx, |this, cx| {
-            for (i, t) in names.iter().enumerate() {
-                this.model.add_space(&format!("sp{i}"), "", "/tmp", crate::model::Tab::new(&format!("tb{i}"), "", &format!("p{i}"), t));
-            }
-            this.sync(window, cx);
-            for t in &names {
-                this.live.insert(t.clone(), json!({}));
-                this.model.set_word(t, Some("working".into()), None, false);
-            }
-        }));
-        let toasts = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count());
-        let click = |cx: &mut gpui::VisualTestContext| {
-            view.update(cx, |this, _| this.agent = None);
-            cx.update(|window, cx| view.update(cx, |this, cx| this.island_clicked(window, cx)));
-            view.update(cx, |this, _| this.agent.clone())
-        };
-        let block = |cx: &mut gpui::VisualTestContext, t: &str, since: u64| {
-            view.update(cx, |this, _| {
-                this.model.set_word(t, Some("blocked".into()), None, false);
-                this.model.agents.get_mut(t).unwrap().since = since;
-            })
-        };
-        let shown = toasts(cx);
-        // Nothing needs me: HyperOx comes forward, no agent is picked, no toast.
-        assert_eq!(click(cx), None);
-        assert_eq!(toasts(cx), shown);
-        // Two blocked: the one that has waited longest.
-        block(cx, "t2", 5_000);
-        block(cx, "t4", 2_000);
-        assert_eq!(click(cx), Some("t4".to_owned()));
-        // An older blocked sub-agent is not the person's to answer here.
-        block(cx, "t6", 1_000);
-        view.update(cx, |this, _| this.live.insert("t6".into(), json!({ "parent": "t2" })));
-        assert_eq!(click(cx), Some("t4".to_owned()));
-        // The oldest ended just before the click: the next one.
-        view.update(cx, |this, _| this.live.remove("t4"));
-        assert_eq!(click(cx), Some("t2".to_owned()));
-        // Every blocked one ended: raises only, no "no running terminal" toast.
-        view.update(cx, |this, _| this.live.remove("t2"));
-        assert_eq!(click(cx), None);
-        assert_eq!(toasts(cx), shown);
-        // A tie: the same agent every time (the first in space, tab, pane order),
-        // however the live terminals happen to be stored.
-        let mut picked = std::collections::BTreeSet::new();
-        for _ in 0..16 {
-            view.update(cx, |this, _| {
-                this.live = names.iter().map(|t| (t.clone(), json!({}))).collect();
-            });
-            for t in &names {
-                block(cx, t, 3_000);
-            }
-            picked.insert(click(cx));
-        }
-        assert_eq!(picked.into_iter().collect::<Vec<_>>(), [Some("t1".to_owned())]);
-    }
-
-    #[test]
     fn an_answered_notice_raises_the_window_and_goes_to_its_terminal_or_says_it_ended() {
         in_own_process("notice_answered");
     }
@@ -6514,12 +6151,12 @@ mod tests {
     }
 
     /// SEC-SHOW-1: a rise of `h0x.guard` goes through `tend_terminals` to one desktop notice,
-    /// tagged with its terminal, and to the island's "N blocked" (two agents counted apart);
+    /// tagged with its terminal (two agents apart);
     /// a click on the notice goes to that agent and marks its blocks seen, not the other's;
-    /// a later block alerts again; an ended terminal drops out of the count.
+    /// a later block alerts again.
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn a_guard_block_reaches_one_notice_and_the_island_and_clears_when_looked_at() {
+    fn a_guard_block_reaches_one_notice_and_clears_when_looked_at() {
         in_own_process("guard_round_trip");
     }
 
@@ -6535,7 +6172,6 @@ mod tests {
             cx.set_app_identity(crate::os_notice::APP_ID, "HyperOx");
             let mut s = (*crate::settings::get()).clone();
             s.sounds.enabled = false;
-            s.island = crate::settings::Island { on: true, position: crate::settings::IslandPosition::Top, show: crate::settings::IslandShow::NeedsMe };
             crate::settings::set(s);
         });
         cx.update(|window, cx| view.update(cx, |this, cx| {
@@ -6558,31 +6194,34 @@ mod tests {
         let notices = |cx: &mut gpui::VisualTestContext| {
             cx.shown_system_notifications().into_iter().filter(|n| n.title.to_string() == "Safe agents blocked a call").map(|n| n.tag.to_string()).collect::<Vec<_>>()
         };
-        let guard = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.island.counts().map(|c| c.guard));
-        let open = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.island.is_open());
+        let unseen = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |this, _| {
+                let mut out = this.model.agents.iter().filter(|(_, a)| a.guard > a.guard_seen).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+                out.sort();
+                out
+            })
+        };
         away(cx);
         // The first listing is what was there before HyperOx started: no news.
         tend(cx);
         assert!(notices(cx).is_empty());
-        assert!(!open(cx));
-        // One block: one notice for t1 naming the agent, and the island opens with "1 blocked".
+        // One block: one notice for t1 naming the agent.
         label(cx, "t1", "1");
         tend(cx);
         assert_eq!(notices(cx), ["t1"]);
         let shown = cx.shown_system_notifications().into_iter().find(|n| n.tag.to_string() == "t1").unwrap();
         let body = shown.body.to_string();
         assert!(body.starts_with("Claude (") && body.ends_with("): look at the agent."), "{body}");
-        assert_eq!(guard(cx), Some(1));
-        assert!(open(cx), "only when an agent needs me: an unseen block needs you");
+        assert_eq!(unseen(cx), ["t1"]);
         // The same count again: no second notice.
         tend(cx);
         tend(cx);
         assert_eq!(notices(cx), ["t1"]);
-        // A second agent's block: its own notice, and the island counts both.
+        // A second agent's block: its own notice, and both are unseen.
         label(cx, "t2", "2");
         tend(cx);
         assert_eq!(notices(cx), ["t1", "t2"]);
-        assert_eq!(guard(cx), Some(2));
+        assert_eq!(unseen(cx), ["t1", "t2"]);
         // A click on t1's notice goes there and marks its blocks seen; t2's stay.
         let response = super::SystemNotificationResponse { tag: "t1".into(), action_id: None };
         cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&response, window, cx)));
@@ -6592,32 +6231,25 @@ mod tests {
             assert!(window.is_window_active());
             this.window_active = true;
             this.sync(window, cx);
-            this.tend_island(window, cx);
         }));
-        assert_eq!(guard(cx), Some(1));
-        assert!(open(cx));
+        assert_eq!(unseen(cx), ["t2"]);
         // Looking at it while it stays the same: no re-alert.
         tend(cx);
         assert_eq!(notices(cx), ["t1", "t2"]);
-        assert_eq!(guard(cx), Some(1));
-        // Away again, a new block on t1 alerts again and counts again.
+        assert_eq!(unseen(cx), ["t2"]);
+        // Away again, a new block on t1 alerts again and is unseen again.
         away(cx);
         label(cx, "t1", "2");
         tend(cx);
         assert_eq!(notices(cx), ["t1", "t2", "t1"]);
-        assert_eq!(guard(cx), Some(2));
-        // t2 ends with its blocks unseen: it drops out of the count, like a status does.
-        view.update(cx, |this, _| this.live.remove("t2"));
-        cx.update(|window, cx| view.update(cx, |this, cx| this.tend_island(window, cx)));
-        assert_eq!(guard(cx), Some(1));
+        assert_eq!(unseen(cx), ["t1", "t2"]);
     }
 
-    /// SEC-SHOW-1: with the island off a guard block still notifies (and opens no window);
-    /// with desktop notifications off it is an in-app toast only, like the other alerts;
-    /// the island still counts it either way.
+    /// SEC-SHOW-1: a guard block notifies and toasts; with desktop notifications off it
+    /// is an in-app toast only, like the other alerts.
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn a_guard_block_notifies_with_the_island_off_and_toasts_only_with_desktop_notices_off() {
+    fn a_guard_block_notifies_and_toasts_only_with_desktop_notices_off() {
         in_own_process("guard_settings");
     }
 
@@ -6629,17 +6261,16 @@ mod tests {
             return;
         }
         let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
-        let configure = |cx: &mut gpui::VisualTestContext, island: bool, desktop: bool| {
+        let configure = |cx: &mut gpui::VisualTestContext, desktop: bool| {
             cx.update(|_, _| {
                 let mut s = (*crate::settings::get()).clone();
                 s.sounds.enabled = false;
                 s.notifications.desktop = desktop;
-                s.island = crate::settings::Island { on: island, position: crate::settings::IslandPosition::Top, show: crate::settings::IslandShow::NeedsMe };
                 crate::settings::set(s);
             });
         };
         cx.update(|_, cx| cx.set_app_identity(crate::os_notice::APP_ID, "HyperOx"));
-        configure(cx, false, true);
+        configure(cx, true);
         cx.update(|window, cx| view.update(cx, |this, cx| {
             this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
             this.sync(window, cx);
@@ -6655,27 +6286,19 @@ mod tests {
         let tend = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(false, window, cx)));
         let notices = |cx: &mut gpui::VisualTestContext| cx.shown_system_notifications().into_iter().filter(|n| n.title.to_string() == "Safe agents blocked a call").count();
         let toasts = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count());
-        let windows = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| cx.windows().len());
         tend(cx);
-        let (before, shown) = (windows(cx), toasts(cx));
-        // Island off: the notice and the toast still come, and no island window.
+        let shown = toasts(cx);
+        // The notice and the toast both come.
         label(cx, "1");
         tend(cx);
         assert_eq!(notices(cx), 1);
         assert_eq!(toasts(cx), shown + 1);
-        assert_eq!(windows(cx), before);
-        assert!(!view.update(cx, |this, _| this.island.is_open()));
         // Desktop notifications off: no system notice, but the in-app toast, as for "needs you".
-        configure(cx, false, false);
+        configure(cx, false);
         label(cx, "2");
         tend(cx);
         assert_eq!(notices(cx), 1);
         assert_eq!(toasts(cx), shown + 2);
-        // The island back on, "only when an agent needs me": the unseen blocks open it.
-        configure(cx, true, false);
-        cx.update(|window, cx| view.update(cx, |this, cx| this.tend_island(window, cx)));
-        assert!(view.update(cx, |this, _| this.island.is_open()));
-        assert_eq!(view.update(cx, |this, _| this.island.counts().map(|c| c.guard)), Some(1));
     }
 
     #[test]

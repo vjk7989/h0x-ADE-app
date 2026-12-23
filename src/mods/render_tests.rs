@@ -2692,11 +2692,13 @@ fn settings_profile_signed_in_shows_the_account_the_included_features_and_the_re
         "vijay", "vijay@example.com", "Google", "Signed in with Google", "st-acct-name", "st-acct-email", "st-acct-provider",
         "st-acct-switch", "Switch", "st-acct-signout", "Sign out",
         "Included with your account", "st-prof-tokens", "Token saving", "st-prof-observe", "Observability engine",
-        "st-prof-pii", "Blockchain security for PII masking", "included", "st-prof-pairing", "Phone and Telegram pairing",
+        "st-prof-pii", "Blockchain security for PII masking", "coming soon", "st-prof-pairing", "Phone and Telegram pairing",
         "st-prof-remote", "Set up in Remote", "This computer", "st-acct-remove", "Remove from this computer",
     ] {
         assert!(tree.contains(text), "{text:?}: {tree}");
     }
+    assert_eq!(tree.matches("coming soon").count(), 2, "both unbuilt features say so: {tree}");
+    assert!(!tree.contains("\"included\""), "nothing unbuilt is called included: {tree}");
     // The menu and the confirmation are closed until asked; the account's tokens are never shown.
     for text in ["st-acct-pick-", "st-acct-add", "st-acct-confirm", "st-acct-remove-yes", "Not signed in", "st-prof-signin", "Turned on when you sign in", "needs sign-in", "Your local profile data"] {
         assert!(!tree.contains(text), "{text:?} is not shown at first: {tree}");
@@ -2718,7 +2720,7 @@ fn settings_profile_without_an_account_says_so_offers_sign_in_and_shows_the_feat
             "st-prof-title", "You're using HyperOx without an account", "Your spaces, terminals and agents work as usual. Sign in to turn on the features below.",
             "st-prof-signin", "Sign in with your browser", "Opens pavii.tech. Use Google, GitHub or email.",
             "Turned on when you sign in", "st-prof-tokens", "Token saving", "st-prof-observe", "Observability engine", "st-prof-pii",
-            "Blockchain security for PII masking", "off", "st-prof-pairing", "Phone and Telegram pairing", "needs sign-in",
+            "Blockchain security for PII masking", "coming soon", "st-prof-pairing", "Phone and Telegram pairing", "needs sign-in",
         ] {
             assert!(tree.contains(text), "{label}: {text:?}: {tree}");
         }
@@ -3173,7 +3175,7 @@ fn settings_profile_with_saved_accounts_but_none_current_lists_them_all_with_no_
     let staged = Staged::new();
     let saved = account_value(&[("u1", "password", "ann"), ("u2", "github.com", "sam")], None);
     let tree = profile_tree(cx, &staged, saved, Some("this.acctMenu = 'switch';"));
-    for text in ["st-prof-title", "st-prof-signin", "st-acct-switch", "st-acct-menu", "st-acct-pick-u1", "st-acct-pick-u2", "ann", "sam", "st-acct-add", "Add account", "Turned on when you sign in", "off"] {
+    for text in ["st-prof-title", "st-prof-signin", "st-acct-switch", "st-acct-menu", "st-acct-pick-u1", "st-acct-pick-u2", "ann", "sam", "st-acct-add", "Add account", "Turned on when you sign in", "coming soon"] {
         assert!(tree.contains(text), "{text:?}: {tree}");
     }
     for text in ["st-acct-current-", "st-acct-name", "st-acct-signout", "st-acct-remove", "Included with your account", "st-prof-cancel"] {
