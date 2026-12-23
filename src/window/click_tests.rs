@@ -204,19 +204,21 @@ fn separator_drag(cx: &mut TestAppContext) {
     frame(cx);
     assert_eq!(width(cx), before, "no resize after the drag ended");
 
-    // Far past the window's left edge: the block keeps the 24 px minimum.
+    // To 1 px inside the left block's left edge, past its minimum: the block keeps 24 px.
     let start = edge(cx);
+    let to = point(bounds_of(&view, cx, "left").left() + px(1.0), start.y);
     cx.simulate_mouse_down(start, MouseButton::Left, none());
-    cx.simulate_mouse_move(point(px(-500.0), start.y), MouseButton::Left, none());
-    cx.simulate_mouse_up(point(px(-500.0), start.y), MouseButton::Left, none());
+    cx.simulate_mouse_move(to, MouseButton::Left, none());
+    cx.simulate_mouse_up(to, MouseButton::Left, none());
     frame(cx);
     assert_eq!(width(cx), 24.0, "the left block keeps its minimum");
 
-    // Far past the right edge: the right block keeps the 24 px minimum.
+    // To 1 px inside the right block's right edge, past its minimum: the right block keeps 24 px.
     let start = edge(cx);
+    let to = point(bounds_of(&view, cx, "right").right() - px(1.0), start.y);
     cx.simulate_mouse_down(start, MouseButton::Left, none());
-    cx.simulate_mouse_move(point(px(5000.0), start.y), MouseButton::Left, none());
-    cx.simulate_mouse_up(point(px(5000.0), start.y), MouseButton::Left, none());
+    cx.simulate_mouse_move(to, MouseButton::Left, none());
+    cx.simulate_mouse_up(to, MouseButton::Left, none());
     frame(cx);
     let right = bounds_of(&view, cx, "right");
     assert!(f32::from(right.size.width) >= 24.0 * zoom() - 1.0, "the right block keeps its minimum: {right:?}");
@@ -282,15 +284,18 @@ fn core_update_error(cx: &mut TestAppContext) {
     if !running_alone("core_update_error") {
         return;
     }
+    // Settings reads its files on std threads, which wake the window from outside the test scheduler.
+    cx.executor().allow_parking();
     crate::update::set_for_test(None, Some("disk full".into()));
     let (view, cx) = open(cx, plain());
     let viewport = cx.update(|window, _| window.viewport_size());
     let z = zoom();
-    // The card: an 8 px-corner box at the bottom right.
+    // The card: a `rounded_lg` (half a rem; the window's rem is the UI font size) box at the bottom right.
+    let radius = cx.update(|window, _| f32::from(window.rem_size())) * 0.5;
     let card = |cx: &mut VisualTestContext| {
         quads(cx)
             .into_iter()
-            .filter(|(b, r)| (r - 8.0 * z).abs() < 1.0 && b.right() > viewport.width - px(64.0) && b.bottom() > viewport.height - px(96.0) && b.size.height >= px(24.0 * z))
+            .filter(|(b, r)| (r - radius).abs() < 1.0 && b.right() > viewport.width - px(64.0) && b.bottom() > viewport.height - px(96.0) && b.size.height >= px(24.0 * z))
             .map(|(b, _)| b)
             .max_by(|a, b| a.size.width.partial_cmp(&b.size.width).unwrap())
     };
@@ -332,6 +337,8 @@ fn update_pill(cx: &mut TestAppContext) {
     if !running_alone("update_pill") {
         return;
     }
+    // Settings reads its files on std threads, which wake the window from outside the test scheduler.
+    cx.executor().allow_parking();
     crate::update::set_for_test(Some("9.9.9".into()), None);
     let (view, cx) = open(cx, plain());
     view.update(cx, |this, cx| {
@@ -383,6 +390,8 @@ fn updated_pill(cx: &mut TestAppContext) {
     if !running_alone("updated_pill") {
         return;
     }
+    // Settings reads its files on std threads, which wake the window from outside the test scheduler.
+    cx.executor().allow_parking();
     crate::update::set_for_test(None, None);
     let (view, cx) = open(cx, plain());
     view.update(cx, |this, cx| {

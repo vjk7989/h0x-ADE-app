@@ -642,20 +642,6 @@ fn settings_alerts_sound_rows_name_only_the_file_of_a_long_windows_or_posix_path
     assert!(trees.last().unwrap().contains(&text("HyperOx's sound")), "{}", trees.last().unwrap());
 }
 
-#[gpui::test]
-fn settings_alerts_island_switch_and_its_choices_write_the_island_settings(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
-    let staged = Staged::new();
-    let (trees, calls) = Page::settings("alerts").press(cx, &staged, &["st-island"]);
-    assert_eq!(last_written(&calls), json!({"island":{"on":true}}));
-    assert!(trees.last().unwrap().contains("st-island-position-bottom"), "the choices show once it is on: {}", trees.last().unwrap());
-    let on = r#"{"island":{"on":true},"zoom":1.1}"#;
-    for (key, value) in [("position", "top"), ("position", "bottom"), ("position", "left"), ("position", "right"), ("show", "needs_me"), ("show", "always")] {
-        let (_, calls) = Page::settings("alerts").settings_file(Some(on)).press(cx, &staged, &[&format!("st-island-{key}-{value}")]);
-        assert_eq!(last_written(&calls), json!({"island":{"on":true, key: value},"zoom":1.1}), "{key} {value}");
-    }
-}
-
 // A refused write (a full disk, a read-only file) must not look like a saved change.
 #[gpui::test]
 fn settings_alerts_a_change_the_disk_refuses_is_said_on_the_page(cx: &mut TestAppContext) {

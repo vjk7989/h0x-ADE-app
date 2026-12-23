@@ -2556,7 +2556,8 @@ mod tests {
 
     /// The drawn controls by their shape at scale 1 (each has a 1 px border): the main buttons
     /// (40 high, 12 corners), the quiet buttons (34 high, 10 corners, wider than tall) and the
-    /// consent boxes (16 square, 5 corners), as centers.
+    /// consent boxes (16 square, 5 corners), as centers. One border is painted as several quads
+    /// with the same bounds: it counts once.
     #[allow(clippy::type_complexity)]
     fn controls(cx: &mut gpui::VisualTestContext) -> (Vec<gpui::Point<gpui::Pixels>>, Vec<gpui::Point<gpui::Pixels>>, Vec<gpui::Point<gpui::Pixels>>) {
         cx.run_until_parked();
@@ -2564,13 +2565,19 @@ mod tests {
             window.draw(cx).clear(cx);
             let scale = window.scale_factor();
             let (mut main, mut quiet, mut boxes) = (Vec::new(), Vec::new(), Vec::new());
+            let mut kept: Vec<[f32; 5]> = Vec::new();
             for q in window.painted_quads() {
                 let (w, h, r) = (q.bounds.size.width.0 / scale, q.bounds.size.height.0 / scale, q.corner_radii.top_left.0 / scale);
                 if (q.border_widths.top.0 / scale - 1.0).abs() > 0.1 {
                     continue;
                 }
-                let center = gpui::point(gpui::px(q.bounds.origin.x.0 / scale + w / 2.0), gpui::px(q.bounds.origin.y.0 / scale + h / 2.0));
+                let (x, y) = (q.bounds.origin.x.0 / scale, q.bounds.origin.y.0 / scale);
                 let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+                if kept.iter().any(|k| k.iter().zip([x, y, w, h, r]).all(|(k, b)| near(*k, b))) {
+                    continue;
+                }
+                kept.push([x, y, w, h, r]);
+                let center = gpui::point(gpui::px(x + w / 2.0), gpui::px(y + h / 2.0));
                 if near(h, 40.0) && near(r, 12.0) && w > h && w < 400.0 {
                     main.push(center);
                 } else if near(h, 34.0) && near(r, 10.0) && w > h + 1.0 {

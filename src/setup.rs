@@ -125,18 +125,22 @@ try again without elevation";
         (view, cx)
     }
 
-    /// The centers of the drawn buttons (38 px high, 9 px corners), left to right.
+    /// The centers of the drawn buttons (38 px high, 9 px corners), left to right. One button is
+    /// several quads with the same bounds (its background and the strips of its border): it counts once.
     fn buttons(cx: &mut gpui::VisualTestContext) -> Vec<gpui::Point<gpui::Pixels>> {
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let scale = window.scale_factor();
-            let mut found: Vec<_> = window
-                .painted_quads()
-                .into_iter()
-                .filter(|q| (q.bounds.size.height.0 / scale - 38.0).abs() < 0.5 && (q.corner_radii.top_left.0 / scale - 9.0).abs() < 0.5)
-                .map(|q| gpui::point(gpui::px((q.bounds.origin.x.0 + q.bounds.size.width.0 / 2.0) / scale), gpui::px((q.bounds.origin.y.0 + q.bounds.size.height.0 / 2.0) / scale)))
-                .collect();
+            let mut kept: Vec<[f32; 4]> = Vec::new();
+            for q in window.painted_quads() {
+                let b = [q.bounds.origin.x.0, q.bounds.origin.y.0, q.bounds.size.width.0, q.bounds.size.height.0].map(|v| v / scale);
+                let button = (b[3] - 38.0).abs() < 0.5 && (q.corner_radii.top_left.0 / scale - 9.0).abs() < 0.5;
+                if button && !kept.iter().any(|k| k.iter().zip(&b).all(|(k, b)| (k - b).abs() < 0.5)) {
+                    kept.push(b);
+                }
+            }
+            let mut found: Vec<_> = kept.into_iter().map(|[x, y, w, h]| gpui::point(gpui::px(x + w / 2.0), gpui::px(y + h / 2.0))).collect();
             found.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
             found
         })
