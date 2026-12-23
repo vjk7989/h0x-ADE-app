@@ -3175,7 +3175,7 @@ fn settings_profile_with_saved_accounts_but_none_current_lists_them_all_with_no_
     let staged = Staged::new();
     let saved = account_value(&[("u1", "password", "ann"), ("u2", "github.com", "sam")], None);
     let tree = profile_tree(cx, &staged, saved, Some("this.acctMenu = 'switch';"));
-    for text in ["st-prof-title", "st-prof-signin", "st-acct-switch", "st-acct-menu", "st-acct-pick-u1", "st-acct-pick-u2", "ann", "sam", "st-acct-add", "Add account", "Turned on when you sign in", "off"] {
+    for text in ["st-prof-title", "st-prof-signin", "st-acct-switch", "st-acct-menu", "st-acct-pick-u1", "st-acct-pick-u2", "ann", "sam", "st-acct-add", "Add account", "Turned on when you sign in", "coming soon"] {
         assert!(tree.contains(text), "{text:?}: {tree}");
     }
     for text in ["st-acct-current-", "st-acct-name", "st-acct-signout", "st-acct-remove", "Included with your account", "st-prof-cancel"] {
