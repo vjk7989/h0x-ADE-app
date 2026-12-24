@@ -1,12 +1,20 @@
 //! The default microphone as a sound source. Nothing here is written or logged.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use handy_recorder::{
     AudioChunk, EndReason, Error, ErrorKind, Permission, Recorder, RecorderConfig, Sink,
     permission_status,
 };
+
+use crate::phrases::Phrases;
+
+/// After a stop the microphone stays open this long at most, so that the last
+/// word is not cut off.
+const TAIL: Duration = Duration::from_millis(350);
 
 /// What a sound source sends: samples, or why it stopped working.
 pub type Audio = Result<Vec<f32>, String>;
@@ -14,19 +22,25 @@ pub type Audio = Result<Vec<f32>, String>;
 pub struct Chunks {
     audio: Sender<Audio>,
     heard: bool,
+    phrases: Phrases,
+    /// False while the last of what was heard is not quiet.
+    quiet: Arc<AtomicBool>,
 }
 
 impl Sink for Chunks {
     fn process_chunk(&mut self, chunk: AudioChunk<'_>) {
         self.heard = true;
         // Mono. The last chunk is padded.
-        let _ = self
-            .audio
-            .send(Ok(chunk.samples[..chunk.valid_frames].to_vec()));
+        let samples = &chunk.samples[..chunk.valid_frames];
+        // Only the quiet level is wanted here, not the phrases.
+        self.phrases.push(samples);
+        self.quiet
+            .store(self.phrases.ends_quiet(), Ordering::Relaxed);
+        let _ = self.audio.send(Ok(samples.to_vec()));
     }
 }
 
-type Failed = Box<dyn FnOnce(Error) + Send>;
+pub type Failed = Box<dyn FnOnce(Error) + Send>;
 
 pub fn open(failed: Failed) -> Result<Recorder<Chunks>, Error> {
     Recorder::open_with_failure_handler(RecorderConfig::speech(), failed)
@@ -54,14 +68,27 @@ fn capture(
         let _ = broke.send(());
     }))
     .map_err(|e| e.kind())?;
+    // Nothing heard yet, so nothing to wait for.
+    let quiet = Arc::new(AtomicBool::new(true));
     let sink = Chunks {
         audio: audio.clone(),
         heard: false,
+        phrases: Phrases::default(),
+        quiet: quiet.clone(),
     };
     recorder.start(sink).map_err(|e| e.error.kind())?;
-    while closed.recv_timeout(Duration::from_millis(20)) == Err(RecvTimeoutError::Timeout)
-        && failed.try_recv().is_err()
-    {}
+    let mut broken = false;
+    while !broken
+        && closed.recv_timeout(Duration::from_millis(20)) == Err(RecvTimeoutError::Timeout)
+    {
+        broken = failed.try_recv().is_ok();
+    }
+    // Stopped: go on until the person has finished the word.
+    let until = Instant::now() + TAIL;
+    while !broken && !quiet.load(Ordering::Relaxed) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+        broken = failed.try_recv().is_ok();
+    }
     // The last of the audio reaches the sink before this returns.
     let stopped = recorder.stop().map_err(|e| e.kind())?;
     match stopped.end_reason {
@@ -78,8 +105,27 @@ fn capture(
     }
 }
 
+/// Opens the microphone only so that the system asks whether it may be used, and
+/// holds it until `closed` ends. No sound is taken; only a failure to open is sent.
+pub fn ask(
+    open: impl FnOnce(Failed) -> Result<Recorder<Chunks>, Error>,
+    audio: Sender<Audio>,
+    closed: Receiver<()>,
+) {
+    // What goes wrong once it is open does not matter: nothing is being heard.
+    match open(Box::new(|_| {})) {
+        // A time-out may be the question itself holding up the opening.
+        Err(e) if e.kind() != ErrorKind::OpenTimedOut => {
+            let _ = audio.send(Err(reason(e.kind()).into()));
+        }
+        _recorder => {
+            let _ = closed.recv();
+        }
+    }
+}
+
 /// What the user is told.
-fn reason(kind: ErrorKind) -> &'static str {
+pub fn reason(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::DeviceUnavailable => "no microphone was found",
         ErrorKind::PermissionDenied if cfg!(target_os = "windows") => {
@@ -175,6 +221,158 @@ mod tests {
         let (_close, heard) = run(&mic);
         let all: Vec<_> = std::iter::from_fn(|| heard.recv_timeout(WAIT).ok()).collect();
         assert_eq!(all, [Err(reason(ErrorKind::DeviceBusy).into())]);
+    }
+
+    #[test]
+    fn asking_holds_the_microphone_open_and_hears_nothing() {
+        let mic = FakeMic::new(16000, 1);
+        let (audio, heard) = mpsc::channel();
+        let (close, closed) = mpsc::channel();
+        let device = mic.clone();
+        let thread = std::thread::spawn(move || {
+            let open = |failed| device.open(RecorderConfig::speech(), Some(failed), WAIT);
+            ask(open, audio, closed);
+        });
+        while !mic.is_streaming() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(mic.push(&[0.5; 960]));
+        assert!(heard.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(close);
+        thread.join().unwrap();
+        assert!(!mic.is_streaming());
+        assert_eq!(heard.iter().count(), 0);
+    }
+
+    #[test]
+    fn asking_tells_why_the_microphone_cannot_open_but_waits_out_a_slow_opening() {
+        let mic = FakeMic::new(16000, 1);
+        mic.fail_next_open(FakeError::DeviceNotAvailable);
+        let (audio, heard) = mpsc::channel();
+        let (_close, closed) = mpsc::channel();
+        let open = |failed| mic.open(RecorderConfig::speech(), Some(failed), WAIT);
+        ask(open, audio, closed);
+        let all: Vec<_> = heard.iter().collect();
+        assert_eq!(all, [Err(reason(ErrorKind::DeviceUnavailable).into())]);
+
+        let held = mic.hang_next_start();
+        let (audio, heard) = mpsc::channel();
+        let (close, closed) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let short = Duration::from_millis(20);
+            let open = |failed| mic.open(RecorderConfig::speech(), Some(failed), short);
+            ask(open, audio, closed);
+        });
+        let waiting = heard.recv_timeout(Duration::from_millis(200));
+        assert_eq!(waiting, Err(RecvTimeoutError::Timeout));
+        drop(close);
+        thread.join().unwrap();
+        held.release();
+    }
+
+    /// Stops, plays `block` until the microphone is closed: how long that took,
+    /// and what was heard from the stop on.
+    fn stop_and_play(
+        mic: &FakeMic,
+        close: Sender<()>,
+        heard: &Receiver<Audio>,
+        block: &[f32],
+    ) -> (Duration, Vec<f32>) {
+        let stopped = Instant::now();
+        drop(close);
+        let all = samples(rest(mic, heard, block));
+        (stopped.elapsed(), all)
+    }
+
+    #[test]
+    fn a_stop_in_the_middle_of_sound_listens_on_for_the_tail_only() {
+        let mic = FakeMic::new(16000, 1);
+        let (close, heard) = run(&mic);
+        play(&mic, &heard);
+        while heard.try_recv().is_ok() {}
+        assert!(mic.push(&[0.25; 4800]));
+        let (took, all) = stop_and_play(&mic, close, &heard, &[0.5; 160]);
+        assert!(took >= TAIL && took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(all.iter().filter(|&&s| s == 0.25).count(), 4800);
+        // What was said after the stop is part of the recording.
+        assert!(all.contains(&0.5));
+        assert!(!mic.is_streaming());
+    }
+
+    #[test]
+    fn a_stop_after_a_pause_closes_at_once() {
+        let mic = FakeMic::new(16000, 1);
+        let (close, heard) = run(&mic);
+        play(&mic, &heard);
+        assert!(mic.push(&[0.0; 4800]));
+        std::thread::sleep(Duration::from_millis(100));
+        let (took, _) = stop_and_play(&mic, close, &heard, &[0.0; 160]);
+        assert!(took < TAIL, "{took:?}");
+    }
+
+    #[test]
+    fn a_word_that_ends_after_the_stop_closes_once_it_is_quiet() {
+        let mic = FakeMic::new(16000, 1);
+        let (close, heard) = run(&mic);
+        play(&mic, &heard);
+        while heard.try_recv().is_ok() {}
+        let stopped = Instant::now();
+        drop(close);
+        assert!(mic.push(&[0.25; 1600]));
+        assert!(mic.push(&[0.0; 4800]));
+        let all = samples(rest(&mic, &heard, &[0.0; 160]));
+        assert!(stopped.elapsed() < TAIL, "{:?}", stopped.elapsed());
+        assert_eq!(all.iter().filter(|&&s| s == 0.25).count(), 1600);
+    }
+
+    #[test]
+    fn a_microphone_lost_in_the_tail_is_told_once_after_what_was_heard() {
+        let mic = FakeMic::new(16000, 1);
+        let (close, heard) = run(&mic);
+        play(&mic, &heard);
+        drop(close);
+        assert!(mic.push(&[0.25; 700]));
+        assert!(mic.report_error(FakeError::DeviceNotAvailable));
+        let mut all = rest(&mic, &heard, &[]);
+        assert_eq!(all.pop(), Some(Err(reason(ErrorKind::DeviceLost).into())));
+        let tail = samples(all);
+        assert_eq!(tail.iter().filter(|&&s| s == 0.25).count(), 700);
+        assert!(!mic.is_streaming());
+    }
+
+    #[test]
+    fn a_tail_over_the_longest_phrase_is_heard_whole_and_in_order() {
+        let mic = FakeMic::new(16000, 1);
+        let (close, heard) = run(&mic);
+        play(&mic, &heard);
+        // Loud, and no two samples are equal.
+        let said: Vec<f32> = (0..320_000).map(|n| 0.1 + n as f32 * 1e-6).collect();
+        // Just under the ten seconds at which a phrase is cut.
+        let before = 158_000;
+        let mut all = Vec::new();
+        for (i, block) in said[..before].chunks(1600).enumerate() {
+            assert!(mic.push(block));
+            // Never more than the recorder can hold.
+            while all.len() < i * 1600 {
+                all.extend(heard.recv_timeout(WAIT).unwrap().unwrap());
+            }
+        }
+        drop(close);
+        for block in said[before..].chunks(2001) {
+            mic.push(block);
+            std::thread::sleep(Duration::from_millis(10));
+            all.extend(heard.try_iter().flat_map(Result::unwrap));
+        }
+        all.extend(samples(rest(&mic, &heard, &[0.5])));
+        assert!(!mic.is_streaming());
+        let mut phrases = Phrases::default();
+        let mut cut = phrases.push(&all);
+        assert!(!cut.is_empty(), "the tail did not reach the limit");
+        cut.extend(phrases.finish());
+        assert!(cut.concat() == all, "audio was lost or doubled");
+        all.retain(|&s| s != 0.5);
+        assert!(all.len() > before, "no tail");
+        assert!(said.starts_with(&all), "a sample is missing or doubled");
     }
 
     #[test]

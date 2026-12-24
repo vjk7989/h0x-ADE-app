@@ -153,7 +153,7 @@ export class VoicePage extends View {
       .child(page.row(
         t,
         "Voice typing",
-        "Hold the shortcut and talk, or tap it to start and stop. Words go into the terminal you are in, Enter is never pressed, and your speech stays on this computer.",
+        "Hold the shortcut and talk, or tap it to start and stop. Words go into the terminal you are in; press Enter while talking to send them too. Your speech stays on this computer.",
         page.toggle(t, "st-voice", on, (_e, cx) => this.save((v) => (v.enabled = !on), cx)).tab_index(0).focus((s) => s.opacity(0.8)),
       ))
       .when(on, (el) => el.child(this.shortcutRow(t, set, info)))

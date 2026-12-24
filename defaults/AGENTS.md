@@ -361,8 +361,9 @@ layout's look and a block can differ:
   both appearances, so name theme colors (`chrome`, `canvas`) rather than
   writing hex when a layout should work light and dark.
 - `themes/<name>.json`: `{ "background", "foreground", "selection",
-  "cursor"?, "ansi": [16 colors], "colors"?: {...} }`, all `#rrggbb`; panel
-  colors are derived from these, `colors` overrides them. HyperOx ships
+  "cursor"?, "ansi": [16 colors], "colors"?: {...}, "wave"?: [5 colors] }`, all `#rrggbb`; panel
+  colors are derived from these, `colors` overrides them. `wave` colors the five
+  bars of the voice typing wave; without it they take the accent color. HyperOx ships
   `atom-one-dark`, and the colour themes `amber-minimal`, `candyland`,
   `claymorphism`, `darkmatter` (dark), `soft-pop` and `neo-brutalism` (light). The original unedited Atom One Dark and Win98 theme files
   are upgraded to readable terminal colors; edited theme files are kept.
@@ -673,8 +674,8 @@ The main ones:
   `app.start_at_login {on}` (open the HyperOx window at login; off by default; a failure leaves the setting as it was),
   `app.update` (restart into a downloaded update).
 - Voice: `voice.toggle` (the voice shortcut: hold it and let go, or tap to start and again to stop;
-  records for the terminal that has the keyboard and pastes the words there without pressing Enter;
-  Esc cancels), `voice.download {model}`, `voice.cancel-download {model}`
+  records for the terminal that has the keyboard and pastes the words there; Enter pressed while
+  talking sends them, else no Enter is pressed; Esc cancels), `voice.download {model}`, `voice.cancel-download {model}`
   (what arrived is kept for the next try), `voice.delete-model {model}` (deleting the chosen model
   leaves none chosen). Model ids and their state come from `voice()`.
   Add machine lists all named ssh-config hosts in a scrollable list. Machines

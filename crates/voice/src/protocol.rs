@@ -12,6 +12,10 @@ pub enum Command {
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Event {
+    /// The system is asking the person whether the microphone may be used.
+    Asking,
+    /// The answer was yes. It ends the recording, which heard nothing.
+    Allowed,
     Level {
         level: f32,
     },
@@ -53,6 +57,12 @@ mod tests {
 
     #[test]
     fn writes_events() {
+        for (event, line) in [
+            (Event::Asking, r#"{"type":"asking"}"#),
+            (Event::Allowed, r#"{"type":"allowed"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        }
         let event = Event::Final { text: "hi".into() };
         assert_eq!(
             serde_json::to_string(&event).unwrap(),

@@ -159,6 +159,9 @@ pub struct TerminalView {
     shown_in: Cell<u64>,
     /// When the person last typed here: output right after is shown at once.
     typed_at: Cell<Option<Instant>>,
+    /// What went to the program, one entry a send.
+    #[cfg(test)]
+    pub(crate) sent: RefCell<Vec<Vec<u8>>>,
     /// Scrolled this gesture, in lines, toward the next whole one.
     scrolled: Point<f32>,
     /// Wheel lines still to scroll, one line at a time (see `ScrollAnim`).
@@ -337,6 +340,8 @@ impl TerminalView {
             was_focused: false,
             shown_in: Cell::new(0),
             typed_at: Cell::new(None),
+            #[cfg(test)]
+            sent: Default::default(),
             scrolled: point(0.0, 0.0),
             scroll_anim: RefCell::new(ScrollAnim::default()),
             scroll_task: None,
@@ -673,6 +678,8 @@ impl TerminalView {
 
     fn send(&self, bytes: &[u8]) {
         self.typed_at.set(Some(Instant::now()));
+        #[cfg(test)]
+        self.sent.borrow_mut().push(bytes.to_vec());
         self.scroll_anim.borrow_mut().cancel();
         let mut g = self.grid.borrow_mut();
         if let Some(ch) = g.channel
@@ -683,14 +690,44 @@ impl TerminalView {
         }
     }
 
-    /// Pastes dictated text; false when no running program is there to take it.
-    pub(crate) fn type_text(&self, text: &str) -> bool {
-        if self.ended.is_some() || self.lost || self.grid.borrow().channel.is_none() {
+    /// Pastes dictated text, and with `submit` presses Enter after it; false when no running program is there to take it.
+    pub(crate) fn type_text(&self, text: &str, submit: bool, cx: &mut Context<Self>) -> bool {
+        if !self.takes_input() {
             return false;
         }
         let bytes = self.grid.borrow().vt.paste_bytes(text);
         self.send(&bytes);
+        if submit {
+            let pasted = self.typed_at.get();
+            cx.spawn(async move |this, cx| {
+                // Apart from the paste, or a program takes it as part of it: the core's own gap for agents.
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                let _ = this.update(cx, |this, _| this.press_enter(pasted));
+            })
+            .detach();
+        }
         true
+    }
+
+    fn takes_input(&self) -> bool {
+        self.ended.is_none() && !self.lost && self.grid.borrow().channel.is_some()
+    }
+
+    /// Enter as a typed one, unless anything was typed since `pasted`.
+    fn press_enter(&self, pasted: Option<Instant>) {
+        if self.typed_at.get() != pasted || !self.takes_input() {
+            return;
+        }
+        let Ok(keystroke) = Keystroke::parse("enter") else { return };
+        let bytes = key_bytes(&mut self.grid.borrow_mut().vt, &KeyDownEvent { keystroke, is_held: false, prefer_character_input: false });
+        if let Some(bytes) = bytes {
+            self.send(&bytes);
+        }
+    }
+
+    /// Whether an input method is composing here.
+    pub(crate) fn composing(&self) -> bool {
+        self.grid.borrow().marked.is_some()
     }
 
     /// Stands in for an attach, which no test core answers.
@@ -3877,6 +3914,65 @@ mod tests {
         assert_eq!(selected_row(cx), vec![0], "the second press up is the older match");
         click(cx, "find-down");
         assert_eq!(selected_row(cx), vec![2]);
+    }
+
+    #[gpui::test]
+    fn dictated_text_goes_out_whole_and_then_one_enter_as_the_program_wants_it(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let cx = cx.add_empty_window();
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "t1".into(), (40, 5), cx));
+        cx.run_until_parked();
+        let sent = |cx: &mut VisualTestContext| terminal.read_with(cx, |t, _| t.sent.take()).into_iter().map(|b| String::from_utf8(b).unwrap()).collect::<Vec<_>>();
+        let wait = |ms: u64, cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+            cx.run_until_parked();
+        };
+        assert!(!terminal.update(cx, |t, cx| t.type_text("no program", true, cx)));
+        wait(500, cx);
+        assert!(sent(cx).is_empty());
+        terminal.update(cx, |t, _| t.plug_in());
+        let long = "word ".repeat(4000);
+        for (mode, enter) in [
+            ("", "\r"),
+            // Shift+Enter and the like apart, a program that only tells keys apart still gets a plain one.
+            ("\x1b[>1u", "\r"),
+            // Every key as a code, also with the ends of keys: one press, and no second Enter for its end.
+            ("\x1b[>8u", "\x1b[13u"),
+            ("\x1b[>11u", "\x1b[13u"),
+            ("\x1b[?9001h", "\r"),
+        ] {
+            for (paste, open, close) in [("\x1b[?2004l", "", ""), ("\x1b[?2004h", "\x1b[200~", "\x1b[201~")] {
+                terminal.update(cx, |t, _| {
+                    t.grid.borrow_mut().vt.write(b"\x1bc\x1b[?9001l");
+                    t.grid.borrow_mut().vt.write(format!("{mode}{paste}").as_bytes());
+                });
+                // As a pressed one.
+                let pressed = terminal.update(cx, |t, _| super::key_bytes(&mut t.grid.borrow_mut().vt, &KeyDownEvent { keystroke: Keystroke::parse("enter").unwrap(), is_held: false, prefer_character_input: false }));
+                assert_eq!(pressed.as_deref(), Some(enter.as_bytes()), "{mode:?}");
+                for text in ["said ", long.as_str()] {
+                    for submit in [true, false] {
+                        assert!(terminal.update(cx, |t, cx| t.type_text(text, submit, cx)));
+                        assert_eq!(sent(cx), [format!("{open}{text}{close}")], "{mode:?} {paste:?}");
+                        wait(500, cx);
+                        assert_eq!(sent(cx), if submit { vec![enter] } else { vec![] }, "{mode:?} {paste:?}");
+                    }
+                }
+            }
+        }
+        // The program changed how it wants its keys while it took the paste.
+        terminal.update(cx, |t, cx| {
+            t.grid.borrow_mut().vt.write(b"\x1bc\x1b[?9001l");
+            assert!(t.type_text("said ", true, cx));
+            t.grid.borrow_mut().vt.write(b"\x1b[>8u");
+        });
+        wait(500, cx);
+        assert_eq!(sent(cx), ["said ", "\x1b[13u"]);
+        // It was closed within the wait.
+        let gone = terminal.downgrade();
+        assert!(terminal.update(cx, |t, cx| t.type_text("said ", true, cx)));
+        drop(terminal);
+        wait(500, cx);
+        assert!(gone.upgrade().is_none());
     }
 
     // `find-close`, the last control of the bar: it closes the bar and gives the keys back to the

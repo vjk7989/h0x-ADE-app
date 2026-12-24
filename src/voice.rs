@@ -171,9 +171,13 @@ pub enum Phase {
     Finishing,
 }
 
-/// What `poll` tells about the recording. `Text` and `Failed` end it.
+/// What `poll` tells about the recording. `Text`, `Failed` and `Allowed` end it.
 #[derive(Debug, PartialEq)]
 pub enum Update {
+    /// The system is asking whether the microphone may be used; nothing is heard yet.
+    Asking,
+    /// It may: a new recording will hear.
+    Allowed,
     Level(f32),
     Partial { committed: String, tentative: String },
     /// All that was said; may be empty.
@@ -290,6 +294,11 @@ impl Recorder {
             job.unheard_reuse = false;
             job.since = Instant::now();
             match event {
+                Event::Asking => return Some(Update::Asking),
+                Event::Allowed => {
+                    self.job = None;
+                    return Some(Update::Allowed);
+                }
                 Event::Level { level } => return Some(Update::Level(level)),
                 Event::Partial { committed, tentative } => {
                     job.committed.clone_from(&committed);
@@ -597,6 +606,77 @@ mod tests {
                 }
             };
             assert_eq!(last, end, "{script:?}");
+            ended(&mut recorder);
+        }
+    }
+
+    #[test]
+    fn the_systems_question_is_told_and_a_yes_ends_the_recording() {
+        let mut recorder = scripted();
+        play(&mut recorder, &[r#"{"type":"asking"}"#, r#"{"type":"allowed"}"#]);
+        assert_eq!(next(&mut recorder), Update::Asking);
+        assert_eq!(next(&mut recorder), Update::Allowed);
+        ended(&mut recorder);
+        // A no comes as the error it is.
+        play(&mut recorder, &[r#"{"type":"asking"}"#, &error("denied", true)]);
+        assert_eq!(next(&mut recorder), Update::Asking);
+        assert_eq!(next(&mut recorder), failed("denied", ""));
+        ended(&mut recorder);
+    }
+
+    #[test]
+    fn a_helper_that_dies_while_asking_fails_once_and_is_not_replaced() {
+        let mut recorder = scripted();
+        // A new helper, and one kept from before.
+        for kept in [false, true] {
+            if kept {
+                ended(&mut recorder);
+            }
+            play(&mut recorder, &[r#"{"type":"asking"}"#, "exit"]);
+            assert_eq!(next(&mut recorder), Update::Asking, "{kept}");
+            assert_eq!(next(&mut recorder), failed(super::STOPPED, ""), "{kept}");
+            assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
+            assert!(recorder.helper.is_none());
+        }
+        ended(&mut recorder);
+    }
+
+    #[test]
+    fn the_question_may_stay_open_for_long_and_cancel_ends_it_silently() {
+        let (listener, link) = listener();
+        let mut recorder = scripted();
+        for answered in [false, true] {
+            // The answer may have come just before the cancel.
+            let last = if answered { r#"{"type":"allowed"}"# } else { "" };
+            play(&mut recorder, &[&link, r#"{"type":"asking"}"#, last, "sleep"]);
+            assert_eq!(next(&mut recorder), Update::Asking);
+            if answered {
+                queued(&recorder, 1);
+            } else {
+                silent_for(&mut recorder, SILENCE * 2);
+                assert_eq!((recorder.poll(), recorder.phase()), (None, Phase::Listening));
+            }
+            recorder.cancel();
+            assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
+            gone(listener.accept().unwrap().0);
+            ended(&mut recorder);
+        }
+    }
+
+    #[test]
+    fn a_stop_while_asking_ends_once_also_when_it_crosses_the_answer() {
+        let mut recorder = scripted();
+        let (asking, allowed) = (r#"{"type":"asking"}"#, r#"{"type":"allowed"}"#);
+        for (script, end) in [
+            (vec![asking, "wait", &said("")], Update::Text(String::new())),
+            // The helper had answered before it read the stop, which gives an empty text too.
+            (vec![asking, "wait", allowed, &said("")], Update::Allowed),
+            (vec![asking, "wait", &error("denied", true), &said("")], failed("denied", "")),
+        ] {
+            play(&mut recorder, &script);
+            assert_eq!(next(&mut recorder), Update::Asking);
+            recorder.stop();
+            assert_eq!(next(&mut recorder), end, "{script:?}");
             ended(&mut recorder);
         }
     }

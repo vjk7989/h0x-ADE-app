@@ -75,6 +75,14 @@ impl Phrases {
         (enough && self.audio.len() >= SCRAP).then_some(self.audio)
     }
 
+    /// Whether the last 0.2 s were quiet.
+    pub fn ends_quiet(&self) -> bool {
+        // And what follows the last whole frame, once it is long enough (10 ms) to judge.
+        let rest = &self.audio[self.frames.len() * FRAME..];
+        let rest_loud = rest.len() >= FRAME / 10 && rms(rest) >= self.quiet_level(rms(rest));
+        self.quiet >= 2 && !rest_loud
+    }
+
     fn sound(&self) -> bool {
         loud(&self.frames) >= SOUND
     }
@@ -214,6 +222,44 @@ mod tests {
             assert_eq!(done[0].len(), dip * FRAME);
             assert_eq!(p.open().unwrap().len(), (LONGEST - dip) * FRAME);
         }
+    }
+
+    #[test]
+    fn it_ends_quiet_from_two_tenths_of_a_second_on_whatever_the_chunks() {
+        for size in [1, 7, FRAME - 1, FRAME, FRAME + 1, 48000] {
+            let mut p = Phrases::default();
+            assert!(!p.ends_quiet());
+            tone(3).chunks(size).for_each(|c| drop(p.push(c)));
+            assert!(!p.ends_quiet(), "{size}");
+            silence(2)[1..].chunks(size).for_each(|c| drop(p.push(c)));
+            assert!(!p.ends_quiet(), "{size}");
+            p.push(&[]);
+            assert!(!p.ends_quiet(), "{size}");
+            p.push(&[0.0]);
+            p.push(&[]);
+            assert!(p.ends_quiet(), "{size}");
+            // Speech again.
+            p.push(&tone(1));
+            assert!(!p.ends_quiet(), "{size}");
+        }
+        // Also over the cut of a phrase at a pause, and long after it.
+        let mut p = Phrases::default();
+        p.push(&tone(SHORTEST));
+        for frame in 1..=3 * HISTORY {
+            p.push(&silence(1));
+            assert_eq!(p.ends_quiet(), frame >= 2, "{frame}");
+        }
+    }
+
+    // The microphone closes at a stop when it ends quiet: the word would be cut off.
+    #[test]
+    fn a_word_begun_less_than_a_tenth_of_a_second_ago_does_not_end_quiet() {
+        let mut p = Phrases::default();
+        p.push(&tone(5));
+        p.push(&silence(3));
+        assert!(p.ends_quiet());
+        p.push(&tone(1)[1..]);
+        assert!(!p.ends_quiet());
     }
 
     #[test]

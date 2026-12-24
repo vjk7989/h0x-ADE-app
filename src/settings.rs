@@ -119,6 +119,9 @@ struct ThemeFile {
     ansi: [String; 16],
     #[serde(default)]
     colors: BTreeMap<String, String>,
+    /// The voice wave's five colours; anything else leaves the wave in the accent colour.
+    #[serde(default)]
+    wave: serde_json::Value,
 }
 
 fn theme_path(name: &str) -> std::path::PathBuf {
@@ -179,7 +182,9 @@ pub fn install_themes() {
 
 fn install_theme(path: &std::path::Path, name: &str, text: &str) {
     let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
-    if !path.exists() || std::fs::read_to_string(path).ok().as_deref().is_some_and(|s| Some(s) == previous) {
+    // A copy from before `wave` was added is still the shipped one.
+    let before_wave: String = text.split_inclusive('\n').filter(|line| !line.starts_with("  \"wave\":")).collect();
+    if !path.exists() || std::fs::read_to_string(path).ok().as_deref().is_some_and(|s| Some(s) == previous || (s != text && s == before_wave)) {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
     }
 }
@@ -228,7 +233,44 @@ fn parse_theme_file(name: &str, text: &str) -> Result<(Palette, BTreeMap<String,
         ansi,
         status: None,
     };
-    Ok((p, f.colors))
+    let mut colors = f.colors;
+    // A `wave` that is not five colours is left out, not an error.
+    if let Ok(wave) = serde_json::from_value::<[String; 5]>(f.wave)
+        && wave.iter().all(|v| parse_hex(v).is_some())
+    {
+        colors.extend(wave.into_iter().enumerate().map(|(i, v)| (format!("wave{}", i + 1), v)));
+    }
+    Ok((p, colors))
+}
+
+#[test]
+fn a_theme_s_wave_is_five_colours_or_left_out() {
+    let text = THEMES.iter().find(|(n, _)| *n == "soft-pop").unwrap().1;
+    let colors = |wave: serde_json::Value| {
+        let mut file: serde_json::Value = serde_json::from_str(text).unwrap();
+        file["wave"] = wave;
+        parse_theme_file("soft-pop", &file.to_string()).unwrap().1
+    };
+    let five = ["#4f46e5", "#14b8a6", "#f59e0b", "#ec4899", "#22c55e"];
+    let themed = parse_theme_file("soft-pop", text).unwrap().1;
+    assert_eq!([1, 2, 3, 4, 5].map(|n| themed[&format!("wave{n}")].as_str()), five);
+    for bad in [serde_json::Value::Null, "#4f46e5".into(), five[..4].into(), [five.as_slice(), &["#000000"]].concat().into(), ["red"; 5].as_slice().into()] {
+        assert!(!colors(bad.clone()).contains_key("wave1"), "{bad}");
+    }
+}
+
+#[test]
+fn an_unedited_theme_from_before_the_wave_gets_it() {
+    let path = std::env::temp_dir().join(format!("h0x-ade-theme-wave-{}.json", std::process::id()));
+    let current = THEMES.iter().find(|(n, _)| *n == "soft-pop").unwrap().1;
+    let before: String = current.split_inclusive('\n').filter(|line| !line.contains("\"wave\"")).collect();
+    assert_ne!(before, current);
+    for (found, left) in [(before.clone(), current.to_owned()), (before.replace("#000000", "#010101"), before.replace("#000000", "#010101"))] {
+        std::fs::write(&path, found).unwrap();
+        install_theme(&path, "soft-pop", current);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -2251,5 +2293,112 @@ mod tests {
         let person: Person = serde_json::from_str(r#"{"theme":"voltage"}"#).unwrap();
         let s = Settings::compose(&person, &crate::layout::Look::default(), true);
         assert!(s.problems().iter().any(|p| p.contains("voltage")), "{:?}", s.problems());
+    }
+
+    #[test]
+    fn a_theme_loads_whatever_its_wave_is_and_only_five_colours_are_used_in_their_order() {
+        let text = THEMES.iter().find(|(n, _)| *n == "sodium").unwrap().1;
+        let mut file: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert!(file.get("wave").is_none(), "sodium has none of its own");
+        let mut with = |wave: Option<serde_json::Value>| {
+            match wave {
+                Some(wave) => { file["wave"] = wave; }
+                None => { file.as_object_mut().unwrap().remove("wave"); }
+            }
+            let (p, o) = parse_theme_file("sodium", &file.to_string()).unwrap_or_else(|e| panic!("{e}"));
+            resolve(&p, &o)
+        };
+        let plain = with(None);
+        assert!(!plain.keys().any(|k| k.starts_with("wave")), "all bars in the accent colour");
+        let five = ["#010203", "#ff0000", "#00FF00", "#0000ff", "#fefefe"];
+        let mut bad = vec![
+            serde_json::Value::Null, "".into(), "#010203".into(), 5.into(), true.into(), serde_json::json!({}), serde_json::json!({"wave1": "#010203"}),
+            serde_json::json!([]), five[..1].into(), five[..4].into(), [five.as_slice(), &["#010203"]].concat().into(), serde_json::json!([five]),
+        ];
+        // One of the five is no colour, wherever it is.
+        for at in 0..5 {
+            for odd in [serde_json::Value::Null, 0x010203.into(), "".into(), "red".into(), "#12345".into(), "#1234567".into(), "#gggggg".into(), serde_json::json!(["#010203"])] {
+                let mut wave = serde_json::json!(five);
+                wave[at] = odd;
+                bad.push(wave);
+            }
+        }
+        for wave in bad {
+            assert_eq!(with(Some(wave.clone())), plain, "{wave}");
+        }
+        let mut waved = with(Some(five.into()));
+        for (n, colour) in five.iter().enumerate() {
+            assert_eq!(waved.remove(&format!("wave{}", n + 1)).as_deref(), Some(*colour));
+        }
+        assert_eq!(waved, plain, "nothing else changes");
+    }
+
+    #[test]
+    fn every_shipped_theme_has_a_wave_of_five_distinct_colours_or_of_its_accent() {
+        for (name, text) in THEMES {
+            let (_, theme) = shipped(name);
+            let wave: Vec<_> = theme.iter().filter(|(k, _)| k.starts_with("wave")).map(|(k, v)| (k.as_str(), parse_hex(v).unwrap())).collect();
+            // A `wave` that was left out for a mistake in it would go unseen.
+            assert_eq!(wave.is_empty(), !text.contains("\"wave\""), "{name}");
+            if wave.is_empty() {
+                assert!(parse_hex(&theme["accent"]).is_some(), "{name}");
+                continue;
+            }
+            assert_eq!(wave.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["wave1", "wave2", "wave3", "wave4", "wave5"], "{name}");
+            for (n, (_, colour)) in wave.iter().enumerate() {
+                assert!(wave[..n].iter().all(|(_, other)| other != colour), "{name}: wave{} is there twice", n + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_theme_file_that_is_the_shipped_one_without_its_wave_gets_the_wave() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-theme-wave-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut waved = 0;
+        for (name, current) in THEMES {
+            let path = root.join(format!("{name}.json"));
+            let before: String = current.split_inclusive('\n').filter(|line| !line.contains("\"wave\"")).collect();
+            let install = |found: &[u8]| {
+                std::fs::write(&path, found).unwrap();
+                install_theme(&path, name, current);
+                std::fs::read(&path).unwrap()
+            };
+            install_theme(&path, name, current);
+            assert_eq!(std::fs::read(&path).unwrap(), current.as_bytes(), "{name}: there was none");
+            assert_eq!(install(before.as_bytes()), current.as_bytes(), "{name}: from before the wave");
+            assert_eq!(install(current.as_bytes()), current.as_bytes(), "{name}: as shipped");
+
+            let other = THEMES.iter().find(|(n, _)| n != name).unwrap().1;
+            let mut not_text = before.clone().into_bytes();
+            not_text.push(0xff);
+            let mut theirs: Vec<(&str, Vec<u8>)> = vec![
+                ("one colour edited", before.replacen("\"background\": \"#", "\"background\": \" #", 1).into()),
+                ("a space at the end", format!("{before} ").into()),
+                ("a line at the end", format!("{before}\n").into()),
+                ("no line end at the end", before.trim_end().into()),
+                ("two spaces for one", before.replacen(": ", ":  ", 1).into()),
+                ("CRLF", before.replace("\r\n", "\n").replace('\n', "\r\n").into()),
+                ("a BOM", format!("\u{feff}{before}").into()),
+                ("cut off", before[..before.len() / 2].into()),
+                ("broken", "{not json".into()),
+                ("empty", Vec::new()),
+                ("not text", not_text),
+                ("another theme under this name", other.into()),
+            ];
+            if before != *current {
+                waved += 1;
+                theirs.push(("another wave", current.replacen("\"wave\": [\"#", "\"wave\": [\"#000000\", \"#", 1).into()));
+                theirs.push(("an empty wave", before.replacen("{\n", "{\n  \"wave\": [],\n", 1).into()));
+            }
+            for (what, found) in theirs {
+                assert_ne!(found, before.as_bytes(), "{name}: {what}");
+                assert_ne!(found, current.as_bytes(), "{name}: {what}");
+                assert_eq!(install(&found), found, "{name}: {what}");
+            }
+        }
+        assert!(waved > 0, "some theme has a wave");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

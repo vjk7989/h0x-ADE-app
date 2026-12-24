@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use engine::{Engine, Session};
+use handy_recorder::{Error, ErrorKind, Permission, Recorder, permission_status};
 use mic::Audio;
 use protocol::{Command, Event};
 
@@ -31,6 +32,14 @@ struct Recording {
     /// Audio since the last level event.
     heard: Vec<f32>,
     level_at: Instant,
+    /// Set while the system's question is up: nothing is heard then.
+    asking: Option<Asking>,
+}
+
+struct Asking {
+    status: Box<dyn Fn() -> Permission>,
+    /// When the status is read next.
+    next: Instant,
 }
 
 fn main() {
@@ -80,6 +89,9 @@ fn main() {
         // All waiting commands come before the next engine run.
         commands(&mut waiting, &mut recording, &mut engine, wav.as_deref());
         listen(&mut recording);
+        if let Some(event) = answer(&mut recording) {
+            send(&event);
+        }
         step(&mut recording, &mut engine);
         if recording.is_some() || was_recording {
             idle_since = Instant::now();
@@ -135,7 +147,12 @@ fn command(
                 });
             }
             match start(&model, engine, wav) {
-                Ok(r) => *recording = Some(r),
+                Ok(r) => {
+                    if r.asking.is_some() {
+                        send(&Event::Asking);
+                    }
+                    *recording = Some(r);
+                }
                 Err(reason) => send(&Event::Error {
                     reason,
                     ended: true,
@@ -143,11 +160,15 @@ fn command(
             }
         }
         Ok(Command::Stop) => match recording {
-            None => send(&Event::Final {
-                text: String::new(),
-            }),
             // The text follows once the source has handed over the rest.
-            Some(r) => r.open = None,
+            Some(r) if r.asking.is_none() => r.open = None,
+            // Nothing was heard, or is being: nothing to wait for.
+            _ => {
+                *recording = None;
+                send(&Event::Final {
+                    text: String::new(),
+                });
+            }
         },
     }
 }
@@ -155,6 +176,9 @@ fn command(
 fn start(model: &str, engine: &mut Engine, wav: Option<&Path>) -> Result<Recording, String> {
     if !processor_is_new_enough() {
         return Err("this computer's processor is too old for voice typing".into());
+    }
+    if wav.is_none() && must_ask(permission_status())? {
+        return Ok(ask(permission_status, mic::open));
     }
     // The source opens first, so words said while the model loads are kept.
     let (open, audio) = source(wav)?;
@@ -166,7 +190,60 @@ fn start(model: &str, engine: &mut Engine, wav: Option<&Path>) -> Result<Recordi
         any: false,
         heard: Vec::new(),
         level_at: Instant::now(),
+        asking: None,
     })
+}
+
+/// Whether the system has to ask first (macOS, the first time). Refused access
+/// is told at once: Windows would else give silence.
+fn must_ask(status: Permission) -> Result<bool, String> {
+    match status {
+        Permission::Denied => Err(mic::reason(ErrorKind::PermissionDenied).into()),
+        status => Ok(status == Permission::NotDetermined),
+    }
+}
+
+/// A recording that only waits for the person's answer; `open` makes the system ask.
+fn ask(
+    status: impl Fn() -> Permission + 'static,
+    open: impl FnOnce(mic::Failed) -> Result<Recorder<mic::Chunks>, Error> + Send + 'static,
+) -> Recording {
+    let (tx, rx) = mpsc::channel();
+    let (close, closed) = mpsc::channel();
+    // Opening may not return before the question is answered.
+    std::thread::spawn(move || mic::ask(open, tx, closed));
+    Recording {
+        session: Session::new(),
+        open: Some(close),
+        audio: Some(rx),
+        any: false,
+        heard: Vec::new(),
+        level_at: Instant::now(),
+        asking: Some(Asking {
+            status: Box::new(status),
+            next: Instant::now(),
+        }),
+    }
+}
+
+/// What to tell once the system's question is answered, which ends the recording.
+fn answer(recording: &mut Option<Recording>) -> Option<Event> {
+    let asking = recording.as_mut()?.asking.as_mut()?;
+    if Instant::now() < asking.next {
+        return None;
+    }
+    asking.next = Instant::now() + Duration::from_millis(200);
+    let event = match (asking.status)() {
+        Permission::NotDetermined => return None,
+        Permission::Denied => Event::Error {
+            reason: mic::reason(ErrorKind::PermissionDenied).into(),
+            ended: true,
+        },
+        _ => Event::Allowed,
+    };
+    // This closes the microphone.
+    *recording = None;
+    Some(event)
 }
 
 /// Takes in the audio that has arrived and reports how loud it was.
@@ -199,7 +276,7 @@ fn listen(recording: &mut Option<Recording>) {
             Err(TryRecvError::Empty) => break,
         }
     }
-    if !r.heard.is_empty() && r.level_at.elapsed() >= Duration::from_millis(100) {
+    if !r.heard.is_empty() && r.level_at.elapsed() >= Duration::from_millis(50) {
         // Speech sits well below full scale, hence the gain.
         let level = (phrases::rms(&r.heard) * 5.0).min(1.0);
         send(&Event::Level { level });
@@ -315,6 +392,8 @@ fn wav_samples(bytes: &[u8]) -> Option<Vec<f32>> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::thread::JoinHandle;
 
     use handy_recorder::RecorderConfig;
@@ -332,7 +411,188 @@ mod tests {
             any: false,
             heard: Vec::new(),
             level_at: Instant::now(),
+            asking: None,
         })
+    }
+
+    /// A recording asking a fake microphone, and the answer the system would give.
+    fn asking(mic: &FakeMic) -> (Option<Recording>, Rc<Cell<Permission>>) {
+        let status = Rc::new(Cell::new(Permission::NotDetermined));
+        let (read, mic) = (status.clone(), mic.clone());
+        let open = move |failed| {
+            let wait = Duration::from_secs(10);
+            mic.open(RecorderConfig::speech(), Some(failed), wait)
+        };
+        (Some(ask(move || read.get(), open)), status)
+    }
+
+    /// Reads the status now, not in 200 ms.
+    fn answer_now(r: &mut Option<Recording>) -> Option<Event> {
+        if let Some(asking) = r.as_mut().and_then(|r| r.asking.as_mut()) {
+            asking.next = Instant::now();
+        }
+        answer(r)
+    }
+
+    fn until_streaming(mic: &FakeMic, streaming: bool) {
+        for _ in 0..1000 {
+            if mic.is_streaming() == streaming {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("streaming stays {}", !streaming);
+    }
+
+    #[test]
+    fn the_answer_to_the_systems_question_ends_the_recording() {
+        let denied = Event::Error {
+            reason: mic::reason(ErrorKind::PermissionDenied).into(),
+            ended: true,
+        };
+        for (answered, told) in [
+            (Permission::Granted, Event::Allowed),
+            (Permission::Denied, denied),
+        ] {
+            let mic = FakeMic::new(16000, 1);
+            let (mut r, status) = asking(&mic);
+            until_streaming(&mic, true);
+            listen(&mut r);
+            assert_eq!(answer_now(&mut r), None);
+            step_alone(&mut r);
+            assert!(r.is_some());
+            status.set(answered);
+            // Not read again at once.
+            assert_eq!(answer(&mut r), None);
+            assert_eq!(answer_now(&mut r), Some(told));
+            assert!(r.is_none());
+            until_streaming(&mic, false);
+        }
+    }
+
+    #[test]
+    fn refused_access_is_told_at_the_start_and_only_an_open_question_is_asked() {
+        let denied = mic::reason(ErrorKind::PermissionDenied).to_owned();
+        assert_eq!(must_ask(Permission::Denied), Err(denied));
+        assert_eq!(must_ask(Permission::NotDetermined), Ok(true));
+        assert_eq!(must_ask(Permission::Granted), Ok(false));
+        assert_eq!(must_ask(Permission::Unknown), Ok(false));
+    }
+
+    #[test]
+    fn stop_while_asking_ends_the_recording_at_once() {
+        let mic = FakeMic::new(16000, 1);
+        // The opening itself waits, as it may on macOS.
+        let held = mic.hang_next_start();
+        let (mut r, _status) = asking(&mic);
+        tell("\"stop\"", &mut r);
+        assert!(r.is_none());
+        held.release();
+    }
+
+    #[test]
+    fn a_microphone_that_cannot_open_ends_the_asking() {
+        let mic = FakeMic::new(16000, 1);
+        mic.fail_next_open(FakeError::DeviceNotAvailable);
+        let (mut r, _status) = asking(&mic);
+        for _ in 0..1000 {
+            listen(&mut r);
+            if r.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("still asking");
+    }
+
+    #[test]
+    fn an_answer_and_a_stop_that_cross_end_the_recording_once() {
+        for answered in [Permission::Granted, Permission::Denied] {
+            // The stop is handled first, though the answer is there.
+            let (mut r, status) = asking(&FakeMic::new(16000, 1));
+            status.set(answered);
+            tell("\"stop\"", &mut r);
+            assert!(r.is_none());
+            assert_eq!(answer_now(&mut r), None);
+            // The answer is handled first.
+            let (mut r, status) = asking(&FakeMic::new(16000, 1));
+            status.set(answered);
+            assert!(answer_now(&mut r).is_some());
+            tell("\"stop\"", &mut r);
+            assert!(r.is_none());
+            assert_eq!(answer_now(&mut r), None);
+        }
+    }
+
+    #[test]
+    fn a_start_while_asking_is_refused_and_the_question_stays() {
+        let mic = FakeMic::new(16000, 1);
+        let (mut r, status) = asking(&mic);
+        queue("\"start\",\"model\":\"x\"", &mut r);
+        assert!(r.is_some() && !stopping(&r));
+        assert_eq!(answer_now(&mut r), None);
+        status.set(Permission::Granted);
+        assert_eq!(answer_now(&mut r), Some(Event::Allowed));
+    }
+
+    #[test]
+    fn a_no_that_also_fails_the_opening_is_told_once() {
+        let mic = FakeMic::new(16000, 1);
+        mic.fail_next_open(FakeError::PermissionDenied);
+        let (mut r, status) = asking(&mic);
+        status.set(Permission::Denied);
+        for _ in 0..1000 {
+            listen(&mut r);
+            if r.is_none() {
+                assert_eq!(answer_now(&mut r), None);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the opening did not fail");
+    }
+
+    #[test]
+    fn a_microphone_that_opens_after_the_recording_ended_is_closed_again() {
+        for stopped in [false, true] {
+            let mic = FakeMic::new(16000, 1);
+            let held = mic.hang_next_start();
+            let (opened, is_open) = mpsc::channel();
+            let device = mic.clone();
+            let open = move |failed| {
+                let wait = Duration::from_secs(10);
+                let recorder = device.open(RecorderConfig::speech(), Some(failed), wait);
+                opened.send(device.is_streaming()).unwrap();
+                recorder
+            };
+            let mut r = Some(ask(|| Permission::Granted, open));
+            if stopped {
+                tell("\"stop\"", &mut r);
+            } else {
+                assert_eq!(answer_now(&mut r), Some(Event::Allowed));
+            }
+            assert!(r.is_none());
+            held.release();
+            assert_eq!(is_open.recv_timeout(Duration::from_secs(10)), Ok(true));
+            until_streaming(&mic, false);
+        }
+    }
+
+    #[test]
+    fn a_microphone_lost_while_asking_does_not_end_the_question() {
+        let mic = FakeMic::new(16000, 1);
+        let (mut r, status) = asking(&mic);
+        until_streaming(&mic, true);
+        assert!(mic.report_error(FakeError::DeviceNotAvailable));
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            listen(&mut r);
+            step_alone(&mut r);
+            assert_eq!(answer_now(&mut r), None);
+            assert!(r.is_some() && !stopping(&r));
+        }
+        status.set(Permission::Granted);
+        assert_eq!(answer_now(&mut r), Some(Event::Allowed));
     }
 
     #[test]
@@ -513,6 +773,34 @@ mod tests {
     }
 
     #[test]
+    fn a_start_during_the_tail_waits_for_the_text_which_has_the_tail() {
+        let mic = FakeMic::new(16000, 1);
+        let (mut r, thread) = on(&mic);
+        play(&mic, &mut r);
+        let lines = ["\"stop\"", "\"start\",\"model\":\"x\"", "\"stop\""];
+        let mut waiting: VecDeque<_> = lines
+            .map(|line| format!("{{\"type\":{line}}}").into_bytes())
+            .into();
+        commands(&mut waiting, &mut r, &mut Engine::default(), None);
+        assert!(mic.push(&[0.25; 8000]), "closed before the tail");
+        while !thread.is_finished() {
+            mic.push(&[-0.5; 1]);
+            std::thread::sleep(Duration::from_millis(5));
+            commands(&mut waiting, &mut r, &mut Engine::default(), None);
+            assert_eq!(waiting.len(), 2);
+        }
+        listen(&mut r);
+        let mut heard = Vec::new();
+        let end = r.unwrap().session.step(|samples| {
+            heard.extend_from_slice(samples);
+            Ok("all".into())
+        });
+        let text = "all".into();
+        assert_eq!(end, Ok(Some(Event::Final { text })));
+        assert_eq!(heard.iter().filter(|&&s| s == 0.25).count(), 8000);
+    }
+
+    #[test]
     fn a_waiting_stop_leaves_the_failure_to_be_taken_in_after_it() {
         let mut r = recording(vec![Err("gone".into())]);
         queue("\"stop\"", &mut r);
@@ -607,6 +895,19 @@ mod tests {
         for (test, expected) in cases {
             assert_eq!(said(test), expected, "{test}");
         }
+        assert_eq!(
+            said("a_start_while_asking_is_refused_and_the_question_stays"),
+            [Some(false)]
+        );
+        assert_eq!(
+            said("a_no_that_also_fails_the_opening_is_told_once"),
+            [Some(true)]
+        );
+        // Each stop has its one empty text.
+        assert_eq!(
+            said("an_answer_and_a_stop_that_cross_end_the_recording_once"),
+            [None; 4]
+        );
         // How much sound there was, so how many engine runs failed too, is chance.
         let mut told = said("a_microphone_that_fails_after_sound_leaves_the_text_to_come");
         told.dedup();

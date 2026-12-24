@@ -12,6 +12,10 @@ use serde_json::json;
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Event {
+    /// The system is asking whether the microphone may be used.
+    Asking,
+    /// It may; the recording ended without hearing anything.
+    Allowed,
     Level { level: f32 },
     Partial { committed: String, tentative: String },
     Final { text: String },
@@ -135,6 +139,8 @@ mod tests {
         assert_eq!(event(r#"{"type":"error","reason":"lost","ended":true}"#), lost(true));
         assert_eq!(event(r#"{"ended":false,"reason":"lost","type":"error","code":7}"#), lost(false));
         assert_eq!(event("{\"type\":\"level\",\"level\":1}\r\n"), Some(Event::Level { level: 1.0 }));
+        assert_eq!(event(r#"{"type":"asking"}"#), Some(Event::Asking));
+        assert_eq!(event(r#"{"type":"allowed","new":1}"#), Some(Event::Allowed));
         for bad in [
             "",
             "{}",

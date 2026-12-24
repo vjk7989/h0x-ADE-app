@@ -662,3 +662,49 @@ fn voice_page_keyboard(cx: &mut gpui::TestAppContext) {
         assert_eq!(order, expected, "{key}, in the order they are drawn: {pressed}");
     }
 }
+
+#[test]
+fn the_macs_microphone_question_does_not_end_the_recording_and_a_yes_says_how_to_talk() {
+    in_own_process_with_a_silent_voice("voice_asking");
+}
+
+#[gpui::test]
+fn voice_asking(cx: &mut gpui::TestAppContext) {
+    use crate::voice::{DEFAULT_SHORTCUT, Phase, Update, phase};
+    if !running_alone("voice_asking") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let ask = |long: bool, cx: &mut gpui::VisualTestContext| {
+        cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+        talk_feed(&view, Update::Asking, cx);
+        talk_held(&view, long, cx);
+    };
+    // Let go of after a long hold, then the question takes the keyboard.
+    ask(true, cx);
+    talk_key_up("m", cx);
+    assert!(view.read_with(cx, |this, _| this.talk.held.is_none()));
+    cx.deactivate_window();
+    cx.run_until_parked();
+    talk_tick(cx);
+    assert_eq!((phase(), talk_strip(&view, cx).as_deref()), (Phase::Listening, Some("there/a")));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    // A tap cancels, and so does Esc.
+    cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+    assert_eq!((phase(), talk_strip(&view, cx)), (Phase::Idle, None));
+    talk_key_up("m", cx);
+    ask(false, cx);
+    talk_key_up("m", cx);
+    cx.simulate_keystrokes("escape");
+    assert_eq!((phase(), talk_strip(&view, cx)), (Phase::Idle, None));
+    // Allowed: the strip goes, one toast, and nothing starts by itself.
+    ask(false, cx);
+    talk_toasts(&view, cx);
+    talk_feed(&view, Update::Allowed, cx);
+    assert_eq!((talk_strip(&view, cx), talk_toasts(&view, cx)), (None, 1));
+    crate::voice::cancel();
+    // The next recording is an ordinary one.
+    cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+    cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+    talk_key_up("m", cx);
+    crate::voice::cancel();
+}
