@@ -94,7 +94,7 @@ const TRUSTED_HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.com",
 pub(crate) const CURL_HTTPS: [&str; 4] = ["--proto", "=https", "--proto-redir", "=https"];
 
 /// The curl flags for `url`: https only, except the unit tests' loopback stub.
-fn curl_flags(url: &str) -> [&'static str; 4] {
+pub(crate) fn curl_flags(url: &str) -> [&'static str; 4] {
     if loopback_stub(url) { ["--proto", "=https,http", "--proto-redir", "=https"] } else { CURL_HTTPS }
 }
 
@@ -1188,7 +1188,7 @@ const SPACE_FLOOR: u64 = 600 * 1024 * 1024;
 
 /// Free bytes for this user on the volume holding `dir` (an existing folder); None if unknown.
 #[cfg(windows)]
-fn free_space(dir: &Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free = 0u64;
@@ -1198,7 +1198,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(unix)]
-fn free_space(dir: &Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1209,7 +1209,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 
 /// How the volume of `dir` reads in a message: the drive ("G:") on Windows, else the top folder
 /// ("/home"), which names the mount well enough without reading the mount table.
-fn volume_label(dir: &Path) -> String {
+pub(crate) fn volume_label(dir: &Path) -> String {
     // The install root is canonical, so on Windows it starts `\\?\`.
     let (text, _) = unverbatim(dir);
     let b = text.as_bytes();
