@@ -1,0 +1,380 @@
+//! Runs the real helper program. The tests that need a speech model run only when
+//! H0X_VOICE_TEST_MODEL and H0X_VOICE_TEST_WAV (jfk.wav, 11 s) are set.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+struct Helper {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<Vec<u8>>,
+}
+
+impl Helper {
+    fn new(wav: Option<&Path>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_h0x-voice"));
+        if let Some(wav) = wav {
+            command.arg("--wav").arg(wav);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.split(b'\n') {
+                if tx.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Helper {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn start(&mut self, model: &Path) {
+        self.send(start_line(model).as_bytes());
+    }
+
+    /// The next event; None once the helper is gone. Every line must be a JSON event.
+    fn event(&self) -> Option<Value> {
+        let line = match self.lines.recv_timeout(Duration::from_secs(60)) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the helper hangs"),
+        };
+        Some(checked(&line))
+    }
+
+    /// Events up to and with the first of `kind`, without the level events in between.
+    fn until(&self, kind: &str) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let event = self.event();
+            let event = event.unwrap_or_else(|| panic!("gone before {kind}, after {seen:?}"));
+            let found = event["type"] == kind;
+            if found || event["type"] != "level" {
+                seen.push(event);
+            }
+            if found {
+                return seen;
+            }
+        }
+    }
+
+    /// Closes stdin: the exit code and what was still said.
+    fn end(mut self) -> (Option<i32>, Vec<Value>) {
+        self.stdin = None;
+        let rest = std::iter::from_fn(|| self.event());
+        let rest = rest.filter(|e| e["type"] != "level").collect();
+        (self.child.wait().unwrap().code(), rest)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn checked(line: &[u8]) -> Value {
+    let shown = String::from_utf8_lossy(line);
+    let event: Value = serde_json::from_slice(line).unwrap_or_else(|e| panic!("{e}: {shown}"));
+    match event["type"].as_str() {
+        Some("level") => {
+            let level = event["level"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&level), "{shown}");
+        }
+        Some("partial" | "final" | "error") => {}
+        _ => panic!("not an event: {shown}"),
+    }
+    event
+}
+
+fn start_line(model: &Path) -> String {
+    json!({"type": "start", "model": model.to_str().unwrap()}).to_string() + "\n"
+}
+
+fn final_text(text: &str) -> Value {
+    json!({"type": "final", "text": text})
+}
+
+/// A fresh folder in the target dir, removed at the end of the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("voice {} {name}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wav(channels: u16, rate: u32, bits: u16, samples: usize) -> Vec<u8> {
+    let mut out = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0".to_vec();
+    out.extend(channels.to_le_bytes());
+    out.extend(rate.to_le_bytes());
+    let frame = channels * bits / 8;
+    out.extend((rate * u32::from(frame)).to_le_bytes());
+    out.extend(frame.to_le_bytes());
+    out.extend(bits.to_le_bytes());
+    out.extend(b"data");
+    out.extend((samples as u32 * 2).to_le_bytes());
+    out.resize(out.len() + samples * 2, 0);
+    out
+}
+
+/// The real model and jfk.wav, or None with a note.
+fn real() -> Option<(PathBuf, PathBuf)> {
+    let get = |name| std::env::var_os(name).map(PathBuf::from);
+    let both = get("H0X_VOICE_TEST_MODEL").zip(get("H0X_VOICE_TEST_WAV"));
+    if both.is_none() {
+        eprintln!("skipped: H0X_VOICE_TEST_MODEL and H0X_VOICE_TEST_WAV are not set");
+    }
+    both
+}
+
+#[test]
+fn bad_lines_give_an_error_each_and_the_helper_goes_on() {
+    let mut h = Helper::new(None);
+    let long = [vec![b'x'; 3_000_000], vec![b'\n']].concat();
+    let bad: [&[u8]; 8] = [
+        b"\n",
+        b"\r\n",
+        b"not json\n",
+        b"{\"type\":\"dance\"}\n",
+        b"{\"type\":\"start\"}\n",
+        b"{\"type\":\"start\",\"model\":[]}\n",
+        b"\xff\xfe\0\n",
+        &long,
+    ];
+    for line in bad {
+        h.send(line);
+        let shown = String::from_utf8_lossy(&line[..line.len().min(40)]);
+        let event = h.event().unwrap();
+        assert_eq!(event["type"], "error", "{shown}");
+        assert!(!event["reason"].as_str().unwrap().is_empty(), "{shown}");
+    }
+    // Cancel says nothing; stop without start gives an empty final, even without a line end.
+    h.send(b"{\"type\":\"cancel\"}\n{\"type\":\"stop\"}");
+    assert_eq!(h.end(), (Some(0), vec![final_text("")]));
+}
+
+#[test]
+fn closing_stdin_ends_an_idle_helper() {
+    assert_eq!(Helper::new(None).end(), (Some(0), vec![]));
+}
+
+#[test]
+fn an_unusable_model_is_an_error_and_the_helper_goes_on() {
+    let dir = Folder::new("models");
+    let sound = dir.file("ok.wav", &wav(1, 16000, 16, 1600));
+    let mut header = b"GGUF\x03\0\0\0".to_vec();
+    header.extend([0xff; 64]);
+    let models = [
+        PathBuf::new(),
+        dir.0.join("missing.gguf"),
+        dir.0.clone(),
+        dir.file("empty.gguf", b""),
+        dir.file("text.gguf", &b"<html>not found</html>".repeat(500)),
+        dir.file("header.gguf", &header),
+    ];
+    let mut h = Helper::new(Some(&sound));
+    for model in &models {
+        h.start(model);
+        let event = h.event().unwrap_or_else(|| panic!("died on {model:?}"));
+        assert_eq!(event["type"], "error", "{model:?}");
+        let reason = event["reason"].as_str().unwrap();
+        assert!(reason.contains("model"), "{model:?}: {reason}");
+    }
+    h.send(b"{\"type\":\"stop\"}\n");
+    assert_eq!(h.end(), (Some(0), vec![final_text("")]));
+}
+
+#[test]
+fn an_unusable_sound_source_is_an_error_and_the_helper_goes_on() {
+    let dir = Folder::new("wavs");
+    let good = wav(1, 16000, 16, 1600);
+    let mut no_format = good.clone();
+    no_format[12..16].copy_from_slice(b"junk");
+    let sources = [
+        None,
+        Some(dir.0.join("missing.wav")),
+        Some(dir.0.clone()),
+        Some(dir.file("empty.wav", b"")),
+        Some(dir.file("cut.wav", &good[..30])),
+        Some(dir.file("no-data.wav", &good[..36])),
+        Some(dir.file("no-format.wav", &no_format)),
+        Some(dir.file("stereo.wav", &wav(2, 16000, 16, 1600))),
+        Some(dir.file("rate.wav", &wav(1, 44100, 16, 1600))),
+        Some(dir.file("bits.wav", &wav(1, 16000, 8, 1600))),
+    ];
+    for source in &sources {
+        let mut h = Helper::new(source.as_deref());
+        h.start(&dir.0.join("missing.gguf"));
+        let event = h.event().unwrap();
+        assert_eq!(event["type"], "error", "{source:?}");
+        let reason = event["reason"].as_str().unwrap();
+        assert!(source.is_none() || reason.contains("WAV"), "{reason}");
+        h.send(b"{\"type\":\"stop\"}\n");
+        assert_eq!(h.end(), (Some(0), vec![final_text("")]), "{source:?}");
+    }
+}
+
+#[test]
+fn live_words_come_first_and_the_final_has_them_all() {
+    let Some((model, wav)) = real() else { return };
+    let mut h = Helper::new(Some(&wav));
+    h.start(&model);
+    assert_eq!(h.until("level").len(), 1, "an event before any sound");
+    // The file plays in real time and started before the first level event.
+    std::thread::sleep(Duration::from_millis(11_200));
+    h.send(b"{\"type\":\"stop\"}\n");
+    let events = h.until("final");
+    let (end, partials) = events.split_last().unwrap();
+    let live = |e: &Value| e["committed"] != "" || e["tentative"] != "";
+    assert!(partials.iter().any(live), "no live words: {events:?}");
+    let mut committed = "";
+    for event in partials {
+        assert_eq!(event["type"], "partial", "{events:?}");
+        let now = event["committed"].as_str().unwrap();
+        assert!(now.starts_with(committed), "{committed:?} became {now:?}");
+        committed = now;
+    }
+    let text = end["text"].as_str().unwrap();
+    assert!(text.starts_with(committed), "{committed:?} became {text:?}");
+
+    let plain = text
+        .to_lowercase()
+        .replace(|c: char| !c.is_alphanumeric(), " ");
+    let words: Vec<_> = plain.split_whitespace().collect();
+    let plain = words.join(" ");
+    for part in [
+        "my fellow americans",
+        "ask not what your country can do for you",
+        "ask what you can do for your country",
+    ] {
+        assert!(plain.contains(part), "{part:?} is not in {text:?}");
+    }
+    assert!(!words.contains(&"bye"), "{text}");
+    assert_eq!(h.end(), (Some(0), vec![]));
+}
+
+#[test]
+fn recordings_follow_each_other_without_mixing() {
+    let Some((model, wav)) = real() else { return };
+    let mut h = Helper::new(Some(&wav));
+    let start = start_line(&model);
+    let stop = "{\"type\":\"stop\"}\n";
+    // Loads the model, so that the recordings below begin at once.
+    h.send(format!("{start}{{\"type\":\"cancel\"}}\n").as_bytes());
+
+    // Stopped at once, then after 0.1 s: too short for any word.
+    h.send(format!("{start}{stop}").as_bytes());
+    assert_eq!(h.until("final"), [final_text("")]);
+    h.start(&model);
+    h.until("level");
+    h.send(stop.as_bytes());
+    assert_eq!(h.until("final"), [final_text("")]);
+
+    // A second start is refused and the first goes on.
+    h.send(format!("{start}{stop}{start}{start}").as_bytes());
+    let events = h.until("error");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0], final_text(""));
+    h.until("partial");
+
+    // Stopped twice, and started again before the text is ready.
+    h.send(format!("{stop}{stop}{start}").as_bytes());
+    let events = h.until("final");
+    assert_ne!(events.last(), Some(&final_text("")), "the words are gone");
+    let events = h.until("partial");
+    assert_eq!(events.len(), 1, "one final for two stops: {events:?}");
+
+    // Right after a partial the engine rests, so nothing is on its way.
+    h.send(b"{\"type\":\"cancel\"}\nmark\n");
+    let events = h.until("error");
+    assert_eq!(events.len(), 1, "after cancel: {events:?}");
+
+    h.start(&model);
+    h.until("level");
+    assert_eq!(h.end(), (Some(0), vec![]), "closed while listening");
+}
+
+#[test]
+fn cancel_during_the_last_run_is_silent() {
+    let Some((model, wav)) = real() else { return };
+    let mut h = Helper::new(Some(&wav));
+    h.start(&model);
+    h.until("partial");
+    h.send(b"{\"type\":\"stop\"}\n");
+    // Long enough for the run to begin, far too short for it to end.
+    std::thread::sleep(Duration::from_millis(20));
+    let before: Vec<_> = h.lines.try_iter().map(|l| checked(&l)).collect();
+    h.send(b"{\"type\":\"cancel\"}\nmark\n");
+    let events = h.until("error");
+    assert_eq!(
+        events.len(),
+        1,
+        "after cancel: {events:?}, before: {before:?}"
+    );
+}
+
+#[test]
+fn a_stopped_recording_is_finished_after_stdin_closes() {
+    let Some((model, wav)) = real() else { return };
+    // Also the paths: spaces and letters outside the Windows code page.
+    let dir = Folder::new("Zoë Łódź 日本");
+    let (linked, sound) = (dir.0.join("my model.gguf"), dir.0.join("klang ü.wav"));
+    std::fs::hard_link(&model, &linked).unwrap();
+    std::fs::hard_link(&wav, &sound).unwrap();
+    // A download that broke off.
+    let mut head = Vec::new();
+    let file = std::fs::File::open(&model).unwrap();
+    file.take(4_000_000).read_to_end(&mut head).unwrap();
+    let cut = dir.file("cut.gguf", &head);
+
+    let mut h = Helper::new(Some(&sound));
+    h.start(&cut);
+    let event = h.event().expect("died on a cut model");
+    assert_eq!(event["type"], "error");
+    h.start(&linked);
+    let events = h.until("partial");
+    assert_eq!(events.len(), 1, "{events:?}");
+    h.send(b"{\"type\":\"stop\"}\n");
+    let (code, events) = h.end();
+    assert_eq!(code, Some(0));
+    let text = events.last().unwrap()["text"].as_str().unwrap();
+    assert!(!text.is_empty(), "{events:?}");
+}

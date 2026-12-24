@@ -3,6 +3,7 @@
     "Cargo.lock",
     "Cargo.toml",
     "crates/ghostty-sys/Cargo.toml",
+    "crates/voice/Cargo.toml",
     "defaults/icons/LICENSES.md",
     "vendor/gpui-kit/Cargo.toml",
     "vendor/gpui-kit/LICENSE-APACHE",
@@ -71,6 +72,41 @@
       "source": "https://github.com/DioxusLabs/taffy/tree/v0.13.0",
       "files": [
         "vendor/taffy/LICENSE"
+      ]
+    },
+    {
+      "name": "transcribe.cpp (h0x-voice speech engine)",
+      "source": "https://github.com/handy-computer/transcribe.cpp/tree/fcdf11ce393741db1bf7a84c9d3b6d74c6684866",
+      "files": [
+        "licenses/transcribe.cpp.txt"
+      ]
+    },
+    {
+      "name": "ggml (transcribe.cpp tensor library)",
+      "source": "https://github.com/handy-computer/transcribe.cpp/tree/fcdf11ce393741db1bf7a84c9d3b6d74c6684866/ggml; its YaRN code is MIT licensed, Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.",
+      "files": [
+        "licenses/ggml.txt"
+      ]
+    },
+    {
+      "name": "llamafile sgemm (ggml CPU kernels)",
+      "source": "https://github.com/handy-computer/transcribe.cpp/tree/fcdf11ce393741db1bf7a84c9d3b6d74c6684866/ggml/src/ggml-cpu/llamafile",
+      "files": [
+        "licenses/llamafile.txt"
+      ]
+    },
+    {
+      "name": "miniz 3.1.1 (transcribe.cpp)",
+      "source": "https://github.com/richgel999/miniz/tree/3.1.1",
+      "files": [
+        "licenses/miniz.txt"
+      ]
+    },
+    {
+      "name": "Silero VAD 6.2.3 (segmentation translated in transcribe.cpp)",
+      "source": "https://github.com/snakers4/silero-vad/tree/v6.2.3",
+      "files": [
+        "licenses/silero-vad.txt"
       ]
     },
     {
