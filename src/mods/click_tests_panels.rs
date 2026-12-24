@@ -1,7 +1,7 @@
 //! Click tests: tabs, spaces, agents panel, terminals, panes, sessions, workspaces, chrome, files, changes, todo, worktree.
 //!
 //! Each test presses the real handler a control was drawn with: `CLICKER` (run after the mod's init) keeps the
-//! handlers every render hands to `on_click`, `on_mouse_down`, `on_mouse_up` and `on_hover`, by element id, and a
+//! handlers every render hands to `on_click`, `on_mouse_down`, `on_mouse_up`, `on_mouse_move` and `on_hover`, by element id, and a
 //! 50 ms timer fires the test's steps in order, each once its element is drawn again. A step whose element or
 //! handler is never drawn stays "left" in the report the root ends with, so the test fails.
 use super::render_tests::{
@@ -10,11 +10,11 @@ use super::render_tests::{
     files_values, files_values_in, fixture, git_ok, idle_agent, layout_values, module, notes,
     now_ms, one_tab, panel_layout, props, run_names, runs, session_list, sessions_host,
     sessions_module, sessions_values, stored_items, toasts, todo_element, todo_host, todo_policy,
-    todo_values, updates, ws_item, ws_on, ws_store,
+    todo_values, updates, write_probe, ws_item, ws_on, ws_store,
 };
 use gpui::TestAppContext;
 use gpui_shell::{
-    Capabilities, HostModule, ShellRuntime, plugin::DescriptionSession, policy::Policy,
+    Capabilities, HostModule, HostValue, ShellRuntime, plugin::DescriptionSession, policy::Policy,
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +25,7 @@ use std::{
 };
 
 // Runs inside the wrapper's init, after `const steps = [[id, on], ...];`. `on`: click, down (left press), down2
-// (its second click), up (left release), right (right press), hover, unhover.
+// (its second click), up (left release), right (right press), move, hover, unhover.
 const CLICKER: &str = r#"
 const view = this, queue = steps.slice(), done = [], errors = [], drawn = [];
 let stops = 0;
@@ -50,11 +50,12 @@ view.render = (...args) => {
     keep("on_click", () => "click");
     keep("on_mouse_down", (a) => "down-" + a[0]);
     keep("on_mouse_up", (a) => "up-" + a[0]);
+    keep("on_mouse_move", () => "move");
     keep("on_hover", () => "hover");
   }
   return root.child("clicks done=" + done.join(",") + " left=" + queue.map((s) => s[0] + ":" + s[1]).join(",") + " errors=" + errors.join(" | ") + " stops=" + stops);
 };
-const KEYS = { click: "click", down: "down-left", down2: "down-left", up: "up-left", right: "down-right", hover: "hover", unhover: "hover" };
+const KEYS = { click: "click", down: "down-left", down2: "down-left", up: "up-left", right: "down-right", move: "move", hover: "hover", unhover: "hover" };
 cx.timer.every(50, (cx) => {
   const step = queue[0];
   if (!step) return;
@@ -1088,6 +1089,368 @@ fn spaces_keep_sixty_long_names_cut_in_a_scrolling_list(cx: &mut TestAppContext)
     assert!(
         todo_element(tree, "space-new")[0].contains(".flex_none"),
         "{tree}"
+    );
+}
+
+// One render copies each host table once, however many rows it draws: here, on a machine, on the rail, mid-drag.
+#[gpui::test]
+fn spaces_read_the_colour_and_count_tables_once_per_render_however_many_rows(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // A render marks its start, so one retried on a slow computer isn't counted twice.
+    write_probe(
+        &staged,
+        "mods/spaces",
+        "import { shared } from 'h0x';\nexport default class Probe extends Real { render() { shared('test.render'); return super.render(); } }",
+    );
+    for (rows, rail) in [(0, false), (60, false), (60, true)] {
+        let label = format!("{rows} rows, rail {rail}");
+        let mut values = fixture(false, props(), updates("current", "current"));
+        values.insert(
+            "machines".into(),
+            json!([{"name":null,"layout":"ready"}, {"name":"cloud","layout":"ready"}]),
+        );
+        let list = (1..=rows).map(|i| {
+            let machine = if i % 2 == 0 {
+                json!("cloud")
+            } else {
+                Value::Null
+            };
+            space(&format!("s{i}"), &format!("Space {i}"), machine, i == 1)
+        });
+        values.insert("spaces".into(), list.collect());
+        if rail {
+            sidebar(&mut values, 44.0);
+        }
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        calls.borrow_mut().replies.extend([
+            ("machine ls".to_owned(), machines(json!([]))),
+            ("git rev-parse".to_owned(), not_git()),
+        ]);
+        calls.borrow_mut().shared.extend([
+            (
+                "space.colors".to_owned(),
+                json!({"s1":"#123456", "closed":"ansi3"}),
+            ),
+            (
+                "sessions.count".to_owned(),
+                json!({ json!(["cloud", "/fixture/s60"]).to_string(): 5 }),
+            ),
+        ]);
+        let reads = Rc::new(RefCell::new(BTreeMap::<String, usize>::new()));
+        let (counted, stored) = (reads.clone(), calls.clone());
+        let host = module(values, calls.clone()).function("shared", move |a| {
+            let key = a.string(0)?;
+            if key == "test.render" {
+                counted.borrow_mut().clear();
+            } else {
+                *counted.borrow_mut().entry(key.to_owned()).or_default() += 1;
+            }
+            Ok(stored
+                .borrow()
+                .shared
+                .get(key)
+                .map(super::to_host)
+                .unwrap_or(HostValue::Null))
+        });
+        let steps: &[(&str, &str)] = if rows == 0 || rail {
+            &[]
+        } else {
+            &[("space-s60", "down")]
+        };
+        let mut clicking = Clicking::new(cx, &staged, "probe", policy(&staged, host), steps);
+        for render in 0..3 {
+            let tree = clicking.renders(cx, 1, 0).remove(0);
+            let seen = reads.borrow().clone();
+            assert_eq!(
+                seen.get("space.colors"),
+                Some(&1),
+                "{label}, render {render}: {seen:?}"
+            );
+            assert!(
+                seen.get("sessions.count").is_none_or(|n| *n == 1),
+                "{label}, render {render}: {seen:?}"
+            );
+            // The tables read are the ones the rows show.
+            assert_eq!(
+                tree.contains("space-sessions-s60") && tree.contains("#123456"),
+                rows == 60 && !rail,
+                "{label}: {tree}"
+            );
+            assert_eq!(
+                tree.contains(":id[Str(\"space-s60\")]"),
+                rows == 60,
+                "{label}: {tree}"
+            );
+            advance(cx, 150);
+        }
+        pressed(&clicking.finish(cx), steps);
+        assert!(
+            calls.borrow().unexpected.is_empty(),
+            "{:?}",
+            calls.borrow().unexpected
+        );
+    }
+}
+
+#[gpui::test]
+fn spaces_new_ones_get_the_least_used_colour_and_show_it_in_the_same_render(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [
+        ("machine ls", machines(json!([]))),
+        ("git rev-parse", not_git()),
+    ];
+    let hex = |color: &str| {
+        match color {
+            "ansi6" => "#22a99a",
+            "ansi3" => "#e3814f",
+            "ansi4" => "#5b8def",
+            "ansi5" => "#8b7cf6",
+            "ansi2" => "#3fae6a",
+            "ansi1" => "#d9649a",
+            custom => custom,
+        }
+        .to_owned()
+    };
+    let named = |n: usize| (1..=n).map(|i| format!("Space {i}")).collect::<Vec<_>>();
+    let mut home = named(11);
+    home[4] = "~".into();
+    for (label, names, stored, want) in [
+        ("no spaces, nothing stored", named(0), None, None),
+        (
+            "no spaces, a closed one's colour",
+            named(0),
+            Some(json!({"closed":"ansi6"})),
+            Some(json!({})),
+        ),
+        (
+            "more spaces than colours: the palette goes round, earlier colours first",
+            named(14),
+            None,
+            Some(json!({
+                "s1":"ansi6", "s2":"ansi3", "s3":"ansi4", "s4":"ansi5", "s5":"ansi2", "s6":"ansi1",
+                "s7":"ansi6", "s8":"ansi3", "s9":"ansi4", "s10":"ansi5", "s11":"ansi2", "s12":"ansi1",
+                "s13":"ansi6", "s14":"ansi3"
+            })),
+        ),
+        (
+            // ansi3 is used twice and ansi6 once; the custom colour and the closed space's ansi4 use none.
+            "saved colours are kept, a closed space's is dropped and frees its colour, home gets none",
+            home,
+            Some(
+                json!({"s1":"#123456", "s2":"ansi3", "s3":"ansi3", "s4":"ansi6", "closed":"ansi4"}),
+            ),
+            Some(json!({
+                "s1":"#123456", "s2":"ansi3", "s3":"ansi3", "s4":"ansi6",
+                "s6":"ansi4", "s7":"ansi5", "s8":"ansi2", "s9":"ansi1", "s10":"ansi6", "s11":"ansi4"
+            })),
+        ),
+    ] {
+        let list: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| space(&format!("s{}", i + 1), name, Value::Null, i == 0))
+            .collect();
+        let mut values = fixture(false, props(), updates("current", "current"));
+        values.insert("spaces".into(), Value::Array(list));
+        let shared: Vec<(&str, Value)> = stored.map(|s| ("space.colors", s)).into_iter().collect();
+        let (trees, calls) = press(cx, &staged, "mods/spaces", values, &replies, &shared, &[]);
+        assert_eq!(
+            calls.borrow().shared.get("space.colors"),
+            want.as_ref(),
+            "{label}"
+        );
+        // The very first render already draws them; a space without one gets the first colour.
+        for i in 1..=names.len() {
+            let id = format!("s{i}");
+            let color = want
+                .as_ref()
+                .and_then(|w| w[&id].as_str())
+                .unwrap_or("ansi6");
+            let fill = format!(".bg[Str({:?})]", hex(color));
+            let row = todo_element(&trees[0], &format!("space-{id}"));
+            assert!(
+                row.iter().any(|l| l.contains(&fill)),
+                "{label}: {id} is {color}: {row:?}"
+            );
+        }
+    }
+}
+
+// The line shows on which side of the hovered row the dragged one lands; the drop uses the order at that moment.
+#[gpui::test]
+fn spaces_drag_marks_the_landing_side_and_drops_by_the_order_at_release(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let list = |ids: [&str; 3]| -> Value {
+        ids.iter()
+            .map(|id| space(id, &format!("Space {id}"), Value::Null, *id == "s2"))
+            .collect()
+    };
+    for (from, over, side, other, now) in [
+        (
+            "s1",
+            "s3",
+            ".bottom[Number(0.0)]",
+            ".top[",
+            ["s1", "s3", "s2"],
+        ),
+        (
+            "s3",
+            "s1",
+            ".top[Number(0.0)]",
+            ".bottom[",
+            ["s2", "s1", "s3"],
+        ),
+    ] {
+        let mut values = fixture(false, props(), updates("current", "current"));
+        values.insert("spaces".into(), list(["s1", "s2", "s3"]));
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        calls.borrow_mut().replies.extend([
+            ("machine ls".to_owned(), machines(json!([]))),
+            ("git rev-parse".to_owned(), not_git()),
+        ]);
+        let (from_row, over_row) = (format!("space-{from}"), format!("space-{over}"));
+        let steps = [
+            (from_row.as_str(), "down"),
+            (over_row.as_str(), "move"),
+            (over_row.as_str(), "up"),
+        ];
+        let host = policy(&staged, module(values, calls.clone()));
+        let mut clicking = Clicking::new(cx, &staged, "mods/spaces", host, &steps);
+        // The render after the move and before the release; the clock stands still from there until the list changes.
+        let held =
+            format!("clicks done={from_row}:down,{over_row}:move left={over_row}:up errors= ");
+        let tree = (0..10)
+            .find_map(|_| {
+                let tree = clicking.renders(cx, 1, 0).remove(0);
+                if report(&tree).starts_with(&held) {
+                    return Some(tree);
+                }
+                advance(cx, 50);
+                None
+            })
+            .unwrap_or_else(|| panic!("no render with {from} held over {over}"));
+        for id in ["s1", "s2", "s3"] {
+            let row = todo_element(&tree, &format!("space-{id}"));
+            assert_eq!(
+                row[0].contains(".opacity[Number(0.5)]"),
+                id == from,
+                "{from} is dimmed: {row:?}"
+            );
+            let line = row.iter().find(|l| l.contains(".absolute"));
+            assert_eq!(
+                line.is_some(),
+                id == over,
+                "only {over} has the line: {row:?}"
+            );
+            if let Some(line) = line {
+                assert!(
+                    line.contains(side) && !line.contains(other),
+                    "{from} over {over}: {line}"
+                );
+            }
+        }
+        // Another window moves a space between this render and the release.
+        calls
+            .borrow_mut()
+            .shared
+            .insert("fixture.spaces".into(), list(now));
+        advance(cx, 150);
+        let tree = clicking.finish(cx);
+        pressed(&tree, &steps);
+        assert!(
+            !tree.contains(".opacity[Number(0.5)]"),
+            "the drag is over: {tree}"
+        );
+        assert_eq!(
+            picked(&calls.borrow().effects, &["run"]),
+            [json!(["run", ["space.move", {"id":from, "index":2}]])],
+            "{from} over {over}"
+        );
+    }
+}
+
+// What JSON can't hold (a hand-edited 1e999 reads as infinite) and folders the table doesn't have.
+#[gpui::test]
+fn spaces_show_no_session_count_for_a_missing_folder_or_a_number_that_is_not_finite(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert(
+        "machines".into(),
+        json!([{"name":null,"layout":"ready"}, {"name":"cloud","layout":"ready"}]),
+    );
+    let mut windows = space("s6", "Windows", Value::Null, false);
+    windows["folder"] = json!(r"C:\Users\me\my proj");
+    values.insert(
+        "spaces".into(),
+        json!([
+            space("s1", "Nan", Value::Null, true),
+            space("s2", "Infinite", Value::Null, false),
+            space("s3", "Minus infinite", Value::Null, false),
+            space("s4", "Missing", Value::Null, false),
+            space("s5", "Away", json!("cloud"), false),
+            windows,
+        ]),
+    );
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls.borrow_mut().replies.extend([
+        ("machine ls".to_owned(), machines(json!([]))),
+        ("git rev-parse".to_owned(), not_git()),
+    ]);
+    let host = module(values, calls.clone()).function("shared", |a| {
+        if a.string(0)? != "sessions.count" {
+            return Ok(HostValue::Null);
+        }
+        let at = |machine: Value, folder: &str| json!([machine, folder]).to_string();
+        Ok(HostValue::Object(
+            [
+                (at(Value::Null, "/fixture/s1"), f64::NAN),
+                (at(Value::Null, "/fixture/s2"), f64::INFINITY),
+                (at(Value::Null, "/fixture/s3"), f64::NEG_INFINITY),
+                // s4's folder, but on the machine.
+                (at(json!("cloud"), "/fixture/s4"), 8.0),
+                (at(json!("cloud"), "/fixture/s5"), 4.0),
+                (at(Value::Null, r"C:\Users\me\my proj"), 7.0),
+            ]
+            .into_iter()
+            .map(|(at, n)| (at, HostValue::Number(n)))
+            .collect(),
+        ))
+    });
+    let trees = drive(cx, &staged, "mods/spaces", policy(&staged, host), &[], 150);
+    let tree = trees.last().unwrap();
+    for (id, count) in [
+        ("s1", None),
+        ("s2", None),
+        ("s3", None),
+        ("s4", None),
+        ("s5", Some("4")),
+        ("s6", Some("7")),
+    ] {
+        let row = todo_element(tree, &format!("space-{id}"));
+        let badge = row.iter().position(|l| l.contains("space-sessions-"));
+        assert_eq!(badge.is_some(), count.is_some(), "{id}: {row:?}");
+        if let (Some(at), Some(count)) = (badge, count) {
+            assert_eq!(
+                row[at + 1].trim(),
+                format!("text {count:?}"),
+                "{id}: {row:?}"
+            );
+        }
+    }
+    assert!(
+        calls.borrow().unexpected.is_empty(),
+        "{:?}",
+        calls.borrow().unexpected
     );
 }
 
