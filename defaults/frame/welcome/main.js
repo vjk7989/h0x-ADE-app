@@ -46,7 +46,7 @@ export default class Welcome extends View {
     this.page = 1;
     this.machines = [];
     this.copied = null;
-    this.fold = false; // "Coming from h0x?" open
+    this.fold = false; // "Moving from the h0x terminal app" open
     this.appearance = null;
     this.foundVia = true; // settings.json found_via; null (not yet asked) shows the question
     this.openCodeInstalled = false;
@@ -363,7 +363,7 @@ export default class Welcome extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { this.fold = !this.fold; cx.notify(); })
           .child(svg(I(this.fold ? "chevron-down" : "chevron-right")).size(14).text_color(t.muted))
-          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Coming from h0x?")),
+          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Moving from the h0x terminal app")),
       )
       .when(this.fold, (el) =>
         el.child(
@@ -372,12 +372,50 @@ export default class Welcome extends View {
             .pb(14)
             .border_b(1)
             .border_color(t.border)
-            .child(this.para(t, "This is a new app on a new core. Your h0x workspaces stay where they are; nothing moves over."))
-            .child(this.para(t, "Same idea as before: spaces, tabs and terminals."))
-            .child(this.para(t, "Want your keybinds and settings carried over? Give your agent this line:"))
+            .child(this.para(t, "HyperOx doesn't replace h0x or change it. Your h0x sessions and workspaces stay in h0x: nothing is moved or deleted."))
+            .child(this.para(t, "The ideas are the same: a space holds tabs, and a tab holds terminals."))
+            .child(this.para(t, "To bring your h0x keybinds and settings here, give your agent this line:"))
             .child(this.copyLine(t, MIGRATE, "w-migrate-copy")),
         ),
       );
+  }
+
+  // Agent security, up front: what it guards, and that it's off until turned on in Settings > Security.
+  security(t) {
+    const point = (title, body) =>
+      v_flex().gap(2).child(div().text_size(13).font_semibold().text_color(t.foreground).child(title)).child(this.para(t, body));
+    return v_flex()
+      .id("w-security")
+      .gap(12)
+      .p(14)
+      .rounded(8)
+      .border_1()
+      .border_color(t.accent + "55")
+      .bg(t.accent + "0f")
+      .child(
+        h_flex()
+          .gap(10)
+          .items_center()
+          .child(svg(I("shield-check")).size(18).text_color(t.accent).flex_none())
+          .child(div().text_size(15).font_semibold().text_color(t.foreground).child("Your agents, kept in check"))
+          .child(this.stateTag(t, "info", "free")),
+      )
+      .child(this.para(t, "Agents run real commands on your computer. HyperOx watches what they do, so you see the risky parts before they cost you."))
+      .child(point("Risky commands, caught", "Safe agents checks the commands Claude Code runs in HyperOx tabs. Log them, or block the dangerous ones before they run."))
+      .child(point("Skills checked before you trust them", "The skills your agents load are scanned for risky code and hidden instructions."))
+      .child(point("Review a session, mask it before you share", "See what an agent did in a session, and mask keys and secrets before its log leaves your computer."))
+      .child(
+        h_flex()
+          .gap(10)
+          .items_center()
+          .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child("Off until you turn it on in Settings \u203a Security."))
+          .child(this.button(t, "w-security-open", "Open Security", true, () => this.openSecurity(), "arrow-right")),
+      );
+  }
+
+  openSecurity() {
+    this.done("finished");
+    run("app.settings", { section: "security" });
   }
 
   // Pages ---------------------------------------------------------------
@@ -386,6 +424,7 @@ export default class Welcome extends View {
     return v_flex()
       .gap(18)
       .child(this.title(t, "HyperOx runs your terminals in the background", "The terminals and agents you open here don't live in this window. They run in h0x-core, a small background program on your computer. Close HyperOx, update it, or let it crash, and your agents keep working. Open it again and everything is where you left it, as long as the computer is on."))
+      .child(this.security(t))
       .child(this.feature(t, "bot", "Agents tell you when they need you", "A ring while one works, \u201cNeeds you\u201d when it asks something, a sound when it finishes."))
       .child(this.feature(t, "git-fork", "Agents can start helpers", "They show up under the agent that started them. Click one to watch it."))
       .child(this.feature(t, "server", "Your other machines, in the same window", "A server or a Mac mini runs its own h0x-core, so its agents keep going even while this laptop sleeps."))

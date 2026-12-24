@@ -1,0 +1,2428 @@
+//! Click tests: tabs, spaces, agents panel, terminals, panes, sessions, workspaces, chrome, files, changes, todo, worktree.
+//!
+//! Each test presses the real handler a control was drawn with: `CLICKER` (run after the mod's init) keeps the
+//! handlers every render hands to `on_click`, `on_mouse_down`, `on_mouse_up` and `on_hover`, by element id, and a
+//! 50 ms timer fires the test's steps in order, each once its element is drawn again. A step whose element or
+//! handler is never drawn stays "left" in the report the root ends with, so the test fails.
+use super::render_tests::{
+    Calls, Empty, MINUTE, Staged, TODO_LISTS, TODO_TASKS, TODO_TWO_LISTS, TODO_WORK,
+    TODO_WORK_TEXT, advance, closed, core_error, core_ok, files_creates, files_disk, files_module,
+    files_values, files_values_in, fixture, git_ok, idle_agent, layout_values, module, notes,
+    now_ms, one_tab, panel_layout, props, run_names, runs, session_list, sessions_host,
+    sessions_module, sessions_values, stored_items, toasts, todo_element, todo_host, todo_policy,
+    todo_values, updates, ws_item, ws_on, ws_store,
+};
+use gpui::TestAppContext;
+use gpui_shell::{
+    Capabilities, HostModule, ShellRuntime, plugin::DescriptionSession, policy::Policy,
+};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+// Runs inside the wrapper's init, after `const steps = [[id, on], ...];`. `on`: click, down (left press), down2
+// (its second click), up (left release), right (right press), hover, unhover.
+const CLICKER: &str = r#"
+const view = this, queue = steps.slice(), done = [], errors = [], drawn = [];
+let stops = 0;
+const draw = view.render.bind(view);
+view.render = (...args) => {
+  drawn.length = 0;
+  globalThis.__clickDrawn = drawn;
+  const root = draw(...args);
+  if (!globalThis.__clickPatched) {
+    globalThis.__clickPatched = true;
+    const proto = Object.getPrototypeOf(root);
+    const id = proto.id;
+    proto.id = function (name) { this.__clickId = name; return id.call(this, name); };
+    const keep = (method, key) => {
+      const real = proto[method];
+      proto[method] = function (...a) {
+        (this.__clickOn ??= {})[key(a)] = a[a.length - 1];
+        globalThis.__clickDrawn?.push(this);
+        return real.apply(this, a);
+      };
+    };
+    keep("on_click", () => "click");
+    keep("on_mouse_down", (a) => "down-" + a[0]);
+    keep("on_mouse_up", (a) => "up-" + a[0]);
+    keep("on_hover", () => "hover");
+  }
+  return root.child("clicks done=" + done.join(",") + " left=" + queue.map((s) => s[0] + ":" + s[1]).join(",") + " errors=" + errors.join(" | ") + " stops=" + stops);
+};
+const KEYS = { click: "click", down: "down-left", down2: "down-left", up: "up-left", right: "down-right", hover: "hover", unhover: "hover" };
+cx.timer.every(50, (cx) => {
+  const step = queue[0];
+  if (!step) return;
+  const [id, on] = step, key = KEYS[on];
+  const el = drawn.slice().reverse().find((e) => e.__clickId === id && e.__clickOn?.[key]);
+  if (!el) return;
+  queue.shift();
+  drawn.length = 0;
+  const ecx = Object.create(cx);
+  ecx.stop_propagation = () => { stops += 1; try { cx.stop_propagation(); } catch {} };
+  try {
+    const handler = el.__clickOn[key];
+    if (key === "hover") handler(on === "hover", ecx);
+    else handler({ click_count: on === "down2" ? 2 : 1, button: on === "right" ? "right" : "left", position: { x: 4, y: 4 }, modifiers: { control: false, alt: false, shift: false, platform: false, function: false } }, ecx);
+    done.push(id + ":" + on);
+  } catch (e) { errors.push(id + ":" + on + " " + String(e?.message ?? e)); }
+  cx.notify();
+});
+"#;
+
+// A mod loaded with CLICKER pressing `steps`; each render describes it and then moves the clock.
+struct Clicking {
+    window: gpui::WindowHandle<Empty>,
+    session: DescriptionSession,
+}
+
+impl Clicking {
+    fn new(
+        cx: &mut TestAppContext,
+        staged: &Staged,
+        entry: &str,
+        policy: Policy,
+        steps: &[(&str, &str)],
+    ) -> Self {
+        let setup = format!(
+            "const steps = {}; {CLICKER}",
+            serde_json::to_string(steps).unwrap()
+        );
+        // As `Staged::wrapper`, for mods with no init of their own too.
+        std::fs::write(
+            staged.0.join("main.js"),
+            format!("import Real from './{entry}/main.js'; export default class Scenario extends Real {{ init(props, cx) {{ if (super.init) super.init(props, cx); {setup} }} }}"),
+        )
+        .unwrap();
+        let root = staged.0.clone();
+        let window = cx.add_window(|_, _| Empty);
+        let session = window
+            .update(cx, |_, window, cx| {
+                DescriptionSession::load(
+                    ShellRuntime::new_isolated().unwrap(),
+                    root,
+                    policy,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        cx.run_until_parked();
+        Self { window, session }
+    }
+
+    // `n` descriptions, each followed by `ms` of clock.
+    fn renders(&mut self, cx: &mut TestAppContext, n: usize, ms: u64) -> Vec<String> {
+        let mut trees = Vec::new();
+        for _ in 0..n {
+            let session = &mut self.session;
+            trees.push(
+                self.window
+                    .update(cx, |_, window, cx| session.describe(window, cx))
+                    .unwrap()
+                    .unwrap(),
+            );
+            advance(cx, ms);
+        }
+        trees
+    }
+
+    // The last description; the window closes.
+    fn finish(mut self, cx: &mut TestAppContext) -> String {
+        let session = &mut self.session;
+        let tree = self
+            .window
+            .update(cx, |_, window, cx| session.describe(window, cx))
+            .unwrap()
+            .unwrap();
+        self.window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        tree
+    }
+}
+
+fn policy(staged: &Staged, host: HostModule) -> Policy {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    Policy::new()
+        .with_storage_path(staged.0.join(format!(
+            "clicks-{}.json",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+        .with_capabilities(
+            Capabilities::new()
+                .storage(true)
+                .clipboard_write(true)
+                .read_roots([staged.0.clone()]),
+        )
+        .with_host_module(host)
+        .unwrap()
+}
+
+// Every description while `steps` are pressed (`ms` apart), the last one after all of them.
+fn drive(
+    cx: &mut TestAppContext,
+    staged: &Staged,
+    entry: &str,
+    policy: Policy,
+    steps: &[(&str, &str)],
+    ms: u64,
+) -> Vec<String> {
+    let mut clicking = Clicking::new(cx, staged, entry, policy, steps);
+    let mut trees = clicking.renders(cx, steps.len() * 2 + 2, ms);
+    trees.push(clicking.finish(cx));
+    trees
+}
+
+// `entry` on the shared fixture host (`replies` answer core and exec, `shared` preset), pressed through `steps`.
+fn press(
+    cx: &mut TestAppContext,
+    staged: &Staged,
+    entry: &str,
+    values: BTreeMap<String, Value>,
+    replies: &[(&str, Value)],
+    shared: &[(&str, Value)],
+    steps: &[(&str, &str)],
+) -> (Vec<String>, Rc<RefCell<Calls>>) {
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls
+        .borrow_mut()
+        .replies
+        .extend(replies.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    calls
+        .borrow_mut()
+        .shared
+        .extend(shared.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    let policy = policy(staged, module(values, calls.clone()));
+    let trees = drive(cx, staged, entry, policy, steps, 150);
+    assert!(
+        calls.borrow().unexpected.is_empty(),
+        "{entry}: {:?}",
+        calls.borrow().unexpected
+    );
+    (trees, calls)
+}
+
+// The root's click report.
+fn report(tree: &str) -> String {
+    let line = tree
+        .lines()
+        .map(str::trim_start)
+        .find(|l| l.starts_with("text \"clicks done="))
+        .unwrap_or_else(|| panic!("no click report: {tree}"));
+    let text = line.trim_start_matches("text ");
+    serde_json::from_str::<String>(text).unwrap_or_else(|_| text.to_owned())
+}
+
+// Asserts every step was found and pressed without an error; returns how often a handler stopped propagation.
+fn pressed(tree: &str, steps: &[(&str, &str)]) -> usize {
+    let report = report(tree);
+    let done = steps
+        .iter()
+        .map(|(id, on)| format!("{id}:{on}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let (head, stops) = report
+        .rsplit_once(" stops=")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(
+        head,
+        format!("clicks done={done} left= errors="),
+        "every control is found and pressed"
+    );
+    stops.parse().unwrap()
+}
+
+// The named host calls as [name, [args]], in order.
+fn picked(effects: &[(String, Vec<Value>)], names: &[&str]) -> Vec<Value> {
+    effects
+        .iter()
+        .filter(|(n, _)| names.contains(&n.as_str()))
+        .map(|(n, a)| json!([n, a]))
+        .collect()
+}
+
+// The line of the element holding the text node `text`.
+fn holder<'a>(tree: &'a str, text: &str) -> &'a str {
+    let lines: Vec<&str> = tree.lines().collect();
+    let want = format!("text {text:?}");
+    let at = lines
+        .iter()
+        .position(|l| l.trim_start() == want)
+        .unwrap_or_else(|| panic!("no {want}: {tree}"));
+    lines[at - 1]
+}
+
+fn tab(id: &str, name: &str, active: bool) -> Value {
+    json!({"id":id,"index":1,"name":name,"named":true,"active":active,"status":null,"panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":null,"working_since":null})
+}
+
+// The shipped layout with its sidebar `px` wide (under 160: the rail).
+fn sidebar(values: &mut BTreeMap<String, Value>, px: f64) {
+    fn walk(n: &mut Value, px: f64) {
+        if n["id"] == "sidebar" {
+            n["size"]["px"] = json!(px);
+        }
+        for c in n
+            .get_mut("children")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            walk(c, px);
+        }
+    }
+    walk(values.get_mut("layout").unwrap(), px);
+}
+
+// ---- tabs ----
+
+#[gpui::test]
+fn tab_bar_buttons_take_their_own_press_and_run_their_command_once(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for platform in ["linux", "windows"] {
+        for (id, want) in [
+            (
+                "tab-new",
+                json!(["openOverlay", [{"mod":"new-menu","kind":"popup","width":250,"height":512}]]),
+            ),
+            (
+                "workspaces",
+                json!(["openOverlay", [{"mod":"workspaces","kind":"dialog","modal":true,"width":420}]]),
+            ),
+            ("minimize", json!(["run", ["window.minimize"]])),
+            ("maximize", json!(["run", ["window.maximize"]])),
+            ("close-window", json!(["run", ["window.close"]])),
+        ] {
+            let mut values = fixture(true, props(), updates("current", "current"));
+            values.get_mut("window").unwrap()["platform"] = json!(platform);
+            let steps = [(id, "down"), (id, "click")];
+            let (trees, calls) = press(cx, &staged, "mods/tabs", values, &[], &[], &steps);
+            // The bar drags the window: the press is the button's own.
+            assert_eq!(pressed(trees.last().unwrap(), &steps), 1, "{platform}/{id}");
+            assert_eq!(
+                picked(&calls.borrow().effects, &["run", "openOverlay"]),
+                [want],
+                "{platform}/{id}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn tab_bar_tabs_select_move_rename_open_their_menu_and_close_on_press(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("spaces").unwrap()[0]["tabs"] = json!([
+        tab("tab1", "One", true),
+        tab("tab2", "Two", false),
+        tab("tab3", "Three", false)
+    ]);
+    let steps = [
+        ("tab-tab2", "down"),
+        ("tab-tab2", "up"), // a click selects
+        ("tab-tab3", "down"),
+        ("tab-tab1", "up"),    // a drag onto the first moves it there
+        ("tab-tab2", "down2"), // a double click renames
+        ("tab-tab2", "right"), // a right press opens its menu
+        ("close-tab1", "down"),
+        ("close-tab1", "click"),
+    ];
+    let (trees, calls) = press(cx, &staged, "mods/tabs", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    assert_eq!(
+        pressed(tree, &steps),
+        6,
+        "every press on a tab is its own, not the bar's"
+    );
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run", "openOverlay"]),
+        [
+            json!(["run", ["tab.select", {"id":"tab2"}]]),
+            json!(["run", ["tab.move", {"id":"tab3", "index":1}]]),
+            json!(["run", ["tab.rename", {"id":"tab2"}]]),
+            json!(["openOverlay", [{"mod":"menu","kind":"popup","width":200,"props":{"tab":"tab","target":{"id":"tab2","space":"s1"}}}]]),
+            json!(["run", ["tab.close", {"id":"tab1"}]]),
+        ]
+    );
+    // Only the active tab has a close button.
+    assert!(
+        tree.contains("\"close-tab1\"")
+            && !tree.contains("\"close-tab2\"")
+            && !tree.contains("\"close-tab3\""),
+        "{tree}"
+    );
+}
+
+#[gpui::test]
+fn tab_bar_closing_the_only_tab_twice_sends_one_close_for_it_per_press(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let values = fixture(true, props(), updates("current", "current"));
+    let steps = [
+        ("close-tab1", "down"),
+        ("close-tab1", "click"),
+        ("close-tab1", "down"),
+        ("close-tab1", "click"),
+    ];
+    let (trees, calls) = press(cx, &staged, "mods/tabs", values, &[], &[], &steps);
+    assert_eq!(pressed(trees.last().unwrap(), &steps), 4);
+    // The app decides what closing a space's last tab means; the bar never selects or moves anything on the way.
+    let close = json!(["run", ["tab.close", {"id":"tab1"}]]);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run", "openOverlay"]),
+        [close.clone(), close]
+    );
+}
+
+#[gpui::test]
+fn tab_bar_panel_buttons_open_switch_and_close_the_side_panel(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for id in ["files", "changes", "todo", "sessions"] {
+        let other = if id == "files" { "changes" } else { "files" };
+        let open = vec![
+            json!(["run", ["layout.select", {"stack":"panel-body","child":id}]]),
+            json!(["run", ["layout.show", {"id":"panel"}]]),
+        ];
+        for (state, hidden, active, want) in [
+            ("closed", true, id, open.clone()),
+            (
+                "showing it",
+                false,
+                id,
+                vec![json!(["run", ["layout.hide", {"id":"panel"}]])],
+            ),
+            ("showing another", false, other, open.clone()),
+        ] {
+            let mut values = fixture(true, props(), updates("current", "current"));
+            values.insert("layout".into(), panel_layout(hidden, active));
+            let button = format!("panel-{id}");
+            let steps = [(button.as_str(), "down"), (button.as_str(), "click")];
+            let (trees, calls) = press(cx, &staged, "mods/tabs", values, &[], &[], &steps);
+            assert_eq!(pressed(trees.last().unwrap(), &steps), 1, "{id}/{state}");
+            assert_eq!(
+                picked(&calls.borrow().effects, &["run", "openOverlay"]),
+                want,
+                "{id}/{state}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn tab_bar_keeps_forty_long_tab_names_on_one_cut_line_and_its_buttons_in_view(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let names: Vec<String> = (1..=40)
+        .map(|i| format!("{i} {}", "Ünïcødé 名前 🦀 ".repeat(20)))
+        .collect();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("spaces").unwrap()[0]["tabs"] = Value::Array(
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| tab(&format!("t{}", i + 1), n, i == 39))
+            .collect(),
+    );
+    let steps = [("tab-t1", "down"), ("tab-t1", "up")];
+    let (trees, calls) = press(cx, &staged, "mods/tabs", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["tab.select", {"id":"t1"}]])]
+    );
+    for (i, name) in names.iter().enumerate() {
+        assert!(
+            tree.contains(&format!("\"tab-t{}\"", i + 1)),
+            "tab {} is drawn: {tree}",
+            i + 1
+        );
+        // The whole name goes to the text (never cut mid-character by the mod); the element cuts it with an ellipsis.
+        let line = holder(tree, name);
+        assert!(
+            line.contains(".max_w[Number(170.0)]") && line.contains(".truncate"),
+            "{line}"
+        );
+    }
+    let scroll = todo_element(tree, "tab-scroll")[0].clone();
+    assert!(
+        scroll.contains(".flex_1")
+            && scroll.contains(".min_w[Number(0.0)]")
+            && scroll.contains("overflow_x_scrollbar"),
+        "the tabs scroll, the buttons stay: {scroll}"
+    );
+    for id in [
+        "tab-new",
+        "workspaces",
+        "panel-files",
+        "panel-changes",
+        "panel-todo",
+        "panel-sessions",
+        "minimize",
+        "maximize",
+        "close-window",
+    ] {
+        let line = todo_element(tree, id)[0].clone();
+        assert!(line.contains(".flex_none"), "{id} must not shrink: {line}");
+    }
+}
+
+// ---- terminals layout: bar and pane header ----
+
+#[gpui::test]
+fn terminals_bar_buttons_take_their_own_press_and_run_their_command(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for maximized in [false, true] {
+        for (id, want) in [
+            (
+                "tm-space",
+                json!(["openOverlay", [{"mod":"picker","kind":"popup","at":"top","offset":40,"width":640,"height":0.8}]]),
+            ),
+            ("tm-keys", json!(["run", ["app.palette"]])),
+            ("tm-new", json!(["run", ["tab.new", {"space":"s1"}]])),
+            ("tm-min", json!(["run", ["window.minimize"]])),
+            ("tm-max", json!(["run", ["window.maximize"]])),
+            ("tm-close", json!(["run", ["window.close"]])),
+            ("tm-tab1", json!(["run", ["tab.select", {"id":"tab1"}]])),
+        ] {
+            let mut values = fixture(true, props(), updates("current", "current"));
+            values.get_mut("window").unwrap()["maximized"] = json!(maximized);
+            let steps = [(id, "down"), (id, "click")];
+            let (trees, calls) = press(cx, &staged, "mods/terminals-bar", values, &[], &[], &steps);
+            let tree = trees.last().unwrap();
+            assert_eq!(
+                pressed(tree, &steps),
+                1,
+                "{id}: the press is the control's, not the draggable bar's"
+            );
+            assert_eq!(
+                picked(&calls.borrow().effects, &["run", "openOverlay"]),
+                [want],
+                "{id}"
+            );
+            assert!(
+                tree.contains(if maximized {
+                    "mods/terminals-bar/win-restore.svg"
+                } else {
+                    "mods/terminals-bar/win-max.svg"
+                }),
+                "{tree}"
+            );
+        }
+    }
+    let steps = [("tm-tab1", "right")];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/terminals-bar",
+        fixture(true, props(), updates("current", "current")),
+        &[],
+        &[],
+        &steps,
+    );
+    pressed(trees.last().unwrap(), &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run", "openOverlay"]),
+        [
+            json!(["openOverlay", [{"mod":"menu","kind":"popup","width":200,"props":{"tab":"tab","target":{"id":"tab1","space":"s1"}}}]])
+        ]
+    );
+}
+
+// A tab's name sits in a 260 px chip: a long one must end in an ellipsis like the space name and the folder do,
+// not run under the chip's edge and push the folder out.
+#[gpui::test]
+fn terminals_bar_cuts_long_space_and_tab_names_with_an_ellipsis(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (space, name) = (
+        "S".repeat(120) + " 🦀",
+        "Build and deploy the whole monorepo to staging ".repeat(4),
+    );
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("spaces").unwrap()[0]["name"] = json!(space);
+    values.get_mut("spaces").unwrap()[0]["tabs"][0]["name"] = json!(name);
+    values.get_mut("panes").unwrap()[0]["cwd"] = json!(format!("/fixture/{}", "deep/".repeat(40)));
+    let steps = [("tm-tab1", "click")];
+    let (trees, calls) = press(cx, &staged, "mods/terminals-bar", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["tab.select", {"id":"tab1"}]])]
+    );
+    let space_line = holder(tree, &space);
+    assert!(
+        space_line.contains(".max_w[Number(160.0)]") && space_line.contains(".truncate"),
+        "{space_line}"
+    );
+    for id in ["tm-keys", "tm-new", "tm-min", "tm-max", "tm-close"] {
+        assert!(
+            todo_element(tree, id)[0].contains(".flex_none"),
+            "{id} must not shrink"
+        );
+    }
+    let tab_line = holder(tree, &name);
+    assert!(
+        !tab_line.contains(".flex_none") && tab_line.contains(".truncate"),
+        "a long tab name must shrink and end in an ellipsis: {tab_line}"
+    );
+}
+
+#[gpui::test]
+fn terminals_pane_header_buttons_split_zoom_and_close_only_their_pane(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for zoomed in [false, true] {
+        for (id, want) in [
+            (
+                "th-r-p1",
+                json!(["pane.split", {"direction":"right","pane":"p1"}]),
+            ),
+            (
+                "th-d-p1",
+                json!(["pane.split", {"direction":"down","pane":"p1"}]),
+            ),
+            ("th-z-p1", json!(["pane.zoom", {"pane":"p1"}])),
+            ("th-x-p1", json!(["pane.close", {"pane":"p1"}])),
+        ] {
+            let mut values = fixture(true, props(), updates("current", "current"));
+            values.get_mut("panes").unwrap()[0]["zoomed"] = json!(zoomed);
+            let steps = [(id, "click")];
+            let (trees, calls) =
+                press(cx, &staged, "mods/terminals-pane", values, &[], &[], &steps);
+            let tree = trees.last().unwrap();
+            // Stopped, so the header's own click (focus) does not run as well.
+            assert_eq!(pressed(tree, &steps), 1, "{id}");
+            assert_eq!(
+                picked(&calls.borrow().effects, &["run"]),
+                [json!(["run", want])],
+                "{id}"
+            );
+            assert!(
+                tree.contains(if zoomed {
+                    "mods/pane/unzoom.svg"
+                } else {
+                    "mods/pane/zoom.svg"
+                }),
+                "{tree}"
+            );
+        }
+    }
+    let steps = [("tm-head-p1", "click")];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/terminals-pane",
+        fixture(true, props(), updates("current", "current")),
+        &[],
+        &[],
+        &steps,
+    );
+    pressed(trees.last().unwrap(), &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["pane.focus", {"pane":"p1"}]])]
+    );
+    // A header whose pane is gone draws no buttons, so a press finds nothing to run.
+    let mut p = props();
+    p["pane"] = json!("gone");
+    let steps = [("th-x-gone", "click")];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/terminals-pane",
+        fixture(true, p, updates("current", "current")),
+        &[],
+        &[],
+        &steps,
+    );
+    assert!(
+        report(trees.last().unwrap()).contains("left=th-x-gone:click"),
+        "{}",
+        trees.last().unwrap()
+    );
+    assert!(picked(&calls.borrow().effects, &["run"]).is_empty());
+}
+
+#[gpui::test]
+fn terminals_pane_header_cuts_a_long_title_and_folder_and_keeps_its_four_buttons(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (title, folder) = ("t".repeat(300), "x".repeat(200));
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("panes").unwrap()[0]["title"] = json!(title);
+    values.get_mut("panes").unwrap()[0]["cwd"] = json!(format!("/fixture/{folder}"));
+    let steps = [("th-x-p1", "click")];
+    let (trees, calls) = press(cx, &staged, "mods/terminals-pane", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["pane.close", {"pane":"p1"}]])]
+    );
+    let line = holder(tree, &title);
+    assert!(
+        line.contains(".max_w[Number(320.0)]") && line.contains(".truncate"),
+        "{line}"
+    );
+    let line = holder(tree, &format!("~/{folder}"));
+    assert!(
+        line.contains(".flex_1") && line.contains(".truncate"),
+        "{line}"
+    );
+    for id in ["th-r-p1", "th-d-p1", "th-z-p1", "th-x-p1"] {
+        assert!(tree.contains(&format!("\"{id}\"")), "{id}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn pane_header_shows_its_buttons_on_hover_and_each_runs_for_its_pane(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (id, want) in [
+        (
+            "ph-r-p1",
+            json!(["pane.split", {"direction":"right","pane":"p1"}]),
+        ),
+        (
+            "ph-d-p1",
+            json!(["pane.split", {"direction":"down","pane":"p1"}]),
+        ),
+        ("ph-z-p1", json!(["pane.zoom", {"pane":"p1"}])),
+        ("ph-x-p1", json!(["pane.close", {"pane":"p1"}])),
+    ] {
+        let steps = [("pane-head-p1", "hover"), (id, "click")];
+        let (trees, calls) = press(
+            cx,
+            &staged,
+            "mods/pane",
+            fixture(true, props(), updates("current", "current")),
+            &[],
+            &[],
+            &steps,
+        );
+        assert!(
+            !trees[0].contains(&format!("\"{id}\"")),
+            "{id} shows only on hover: {}",
+            trees[0]
+        );
+        assert_eq!(
+            pressed(trees.last().unwrap(), &steps),
+            1,
+            "{id}: the header's focus click does not run too"
+        );
+        assert_eq!(
+            picked(&calls.borrow().effects, &["run"]),
+            [json!(["run", want])],
+            "{id}"
+        );
+    }
+    // The header itself focuses its pane; leaving it hides the buttons again.
+    let steps = [
+        ("pane-head-p1", "click"),
+        ("pane-head-p1", "hover"),
+        ("pane-head-p1", "unhover"),
+    ];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/pane",
+        fixture(true, props(), updates("current", "current")),
+        &[],
+        &[],
+        &steps,
+    );
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["pane.focus", {"pane":"p1"}]])]
+    );
+    assert!(
+        trees.iter().any(|t| t.contains("\"ph-x-p1\"")) && !tree.contains("\"ph-x-p1\""),
+        "{tree}"
+    );
+}
+
+#[gpui::test]
+fn pane_header_cuts_a_long_name_and_folder(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (title, folder) = ("名".repeat(200), "y".repeat(200));
+    let mut values = fixture(true, props(), updates("current", "current"));
+    let pane = &mut values.get_mut("panes").unwrap()[0];
+    pane["program"] = Value::Null;
+    pane["title"] = json!(title);
+    pane["cwd"] = json!(format!("/fixture/{folder}"));
+    let steps = [("pane-head-p1", "hover"), ("ph-z-p1", "click")];
+    let (trees, calls) = press(cx, &staged, "mods/pane", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["pane.zoom", {"pane":"p1"}]])]
+    );
+    let line = holder(tree, &title);
+    assert!(
+        line.contains(".flex_none")
+            && line.contains(".truncate")
+            && line.contains(".max_w[Number(260.0)]"),
+        "{line}"
+    );
+    let line = holder(tree, &format!("~/{folder}"));
+    assert!(
+        line.contains(".flex_1") && line.contains(".truncate"),
+        "{line}"
+    );
+}
+
+// ---- spaces ----
+
+fn not_git() -> Value {
+    json!({"code":128, "stdout":"", "stderr":"fatal: not a git repository"})
+}
+
+fn space(id: &str, name: &str, machine: Value, active: bool) -> Value {
+    json!({"id":id,"index":1,"name":name,"folder":format!("/fixture/{id}"),"machine":machine,"branch":null,"active":active,"status":null,"tabs":[]})
+}
+
+fn machines(list: Value) -> Value {
+    core_ok(json!({"machines": list}))
+}
+
+#[gpui::test]
+fn spaces_rows_select_on_release_open_their_menu_and_plus_starts_a_space(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert(
+        "spaces".into(),
+        json!([
+            space("s1", "Local", Value::Null, true),
+            space("s2", "Other", Value::Null, false)
+        ]),
+    );
+    let steps = [
+        ("space-s2", "down"),
+        ("space-s2", "up"),
+        ("space-s1", "right"),
+        ("space-new", "click"),
+    ];
+    let replies = [
+        ("machine ls", machines(json!([]))),
+        ("git rev-parse", not_git()),
+    ];
+    let (trees, calls) = press(cx, &staged, "mods/spaces", values, &replies, &[], &steps);
+    pressed(trees.last().unwrap(), &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run", "openOverlay"]),
+        [
+            json!(["run", ["space.select", {"id":"s2"}]]),
+            json!(["openOverlay", [{"mod":"menu","kind":"popup","width":200,"height":260,"props":{"tab":"space","target":{"id":"s1"}}}]]),
+            json!(["run", ["space.new"]]),
+        ]
+    );
+}
+
+#[gpui::test]
+fn spaces_machine_headers_fold_and_their_plus_and_empty_row_start_a_space_there(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [
+        (
+            "machine ls",
+            machines(json!([{"name":"cloud","state":"connected"}])),
+        ),
+        ("git rev-parse", not_git()),
+    ];
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert(
+        "machines".into(),
+        json!([{"name":null,"layout":"ready"}, {"name":"cloud","layout":"ready"}]),
+    );
+    values.insert(
+        "spaces".into(),
+        json!([
+            space("s1", "Local", Value::Null, true),
+            space("s2", "Away", json!("cloud"), false)
+        ]),
+    );
+    let steps = [
+        ("machine-add-local", "click"),
+        ("machine-add-cloud", "click"),
+        ("machine-cloud", "click"),
+        ("machine-cloud", "click"),
+    ];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/spaces",
+        values.clone(),
+        &replies,
+        &[],
+        &steps,
+    );
+    let tree = trees.last().unwrap();
+    assert_eq!(
+        pressed(tree, &steps),
+        2,
+        "the + is its own press, not the header's fold"
+    );
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [
+            json!(["run", ["space.new", {"machine":""}]]),
+            json!(["run", ["space.new", {"machine":"cloud"}]]),
+        ]
+    );
+    // The first header press folds cloud's spaces away, the second brings them back.
+    assert!(
+        trees.iter().any(|t| t.contains("\"machine-cloud\"")
+            && !t.contains("\"space-s2\"")
+            && t.contains("chevron-right.svg")),
+        "folded once"
+    );
+    assert!(
+        tree.contains("\"space-s2\"") && tree.contains("\"space-s1\""),
+        "{tree}"
+    );
+
+    // A machine without spaces offers a row that starts one there.
+    values.insert(
+        "spaces".into(),
+        json!([space("s1", "Local", Value::Null, true)]),
+    );
+    let steps = [("machine-new-cloud", "click")];
+    let (trees, calls) = press(cx, &staged, "mods/spaces", values, &replies, &[], &steps);
+    pressed(trees.last().unwrap(), &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["space.new", {"machine":"cloud"}]])]
+    );
+}
+
+#[gpui::test]
+fn spaces_needs_login_copies_the_login_command_even_twice_and_the_rail_opens_machine_settings(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let name = format!("build-{}", "server-".repeat(12));
+    let login = format!("h0x-core machine login {name}");
+    let replies = [
+        (
+            "machine ls",
+            machines(json!([{"name":name,"state":"needs_login"}])),
+        ),
+        ("git rev-parse", not_git()),
+    ];
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert(
+        "machines".into(),
+        json!([{"name":null,"layout":"ready"}, {"name":name,"layout":"ready"}]),
+    );
+    values.insert(
+        "spaces".into(),
+        json!([space("s1", "Local", Value::Null, true)]),
+    );
+    let copy = format!("machine-login-copy-{name}");
+    let steps = [(copy.as_str(), "click"), (copy.as_str(), "click")];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/spaces",
+        values.clone(),
+        &replies,
+        &[],
+        &steps,
+    );
+    let tree = trees.last().unwrap();
+    assert_eq!(pressed(tree, &steps), 2);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()),
+        Some(login.clone())
+    );
+    assert!(
+        todo_element(tree, &copy)
+            .iter()
+            .any(|l| l.trim() == "text \"Copied\""),
+        "{tree}"
+    );
+    assert!(picked(&calls.borrow().effects, &["run", "openOverlay"]).is_empty());
+    // The long command and name are cut, the button keeps its size.
+    let line = holder(tree, &login);
+    assert!(
+        line.contains(".min_w[Number(0.0)]") && line.contains(".truncate"),
+        "{line}"
+    );
+    assert!(
+        todo_element(tree, &copy)[0].contains(".flex_none"),
+        "{tree}"
+    );
+    assert!(holder(tree, &name).contains(".truncate"), "{tree}");
+
+    // On the rail the header says so in its tooltip; a press opens the Machines settings instead of folding.
+    sidebar(&mut values, 44.0);
+    let header = format!("machine-{name}");
+    let steps = [(header.as_str(), "click")];
+    let (trees, calls) = press(cx, &staged, "mods/spaces", values, &replies, &[], &steps);
+    pressed(trees.last().unwrap(), &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["app.settings", {"section":"machines"}]])]
+    );
+}
+
+#[gpui::test]
+fn spaces_rebuilt_machine_connect_replaces_it_and_a_failure_shows_why_and_is_retried_without_removing_again(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let rebuilt = json!([{"name":"cloud","state":"unreachable","why":"a different core answers there (\"new-id\")","target":"host"}]);
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert(
+        "spaces".into(),
+        json!([space("s1", "Local", Value::Null, true)]),
+    );
+    let refused = json!({"code":1, "stdout":json!({"error":{"message":"host key changed"}}).to_string(), "stderr":""});
+    for (label, add, presses) in [("works", core_ok(json!({})), 1), ("refused", refused, 2)] {
+        let replies = [
+            ("machine ls", machines(rebuilt.clone())),
+            ("machine rm", core_ok(json!({}))),
+            ("machine add", add),
+            ("git rev-parse", not_git()),
+        ];
+        let steps = vec![("machine-connect-cloud", "click"); presses];
+        let (trees, calls) = press(
+            cx,
+            &staged,
+            "mods/spaces",
+            values.clone(),
+            &replies,
+            &[],
+            &steps,
+        );
+        let tree = trees.last().unwrap();
+        assert_eq!(pressed(tree, &steps), presses, "{label}");
+        let cores: Vec<String> = calls
+            .borrow()
+            .cores
+            .iter()
+            .map(|a| a.join(" "))
+            .filter(|a| !a.starts_with("machine ls"))
+            .collect();
+        let mut want = vec!["machine rm cloud --json".to_owned()];
+        want.extend(std::iter::repeat_n(
+            "machine add host --name cloud --json".to_owned(),
+            presses,
+        ));
+        assert_eq!(cores, want, "{label}: removed once, added per press");
+        assert_eq!(
+            tree.contains("host key changed"),
+            label == "refused",
+            "{label}: {tree}"
+        );
+    }
+}
+
+#[gpui::test]
+fn spaces_keep_sixty_long_names_cut_in_a_scrolling_list(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = |i: usize| format!("{i} {}", "Very long space name 🦀 ".repeat(10));
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert(
+        "spaces".into(),
+        Value::Array(
+            (1..=60)
+                .map(|i| space(&format!("s{i}"), &long(i), Value::Null, i == 60))
+                .collect(),
+        ),
+    );
+    let steps = [("space-s60", "down"), ("space-s60", "up")];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/spaces",
+        values,
+        &[
+            ("machine ls", machines(json!([]))),
+            ("git rev-parse", not_git()),
+        ],
+        &[],
+        &steps,
+    );
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["space.select", {"id":"s60"}]])]
+    );
+    for i in 1..=60 {
+        let line = holder(tree, &long(i));
+        assert!(
+            line.contains(".truncate") && line.contains(".min_w[Number(48.0)]"),
+            "{line}"
+        );
+    }
+    assert!(
+        todo_element(tree, "space-new")[0].contains(".flex_none"),
+        "{tree}"
+    );
+}
+
+// ---- sessions ----
+
+fn sessions(n: usize, title: &str) -> Value {
+    let now = now_ms();
+    let list: Vec<Value> = (0..n)
+        .map(|i| json!({"agent":"claude", "id":format!("x{i}"), "title":format!("{i} {title}"), "last_used":now - (i as u64 + 1) * MINUTE, "path":format!("/p/x{i}.jsonl")}))
+        .collect();
+    core_ok(json!({"sessions": list}))
+}
+
+fn press_sessions(
+    cx: &mut TestAppContext,
+    staged: &Staged,
+    entry: &str,
+    values: BTreeMap<String, Value>,
+    host: &Rc<RefCell<super::render_tests::SessionsHost>>,
+    steps: &[(&str, &str)],
+    ms: u64,
+) -> Vec<String> {
+    drive(
+        cx,
+        staged,
+        entry,
+        policy(staged, sessions_module(values, host.clone())),
+        steps,
+        ms,
+    )
+}
+
+#[gpui::test]
+fn sessions_row_menu_opens_from_its_dots_or_a_right_press_here_and_on_a_machine(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (machine, local) in [(Value::Null, true), (json!("cloud"), false)] {
+        let host = sessions_host(&[("list", session_list())], &[]);
+        let steps = [("session-more-1", "click"), ("session-0", "right")];
+        let trees = press_sessions(
+            cx,
+            &staged,
+            "mods/sessions",
+            sessions_values(machine.clone(), "/fixture/project", "linux"),
+            &host,
+            &steps,
+            150,
+        );
+        assert_eq!(
+            pressed(trees.last().unwrap(), &steps),
+            2,
+            "{machine}: the row's press stops there"
+        );
+        let menu = json!(["openOverlay", [{"mod":"menu","kind":"popup","width":220,"height":300,"props":{"tab":"session","target":{"pinned":false,"local":local}}}]]);
+        assert_eq!(
+            picked(&host.borrow().effects, &["run", "openOverlay"]),
+            [menu.clone(), menu],
+            "{machine}"
+        );
+    }
+}
+
+#[gpui::test]
+fn sessions_show_more_lists_the_rest_once_long_titles_are_cut_and_an_empty_folder_says_so(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let title = "Refactor the session restore path so it never loses a pane ".repeat(5);
+    let host = sessions_host(&[("list", sessions(53, &title))], &[]);
+    let steps = [("sessions-show-more", "click")];
+    let trees = press_sessions(
+        cx,
+        &staged,
+        "mods/sessions",
+        sessions_values(Value::Null, "/fixture/project", "linux"),
+        &host,
+        &steps,
+        150,
+    );
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert!(
+        trees
+            .iter()
+            .any(|t| t.contains("Show 3 more") && t.matches("\"session-more-").count() == 50),
+        "fifty first"
+    );
+    assert_eq!(tree.matches("\"session-more-").count(), 53, "{tree}");
+    assert!(!tree.contains("\"sessions-show-more\""), "{tree}");
+    let line = holder(tree, &format!("52 {title}"));
+    assert!(
+        line.contains(".flex_1")
+            && line.contains(".min_w[Number(0.0)]")
+            && line.contains(".truncate"),
+        "{line}"
+    );
+    assert!(
+        todo_element(tree, "session-more-52")[0].contains(".flex_none"),
+        "{tree}"
+    );
+
+    let host = sessions_host(&[("list", core_ok(json!({"sessions":[]})))], &[]);
+    let steps = [("session-more-0", "click")];
+    let trees = press_sessions(
+        cx,
+        &staged,
+        "mods/sessions",
+        sessions_values(Value::Null, "/fixture/project", "linux"),
+        &host,
+        &steps,
+        150,
+    );
+    let tree = trees.last().unwrap();
+    assert!(
+        tree.contains("No agent sessions in this folder yet")
+            && report(tree).contains("left=session-more-0:click"),
+        "{tree}"
+    );
+    assert!(picked(&host.borrow().effects, &["openOverlay"]).is_empty());
+}
+
+#[gpui::test]
+fn sessions_resume_all_button_replaces_each_stopped_agent_pane_once_and_a_refused_resume_starts_it_fresh(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let shell = json!({"key":"shell", "agent":false, "shell":true});
+    let agent = json!({"key":"claude", "agent":true, "shell":false});
+    let mut values = sessions_values(Value::Null, "C:\\Users\\me\\proj", "windows");
+    values.insert("spaces".into(), json!([{"id":"s1","index":1,"name":"Here","named":true,"folder":"C:\\Users\\me\\proj","machine":null,"branch":null,"active":true,"status":null,"tabs":[{"id":"tb1"}]}]));
+    values.insert(
+        "panes".into(),
+        json!([
+            {"pane":"p1", "terminal":"t1", "tab":"tb1", "cwd":"C:\\Users\\me\\proj"},
+            {"pane":"p2", "terminal":"t2", "tab":"tb1", "cwd":"C:\\Users\\me\\proj"},
+            {"pane":"p3", "terminal":"t3", "tab":"tb1", "cwd":null}
+        ]),
+    );
+    values.insert("terminals".into(), json!([
+        {"address":"t1", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":shell},
+        {"address":"t2", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":agent},
+        {"address":"t3", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"exited", "program":agent}
+    ]));
+    let argv = json!(["claude", "--resume", "x"]);
+    let host = sessions_host(
+        &[
+            ("list", session_list()),
+            ("resume", core_ok(json!({"argv":argv}))),
+        ],
+        &[],
+    );
+    let steps = [("sessions-resume-all", "click")];
+    let trees = press_sessions(
+        cx,
+        &staged,
+        "mods/sessions",
+        values.clone(),
+        &host,
+        &steps,
+        150,
+    );
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(
+        runs(&host),
+        vec![
+            json!(["pane.split", {"direction":"right", "pane":"p1", "argv":argv}]),
+            json!(["pane.close", {"pane":"p1"}]),
+            json!(["pane.split", {"direction":"right", "pane":"p3", "argv":argv}]),
+            json!(["pane.close", {"pane":"p3"}]),
+        ]
+    );
+    // (The fixture's new terminals report no program, so it would offer the button again: not asserted.)
+    assert!(
+        !picked(&host.borrow().effects, &["notify"])
+            .iter()
+            .any(|n| n[1][0]["level"] == "error"),
+        "{:?}",
+        host.borrow().effects
+    );
+
+    // The core refuses every resume: each stopped pane still gives way, to its agent started fresh, once.
+    let host = sessions_host(
+        &[
+            ("list", session_list()),
+            ("resume", core_error("unsupported")),
+        ],
+        &[],
+    );
+    let steps = [("sessions-resume-all", "click")];
+    let trees = press_sessions(cx, &staged, "mods/sessions", values, &host, &steps, 150);
+    pressed(trees.last().unwrap(), &steps);
+    let fresh = json!(["claude"]);
+    assert_eq!(
+        runs(&host),
+        vec![
+            json!(["pane.split", {"direction":"right", "pane":"p1", "argv":fresh}]),
+            json!(["pane.close", {"pane":"p1"}]),
+            json!(["pane.split", {"direction":"right", "pane":"p3", "argv":fresh}]),
+            json!(["pane.close", {"pane":"p3"}]),
+        ]
+    );
+}
+
+// ---- workspaces ----
+
+#[gpui::test]
+fn workspaces_delete_and_save_over_ask_a_second_click_and_another_question_resets_the_first(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let items = [
+        ws_item("w1", "Alpha", "/fixture/project", one_tab("/x")),
+        ws_item("w2", "Beta", "/fixture/project", one_tab("/x")),
+    ];
+    let host = sessions_host(
+        &[("list", session_list())],
+        &[("workspaces", ws_store(&items))],
+    );
+    let steps = [
+        ("ws-del-w1", "click"),
+        ("ws-over-w1", "click"), // the second question replaces the first: nothing deleted
+        ("ws-del-w2", "click"),
+        ("ws-del-w2", "click"), // asked and confirmed: w2 goes
+        ("ws-over-w1", "click"),
+        ("ws-over-w1", "click"), // asked and confirmed: w1 is saved over
+    ];
+    let values = layout_values(Value::Null, "/fixture/project", "linux", "/fixture/project");
+    let trees = press_sessions(cx, &staged, "mods/workspaces", values, &host, &steps, 150);
+    let tree = trees.last().unwrap();
+    assert_eq!(
+        pressed(tree, &steps),
+        6,
+        "every link press is its own, not the row's restore"
+    );
+    assert!(
+        trees.iter().any(|t| t.contains("Delete?")) && trees.iter().any(|t| t.contains("Replace?")),
+        "each asks first"
+    );
+    let ids: Vec<Value> = stored_items(&host)
+        .iter()
+        .map(|w| w["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!("w1")], "only the confirmed delete happened");
+    assert_eq!(toasts(&host), vec![json!("Saved “Alpha”")]);
+    assert!(!closed(&host), "the dialog stays open");
+    assert!(
+        !run_names(&host).contains(&"space.new".to_owned()),
+        "no restore ran"
+    );
+}
+
+#[gpui::test]
+fn workspaces_new_asks_a_name_cancel_goes_back_and_save_uses_the_space_name_or_says_nothing_to_save(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let steps = [
+        ("ws-new", "click"),
+        ("ws-name-cancel", "click"),
+        ("ws-new", "click"),
+        ("ws-name-save", "click"),
+    ];
+    let host = sessions_host(&[("list", session_list())], &[]);
+    let values = layout_values(Value::Null, "/fixture/project", "linux", "/fixture/project");
+    let trees = press_sessions(cx, &staged, "mods/workspaces", values, &host, &steps, 150);
+    let tree = trees.last().unwrap();
+    assert_eq!(pressed(tree, &steps), 4);
+    assert!(
+        trees.iter().any(|t| t.contains("\"ws-name-save\"")
+            && t.contains("\"ws-name-cancel\"")
+            && !t.contains("\"ws-new\"")),
+        "New… asks for a name"
+    );
+    let items = stored_items(&host);
+    assert_eq!(
+        items.iter().map(|w| w["name"].clone()).collect::<Vec<_>>(),
+        [json!("Here")],
+        "an empty name takes the space's"
+    );
+    assert_eq!(toasts(&host), vec![json!("Saved “Here”")]);
+    assert!(
+        tree.contains("\"ws-new\"") && !tree.contains("\"ws-name-save\""),
+        "{tree}"
+    );
+
+    // No space has a terminal: nothing is saved, and the toast says why.
+    let host = sessions_host(&[("list", session_list())], &[]);
+    let steps = [("ws-new", "click"), ("ws-name-save", "click")];
+    let trees = press_sessions(
+        cx,
+        &staged,
+        "mods/workspaces",
+        sessions_values(Value::Null, "/fixture/project", "linux"),
+        &host,
+        &steps,
+        150,
+    );
+    pressed(trees.last().unwrap(), &steps);
+    assert!(stored_items(&host).is_empty());
+    assert_eq!(toasts(&host), vec![json!("Nothing to save")]);
+}
+
+#[gpui::test]
+fn workspaces_a_row_click_restores_it_and_closes_the_dialog_and_a_machine_away_is_said(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let away = ws_on(
+        "w1",
+        "Away",
+        json!("gone"),
+        "Remote",
+        "/srv/x",
+        one_tab("/srv/x"),
+    );
+    let host = sessions_host(
+        &[("list", session_list())],
+        &[("workspaces", ws_store(&[away]))],
+    );
+    let steps = [("ws-row-w1", "click")];
+    let trees = press_sessions(
+        cx,
+        &staged,
+        "mods/workspaces",
+        sessions_values(Value::Null, "/fixture/project", "linux"),
+        &host,
+        &steps,
+        500,
+    );
+    pressed(trees.last().unwrap(), &steps);
+    let said = notes(&host);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(
+        said[0]["title"],
+        json!("Couldn't restore “Away”"),
+        "{said:?}"
+    );
+    assert!(
+        said[0]["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("gone isn't connected: 1 space skipped"),
+        "{said:?}"
+    );
+    assert!(closed(&host), "the dialog closes when it is done");
+    assert!(!run_names(&host).contains(&"space.new".to_owned()));
+
+    let mine = ws_item("w2", "Mine", "/fixture/other", one_tab("/fixture/other"));
+    let host = sessions_host(
+        &[("list", session_list())],
+        &[("workspaces", ws_store(&[mine]))],
+    );
+    let steps = [("ws-row-w2", "click")];
+    let trees = press_sessions(
+        cx,
+        &staged,
+        "mods/workspaces",
+        sessions_values(Value::Null, "/fixture/project", "linux"),
+        &host,
+        &steps,
+        2500,
+    );
+    pressed(trees.last().unwrap(), &steps);
+    assert!(
+        run_names(&host).contains(&"space.new".to_owned()),
+        "{:?}",
+        runs(&host)
+    );
+    let said = toasts(&host);
+    assert!(
+        said.len() == 1
+            && said[0]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Restored “Mine”")),
+        "{said:?}"
+    );
+    assert!(closed(&host));
+}
+
+// ---- chrome and status bar ----
+
+#[gpui::test]
+fn workspace_chrome_header_opens_the_account_menu_and_picker_and_folds_the_sidebar_both_ways(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (id, want) in [
+        (
+            "brand",
+            json!(["openOverlay", [{"mod":"frame-account","kind":"popup","width":250}]]),
+        ),
+        ("search", json!(["run", ["mod.open", {"name":"picker"}]])),
+    ] {
+        let steps = [(id, "down"), (id, "click")];
+        let (trees, calls) = press(
+            cx,
+            &staged,
+            "mods/workspace-chrome",
+            fixture(true, props(), updates("current", "current")),
+            &[],
+            &[],
+            &steps,
+        );
+        assert_eq!(pressed(trees.last().unwrap(), &steps), 1, "{id}");
+        assert_eq!(
+            picked(&calls.borrow().effects, &["run", "openOverlay"]),
+            [want],
+            "{id}"
+        );
+    }
+    for (platform, px, rail) in [
+        ("linux", 268.0, 44),
+        ("macos", 268.0, 76),
+        ("linux", 44.0, 300),
+    ] {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.get_mut("window").unwrap()["platform"] = json!(platform);
+        sidebar(&mut values, px);
+        let steps = [("sidebar-toggle", "down"), ("sidebar-toggle", "click")];
+        let (trees, calls) = press(
+            cx,
+            &staged,
+            "mods/workspace-chrome",
+            values,
+            &[],
+            &[("sidebar.width", json!(300))],
+            &steps,
+        );
+        assert_eq!(pressed(trees.last().unwrap(), &steps), 1, "{platform}/{px}");
+        assert_eq!(
+            picked(&calls.borrow().effects, &["run"]),
+            [json!(["run", ["layout.resize", {"id":"sidebar","px":rail}]])],
+            "{platform}/{px}"
+        );
+        let c = calls.borrow();
+        assert_eq!(
+            c.shared.get("sidebar.collapsed"),
+            Some(&json!(px >= 160.0)),
+            "{platform}/{px}"
+        );
+        if px >= 160.0 {
+            assert_eq!(
+                c.shared.get("sidebar.width"),
+                Some(&json!(px as i64)),
+                "the width to come back to"
+            );
+        }
+    }
+    // On the macOS rail the traffic lights fill the row: nothing to press there.
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("window").unwrap()["platform"] = json!("macos");
+    sidebar(&mut values, 76.0);
+    let steps = [("sidebar-toggle", "click")];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/workspace-chrome",
+        values,
+        &[],
+        &[],
+        &steps,
+    );
+    let tree = trees.last().unwrap();
+    assert!(
+        !tree.contains("\"sidebar-toggle\"")
+            && !tree.contains("\"brand\"")
+            && !tree.contains("\"search\""),
+        "{tree}"
+    );
+    assert!(picked(&calls.borrow().effects, &["run", "openOverlay"]).is_empty());
+}
+
+#[gpui::test]
+fn workspace_chrome_footer_rows_open_settings_and_add_machine_wide_and_on_the_rail(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (px, app) in [(268.0, "current"), (44.0, "ready")] {
+        for (id, want) in [
+            ("settings", json!(["run", ["app.settings"]])),
+            (
+                "machine",
+                json!(["run", ["mod.open", {"name":"machine-add"}]]),
+            ),
+        ] {
+            let mut values = fixture(true, json!({"footer":true}), updates(app, "current"));
+            sidebar(&mut values, px);
+            let steps = [(id, "click")];
+            let (trees, calls) = press(
+                cx,
+                &staged,
+                "mods/workspace-chrome",
+                values,
+                &[],
+                &[],
+                &steps,
+            );
+            pressed(trees.last().unwrap(), &steps);
+            assert_eq!(
+                picked(&calls.borrow().effects, &["run", "openOverlay"]),
+                [want],
+                "{id}/{px}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn status_bar_palette_hint_opens_the_palette(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for platform in ["linux", "macos", "windows"] {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.get_mut("window").unwrap()["platform"] = json!(platform);
+        let steps = [("palette", "click"), ("palette", "click")];
+        let (trees, calls) = press(
+            cx,
+            &staged,
+            "mods/workspace-status",
+            values,
+            &[],
+            &[],
+            &steps,
+        );
+        pressed(trees.last().unwrap(), &steps);
+        assert_eq!(
+            picked(&calls.borrow().effects, &["run"]),
+            [
+                json!(["run", ["app.palette"]]),
+                json!(["run", ["app.palette"]])
+            ],
+            "{platform}"
+        );
+    }
+}
+
+// A long branch (agents name theirs after the task) and machine name share the bar with the palette hint: they must
+// give way with an ellipsis, and the hint must not be pushed out.
+#[gpui::test]
+fn status_bar_cuts_a_long_branch_and_machine_and_keeps_the_palette_hint(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let branch = format!(
+        "claude/{}",
+        "fix-the-restore-of-split-panes-after-a-reboot-".repeat(3)
+    );
+    let machine = format!("build-{}", "box-".repeat(10));
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("spaces").unwrap()[0]["branch"] = json!(branch);
+    values.get_mut("spaces").unwrap()[0]["machine"] = json!(machine);
+    let steps = [("palette", "click")];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/workspace-status",
+        values,
+        &[],
+        &[],
+        &steps,
+    );
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run"]),
+        [json!(["run", ["app.palette"]])]
+    );
+    assert!(
+        todo_element(tree, "palette")[0].contains(".flex_none"),
+        "the hint must not shrink: {tree}"
+    );
+    for text in [&branch, &machine] {
+        let line = holder(tree, text);
+        assert!(
+            line.contains(".min_w[Number(0.0)]") && line.contains(".truncate"),
+            "{text} must give way with an ellipsis: {line}"
+        );
+    }
+}
+
+// ---- files ----
+
+fn files_policy(
+    staged: &Staged,
+    values: BTreeMap<String, Value>,
+    disk: &Rc<RefCell<super::render_tests::FilesDisk>>,
+) -> Policy {
+    policy(staged, files_module(values, disk.clone()))
+}
+
+#[gpui::test]
+fn files_panel_rows_open_a_folder_and_a_file_and_back_returns_to_the_open_tree(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[("/fixture/project/src/a.txt", "hello\n")]);
+    disk.borrow_mut().listing.insert(
+        "/fixture/project".into(),
+        vec![('d', "src".into()), ('f', "README.md".into())],
+    );
+    disk.borrow_mut()
+        .listing
+        .insert("/fixture/project/src".into(), vec![('f', "a.txt".into())]);
+    let steps = [
+        ("file-src", "click"),
+        ("file-src/a.txt", "click"),
+        ("files-back", "click"),
+    ];
+    let trees = drive(
+        cx,
+        &staged,
+        "mods/files",
+        files_policy(&staged, files_values(idle_agent()), &disk),
+        &steps,
+        150,
+    );
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    let reads: Vec<Value> = disk.borrow().reads.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        reads,
+        [json!("/fixture/project/src/a.txt")],
+        "the file is read once, as text"
+    );
+    assert!(
+        disk.borrow().opens.is_empty(),
+        "a text file never goes to the system"
+    );
+    assert!(
+        trees
+            .iter()
+            .any(|t| t.contains("\"files-back\"") && t.contains("Editor")),
+        "the file opened in the editor"
+    );
+    assert!(
+        tree.contains("\"file-src/a.txt\"") && !tree.contains("\"files-back\""),
+        "back to the tree, src still open: {tree}"
+    );
+    assert!(
+        todo_element(tree, "file-src")
+            .iter()
+            .any(|l| l.contains("chevron-down.svg")),
+        "{tree}"
+    );
+}
+
+// Windows root with a space in its name: New Folder lands in the selected folder, the root's name deselects it so
+// New File lands in the root, and Collapse All closes every folder and the name row.
+#[gpui::test]
+fn files_panel_header_tools_create_where_the_selection_is_and_collapse_on_windows(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let root = "C:\\Users\\me\\My Project";
+    let disk = files_disk(&[]);
+    disk.borrow_mut()
+        .listing
+        .insert(root.into(), vec![('d', "src".into())]);
+    disk.borrow_mut()
+        .listing
+        .insert(format!("{root}/src"), vec![('f', "a.txt".into())]);
+    let steps = [
+        ("file-src", "click"),
+        ("files-new-folder", "click"),
+        ("files-root", "click"),
+        ("files-new-file", "click"),
+        ("files-collapse", "click"),
+    ];
+    let trees = drive(
+        cx,
+        &staged,
+        "mods/files",
+        files_policy(&staged, files_values_in(root, true), &disk),
+        &steps,
+        150,
+    );
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    let row = |t: &str, pl: &str, kind: &str| {
+        t.contains("\"files-new\"")
+            && todo_element(t, "files-new")[0].contains(pl)
+            && todo_element(t, "files-new")
+                .iter()
+                .any(|l| l.contains(kind))
+    };
+    let folder = trees
+        .iter()
+        .position(|t| row(t, ".pl[Number(26.0)]", "mods/files/folder.svg"))
+        .expect("New Folder opens a row inside src");
+    let file = trees
+        .iter()
+        .position(|t| row(t, ".pl[Number(8.0)]", "mods/files/file.svg"))
+        .expect("New File opens a row in the root");
+    assert!(folder < file, "{folder} < {file}");
+    assert!(
+        tree.contains("text \"My Project\""),
+        "the root's own name: {tree}"
+    );
+    assert!(
+        !tree.contains("\"files-new\"") && !tree.contains("\"file-src/a.txt\""),
+        "{tree}"
+    );
+    assert!(
+        files_creates(&disk).is_empty(),
+        "nothing is made before a name is given: {:?}",
+        files_creates(&disk)
+    );
+}
+
+#[gpui::test]
+fn files_panel_refresh_lists_what_appeared_on_disk(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let disk = files_disk(&[]);
+    disk.borrow_mut()
+        .listing
+        .insert("/fixture/project".into(), vec![('f', "a.txt".into())]);
+    let steps = [("files-refresh", "click")];
+    let mut clicking = Clicking::new(
+        cx,
+        &staged,
+        "mods/files",
+        files_policy(&staged, files_values(idle_agent()), &disk),
+        &steps,
+    );
+    let before = clicking.renders(cx, 1, 150);
+    disk.borrow_mut()
+        .listing
+        .get_mut("/fixture/project")
+        .unwrap()
+        .push(('f', "b.txt".into()));
+    clicking.renders(cx, 3, 150);
+    let tree = clicking.finish(cx);
+    pressed(&tree, &steps);
+    assert!(
+        before[0].contains("\"file-a.txt\"") && !before[0].contains("\"file-b.txt\""),
+        "{}",
+        before[0]
+    );
+    assert!(tree.contains("\"file-b.txt\""), "{tree}");
+}
+
+// The open file vanished from disk: "Keep mine" writes the editor's text back over nothing; "Reload" takes the disk's
+// answer and writes nothing.
+#[gpui::test]
+fn files_panel_conflict_keep_mine_writes_the_editor_text_and_reload_takes_the_disk(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for button in ["files-keep", "files-reload"] {
+        let disk = files_disk(&[("/fixture/project/a.txt", "hello\n")]);
+        disk.borrow_mut()
+            .listing
+            .insert("/fixture/project".into(), vec![('f', "a.txt".into())]);
+        let mut values = files_values(idle_agent());
+        values.insert("layout".into(), panel_layout(false, "files"));
+        let steps = [("file-a.txt", "click"), (button, "click")];
+        let mut clicking = Clicking::new(
+            cx,
+            &staged,
+            "mods/files",
+            files_policy(&staged, values, &disk),
+            &steps,
+        );
+        clicking.renders(cx, 4, 150);
+        disk.borrow_mut().files.remove("/fixture/project/a.txt");
+        // The panel looks at the disk again on its 10 s tick.
+        let trees = clicking.renders(cx, 14, 1000);
+        let tree = clicking.finish(cx);
+        pressed(&tree, &steps);
+        assert!(
+            trees.iter().any(|t| t.contains("Changed on disk")
+                && t.contains("\"files-keep\"")
+                && t.contains("\"files-reload\"")),
+            "{button}: the conflict bar"
+        );
+        assert!(!tree.contains("Changed on disk"), "{button}: {tree}");
+        let writes = disk.borrow().writes.clone();
+        if button == "files-keep" {
+            assert_eq!(
+                writes,
+                [(
+                    "/fixture/project/a.txt".to_owned(),
+                    "hello\n".to_owned(),
+                    Value::Null
+                )],
+                "over what the disk has: nothing"
+            );
+        } else {
+            assert!(writes.is_empty(), "{writes:?}");
+            assert!(tree.contains("This file is no longer available"), "{tree}");
+        }
+    }
+}
+
+// ---- changes ----
+
+#[gpui::test]
+fn changes_rows_open_and_close_their_diff_and_the_message_box_keeps_its_press(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    const READ: &str =
+        "git --no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false";
+    let deep = format!(
+        "{}/name-{}.rs",
+        "very-long-folder".repeat(8),
+        "x".repeat(60)
+    );
+    let status = format!(" M a.txt\0 M src/b.txt\0 M {deep}\0");
+    let keys = [
+        format!("{READ} status"),
+        format!("{READ} rev-parse --verify HEAD"),
+        format!("{READ} diff"),
+        format!("{READ} diff HEAD --no-ext-diff --no-textconv --no-color -- src/b.txt"),
+    ];
+    let replies = [
+        (
+            "git rev-parse --show-toplevel",
+            git_ok("/fixture/project\n"),
+        ),
+        (keys[0].as_str(), git_ok(&status)),
+        (keys[1].as_str(), git_ok("abc\n")),
+        (keys[2].as_str(), git_ok("1\t2\ta.txt\0")),
+        (keys[3].as_str(), git_ok("@@ -1 +1 @@\n-old\n+new\n")),
+    ];
+    let steps = [
+        ("change-src/b.txt", "click"),
+        ("change-src/b.txt", "click"),
+        ("commit-message", "down"),
+    ];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/changes",
+        fixture(true, props(), updates("current", "current")),
+        &replies,
+        &[],
+        &steps,
+    );
+    let tree = trees.last().unwrap();
+    assert_eq!(pressed(tree, &steps), 1, "the message box keeps its press");
+    let execs: Vec<String> = calls.borrow().execs.iter().map(|a| a.join(" ")).collect();
+    assert_eq!(
+        execs.iter().filter(|a| a.ends_with("-- src/b.txt")).count(),
+        1,
+        "picked once, diffed once: {execs:?}"
+    );
+    let unpicked = todo_element(&trees[0], "change-src/b.txt")[0].clone();
+    assert!(
+        trees
+            .iter()
+            .any(|t| todo_element(t, "change-src/b.txt")[0] != unpicked),
+        "the picked row is marked"
+    );
+    assert!(
+        tree.contains("Select a file to view its changes"),
+        "a second press closes it: {tree}"
+    );
+    assert!(
+        !execs
+            .iter()
+            .any(|a| a.contains(" add ") || a.contains(" commit ")),
+        "{execs:?}"
+    );
+    // The long path: its folder is cut first, the name keeps up to 260 px, both with an ellipsis.
+    let (folder, name) = deep.rsplit_once('/').unwrap();
+    assert!(
+        holder(tree, &format!("{folder}/")).contains(".truncate"),
+        "{tree}"
+    );
+    let line = holder(tree, name);
+    assert!(
+        line.contains(".max_w[Number(260.0)]")
+            && line.contains(".min_w[Number(0.0)]")
+            && line.contains(".truncate"),
+        "{line}"
+    );
+}
+
+// ---- todo ----
+
+fn press_todo(
+    cx: &mut TestAppContext,
+    staged: &Staged,
+    values: BTreeMap<String, Value>,
+    files: &[(&str, &str)],
+    steps: &[(&str, &str)],
+) -> (Vec<String>, Rc<RefCell<super::render_tests::TodoHost>>) {
+    let host = todo_host(files, &[]);
+    let trees = drive(
+        cx,
+        staged,
+        "mods/todo",
+        todo_policy(staged, values, &host),
+        steps,
+        150,
+    );
+    (trees, host)
+}
+
+#[gpui::test]
+fn todo_list_switcher_opens_switches_closes_and_its_actions_ask_first(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let files = [
+        (TODO_LISTS, TODO_TWO_LISTS),
+        (TODO_TASKS, "# Tasks\n- [ ] a\n"),
+        (TODO_WORK, TODO_WORK_TEXT),
+    ];
+    let steps = [("todo-switch", "click"), ("list-work", "click")];
+    let (trees, host) = press_todo(cx, &staged, todo_values(), &files, &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert!(
+        trees.iter().any(|t| [
+            "list-tasks",
+            "list-work",
+            "list-new",
+            "list-rename",
+            "list-delete"
+        ]
+        .iter()
+        .all(|id| t.contains(&format!("\"{id}\"")))),
+        "the menu"
+    );
+    assert!(
+        todo_element(tree, "todo-switch")
+            .iter()
+            .any(|l| l.trim() == "text \"Work\""),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("text \"ship\"") && !tree.contains("\"list-new\""),
+        "{tree}"
+    );
+    assert!(host.borrow().writes.is_empty() && host.borrow().removes.is_empty());
+
+    for (action, bar) in [("list-new", "New list"), ("list-rename", "Rename")] {
+        let steps = [("todo-switch", "click"), (action, "click")];
+        let (trees, host) = press_todo(cx, &staged, todo_values(), &files, &steps);
+        let tree = trees.last().unwrap();
+        pressed(tree, &steps);
+        assert!(
+            !tree.contains("\"list-new\"") && tree.contains(&format!("text \"{bar}\"")),
+            "{action}: {tree}"
+        );
+        assert!(
+            tree.lines().any(|l| l.trim_start().starts_with("Input")),
+            "{action}: a name box: {tree}"
+        );
+        assert!(
+            host.borrow().writes.is_empty(),
+            "{action}: nothing is written before a name"
+        );
+    }
+
+    // Delete asks; Cancel keeps everything. Pressing the switcher twice closes the menu.
+    let steps = [
+        ("todo-switch", "click"),
+        ("list-delete", "click"),
+        ("todo-del-no", "click"),
+        ("todo-switch", "click"),
+        ("todo-switch", "click"),
+    ];
+    let (trees, host) = press_todo(cx, &staged, todo_values(), &files, &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert!(
+        trees
+            .iter()
+            .any(|t| t.contains("Delete “Tasks” and its tasks?")),
+        "it asks"
+    );
+    assert!(
+        !tree.contains("Delete “Tasks” and its tasks?") && !tree.contains("\"list-new\""),
+        "{tree}"
+    );
+    let h = host.borrow();
+    assert!(
+        h.removes.is_empty() && h.writes.is_empty(),
+        "{:?} {:?}",
+        h.removes,
+        h.writes
+    );
+}
+
+#[gpui::test]
+fn todo_completed_head_shows_and_hides_done_tasks_and_add_step_opens_a_step_box(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let files = [
+        (TODO_LISTS, "- [Tasks](tasks.md)\n"),
+        (TODO_TASKS, "# Tasks\n- [ ] one\n- [x] old\n"),
+    ];
+    let steps = [("todo-done", "click"), ("todo-done", "click")];
+    let (trees, host) = press_todo(cx, &staged, todo_values(), &files, &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert!(
+        trees.iter().any(|t| t.contains("\"todo-row-1.\"")
+            && todo_element(t, "todo-done")
+                .iter()
+                .any(|l| l.contains("chevron-down.svg"))),
+        "shown once"
+    );
+    assert!(!tree.contains("\"todo-row-1.\""), "hidden again: {tree}");
+    assert!(
+        host.borrow().writes.is_empty(),
+        "showing done tasks writes nothing"
+    );
+
+    let steps = [("todo-fold-0.", "click"), ("todo-addstep-0", "click")];
+    let (trees, _) = press_todo(cx, &staged, todo_values(), &files, &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert!(
+        todo_element(tree, "todo-addstep-0")
+            .iter()
+            .any(|l| l.trim_start().starts_with("Input")),
+        "a step box: {tree}"
+    );
+}
+
+#[gpui::test]
+fn todo_congratulations_close_closes_and_celebrate_opens_the_confetti_only_when_visible(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let confetti = json!(["openOverlay", [{"mod":"todo","kind":"dialog","frame":"none","modal":true,"width":1,"height":1,"props":{"confetti":true}}]]);
+    let close = json!(["closeOverlay", ["o1"]]);
+    for (id, visible, want) in [
+        ("todo-close", true, vec![close.clone()]),
+        ("todo-celebrate", true, vec![close.clone(), confetti]),
+        ("todo-celebrate", false, vec![close.clone()]),
+    ] {
+        let mut values = todo_values();
+        values.insert(
+            "props".into(),
+            json!({"overlay":"o1", "celebrate":"Groceries"}),
+        );
+        values.insert("windowVisible".into(), json!(visible));
+        let steps = [(id, "click")];
+        let (trees, host) = press_todo(
+            cx,
+            &staged,
+            values,
+            &[
+                (TODO_LISTS, "- [Groceries](tasks.md)\n"),
+                (TODO_TASKS, "# Groceries\n- [x] a\n"),
+            ],
+            &steps,
+        );
+        let tree = trees.last().unwrap();
+        pressed(tree, &steps);
+        assert!(
+            tree.contains("You finished every task in Groceries."),
+            "{tree}"
+        );
+        assert_eq!(
+            picked(&host.borrow().effects, &["openOverlay", "closeOverlay"]),
+            want,
+            "{id}/{visible}"
+        );
+    }
+}
+
+// ---- worktree ----
+
+fn worktrees(list: Value) -> Value {
+    core_ok(json!({"default_branch":"main", "worktrees":list}))
+}
+
+fn checkout(path: &str, branch: &str, main: bool, dirty: bool) -> Value {
+    json!({"path":path,"branch":branch,"main":main,"dirty":dirty,"ahead":2,"behind":0,"integrated":null,"at":0})
+}
+
+#[gpui::test]
+fn worktree_rows_open_their_space_or_a_new_one_here_and_on_a_windows_machine(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = format!("feature/{}", "a-very-long-branch-name-".repeat(8));
+    let local = (
+        "s1",
+        "worktree list --json -- /fixture/project".to_owned(),
+        worktrees(json!([
+            checkout("/fixture/project", "main", true, false),
+            checkout("/fixture/wt/x", &long, false, false)
+        ])),
+        json!({"id":"s1"}),
+        json!({"folder":"/fixture/wt/x","machine":""}),
+    );
+    let windows = (
+        "s2",
+        "worktree list --json --on remote -- C:\\Users\\me\\proj".to_owned(),
+        worktrees(json!([
+            checkout("C:/Users/me/proj", "main", true, false),
+            checkout("C:/Users/me/proj-wt/x", &long, false, false)
+        ])),
+        json!({"id":"s2"}),
+        json!({"folder":"C:/Users/me/proj-wt/x","machine":"remote"}),
+    );
+    for (space, key, reply, select, new) in [local, windows] {
+        for (id, want) in [
+            ("wt-0", json!(["run", ["space.select", select.clone()]])),
+            ("wt-1", json!(["run", ["space.new", new.clone()]])),
+        ] {
+            let mut values = fixture(
+                true,
+                json!({"overlay":"o1","action":"open","space":space}),
+                updates("current", "current"),
+            );
+            values.get_mut("spaces").unwrap()[1]["folder"] = json!("C:\\Users\\me\\proj");
+            values.get_mut("panes").unwrap()[1]["cwd"] = json!("C:\\Users\\me\\proj");
+            let steps = [(id, "click")];
+            let (trees, calls) = press(
+                cx,
+                &staged,
+                "mods/worktree",
+                values,
+                &[(key.as_str(), reply.clone())],
+                &[],
+                &steps,
+            );
+            let tree = trees.last().unwrap();
+            pressed(tree, &steps);
+            assert_eq!(
+                picked(&calls.borrow().effects, &["run", "closeOverlay"]),
+                [json!(["closeOverlay", ["o1"]]), want],
+                "{space}/{id}"
+            );
+            let line = holder(tree, &long);
+            assert!(
+                line.contains(".min_w[Number(0.0)]") && line.contains(".truncate"),
+                "{line}"
+            );
+            assert!(
+                !tree.contains("\"wt-merge-0\"") && tree.contains("\"wt-merge-1\""),
+                "the main checkout has nothing to merge: {tree}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn worktree_merge_asks_first_and_outside_git_there_is_nothing_to_press(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let reply = worktrees(json!([
+        checkout("/fixture/project", "main", true, false),
+        checkout("/fixture/wt/x", "topic", false, true)
+    ]));
+    let steps = [("wt-merge-1", "click")];
+    let values = fixture(
+        true,
+        json!({"overlay":"o1","action":"open","space":"s1"}),
+        updates("current", "current"),
+    );
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "mods/worktree",
+        values.clone(),
+        &[("worktree list --json -- /fixture/project", reply)],
+        &[],
+        &steps,
+    );
+    let tree = trees.last().unwrap();
+    assert_eq!(pressed(tree, &steps), 1, "the row does not open as well");
+    assert!(
+        tree.contains("Merge topic into main?")
+            && tree.contains("It has uncommitted changes. Commit or stash them first."),
+        "{tree}"
+    );
+    assert!(
+        picked(&calls.borrow().effects, &["run", "closeOverlay"]).is_empty(),
+        "nothing merged or closed before Enter"
+    );
+    assert!(
+        !calls
+            .borrow()
+            .cores
+            .iter()
+            .any(|a| a.get(1).map(String::as_str) == Some("merge"))
+    );
+
+    // Not in git (the fixture's answer): no rows to press.
+    let steps = [("wt-0", "click")];
+    let (trees, calls) = press(cx, &staged, "mods/worktree", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    assert!(
+        tree.contains("is not in a git repository") && report(tree).contains("left=wt-0:click"),
+        "{tree}"
+    );
+    assert!(picked(&calls.borrow().effects, &["run", "closeOverlay"]).is_empty());
+}
+
+// ---- agents ----
+
+#[gpui::test]
+fn agents_sort_menu_rows_store_the_order_and_close_the_menu(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (id, before) in [("priority", "grouped"), ("grouped", "priority")] {
+        let values = fixture(
+            true,
+            json!({"overlay":"o1","sortMenu":true}),
+            updates("current", "current"),
+        );
+        let row = format!("sort-{id}");
+        let steps = [(row.as_str(), "click")];
+        let (trees, calls) = press(
+            cx,
+            &staged,
+            "mods/agents",
+            values,
+            &[],
+            &[("agents.sort", json!(before))],
+            &steps,
+        );
+        let tree = trees.last().unwrap();
+        pressed(tree, &steps);
+        assert!(
+            todo_element(&trees[0], &format!("sort-{before}"))
+                .iter()
+                .any(|l| l.contains("check.svg")),
+            "the current order is checked"
+        );
+        assert_eq!(calls.borrow().shared.get("agents.sort"), Some(&json!(id)));
+        assert_eq!(
+            picked(&calls.borrow().effects, &["closeOverlay"]),
+            [json!(["closeOverlay", ["o1"]])]
+        );
+    }
+}
+
+#[gpui::test]
+fn agents_panel_rows_focus_pin_fold_peek_sort_and_fold_their_section(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    let long = format!("Remote {}", "space with a very long name ".repeat(8));
+    for a in values.get_mut("agents").unwrap().as_array_mut().unwrap() {
+        a["program"]["icon"] = json!("icons/pi.svg");
+    }
+    values.get_mut("agents").unwrap()[1]["space_name"] = json!(long);
+    values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(
+        json!({"address":"k1","name":"helper","title":"helper","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","program":null,"cwd":"/fixture/project"}),
+    );
+    let steps = [
+        ("ag-t1", "click"),
+        ("ag-t2", "hover"),
+        ("pin-t2", "click"),
+        ("fold-t1", "click"),
+        ("agent-fold-t1", "click"),
+        ("sub-k1", "click"),
+        ("ag-sort", "click"),
+        ("sec-2", "click"),
+    ];
+    let (trees, calls) = press(cx, &staged, "mods/agents", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    assert_eq!(
+        pressed(tree, &steps),
+        3,
+        "pin and both folds keep their press from the row"
+    );
+    assert_eq!(
+        picked(&calls.borrow().effects, &["run", "openOverlay"]),
+        [
+            json!(["run", ["pane.focus", {"pane":"p1"}]]),
+            json!(["run", ["terminal.pin", {"terminal":"t2","pinned":true}]]),
+            json!(["run", ["terminal.peek", {"terminal":"k1"}]]),
+            json!(["openOverlay", [{"mod":"agents","kind":"popup","width":200,"height":140,"props":{"sortMenu":true}}]]),
+        ]
+    );
+    assert!(
+        trees
+            .iter()
+            .any(|t| t.contains("\"ag-t1\"") && !t.contains("\"sub-k1\"")),
+        "the fold hid the sub-agent once"
+    );
+    assert!(
+        !tree.contains("\"ag-t1\"") && tree.contains("\"ag-t2\""),
+        "the Working section folded: {tree}"
+    );
+    let line = holder(tree, &long);
+    assert!(
+        line.contains(".min_w[Number(0.0)]") && line.contains(".truncate"),
+        "{line}"
+    );
+}
+
+#[gpui::test]
+fn agents_rail_rows_focus_and_the_unfold_button_brings_the_sidebar_back(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (stored, px) in [(Some(320), 320), (None, 268)] {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        sidebar(&mut values, 44.0);
+        let shared: Vec<(&str, Value)> = stored
+            .map(|w| ("sidebar.width", json!(w)))
+            .into_iter()
+            .collect();
+        let steps = [("ag-t2", "click"), ("collapse", "click")];
+        let (trees, calls) = press(cx, &staged, "mods/agents", values, &[], &shared, &steps);
+        pressed(trees.last().unwrap(), &steps);
+        assert_eq!(
+            picked(&calls.borrow().effects, &["run"]),
+            [
+                json!(["run", ["pane.focus", {"pane":"p2"}]]),
+                json!(["run", ["layout.resize", {"id":"sidebar","px":px}]]),
+            ],
+            "{stored:?}"
+        );
+        assert_eq!(
+            calls.borrow().shared.get("sidebar.collapsed"),
+            Some(&json!(false))
+        );
+    }
+}

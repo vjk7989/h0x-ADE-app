@@ -20,6 +20,14 @@ include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
+mod click_tests_settings_a;
+#[cfg(test)]
+mod click_tests_settings_b;
+#[cfg(test)]
+mod click_tests_frame;
+#[cfg(test)]
+mod click_tests_panels;
+#[cfg(test)]
 mod lifecycle_tests;
 
 /// The frame's own mods (welcome, ...): the app's, not the person's. Written

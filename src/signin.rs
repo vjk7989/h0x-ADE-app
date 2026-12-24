@@ -2498,4 +2498,187 @@ mod tests {
         assert!(open < failed && !body[failed..].contains("set_consent"), "a failed save keeps consent off: {body}");
         assert!(!source.contains("set_consent(false)"), "the sign-in screen never revokes");
     }
+
+    // ---- the controls, clicked where they are drawn ----
+    // Not clicked here: the main button with the terms agreed (a real browser sign-in that waits
+    // up to 5 minutes), Skip with the terms agreed (it opens the main window), and the Terms,
+    // Privacy and link-row links (`crate::links::open` starts the system browser; `open_with`
+    // is checked above).
+
+    /// Runs `signin::tests::<name>` alone in a test process of its own, on a fresh app home: a
+    /// cancel reaches every sign-in in the process (`auth::cancel_sign_in`).
+    fn in_own_process(name: &str) {
+        let temp = if cfg!(target_os = "linux") { std::path::PathBuf::from("/var/tmp") } else { std::env::temp_dir() };
+        let home = temp.join(format!("h0x-signin-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("signin::tests::{name}"), "--nocapture", "--test-threads=1"])
+            .env("H0X_ADE_HOME", &home)
+            .env("H0X_ADE_TEST_WINDOW", name)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    fn running_alone(name: &str) -> bool {
+        std::env::var("H0X_ADE_TEST_WINDOW").as_deref() == Ok(name)
+    }
+
+    /// The full sign-in screen at its regular 842 x 684 size (scale 1).
+    fn screen(cx: &mut gpui::TestAppContext, state: State, ask: bool, core: Option<std::sync::Arc<crate::core_link::Core>>) -> (gpui::Entity<super::SignIn>, &mut gpui::VisualTestContext) {
+        use std::{cell::RefCell, rc::Rc};
+        let requests = core.as_ref().map(|_| async_channel::unbounded().1);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let primary_focus = cx.focus_handle().tab_stop(true);
+            window.focus(&primary_focus, cx);
+            super::SignIn {
+                state,
+                attempt: 0,
+                core,
+                requests,
+                focus: cx.focus_handle(),
+                primary_focus,
+                skip_focus: cx.focus_handle().tab_stop(true),
+                consent_focus: cx.focus_handle().tab_stop(true),
+                ask,
+                agreed: false,
+                only: false,
+                held: Vec::new(),
+                frame: 0,
+                rain: Rc::new(RefCell::new(super::RainPaint::default())),
+            }
+        });
+        cx.simulate_resize(gpui::size(gpui::px(842.0), gpui::px(684.0)));
+        (view, cx)
+    }
+
+    /// The drawn controls by their shape at scale 1 (each has a 1 px border): the main buttons
+    /// (40 high, 12 corners), the quiet buttons (34 high, 10 corners, wider than tall) and the
+    /// consent boxes (16 square, 5 corners), as centers. One border is painted as several quads
+    /// with the same bounds: it counts once.
+    #[allow(clippy::type_complexity)]
+    fn controls(cx: &mut gpui::VisualTestContext) -> (Vec<gpui::Point<gpui::Pixels>>, Vec<gpui::Point<gpui::Pixels>>, Vec<gpui::Point<gpui::Pixels>>) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let (mut main, mut quiet, mut boxes) = (Vec::new(), Vec::new(), Vec::new());
+            let mut kept: Vec<[f32; 5]> = Vec::new();
+            for q in window.painted_quads() {
+                let (w, h, r) = (q.bounds.size.width.0 / scale, q.bounds.size.height.0 / scale, q.corner_radii.top_left.0 / scale);
+                if (q.border_widths.top.0 / scale - 1.0).abs() > 0.1 {
+                    continue;
+                }
+                let (x, y) = (q.bounds.origin.x.0 / scale, q.bounds.origin.y.0 / scale);
+                let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+                if kept.iter().any(|k| k.iter().zip([x, y, w, h, r]).all(|(k, b)| near(*k, b))) {
+                    continue;
+                }
+                kept.push([x, y, w, h, r]);
+                let center = gpui::point(gpui::px(x + w / 2.0), gpui::px(y + h / 2.0));
+                if near(h, 40.0) && near(r, 12.0) && w > h && w < 400.0 {
+                    main.push(center);
+                } else if near(h, 34.0) && near(r, 10.0) && w > h + 1.0 {
+                    quiet.push(center);
+                } else if near(w, 16.0) && near(h, 16.0) && near(r, 5.0) {
+                    boxes.push(center);
+                }
+            }
+            (main, quiet, boxes)
+        })
+    }
+
+    fn click(cx: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// `signin-consent`: a click ticks the box and a second click unticks it; with nothing to
+    /// agree to there is no box.
+    #[gpui::test]
+    fn the_consent_box_ticks_and_unticks_on_click_and_is_absent_without_terms_to_agree(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = screen(cx, State::Idle, true, None);
+        let (_, _, boxes) = controls(cx);
+        assert_eq!(boxes.len(), 1, "one consent box");
+        click(cx, boxes[0]);
+        assert!(view.read_with(cx, |v, _| v.agreed), "a click ticks it");
+        let (_, _, boxes) = controls(cx);
+        click(cx, boxes[0]);
+        assert!(!view.read_with(cx, |v, _| v.agreed), "a second click unticks it");
+        // After a failed sign-in the box is still there and still ticks.
+        view.update(cx, |v, cx| {
+            v.state = State::Failed(CANCELLED);
+            cx.notify();
+        });
+        let (_, _, boxes) = controls(cx);
+        assert_eq!(boxes.len(), 1);
+        click(cx, boxes[0]);
+        assert!(view.read_with(cx, |v, _| v.agreed));
+        view.update(cx, |v, cx| {
+            v.ask = false;
+            v.agreed = false;
+            v.state = State::Idle;
+            cx.notify();
+        });
+        let (main, _, boxes) = controls(cx);
+        assert!(boxes.is_empty(), "no box when the terms are already agreed");
+        assert_eq!(main.len(), 1, "the main button is still drawn");
+    }
+
+    #[test]
+    fn cancel_stops_the_wait_and_a_second_press_starts_nothing() {
+        in_own_process("cancel_click");
+    }
+
+    /// `cancel`: while the browser is awaited it is the only button; a click cancels (the attempt
+    /// moves on, the screen says cancelled and offers Try again and Skip); a second press at the
+    /// same place starts nothing.
+    #[gpui::test]
+    fn cancel_click(cx: &mut gpui::TestAppContext) {
+        if !running_alone("cancel_click") {
+            return;
+        }
+        let (view, cx) = screen(cx, State::Waiting, false, None);
+        let (main, quiet, boxes) = controls(cx);
+        assert!(main.is_empty() && boxes.is_empty(), "only Cancel while waiting");
+        assert_eq!(quiet.len(), 1, "Cancel");
+        let cancel = quiet[0];
+        click(cx, cancel);
+        let (state, attempt) = view.read_with(cx, |v, _| (v.state, v.attempt));
+        assert!(matches!(state, State::Failed(m) if m == CANCELLED), "the wait is cancelled");
+        assert_eq!(attempt, 1, "a late result of the cancelled attempt is ignored");
+        let (main, quiet, _) = controls(cx);
+        assert_eq!((main.len(), quiet.len()), (1, 1), "Try again and Skip");
+        // This screen has no core to sign in with or hand on: these presses must change nothing.
+        click(cx, cancel);
+        click(cx, quiet[0]);
+        let (state, attempt) = view.read_with(cx, |v, _| (v.state, v.attempt));
+        assert!(matches!(state, State::Failed(m) if m == CANCELLED) && attempt == 1, "pressing again starts nothing");
+    }
+
+    #[test]
+    fn skip_does_nothing_until_the_terms_are_agreed() {
+        in_own_process("blocked_skip_click");
+    }
+
+    /// `signin-skip` with the terms not yet agreed: it is drawn but a click keeps the screen (the
+    /// core is not handed on and the skip is not remembered); ticking the box is what unlocks it.
+    #[gpui::test]
+    fn blocked_skip_click(cx: &mut gpui::TestAppContext) {
+        if !running_alone("blocked_skip_click") {
+            return;
+        }
+        let (view, cx) = screen(cx, State::Idle, true, Some(crate::core_link::offline()));
+        let (main, quiet, boxes) = controls(cx);
+        assert_eq!((main.len(), quiet.len(), boxes.len()), (1, 1, 1), "Sign in, Skip and the box");
+        click(cx, quiet[0]);
+        click(cx, quiet[0]);
+        assert!(view.read_with(cx, |v, _| v.core.is_some() && v.requests.is_some()), "the core stays with this screen");
+        assert!(crate::auth::screen_needed(), "the skip is not remembered");
+        click(cx, boxes[0]);
+        assert!(view.read_with(cx, |v, _| v.agreed && !super::blocked(v.ask, v.agreed)), "the box unlocks Sign in and Skip");
+    }
 }

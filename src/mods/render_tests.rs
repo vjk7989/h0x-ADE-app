@@ -81,9 +81,9 @@ fn mod_text_selection_stays_in_its_shell_root(cx: &mut TestAppContext) {
     }
 }
 
-struct Staged(PathBuf);
+pub(super) struct Staged(pub(super) PathBuf);
 impl Staged {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = PathBuf::from(format!(
             "/var/tmp/h0x-render-{}-{}",
@@ -101,7 +101,7 @@ impl Staged {
         }
         staged
     }
-    fn entries(&self) -> Vec<String> {
+    pub(super) fn entries(&self) -> Vec<String> {
         let mut entries = Vec::new();
         for folder in ["mods", "frame"] {
             for entry in std::fs::read_dir(self.0.join(folder)).unwrap() {
@@ -113,7 +113,7 @@ impl Staged {
         entries.sort();
         entries
     }
-    fn wrapper(&self, entry: &str, setup: &str) -> PathBuf {
+    pub(super) fn wrapper(&self, entry: &str, setup: &str) -> PathBuf {
         let dir = self.0.clone();
         std::fs::write(dir.join("main.js"), format!(
             "import Real from './{entry}/main.js'; export default class Scenario extends Real {{ init(props, cx) {{ super.init(props, cx); {setup} }} }}"
@@ -128,34 +128,34 @@ impl Drop for Staged {
 }
 
 #[derive(Default)]
-struct Calls {
-    unexpected: Vec<String>,
-    effects: Vec<(String, Vec<Value>)>,
-    shared: BTreeMap<String, Value>,
+pub(super) struct Calls {
+    pub(super) unexpected: Vec<String>,
+    pub(super) effects: Vec<(String, Vec<Value>)>,
+    pub(super) shared: BTreeMap<String, Value>,
     /// Scripted `core` answers by the start of the joined arguments; with none, nothing is scripted.
-    replies: BTreeMap<String, Value>,
-    cores: Vec<Vec<String>>,
+    pub(super) replies: BTreeMap<String, Value>,
+    pub(super) cores: Vec<Vec<String>>,
     /// `exec` calls (program, then its arguments) while replies are scripted; they answer like `core`.
-    execs: Vec<Vec<String>>,
-    writes: Vec<(String, String)>,
+    pub(super) execs: Vec<Vec<String>>,
+    pub(super) writes: Vec<(String, String)>,
     /// Paths passed to `removeAppFile`, and the files a script of writes and removes leaves behind.
-    removes: Vec<String>,
-    files: BTreeMap<String, String>,
+    pub(super) removes: Vec<String>,
+    pub(super) files: BTreeMap<String, String>,
     /// Scripted read and write outcomes by "<host function> <path>", taken in order (the last repeats):
     /// None lets the call through, Some(message) rejects it.
-    refusals: BTreeMap<String, Vec<Option<String>>>,
+    pub(super) refusals: BTreeMap<String, Vec<Option<String>>>,
     /// With `cas`, a `writeTextFile` whose `expected` is not what `files` holds rejects, as the host's does.
-    cas: bool,
+    pub(super) cas: bool,
     /// Every `writeTextFile` call as (path, text, expected), rejected ones included.
-    attempts: Vec<(String, String, Value)>,
+    pub(super) attempts: Vec<(String, String, Value)>,
     /// Scripted `rpc` answers by method (the whole `{ok, result}` or `{ok, error}` object); a method with none answers
     /// "core not connected", as production does before the core connects.
-    rpcs: BTreeMap<String, Value>,
+    pub(super) rpcs: BTreeMap<String, Value>,
     /// Every method passed to `rpc`, in order.
-    rpc_calls: Vec<String>,
+    pub(super) rpc_calls: Vec<String>,
 }
 
-fn updates(app: &str, core: &str) -> Value {
+pub(super) fn updates(app: &str, core: &str) -> Value {
     json!({
         "app": {"version":"0.1.0", "updates":app != "source", "ready": (app == "ready").then_some("0.1.1"), "error": (app == "error").then_some("not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free")},
         "core": {"version":"0.1.5", "ready":(core == "ready").then_some("0.1.6"), "managed":(core == "managed").then_some("homebrew"), "error":(core == "error").then_some("offline"), "updating":core == "updating"},
@@ -163,7 +163,7 @@ fn updates(app: &str, core: &str) -> Value {
     })
 }
 
-fn account_value(accounts: &[(&str, &str, &str)], current: Option<&str>) -> Value {
+pub(super) fn account_value(accounts: &[(&str, &str, &str)], current: Option<&str>) -> Value {
     let list: Vec<Value> = accounts
         .iter()
         .map(|(uid, provider, name)| json!({"uid":uid,"provider":provider,"name":name,"email":format!("{name}@example.com"),"picture":null}))
@@ -171,7 +171,7 @@ fn account_value(accounts: &[(&str, &str, &str)], current: Option<&str>) -> Valu
     json!({"current": list.iter().find(|a| Some(a["uid"].as_str().unwrap()) == current).cloned(), "accounts": list})
 }
 
-fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Value> {
+pub(super) fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Value> {
     let program =
         json!({"key":"pi", "name":"Pi", "icon":null, "tint":true, "tile":"#334455", "color":"#aabbcc", "shell":false, "agent":true});
     let mut values = BTreeMap::from([
@@ -210,7 +210,7 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
     values
 }
 
-fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
+pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
     let mut module = HostModule::new("h0x");
     // The agents knownAgents() finds: a test puts them under "knownAgentsList".
     let known_agents = values.remove("knownAgentsList").unwrap_or_else(|| json!([]));
@@ -658,7 +658,7 @@ fn a_mod_imports_only_the_runtime_s_own_modules_after_the_engine_bump(cx: &mut T
 
 // HyperOx (FX-A2): every kind of byte view a mod can hand to the host, built fresh on each call.
 // `ran` turns true if the host ever ran script while reading one (a getter or a proxy trap).
-const BYTE_VIEWS: &str = r#"
+pub(super) const BYTE_VIEWS: &str = r#"
 function views() {
   const ran = { value: false };
   const detached = new Uint8Array([1, 2, 3]);
@@ -703,7 +703,7 @@ function views() {
 }
 "#;
 /// The views of [`BYTE_VIEWS`] the host must copy, in order, with the bytes each holds at the call.
-const COPIED_VIEWS: [(&str, &[u8]); 7] = [
+pub(super) const COPIED_VIEWS: [(&str, &[u8]); 7] = [
     ("grown", &[1, 2, 0, 0, 5]),
     ("shrunk", &[1, 2]),
     ("offset", &[8, 7]),
@@ -713,9 +713,9 @@ const COPIED_VIEWS: [(&str, &[u8]); 7] = [
     ("trapped", &[7, 8, 9]),
 ];
 /// Views over a detached buffer, or out of bounds of a shrunk one: no bytes to borrow.
-const DETACHED_VIEWS: [&str; 2] = ["detached", "outOfBounds"];
+pub(super) const DETACHED_VIEWS: [&str; 2] = ["detached", "outOfBounds"];
 /// Not a Uint8Array at all, whatever a proxy claims.
-const FOREIGN_VIEWS: [&str; 3] = ["proxied", "signed", "plain"];
+pub(super) const FOREIGN_VIEWS: [&str; 3] = ["proxied", "signed", "plain"];
 
 // HyperOx (FX-A2): `TypedArray::as_bytes` is unsafe on the new engine, because the slice dies the
 // moment script runs. fs.writeFile reads a view's internal slots without running script (getters
@@ -1461,14 +1461,57 @@ fn editing_a_mod_many_times_keeps_one_cached_version_and_one_registration(cx: &m
     cx.run_until_parked();
 }
 
-struct Empty;
+// Two describes of one session whose every render counts itself in `n`, runs `body`, then shows the count.
+fn describe_twice_counting(cx: &mut TestAppContext, body: &str) -> [Result<String, String>; 2] {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), format!(
+        "import {{ View, div }} from 'gpui-kit'; let n = 0; export default class Panel extends View {{ render() {{ n += 1; {body} return div().child('attempt ' + n); }} }}"
+    )).unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let answers = window.update(cx, |_, window, cx| {
+        let mut session = DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), &staged.0, Policy::new(), window, cx).unwrap();
+        [(); 2].map(|_| session.describe(window, cx).map_err(|error| format!("{error:#}")))
+    }).unwrap();
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    answers
+}
+
+// The slow renders below never end by themselves, so only the sandbox's time limit stops them.
+#[gpui::test]
+fn a_describe_retries_a_render_the_sandbox_stopped(cx: &mut TestAppContext) {
+    let [first, _] = describe_twice_counting(cx, "while (n === 1) {}");
+    let tree = first.unwrap();
+    assert!(tree.contains("\"attempt 2\""), "{tree}");
+}
+
+#[gpui::test]
+fn a_describe_gives_up_after_five_stopped_renders(cx: &mut TestAppContext) {
+    let [first, second] = describe_twice_counting(cx, "while (n <= 5) {}");
+    let error = first.unwrap_err();
+    assert!(error.starts_with("interrupted"), "{error}");
+    let tree = second.unwrap();
+    assert!(tree.contains("\"attempt 6\""), "five attempts, then this one: {tree}");
+}
+
+#[gpui::test]
+fn a_describe_does_not_retry_a_script_error_that_mentions_interrupted(cx: &mut TestAppContext) {
+    let [first, second] = describe_twice_counting(cx, "if (n === 1) throw new Error('upload interrupted');");
+    let error = first.unwrap_err();
+    assert!(error.starts_with("upload interrupted"), "{error}");
+    let tree = second.unwrap();
+    assert!(tree.contains("\"attempt 2\""), "one attempt, then this one: {tree}");
+}
+
+pub(super) struct Empty;
 impl gpui::Render for Empty {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
         gpui::div()
     }
 }
 
-fn describe(
+pub(super) fn describe(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -1480,7 +1523,7 @@ fn describe(
     describe_with_values(cx, staged, entry, fixture(populated, props, update), setup)
 }
 
-fn describe_with_values(
+pub(super) fn describe_with_values(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -1511,7 +1554,7 @@ fn describe_with_values(
     result
 }
 
-fn props() -> Value {
+pub(super) fn props() -> Value {
     json!({"overlay":"o1","pane":"p1","terminal":"t1","space":"s1","tab":"pane","target":{"pane":"p1","terminal":"t1","id":"s1","space":"s1"},"title":"Fixture","value":"Name","message":"A prefilled message","command":{"name":"space.rename","args":{"id":"s1"}},"notification":{"title":"Finished","body":"Build done","action":{"name":"app.help"}},"action":"new"})
 }
 
@@ -1892,7 +1935,7 @@ fn option_key_settings_are_only_shown_on_macos(cx: &mut TestAppContext) {
 
 // Settings → Terminal's scrollback stepper with `person` as settings.json; `steps` presses − and +
 // on a copy of it and shows what each would write instead of the value.
-fn scrollback_stepper(cx: &mut TestAppContext, staged: &Staged, person: &Value, steps: bool) -> String {
+pub(super) fn scrollback_stepper(cx: &mut TestAppContext, staged: &Staged, person: &Value, steps: bool) -> String {
     let mut p = props();
     p["section"] = json!("look");
     let mut setup = "const look = this.look.bind(this); this.look = (t, cx) => { this.person = PERSON; return look(t, cx); };".to_owned();
@@ -1950,7 +1993,7 @@ fn scrollback_stepper_shows_the_count_with_thousands_separators(cx: &mut TestApp
 
 // Settings → Remote (any page runs init) with settings.json holding `file` (None: missing), after a stepper
 // press that sets scrollback_lines to 2000. Returns the page and every write made.
-fn press_stepper_with_settings_file(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>) -> (String, Vec<(String, String)>) {
+pub(super) fn press_stepper_with_settings_file(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>) -> (String, Vec<(String, String)>) {
     let path = "/fixture/app/settings.json";
     let replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([]));
     let files: Vec<(&str, &str)> = file.map(|f| (path, f)).into_iter().collect();
@@ -2005,12 +2048,12 @@ fn keep_awake_toggle_creates_a_missing_core_config(cx: &mut TestAppContext) {
     assert_eq!(c.writes, vec![("/fixture/.config/h0x-core/config.toml".to_string(), "keep_awake = true\n".to_string())]);
 }
 
-const CORE_CONFIG: &str = "/fixture/.config/h0x-core/config.toml";
+pub(super) const CORE_CONFIG: &str = "/fixture/.config/h0x-core/config.toml";
 
 // Settings → Terminal with core's config.toml holding `file` (None: missing) and writes checked against
 // what was read, as the host checks them. `refusals` script reads and writes of that file by host function;
 // `setup` runs after init. The keep-awake toggle's id carries its state: `st-keep-awake-on` / `-off`.
-fn keep_awake_page(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, refusals: &[(&str, &[Option<&str>])], setup: &str) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn keep_awake_page(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, refusals: &[(&str, &[Option<&str>])], setup: &str) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     {
         let mut c = calls.borrow_mut();
@@ -2031,7 +2074,7 @@ fn keep_awake_page(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>,
 
 // Presses the toggle to `on` once the page is up (its own read of the file is left out so the
 // scripted reads belong to the press).
-fn keep_awake_press(on: bool) -> String {
+pub(super) fn keep_awake_press(on: bool) -> String {
     format!("this.loadKeepAwake = async () => {{}}; this.setKeepAwake({on}, cx);")
 }
 
@@ -2373,13 +2416,13 @@ fn settings_info_buttons_open_only_allowed_links_and_feedback_is_coming_soon(cx:
     assert_eq!(notes, [&json!({"title":"The feedback forum is coming soon.","level":"info"})], "feedback shows only the notice, never an error: {:?}", c.effects);
 }
 
-fn info_account_tree(cx: &mut TestAppContext, staged: &Staged, account: Value, setup: Option<&str>) -> String {
+pub(super) fn info_account_tree(cx: &mut TestAppContext, staged: &Staged, account: Value, setup: Option<&str>) -> String {
     let mut values = info_values();
     values.insert("account".into(), account);
     describe_with_values(cx, staged, "frame/settings", values, setup).unwrap()
 }
 
-fn profile_values(account: Value) -> BTreeMap<String, Value> {
+pub(super) fn profile_values(account: Value) -> BTreeMap<String, Value> {
     let mut p = props();
     p["section"] = json!("profile");
     let mut values = fixture(true, p, updates("current", "current"));
@@ -2387,7 +2430,7 @@ fn profile_values(account: Value) -> BTreeMap<String, Value> {
     values
 }
 
-fn profile_tree(cx: &mut TestAppContext, staged: &Staged, account: Value, setup: Option<&str>) -> String {
+pub(super) fn profile_tree(cx: &mut TestAppContext, staged: &Staged, account: Value, setup: Option<&str>) -> String {
     describe_with_values(cx, staged, "frame/settings", profile_values(account), setup).unwrap()
 }
 
@@ -2420,7 +2463,7 @@ fn pane_menu_offers_copy_and_paste_that_run_the_terminal_commands(cx: &mut TestA
     }
 }
 
-fn agents_fixture() -> Value {
+pub(super) fn agents_fixture() -> Value {
     json!([
         {"key":"claude","name":"Claude Code","icon":"icons/claude.svg","tint":false,"run":["claude"],"slot":1,"custom":false,"installed":true},
         {"key":"codex","name":"Codex","icon":"icons/codex.svg","tint":false,"run":["codex"],"slot":2,"custom":false,"installed":false},
@@ -2429,7 +2472,7 @@ fn agents_fixture() -> Value {
     ])
 }
 
-fn agents_values() -> BTreeMap<String, Value> {
+pub(super) fn agents_values() -> BTreeMap<String, Value> {
     let mut p = props();
     p["section"] = json!("agents");
     let mut values = fixture(true, p, updates("current", "current"));
@@ -2501,10 +2544,10 @@ fn agents_page_lists_the_slots_with_keys_commands_and_who_can_be_edited(cx: &mut
     assert!(!tree.contains("ag-pi"), "an agent in no slot and not the person's own is not listed: {tree}");
 }
 
-const AGENTS_FILE: &str = "/fixture/app/programs.json";
+pub(super) const AGENTS_FILE: &str = "/fixture/app/programs.json";
 
 // Fills the form as a person would and saves, then describes the page.
-fn agents_save(name: &str, command: &str) -> String {
+pub(super) fn agents_save(name: &str, command: &str) -> String {
     format!(
         "this.press = (_e, cx) => {{ this.ag.open(null, cx); this.ag.name.set_value({}); this.ag.command.set_value({}); this.press = (_e, cx) => this.ag.save(cx); }};",
         serde_json::to_string(name).unwrap(),
@@ -2631,7 +2674,7 @@ fn welcome_names_the_real_guide_path_under_a_moved_home(cx: &mut TestAppContext)
     assert!(trees[0].contains("Read ~/app/AGENTS.md,"), "{}", trees[0]);
 }
 
-fn press_button(id: &str) -> String {
+pub(super) fn press_button(id: &str) -> String {
     format!("const real = this.button.bind(this); this.button = (t, id, label, onClick) => {{ if (id === '{id}') this.press = onClick; return real(t, id, label, onClick); }};")
 }
 
@@ -2895,12 +2938,12 @@ fn settings_profile_without_a_name_shows_the_email_and_without_either_says_accou
 }
 
 // The Remote page with the bridge answering `ls`, and `account` replaced.
-fn describe_remote_account(cx: &mut TestAppContext, staged: &Staged, account: Value, ls: Value) -> String {
+pub(super) fn describe_remote_account(cx: &mut TestAppContext, staged: &Staged, account: Value, ls: Value) -> String {
     describe_remote_account_themed(cx, staged, account, ls, &[])
 }
 
 // The same, with some theme colours replaced (a light theme, say).
-fn describe_remote_account_themed(cx: &mut TestAppContext, staged: &Staged, account: Value, ls: Value, colors: &[(&str, &str)]) -> String {
+pub(super) fn describe_remote_account_themed(cx: &mut TestAppContext, staged: &Staged, account: Value, ls: Value, colors: &[(&str, &str)]) -> String {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies = remote_replies(ls, json!([])).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     let mut p = props();
@@ -3253,7 +3296,7 @@ fn settings_profile_ids_carry_an_odd_uid_whole(cx: &mut TestAppContext) {
 }
 
 // The letter in the avatar of the Profile header (`st-acct-avatar`).
-fn profile_initial(tree: &str) -> String {
+pub(super) fn profile_initial(tree: &str) -> String {
     let lines: Vec<&str> = tree.lines().collect();
     let at = lines
         .iter()
@@ -3335,7 +3378,7 @@ fn logo_menu_signed_out_offers_sign_in_that_opens_settings_profile(cx: &mut Test
 // `entry` with settings.json in `values`' app home holding `settings` (None: missing) and `setup` run after its
 // init. A press is what `setup` leaves in `this.press`: a timer runs it with a live cx, as a click would. Describes
 // the entry once its tasks have finished, then again after each of `presses` presses; returns each description.
-fn describe_pressing(
+pub(super) fn describe_pressing(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -3349,7 +3392,7 @@ fn describe_pressing(
 
 // `describe_pressing` with more files on the disk (path, text).
 #[allow(clippy::too_many_arguments)]
-fn describe_pressing_files(
+pub(super) fn describe_pressing_files(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -3364,7 +3407,7 @@ fn describe_pressing_files(
 
 // `describe_pressing_files` where `replies` (a core or exec command line prefix, its reply) are answered too.
 #[allow(clippy::too_many_arguments)]
-fn describe_pressing_replying(
+pub(super) fn describe_pressing_replying(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -3407,14 +3450,14 @@ fn describe_pressing_replying(
     (trees, calls)
 }
 
-fn info_values() -> BTreeMap<String, Value> {
+pub(super) fn info_values() -> BTreeMap<String, Value> {
     let mut p = props();
     p["section"] = json!("info");
     fixture(true, p, updates("current", "current"))
 }
 
 // The written settings.json files, each read back as JSON.
-fn written(calls: &Rc<RefCell<Calls>>, path: &str) -> Vec<Value> {
+pub(super) fn written(calls: &Rc<RefCell<Calls>>, path: &str) -> Vec<Value> {
     let c = calls.borrow();
     c.writes
         .iter()
@@ -3425,7 +3468,7 @@ fn written(calls: &Rc<RefCell<Calls>>, path: &str) -> Vec<Value> {
         .collect()
 }
 
-const ANALYTICS_SWITCH_PRESS: &str = "const toggle = this.toggle.bind(this); \
+pub(super) const ANALYTICS_SWITCH_PRESS: &str = "const toggle = this.toggle.bind(this); \
     this.toggle = (t, id, on, onClick) => { if (id === 'st-analytics') this.press = onClick; return toggle(t, id, on, onClick); };";
 
 #[gpui::test]
@@ -3467,7 +3510,7 @@ fn settings_analytics_switch_never_overwrites_a_settings_file_it_could_not_read(
 }
 
 // Keeps the desktop notifications switch's click and names it by its state: st-desktop-notice-on or -off.
-const DESKTOP_NOTICE_PRESS: &str = "const toggle = this.toggle.bind(this); \
+pub(super) const DESKTOP_NOTICE_PRESS: &str = "const toggle = this.toggle.bind(this); \
     this.toggle = (t, id, on, onClick, asTag) => { if (id !== 'st-desktop-notice') return toggle(t, id, on, onClick, asTag); \
     this.press = onClick; return toggle(t, id + (on ? '-on' : '-off'), on, onClick, asTag); };";
 
@@ -3534,14 +3577,14 @@ fn settings_desktop_notifications_switch_never_overwrites_a_settings_file_it_cou
     }
 }
 
-fn modes_values() -> BTreeMap<String, Value> {
+pub(super) fn modes_values() -> BTreeMap<String, Value> {
     let mut p = props();
     p["section"] = json!("modes");
     fixture(true, p, updates("current", "current"))
 }
 
 // Keeps the Token Saver switch's click and names the switch by its state: st-token-saver-on or -off.
-const TOKEN_SAVER_PRESS: &str = "const toggle = this.toggle.bind(this); \
+pub(super) const TOKEN_SAVER_PRESS: &str = "const toggle = this.toggle.bind(this); \
     this.toggle = (t, id, on, onClick, asTag) => { if (id !== 'st-token-saver') return toggle(t, id, on, onClick, asTag); \
     this.press = onClick; return toggle(t, on ? 'st-token-saver-on' : 'st-token-saver-off', on, onClick, asTag); };";
 
@@ -3582,9 +3625,9 @@ fn settings_0x_modes_page_renders_token_saver_on_for_the_default_person_and_off_
 }
 
 // Opens the 0x Modes page from another one, as a nav click does.
-const OPEN_MODES: &str = "this.press = (_e, cx) => this.openSection('modes', cx);";
+pub(super) const OPEN_MODES: &str = "this.press = (_e, cx) => this.openSection('modes', cx);";
 
-fn gate_stats_reply(code: i64, stdout: &str) -> Value {
+pub(super) fn gate_stats_reply(code: i64, stdout: &str) -> Value {
     json!({"code": code, "stdout": stdout, "stderr": ""})
 }
 
@@ -3647,7 +3690,7 @@ fn settings_0x_modes_refresh_asks_the_core_again_and_shows_the_new_total(cx: &mu
 }
 
 // The `gate stats --json` calls the core was asked.
-fn gate_stats_calls(calls: &Rc<RefCell<Calls>>) -> usize {
+pub(super) fn gate_stats_calls(calls: &Rc<RefCell<Calls>>) -> usize {
     calls.borrow().cores.iter().filter(|c| *c == &["gate", "stats", "--json"]).count()
 }
 
@@ -3777,7 +3820,7 @@ fn settings_profile_live_saved_refreshes_while_shown_and_stops_when_left(cx: &mu
 
 // Settings opened on `section` with the window shown or hidden, described `presses` + 1 times 150 ms apart:
 // every core and exec call it made, each as one line.
-fn settings_poll_calls(cx: &mut TestAppContext, staged: &Staged, section: &str, visible: bool, presses: usize) -> Vec<String> {
+pub(super) fn settings_poll_calls(cx: &mut TestAppContext, staged: &Staged, section: &str, visible: bool, presses: usize) -> Vec<String> {
     let mut p = props();
     p["section"] = json!(section);
     let mut values = fixture(true, p, updates("current", "current"));
@@ -3797,7 +3840,7 @@ fn settings_poll_calls(cx: &mut TestAppContext, staged: &Staged, section: &str, 
     c.cores.iter().map(|a| a.join(" ")).chain(c.execs.iter().map(|a| format!("exec {}", a.join(" ")))).collect()
 }
 
-const POLLED_SECTIONS: [&str; 5] = ["remote", "machines", "modes", "security", "profile"];
+pub(super) const POLLED_SECTIONS: [&str; 5] = ["remote", "machines", "modes", "security", "profile"];
 
 // Minimized or hidden: about 10.5 s on each polled page asks the core nothing past what opening the page asked.
 #[gpui::test]
@@ -3969,7 +4012,7 @@ fn settings_token_saver_clicked_twice_before_it_redraws_writes_one_state_only(cx
 }
 
 // Names the Smart routing switch by its state (st-smart-routing-on or -off) and keeps its click.
-const SMART_ROUTING_PRESS: &str = "const toggle = this.toggle.bind(this); \
+pub(super) const SMART_ROUTING_PRESS: &str = "const toggle = this.toggle.bind(this); \
     this.toggle = (t, id, on, onClick, asTag) => { if (id !== 'st-smart-routing') return toggle(t, id, on, onClick, asTag); \
     this.press = onClick; return toggle(t, on ? 'st-smart-routing-on' : 'st-smart-routing-off', on, onClick, asTag); };";
 
@@ -4136,8 +4179,8 @@ fn settings_smart_routing_reads_an_unreadable_settings_file_as_the_default_perso
     }
 }
 
-const ANALYTICS_TITLE: &str = "How HyperOx handles your data (beta)";
-const ANALYTICS_ABOUT: [&str; 3] = [
+pub(super) const ANALYTICS_TITLE: &str = "How HyperOx handles your data (beta)";
+pub(super) const ANALYTICS_ABOUT: [&str; 3] = [
     "During the beta, HyperOx sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email.",
     "After the beta we plan to move data collection to zero-knowledge proofs.",
     "You can turn this off any time with the switch above, or by email (see the Privacy Policy). Failure reports stay on so we can fix crashes and update problems.",
@@ -4260,8 +4303,8 @@ fn machines_page_keeps_the_mobile_app_block_on_a_white_card_when_machines_fail_o
     }
 }
 
-const FOUND_VIA_QUESTION: &str = "How did you find HyperOx?";
-const FOUND_VIA: [(&str, &str, &str); 6] = [
+pub(super) const FOUND_VIA_QUESTION: &str = "How did you find HyperOx?";
+pub(super) const FOUND_VIA: [(&str, &str, &str); 6] = [
     ("w-found-friend", "Friend", "friend"),
     ("w-found-x", "X / Twitter", "x"),
     ("w-found-github", "GitHub", "github"),
@@ -4271,7 +4314,7 @@ const FOUND_VIA: [(&str, &str, &str); 6] = [
 ];
 
 // The welcome on its last page, pressing its button `id`.
-fn welcome_pressing(id: &str) -> String {
+pub(super) fn welcome_pressing(id: &str) -> String {
     format!(
         "this.page = 4; const button = this.button.bind(this); \
         this.button = (t, id, label, primary, onClick, icon) => {{ if (id === '{id}') this.press = onClick; return button(t, id, label, primary, onClick, icon); }};"
@@ -4360,7 +4403,7 @@ fn welcome_shows_state_tags_key_hints_and_the_lowercase_beta_tag(cx: &mut TestAp
     assert!(!tree.contains("BETA"), "{tree}");
     // A toggle turns that row's tag to [off]: with files off, "off" shows and "on" still shows for the others.
     assert!(trees[1].contains("text \"off\"") && trees[1].contains("text \"on\""), "{}", trees[1]);
-    // Page 2 says where each machine is with a tag (the fixture has one listed, so the button is Next, not Not now); page 1 hints the zoom keys and folds "Coming from h0x?".
+    // Page 2 says where each machine is with a tag (the fixture has one listed, so the button is Next, not Not now); page 1 hints the zoom keys and folds "Moving from the h0x terminal app".
     let (trees, _) = describe_pressing(cx, &staged, "frame/welcome", values(), None, "this.page = 2;", 0);
     assert!(trees[0].contains("text \"here\"") && trees[0].contains("text \"online\"") && trees[0].contains("text \"next\""), "{}", trees[0]);
     let (trees, _) = describe_pressing(cx, &staged, "frame/welcome", values(), None, "", 0);
@@ -4371,7 +4414,7 @@ fn welcome_shows_state_tags_key_hints_and_the_lowercase_beta_tag(cx: &mut TestAp
 
 // The welcome's OpenCode card on page 3; `press` runs at the test's press, once the card has been drawn (the
 // press timer can fire before the first page-3 render).
-fn welcome_opencode(press: &str) -> String {
+pub(super) fn welcome_opencode(press: &str) -> String {
     format!(
         "this.page = 3; const segment = this.segment.bind(this); \
         this.segment = (t, items, now, onPick) => {{ if (items[0][1] === 'No') this.pick = onPick; return segment(t, items, now, onPick); }}; \
@@ -4497,7 +4540,7 @@ fn welcome_appearance_and_answer_edit_settings_json_in_a_windows_app_home_and_ke
 }
 
 // A scripted rejection of a read or write (`Calls::refusals`), or a stale `expected` under `Calls::cas`.
-fn refused(calls: &Rc<RefCell<Calls>>, name: &str, first: &Value, text: Option<Value>, expected: Option<Value>) -> Option<String> {
+pub(super) fn refused(calls: &Rc<RefCell<Calls>>, name: &str, first: &Value, text: Option<Value>, expected: Option<Value>) -> Option<String> {
     if name != "readTextFile" && name != "writeTextFile" {
         return None;
     }
@@ -4518,7 +4561,7 @@ fn refused(calls: &Rc<RefCell<Calls>>, name: &str, first: &Value, text: Option<V
 }
 
 // The scripted answer to a `core` or `writeTextFile` call, recording it; None when nothing is scripted.
-fn scripted(calls: &Rc<RefCell<Calls>>, name: &str, first: &Value, text: Option<Value>) -> Option<Value> {
+pub(super) fn scripted(calls: &Rc<RefCell<Calls>>, name: &str, first: &Value, text: Option<Value>) -> Option<Value> {
     let mut c = calls.borrow_mut();
     if c.replies.is_empty() {
         return None;
@@ -4561,12 +4604,12 @@ fn scripted(calls: &Rc<RefCell<Calls>>, name: &str, first: &Value, text: Option<
 }
 
 // The Remote page as it looks once its tasks have finished: `replies` answer core, `setup` runs after init.
-fn describe_remote(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_remote(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str) -> (String, Rc<RefCell<Calls>>) {
     describe_remote_in(cx, staged, replies, setup, "/fixture/app")
 }
 
 // The Remote page with the app folder at `app_home`.
-fn describe_remote_in(
+pub(super) fn describe_remote_in(
     cx: &mut TestAppContext,
     staged: &Staged,
     replies: &[(&str, Value)],
@@ -4577,7 +4620,7 @@ fn describe_remote_in(
 }
 
 // The Remote page with `files` already on disk.
-fn describe_remote_with(
+pub(super) fn describe_remote_with(
     cx: &mut TestAppContext,
     staged: &Staged,
     replies: &[(&str, Value)],
@@ -4593,7 +4636,7 @@ fn describe_remote_with(
 }
 
 // Settings → `section` with `calls` prepared by the caller, once its tasks have finished.
-fn describe_settings_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, section: &str, setup: &str, app_home: &str) -> String {
+pub(super) fn describe_settings_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, section: &str, setup: &str, app_home: &str) -> String {
     let mut p = props();
     p["section"] = json!(section);
     let mut values = fixture(true, p, updates("current", "current"));
@@ -4616,7 +4659,7 @@ fn describe_settings_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<R
 }
 
 // `entry` on the populated fixture with `props`, once its tasks have finished: `replies` answer core and exec.
-fn describe_scripted(cx: &mut TestAppContext, staged: &Staged, entry: &str, props: Value, replies: &[(&str, Value)]) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_scripted(cx: &mut TestAppContext, staged: &Staged, entry: &str, props: Value, replies: &[(&str, Value)]) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies = replies.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     let policy = Policy::new()
@@ -4635,7 +4678,7 @@ fn describe_scripted(cx: &mut TestAppContext, staged: &Staged, entry: &str, prop
     (tree, calls)
 }
 
-fn git_ok(stdout: &str) -> Value {
+pub(super) fn git_ok(stdout: &str) -> Value {
     json!({"code":0, "stdout":stdout, "stderr":""})
 }
 
@@ -4695,20 +4738,20 @@ fn changes_panel_diffs_never_run_external_diff_textconv_or_fsmonitor(cx: &mut Te
     }
 }
 
-fn bridge_ls(identities: Value, locked: bool, token: &str) -> Value {
+pub(super) fn bridge_ls(identities: Value, locked: bool, token: &str) -> Value {
     core_ok(json!({"identities":identities, "locked":locked, "telegram_token":token}))
 }
 
-fn login_status(enabled: bool, user: Option<&str>, recovery_left: u32) -> Value {
+pub(super) fn login_status(enabled: bool, user: Option<&str>, recovery_left: u32) -> Value {
     core_ok(json!({"enabled":enabled, "user":user, "created_ms":user.map(|_| 1700000000000i64), "recovery_left":recovery_left}))
 }
 
 // The core's refusal of `bridge login`, as `--json` prints it.
-fn login_refused(code: &str) -> Value {
+pub(super) fn login_refused(code: &str) -> Value {
     json!({"code":1, "stdout":"", "stderr":json!({"error":code, "message":format!("core says {code}")}).to_string()})
 }
 
-fn login_set_reply() -> Value {
+pub(super) fn login_set_reply() -> Value {
     core_ok(json!({
         "user":"vijay", "password":"abcde-fghjk-mnpqr-stuvw",
         "otpauth":"otpauth://totp/HyperOx:vijay?secret=JBSWY3DPEHPK3PXP&issuer=HyperOx",
@@ -4718,11 +4761,11 @@ fn login_set_reply() -> Value {
     }))
 }
 
-fn login_calls(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
+pub(super) fn login_calls(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
     calls.borrow().cores.iter().filter(|a| a.get(..2) == Some(&["bridge".to_string(), "login".to_string()][..]) && a.get(2).map(String::as_str) != Some("status")).cloned().collect()
 }
 
-fn remote_replies(ls: Value, terminals: Value) -> Vec<(&'static str, Value)> {
+pub(super) fn remote_replies(ls: Value, terminals: Value) -> Vec<(&'static str, Value)> {
     vec![
         ("bridge ls", ls),
         ("bridge login status", login_status(false, None, 0)),
@@ -4914,14 +4957,14 @@ fn settings_remote_token_is_never_written_when_the_leftover_cannot_be_removed(cx
 }
 
 // The Remote page's replies with the web panel running and `core read h0x-bridge-web` printing `stdout`.
-fn web_replies(stdout: &str) -> Vec<(&'static str, Value)> {
+pub(super) fn web_replies(stdout: &str) -> Vec<(&'static str, Value)> {
     let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), json!([{"name":"h0x-bridge-web", "state":"live"}]));
     replies.push(("read h0x-bridge-web", json!({"code":0, "stdout":stdout, "stderr":""})));
     replies
 }
 
 // The `core` calls that start a terminal.
-fn starts(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
+pub(super) fn starts(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
     calls.borrow().cores.iter().filter(|a| a.first().map(String::as_str) == Some("run")).cloned().collect()
 }
 
@@ -5007,7 +5050,7 @@ fn settings_remote_token_file_sits_in_a_windows_app_home(cx: &mut TestAppContext
 }
 
 // The Remote page after `ms` more of the clock (its timers run), as describe_remote.
-fn describe_remote_after(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str, ms: u64) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_remote_after(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str, ms: u64) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies = replies.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     let mut p = props();
@@ -5030,7 +5073,7 @@ fn describe_remote_after(cx: &mut TestAppContext, staged: &Staged, replies: &[(&
 }
 
 // What the token box's "change" handler records (main.js), a second ago: the pause is over.
-const TOKEN_PASTED: &str = "this.tokenAt = Date.now() - 1000;";
+pub(super) const TOKEN_PASTED: &str = "this.tokenAt = Date.now() - 1000;";
 
 #[gpui::test]
 fn settings_remote_token_saves_itself_after_the_pause_only_when_it_has_the_token_shape(cx: &mut TestAppContext) {
@@ -5340,12 +5383,12 @@ fn settings_remote_stopping_a_bridge_that_is_gone_shows_why(cx: &mut TestAppCont
 
 // EP-A1: the "Pair phone" view. The running panel's ready line carries PAIR_READY (a 1-module QR, 45 px wide);
 // `bridge pair --transport web --link --json` answers with PAIR_FRESH (a 3-module QR, 55 px wide).
-const PAIR_READY: &str = "http://10.0.0.2:7000/#t=ready";
-const PAIR_FRESH: &str = "http://10.0.0.2:7000/#t=fresh";
-const PAIR_LINK_ARGS: [&str; 6] = ["bridge", "pair", "--transport", "web", "--link", "--json"];
+pub(super) const PAIR_READY: &str = "http://10.0.0.2:7000/#t=ready";
+pub(super) const PAIR_FRESH: &str = "http://10.0.0.2:7000/#t=fresh";
+pub(super) const PAIR_LINK_ARGS: [&str; 6] = ["bridge", "pair", "--transport", "web", "--link", "--json"];
 
 // The Remote page's replies with the web panel running (its ready line `ready`) or stopped; `pair` answers `--link`.
-fn pair_replies_with(running: bool, ready: &str, pair: Option<Value>) -> Vec<(&'static str, Value)> {
+pub(super) fn pair_replies_with(running: bool, ready: &str, pair: Option<Value>) -> Vec<(&'static str, Value)> {
     let mut replies = if running { web_replies(ready) } else { remote_replies(bridge_ls(json!([]), false, "set"), json!([])) };
     replies.push(("bridge qr", core_ok(json!({"size":1, "rows":["1"]}))));
     replies.push(("run", core_ok(json!({}))));
@@ -5355,21 +5398,21 @@ fn pair_replies_with(running: bool, ready: &str, pair: Option<Value>) -> Vec<(&'
     replies
 }
 
-fn pair_replies(running: bool, pair: Option<Value>) -> Vec<(&'static str, Value)> {
+pub(super) fn pair_replies(running: bool, pair: Option<Value>) -> Vec<(&'static str, Value)> {
     pair_replies_with(running, &format!("{{\"url\":\"http://10.0.0.2:7000\",\"pair\":\"{PAIR_READY}\"}}\n"), pair)
 }
 
 // A fresh one-time code as `bridge pair --link --json` answers it, expiring at `expires` (epoch ms).
-fn fresh_code(expires: Value) -> Value {
+pub(super) fn fresh_code(expires: Value) -> Value {
     core_ok(json!({"link":PAIR_FRESH, "qr":{"size":3, "rows":["101", "010", "111"]}, "expires_ms":expires}))
 }
 
-fn signed_in() -> Value {
+pub(super) fn signed_in() -> Value {
     account_value(&[("u1", "google.com", "vijay")], Some("u1"))
 }
 
 // Presses each button of `ids` once, in order, as clicks would; `double` presses each twice in one frame (a double-click).
-fn press_each(ids: &[&str], double: bool) -> String {
+pub(super) fn press_each(ids: &[&str], double: bool) -> String {
     let press = if double { "(e, cx) => { onClick(e, cx); onClick(e, cx); }" } else { "onClick" };
     format!(
         "const realButton = this.button.bind(this); const want = {}; \
@@ -5379,7 +5422,7 @@ fn press_each(ids: &[&str], double: bool) -> String {
 }
 
 // Settings → `section` as `account`, with `setup` and the presses it arranges; the descriptions before and after each press.
-fn describe_pair(
+pub(super) fn describe_pair(
     cx: &mut TestAppContext,
     staged: &Staged,
     section: &str,
@@ -5397,24 +5440,24 @@ fn describe_pair(
 }
 
 // Every `bridge pair` call; each one must be the web `--link` form.
-fn link_calls(calls: &Rc<RefCell<Calls>>) -> usize {
+pub(super) fn link_calls(calls: &Rc<RefCell<Calls>>) -> usize {
     let c = calls.borrow();
     let pairs: Vec<&Vec<String>> = c.cores.iter().filter(|a| a.get(..2) == Some(&["bridge".to_string(), "pair".to_string()][..])).collect();
     assert!(pairs.iter().all(|a| **a == PAIR_LINK_ARGS), "{pairs:?}");
     pairs.len()
 }
 
-fn kills(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
+pub(super) fn kills(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
     calls.borrow().cores.iter().filter(|a| a.first().map(String::as_str) == Some("kill")).cloned().collect()
 }
 
-fn id_line<'a>(tree: &'a str, id: &str) -> &'a str {
+pub(super) fn id_line<'a>(tree: &'a str, id: &str) -> &'a str {
     let quoted = format!("\"{id}\"");
     tree.lines().find(|l| l.contains(&quoted)).unwrap_or_else(|| panic!("no {id}: {tree}"))
 }
 
 // The QR box of the pairing view and the grid under it.
-fn pair_qr(tree: &str) -> (&str, &str) {
+pub(super) fn pair_qr(tree: &str) -> (&str, &str) {
     let lines: Vec<&str> = tree.lines().collect();
     let at = lines.iter().position(|l| l.contains("\"st-r-pair-qr\"")).unwrap_or_else(|| panic!("no QR: {tree}"));
     let grid = *lines[at + 1..].iter().find(|l| l.contains(".w[Number(")).unwrap_or_else(|| panic!("no grid: {tree}"));
@@ -5422,7 +5465,7 @@ fn pair_qr(tree: &str) -> (&str, &str) {
 }
 
 // The lines of the pairing view, from its heading to Back.
-fn pair_view_lines(tree: &str) -> Vec<&str> {
+pub(super) fn pair_view_lines(tree: &str) -> Vec<&str> {
     let lines: Vec<&str> = tree.lines().collect();
     let lan = lines.iter().position(|l| l.contains("\"st-r-pair-reach-lan\"")).unwrap_or_else(|| panic!("{tree}"));
     let start = lines[..lan].iter().rposition(|l| l.contains("Pair phone")).unwrap_or_else(|| panic!("{tree}"));
@@ -5430,7 +5473,7 @@ fn pair_view_lines(tree: &str) -> Vec<&str> {
     lines[start.saturating_sub(2)..=(back + 1).min(lines.len() - 1)].to_vec()
 }
 
-fn solid_bg() -> String {
+pub(super) fn solid_bg() -> String {
     format!(".bg[Str({})]", fixture(true, props(), updates("current", "current"))["theme"]["solid"])
 }
 
@@ -5744,7 +5787,7 @@ fn pair_start_and_show_qr_runs_the_existing_start_once_with_the_chosen_path(cx: 
     }
 }
 
-fn stale_shell_replies() -> Vec<(&'static str, Value)> {
+pub(super) fn stale_shell_replies() -> Vec<(&'static str, Value)> {
     let shell = json!([{"name":"h0x-bridge-web", "state":"live", "argv":["powershell.exe", "-NoLogo"]}]);
     let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), shell);
     replies.push(("kill", core_ok(json!({}))));
@@ -5753,7 +5796,7 @@ fn stale_shell_replies() -> Vec<(&'static str, Value)> {
     replies
 }
 
-fn core_verbs(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
+pub(super) fn core_verbs(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
     calls.borrow().cores.iter().filter_map(|a| a.first().cloned()).filter(|v| ["kill", "rm", "run"].contains(&v.as_str())).collect()
 }
 
@@ -5804,11 +5847,11 @@ fn pair_gives_up_after_thirty_seconds_and_try_again_replaces_the_panel(cx: &mut 
 
 // QR-WAIT edge cases. The (upper-cased) heading of the Phone / web panel section says whether the wait clock is unset ("none"),
 // the one the scenario recorded in `this.firstWait` ("kept"), or a newer one ("new").
-const WAIT_SHOWN: &str = "const realHeading = this.heading.bind(this); \
+pub(super) const WAIT_SHOWN: &str = "const realHeading = this.heading.bind(this); \
     this.heading = (t, text) => realHeading(t, text === 'Phone / web panel' ? `${text} [wait ${this.webWaitAt === 0 ? 'none' : this.webWaitAt === this.firstWait ? 'kept' : 'new'}]` : text);";
 
 // The Remote page, signed in, kept open: its timers run as the test advances the clock.
-fn remote_live(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str) -> (gpui::WindowHandle<Empty>, DescriptionSession, Rc<RefCell<Calls>>) {
+pub(super) fn remote_live(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value)], setup: &str) -> (gpui::WindowHandle<Empty>, DescriptionSession, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies = replies.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     let mut p = props();
@@ -5829,17 +5872,17 @@ fn remote_live(cx: &mut TestAppContext, staged: &Staged, replies: &[(&str, Value
     (window, session, calls)
 }
 
-fn live_tree(cx: &mut TestAppContext, window: gpui::WindowHandle<Empty>, session: &mut DescriptionSession) -> String {
+pub(super) fn live_tree(cx: &mut TestAppContext, window: gpui::WindowHandle<Empty>, session: &mut DescriptionSession) -> String {
     window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap()
 }
 
 // The panel's ready line, as `core read h0x-bridge-web` prints it once the link is there.
-fn ready_read() -> Value {
+pub(super) fn ready_read() -> Value {
     json!({"code":0, "stdout":format!("{{\"url\":\"http://10.0.0.2:7000\",\"pair\":\"{PAIR_READY}\"}}\n"), "stderr":""})
 }
 
 // The Remote page's replies with `terminals` listed and every start, kill and rm answered.
-fn terminal_replies(terminals: Value) -> Vec<(&'static str, Value)> {
+pub(super) fn terminal_replies(terminals: Value) -> Vec<(&'static str, Value)> {
     let mut replies = remote_replies(bridge_ls(json!([]), false, "set"), terminals);
     replies.push(("read h0x-bridge-web", json!({"code":0, "stdout":"", "stderr":""})));
     replies.push(("kill", core_ok(json!({}))));
@@ -6142,7 +6185,7 @@ fn qr_wait_kill_and_rm_errors_do_not_block_the_fresh_start(cx: &mut TestAppConte
 }
 
 // TUNNEL-DAY: a tunnel start asks the core for its longest life: exactly one `--for 1440` (the core accepts 1..=1440), before `--yes`.
-fn assert_tunnel_for_a_day(argv: &[String], what: &str) {
+pub(super) fn assert_tunnel_for_a_day(argv: &[String], what: &str) {
     let fors: Vec<usize> = argv.iter().enumerate().filter(|(_, a)| *a == "--for").map(|(i, _)| i).collect();
     assert_eq!(fors.len(), 1, "{what}: exactly one --for: {argv:?}");
     let at = fors[0];
@@ -6157,7 +6200,7 @@ fn assert_tunnel_for_a_day(argv: &[String], what: &str) {
     assert!(!argv.iter().any(|a| a == "--lan" || a == "--tailscale" || a == "--via"), "{what}: one reach only: {argv:?}");
 }
 
-fn assert_no_for(argv: &[String], what: &str) {
+pub(super) fn assert_no_for(argv: &[String], what: &str) {
     assert!(!argv.iter().any(|a| a == "--for" || a == "1440"), "{what}: only a tunnel start carries --for: {argv:?}");
 }
 
@@ -6937,28 +6980,28 @@ fn a_working_kept_sub_agent_under_an_idle_parent_shows_one_busy_verb_on_its_sub_
 // The files panel's editing: the real mod under a wrapper that takes commands from the test,
 // with the disk, the writes and the core calls faked and recorded.
 #[derive(Default)]
-struct FilesDisk {
-    files: BTreeMap<String, String>,
-    fail: Option<String>,
-    read_fail: Option<String>,
-    send_code: i64,
-    reads: Vec<Value>,
-    writes: Vec<(String, String, Value)>,
-    sends: Vec<Vec<String>>,
-    commands: std::collections::VecDeque<String>,
-    notes: Vec<String>,
-    opens: Vec<(String, Value)>,
+pub(super) struct FilesDisk {
+    pub(super) files: BTreeMap<String, String>,
+    pub(super) fail: Option<String>,
+    pub(super) read_fail: Option<String>,
+    pub(super) send_code: i64,
+    pub(super) reads: Vec<Value>,
+    pub(super) writes: Vec<(String, String, Value)>,
+    pub(super) sends: Vec<Vec<String>>,
+    pub(super) commands: std::collections::VecDeque<String>,
+    pub(super) notes: Vec<String>,
+    pub(super) opens: Vec<(String, Value)>,
     /// `exec` calls except folder listings: program, arguments, options.
-    execs: Vec<(String, Vec<String>, Value)>,
+    pub(super) execs: Vec<(String, Vec<String>, Value)>,
     /// What a folder's listing script finds, by folder path: (`d` or `f`, name).
-    listing: BTreeMap<String, Vec<(char, String)>>,
+    pub(super) listing: BTreeMap<String, Vec<(char, String)>>,
     /// What the next create calls answer, in order: `Ok((code, stderr))`, or `Err` to reject; none left is success.
-    create_results: std::collections::VecDeque<Result<(i64, String), String>>,
+    pub(super) create_results: std::collections::VecDeque<Result<(i64, String), String>>,
     /// Windows said OK to a PowerShell create but no file appeared: the listing never gains the new name.
-    lose_creates: bool,
+    pub(super) lose_creates: bool,
 }
 
-const FILES_SCENARIO: &str = r#"
+pub(super) const FILES_SCENARIO: &str = r#"
 import Real from './mods/files/main.js';
 import { command, note } from 'fixture';
 import { EditorState } from 'gpui-base';
@@ -7005,20 +7048,20 @@ export default class Scenario extends Real {
 }
 "#;
 
-fn files_disk(files: &[(&str, &str)]) -> Rc<RefCell<FilesDisk>> {
+pub(super) fn files_disk(files: &[(&str, &str)]) -> Rc<RefCell<FilesDisk>> {
     Rc::new(RefCell::new(FilesDisk {
         files: files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect(),
         ..Default::default()
     }))
 }
 
-fn files_values(agents: Value) -> BTreeMap<String, Value> {
+pub(super) fn files_values(agents: Value) -> BTreeMap<String, Value> {
     let mut values = fixture(true, props(), updates("current", "current"));
     values.insert("agents".into(), agents);
     values
 }
 
-fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<FilesDisk>>) -> HostModule {
+pub(super) fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<FilesDisk>>) -> HostModule {
     let mut module = HostModule::new("h0x");
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
@@ -7121,14 +7164,14 @@ fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<FilesDisk>>) -
     })
 }
 
-struct FilesMounted(gpui::Entity<gpui_shell::ShellRoot>);
+pub(super) struct FilesMounted(pub(super) gpui::Entity<gpui_shell::ShellRoot>);
 impl gpui::Render for FilesMounted {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
         self.0.clone()
     }
 }
 
-fn mount_files(
+pub(super) fn mount_files(
     cx: &mut TestAppContext,
     staged: &Staged,
     values: BTreeMap<String, Value>,
@@ -7161,24 +7204,24 @@ fn mount_files(
     (visual, runtime, root)
 }
 
-fn files_wait(visual: &mut gpui::VisualTestContext, ms: u64) {
+pub(super) fn files_wait(visual: &mut gpui::VisualTestContext, ms: u64) {
     visual.executor().advance_clock(std::time::Duration::from_millis(ms));
     visual.run_until_parked();
 }
 
 // Hands the scenario one command; its poll timer runs it within the 50 ms advanced here.
-fn files_step(visual: &mut gpui::VisualTestContext, disk: &Rc<RefCell<FilesDisk>>, command: &str) {
+pub(super) fn files_step(visual: &mut gpui::VisualTestContext, disk: &Rc<RefCell<FilesDisk>>, command: &str) {
     disk.borrow_mut().commands.push_back(command.into());
     files_wait(visual, 50);
 }
 
-fn files_state(visual: &mut gpui::VisualTestContext, disk: &Rc<RefCell<FilesDisk>>) -> Value {
+pub(super) fn files_state(visual: &mut gpui::VisualTestContext, disk: &Rc<RefCell<FilesDisk>>) -> Value {
     files_step(visual, disk, "state");
     serde_json::from_str(disk.borrow().notes.last().expect("the scenario reports its state")).unwrap()
 }
 
 // Focuses the open editor with a click into its body (below the header), then types.
-fn files_type(visual: &mut gpui::VisualTestContext, text: &str) {
+pub(super) fn files_type(visual: &mut gpui::VisualTestContext, text: &str) {
     visual.update(|window, cx| {
         window.activate_window();
         window.draw(cx).clear(cx)
@@ -7188,21 +7231,21 @@ fn files_type(visual: &mut gpui::VisualTestContext, text: &str) {
     visual.simulate_input(text);
 }
 
-fn files_keys(visual: &mut gpui::VisualTestContext, keys: &str) {
+pub(super) fn files_keys(visual: &mut gpui::VisualTestContext, keys: &str) {
     visual.update(|window, cx| window.draw(cx).clear(cx));
     visual.simulate_keystrokes(keys);
 }
 
-fn files_writes(disk: &Rc<RefCell<FilesDisk>>) -> Vec<(String, String, Value)> {
+pub(super) fn files_writes(disk: &Rc<RefCell<FilesDisk>>) -> Vec<(String, String, Value)> {
     disk.borrow().writes.clone()
 }
 
-fn files_sends(disk: &Rc<RefCell<FilesDisk>>) -> Vec<Vec<String>> {
+pub(super) fn files_sends(disk: &Rc<RefCell<FilesDisk>>) -> Vec<Vec<String>> {
     disk.borrow().sends.iter().filter(|a| a.first().map(String::as_str) == Some("send")).cloned().collect()
 }
 
 // The calls that make a file or a folder (not listings, git or anything else).
-fn files_creates(disk: &Rc<RefCell<FilesDisk>>) -> Vec<(String, Vec<String>, Value)> {
+pub(super) fn files_creates(disk: &Rc<RefCell<FilesDisk>>) -> Vec<(String, Vec<String>, Value)> {
     disk.borrow()
         .execs
         .iter()
@@ -7214,15 +7257,15 @@ fn files_creates(disk: &Rc<RefCell<FilesDisk>>) -> Vec<(String, Vec<String>, Val
         .collect()
 }
 
-fn files_note(list: &str) -> String {
+pub(super) fn files_note(list: &str) -> String {
     format!("HyperOx: the user edited {list} in the editor. Re-read before changing it.")
 }
 
-fn idle_agent() -> Value {
+pub(super) fn idle_agent() -> Value {
     json!([{"address":"idle1","space":"s1","status":"idle"}])
 }
 
-fn describe_files(
+pub(super) fn describe_files(
     cx: &mut TestAppContext,
     staged: &Staged,
     values: BTreeMap<String, Value>,
@@ -7659,10 +7702,10 @@ fn files_panel_creates_in_a_windows_folder_with_spaces_and_on_a_remote_machine(c
 }
 
 // The one script every POSIX create runs; the name only ever arrives as "$1".
-const FILES_CREATE_SH: &str = r#"if [ "$2" = folder ]; then mkdir "$1"; else set -C; : > "$1"; fi"#;
+pub(super) const FILES_CREATE_SH: &str = r#"if [ "$2" = folder ]; then mkdir "$1"; else set -C; : > "$1"; fi"#;
 
 // The PowerShell `-Command` that makes the folder `full`: one single-quoted literal, every quote ('‘’‚‛) doubled.
-fn files_create_ps_folder(full: &str) -> String {
+pub(super) fn files_create_ps_folder(full: &str) -> String {
     let quoted: String = full
         .chars()
         .flat_map(|c| if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') { vec![c, c] } else { vec![c] })
@@ -7671,7 +7714,7 @@ fn files_create_ps_folder(full: &str) -> String {
 }
 
 // Values for a space (and its pane) in `root`, in a Windows window when `windows`.
-fn files_values_in(root: &str, windows: bool) -> BTreeMap<String, Value> {
+pub(super) fn files_values_in(root: &str, windows: bool) -> BTreeMap<String, Value> {
     let mut values = files_values(idle_agent());
     if windows {
         values.insert("window".into(), json!({"platform":"windows","titlebar":"none","fullscreen":false,"buttons":false}));
@@ -7683,7 +7726,7 @@ fn files_values_in(root: &str, windows: bool) -> BTreeMap<String, Value> {
 }
 
 // New Folder in the root (Collapse All first forgets the last selection), named `name`.
-fn files_new_root_folder(visual: &mut gpui::VisualTestContext, disk: &Rc<RefCell<FilesDisk>>, name: &str) {
+pub(super) fn files_new_root_folder(visual: &mut gpui::VisualTestContext, disk: &Rc<RefCell<FilesDisk>>, name: &str) {
     files_step(visual, disk, "collapse");
     files_step(visual, disk, "newfolder");
     files_step(visual, disk, &format!("submit {name}"));
@@ -8619,23 +8662,23 @@ fn files_panel_note_leaves_out_a_name_that_sanitises_to_nothing(cx: &mut TestApp
 }
 
 #[derive(Default)]
-struct SessionsHost {
+pub(super) struct SessionsHost {
     // `h0x-core session <verb>` answers, by verb; anything else fails with code 1.
-    replies: BTreeMap<String, Value>,
-    cores: Vec<Vec<String>>,
-    execs: Vec<Value>,
-    effects: Vec<(String, Vec<Value>)>,
-    shared: BTreeMap<String, Value>,
+    pub(super) replies: BTreeMap<String, Value>,
+    pub(super) cores: Vec<Vec<String>>,
+    pub(super) execs: Vec<Value>,
+    pub(super) effects: Vec<(String, Vec<Value>)>,
+    pub(super) shared: BTreeMap<String, Value>,
     // panes, terminals and tree; tab.new and terminal.open add a pane ("rp<n>") as the app would.
-    live: BTreeMap<String, Value>,
-    made: usize,
-    focus: Option<String>,
+    pub(super) live: BTreeMap<String, Value>,
+    pub(super) made: usize,
+    pub(super) focus: Option<String>,
     // The app never shows the panes it is asked for (a restore that times out).
-    stuck: bool,
+    pub(super) stuck: bool,
 }
 
 impl SessionsHost {
-    fn apply(&mut self, command: &str, args: &Value) {
+    pub(super) fn apply(&mut self, command: &str, args: &Value) {
         let tab = match command {
             "pane.focus" => {
                 self.focus = args["pane"].as_str().map(str::to_owned);
@@ -8720,7 +8763,7 @@ impl SessionsHost {
     }
 
     // The core's record of the terminal a command started: its argv (a plain shell: bash), an agent's label.
-    fn record_terminal(&mut self, n: usize, args: &Value) {
+    pub(super) fn record_terminal(&mut self, n: usize, args: &Value) {
         let argv = args.get("argv").cloned().filter(|a| a.as_array().is_some_and(|a| !a.is_empty())).unwrap_or_else(|| json!(["bash"]));
         // The word, or quoted inside a PowerShell line.
         let words: Vec<&str> = argv.as_array().unwrap().iter().filter_map(Value::as_str).collect();
@@ -8734,7 +8777,7 @@ impl SessionsHost {
     }
 
     // trees(): a new tab is a new block; terminal.open splits the focused pane along `place` (an existing parent on that axis takes it).
-    fn grow_tree(&mut self, command: &str, args: &Value, pane: &Value, focused: Option<&str>) {
+    pub(super) fn grow_tree(&mut self, command: &str, args: &Value, pane: &Value, focused: Option<&str>) {
         let block = block(pane["pane"].as_str().unwrap(), pane["terminal"].as_str().unwrap());
         let active = self.live.get("spaces").and_then(Value::as_array).and_then(|s| s.iter().find(|s| s["active"] == json!(true))).and_then(|s| s["id"].as_str().map(str::to_owned));
         if command == "tab.new" {
@@ -8772,7 +8815,7 @@ impl SessionsHost {
 }
 
 // Takes the block `target` out of `node`; a container left with one child is that child.
-fn remove_node(node: &mut Value, target: &str) {
+pub(super) fn remove_node(node: &mut Value, target: &str) {
     let Some(children) = node["children"].as_array_mut() else { return };
     children.retain(|c| c["id"].as_str() != Some(target));
     for c in children.iter_mut() {
@@ -8785,7 +8828,7 @@ fn remove_node(node: &mut Value, target: &str) {
 }
 
 // Puts `new` beside the block `target` along `axis` in `node`, as layout.rs split does; false if `target` is not in it.
-fn split_node(node: &mut Value, target: &str, axis: &str, new: &Value, id: &str) -> bool {
+pub(super) fn split_node(node: &mut Value, target: &str, axis: &str, new: &Value, id: &str) -> bool {
     if node["type"] == "block" {
         return false;
     }
@@ -8803,7 +8846,7 @@ fn split_node(node: &mut Value, target: &str, axis: &str, new: &Value, id: &str)
     children.iter_mut().any(|c| split_node(c, target, axis, new, id))
 }
 
-fn sessions_host(replies: &[(&str, Value)], shared: &[(&str, Value)]) -> Rc<RefCell<SessionsHost>> {
+pub(super) fn sessions_host(replies: &[(&str, Value)], shared: &[(&str, Value)]) -> Rc<RefCell<SessionsHost>> {
     Rc::new(RefCell::new(SessionsHost {
         replies: replies.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
         shared: shared.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
@@ -8811,16 +8854,16 @@ fn sessions_host(replies: &[(&str, Value)], shared: &[(&str, Value)]) -> Rc<RefC
     }))
 }
 
-fn core_ok(stdout: Value) -> Value {
+pub(super) fn core_ok(stdout: Value) -> Value {
     json!({"code":0, "stdout":stdout.to_string(), "stderr":""})
 }
 
-fn core_error(kind: &str) -> Value {
+pub(super) fn core_error(kind: &str) -> Value {
     json!({"code":1, "stdout":"", "stderr":json!({"error":{"kind":kind, "message":format!("fixture {kind}"), "hint":""}}).to_string()})
 }
 
 // One active space on `machine` (null: this computer) in `folder`.
-fn sessions_values(machine: Value, folder: &str, platform: &str) -> BTreeMap<String, Value> {
+pub(super) fn sessions_values(machine: Value, folder: &str, platform: &str) -> BTreeMap<String, Value> {
     let mut values = fixture(false, props(), updates("current", "current"));
     values.insert("spaces".into(), json!([{"id":"s1","index":1,"name":"Here","named":true,"folder":folder,"machine":machine,"branch":null,"active":true,"status":null,"tabs":[]}]));
     values.insert("window".into(), json!({"platform":platform,"titlebar":"none","buttons":true,"maximized":false,"fullscreen":false,"active":true}));
@@ -8829,7 +8872,7 @@ fn sessions_values(machine: Value, folder: &str, platform: &str) -> BTreeMap<Str
 }
 
 // The shipped layout with its side panel shown or hidden, on its `active` tab.
-fn panel_layout(hidden: bool, active: &str) -> Value {
+pub(super) fn panel_layout(hidden: bool, active: &str) -> Value {
     fn walk(n: &mut Value, hidden: bool, active: &str) {
         if n["id"] == "panel" {
             n["hidden"] = json!(hidden);
@@ -8846,7 +8889,7 @@ fn panel_layout(hidden: bool, active: &str) -> Value {
     layout
 }
 
-fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefCell<SessionsHost>>) -> HostModule {
+pub(super) fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefCell<SessionsHost>>) -> HostModule {
     let mut module = HostModule::new("h0x");
     for name in ["panes", "terminals", "tree", "trees", "layout", "spaces"] {
         let value = values.remove(name).unwrap_or(Value::Null);
@@ -8900,7 +8943,7 @@ fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefCell<Session
 }
 
 // Loads `entry` (with `setup` run after its init) and lets its tasks finish; it keeps running.
-fn load_sessions(
+pub(super) fn load_sessions(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -8926,7 +8969,7 @@ fn load_sessions(
 }
 
 // Moves the clock `ms` forward in 50 ms steps, letting every task finish at each.
-fn advance(cx: &mut TestAppContext, ms: u64) {
+pub(super) fn advance(cx: &mut TestAppContext, ms: u64) {
     for _ in 0..ms / 50 {
         cx.executor().advance_clock(std::time::Duration::from_millis(50));
         cx.run_until_parked();
@@ -8934,7 +8977,7 @@ fn advance(cx: &mut TestAppContext, ms: u64) {
 }
 
 // Loads `entry` (with `setup` run after its init), lets its tasks finish, then describes it.
-fn describe_sessions(
+pub(super) fn describe_sessions(
     cx: &mut TestAppContext,
     staged: &Staged,
     entry: &str,
@@ -8950,12 +8993,12 @@ fn describe_sessions(
     tree
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
 // A session as the panel holds it, for scenarios that act on one directly.
-fn session_target(on: Option<&str>, folder: &str, agent: &str, id: &str, path: &str) -> String {
+pub(super) fn session_target(on: Option<&str>, folder: &str, agent: &str, id: &str, path: &str) -> String {
     let mark = json!([on, folder, agent, id]).to_string();
     format!(
         "this.target = {{ agent: {}, id: {}, path: {}, title: 'Fixture', mark: {}, mine: {{}} }}; this.space = {{ id: 's1', on: {}, folder: {} }};",
@@ -8963,7 +9006,7 @@ fn session_target(on: Option<&str>, folder: &str, agent: &str, id: &str, path: &
     )
 }
 
-const MINUTE: u64 = 60_000;
+pub(super) const MINUTE: u64 = 60_000;
 
 #[gpui::test]
 fn sessions_panel_puts_pinned_first_hides_hidden_and_counts_what_it_shows(cx: &mut TestAppContext) {
@@ -9035,7 +9078,7 @@ fn sessions_panel_asks_core_only_while_it_is_shown(cx: &mut TestAppContext) {
 
 // The cx a view is given, with each notify through it (or through the cx its
 // tasks and timers get) reported to `seen`.
-const COUNTED: &str = r#"
+pub(super) const COUNTED: &str = r#"
 const counted = (c, seen) => ({
   ...c,
   notify: (...a) => { seen(); return c.notify(...a); },
@@ -9050,7 +9093,7 @@ const counted = (c, seen) => ({
 
 // Entry "probe": `body` (a `class Probe extends Real`, Real being the shipped
 // `entry`) reports what it saw with setShared("probe", ...).
-fn write_probe(staged: &Staged, entry: &str, body: &str) {
+pub(super) fn write_probe(staged: &Staged, entry: &str, body: &str) {
     std::fs::create_dir_all(staged.0.join("probe")).unwrap();
     std::fs::write(
         staged.0.join("probe").join("main.js"),
@@ -9466,12 +9509,12 @@ fn sessions_menu_dialog_and_space_count_render(cx: &mut TestAppContext) {
     assert!(tree.contains("space-sessions-s1") && !tree.contains("space-sessions-s2"), "{tree}");
 }
 
-fn block(pane: &str, terminal: &str) -> Value {
+pub(super) fn block(pane: &str, terminal: &str) -> Value {
     json!({"id":pane, "type":"block", "content":{"terminal":terminal}})
 }
 
 // Space s1 as tree() gives it: "Agents" is t1 beside (t2 over t3); the second tab is t4 beside a mod pane.
-fn layout_values(machine: Value, folder: &str, platform: &str, cwd: &str) -> BTreeMap<String, Value> {
+pub(super) fn layout_values(machine: Value, folder: &str, platform: &str, cwd: &str) -> BTreeMap<String, Value> {
     let mut values = sessions_values(machine, folder, platform);
     let tree = json!({"id":"s1", "tabs":[
         {"id":"tb1", "name":"Agents", "root":{"id":"c1", "type":"row", "children":[block("p1", "t1"), {"id":"c2", "type":"column", "children":[block("p2", "t2"), block("p3", "t3")]}]}},
@@ -9493,7 +9536,7 @@ fn layout_values(machine: Value, folder: &str, platform: &str, cwd: &str) -> BTr
     values
 }
 
-fn session_list() -> Value {
+pub(super) fn session_list() -> Value {
     let now = now_ms();
     core_ok(json!({"sessions":[
         {"agent":"claude", "id":"a2", "title":"New", "last_used":now - MINUTE, "path":"/p/a2.jsonl"},
@@ -9502,11 +9545,11 @@ fn session_list() -> Value {
     ]}))
 }
 
-fn runs(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
+pub(super) fn runs(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
     host.borrow().effects.iter().filter(|(n, _)| n == "run").map(|(_, a)| json!(a)).collect()
 }
 
-fn toasts(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
+pub(super) fn toasts(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
     host.borrow().effects.iter().filter(|(n, _)| n == "notify").map(|(_, a)| a[0]["title"].clone()).collect()
 }
 
@@ -9514,7 +9557,7 @@ fn toasts(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
 
 // The saved tabs of space s1 in `layout_values`: "Agents" is t1 beside (t2 over t3); the second tab is t4. Each pane keeps
 // its core address; agent panes the agent, argv and newest unused session; shell panes their argv.
-fn saved_tabs(cwd: &str) -> Value {
+pub(super) fn saved_tabs(cwd: &str) -> Value {
     json!([
         {"name":"Agents", "root":{"split":"right", "children":[
             {"agent":"claude", "session":"a2", "argv":["claude"], "cwd":cwd, "terminal":"t1"},
@@ -9528,48 +9571,48 @@ fn saved_tabs(cwd: &str) -> Value {
 }
 
 // A workspace as the dialog stores it (and `open` takes it).
-fn ws_item(id: &str, name: &str, folder: &str, tabs: Value) -> Value {
+pub(super) fn ws_item(id: &str, name: &str, folder: &str, tabs: Value) -> Value {
     json!({"id":id, "name":name, "created":1, "saved":1, "active":0, "spaces":[{"name":"Here", "machine":null, "folder":folder, "activeTab":0, "tabs":tabs}]})
 }
 
 // The same on another machine and under another space name.
-fn ws_on(id: &str, name: &str, machine: Value, space: &str, folder: &str, tabs: Value) -> Value {
+pub(super) fn ws_on(id: &str, name: &str, machine: Value, space: &str, folder: &str, tabs: Value) -> Value {
     let mut item = ws_item(id, name, folder, tabs);
     item["spaces"][0]["machine"] = machine;
     item["spaces"][0]["name"] = json!(space);
     item
 }
 
-fn ws_store(items: &[Value]) -> Value {
+pub(super) fn ws_store(items: &[Value]) -> Value {
     json!({"version":2, "items":items})
 }
 
 // `machines()` with this computer and `cloud` connected.
-fn with_cloud(values: &mut BTreeMap<String, Value>) {
+pub(super) fn with_cloud(values: &mut BTreeMap<String, Value>) {
     values.insert("machines".into(), json!([{"name":null, "layout":"ready"}, {"name":"cloud", "layout":"ready"}]));
 }
 
-fn notes(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
+pub(super) fn notes(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
     host.borrow().effects.iter().filter(|(n, _)| n == "notify").map(|(_, a)| a[0].clone()).collect()
 }
 
-fn one_tab(cwd: &str) -> Value {
+pub(super) fn one_tab(cwd: &str) -> Value {
     json!([{"name":"", "root":{"cwd":cwd}}])
 }
 
-fn describe_ws(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, host: &Rc<RefCell<SessionsHost>>, setup: &str) -> String {
+pub(super) fn describe_ws(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, host: &Rc<RefCell<SessionsHost>>, setup: &str) -> String {
     describe_sessions(cx, staged, "mods/workspaces", values, host, setup)
 }
 
-fn run_names(host: &Rc<RefCell<SessionsHost>>) -> Vec<String> {
+pub(super) fn run_names(host: &Rc<RefCell<SessionsHost>>) -> Vec<String> {
     runs(host).iter().map(|r| r[0].as_str().unwrap_or_default().to_owned()).collect()
 }
 
-fn stored_items(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
+pub(super) fn stored_items(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
     host.borrow().shared.get("workspaces").and_then(|w| w["items"].as_array().cloned()).unwrap_or_default()
 }
 
-fn closed(host: &Rc<RefCell<SessionsHost>>) -> bool {
+pub(super) fn closed(host: &Rc<RefCell<SessionsHost>>) -> bool {
     host.borrow().effects.iter().any(|(n, _)| n == "closeOverlay")
 }
 
@@ -9883,7 +9926,7 @@ fn workspaces_dialog_is_as_tall_as_its_rows_and_shows_its_empty_text(cx: &mut Te
 }
 
 // Two spaces on two machines: s1 (this computer; tabs tb1 and tb2) and s2 on `cloud` (tb3 an agent, tb4 shown), s2 shown.
-fn window_values() -> BTreeMap<String, Value> {
+pub(super) fn window_values() -> BTreeMap<String, Value> {
     let mut values = sessions_values(Value::Null, "/fixture/project", "linux");
     with_cloud(&mut values);
     values.insert("spaces".into(), json!([
@@ -10014,19 +10057,19 @@ fn workspaces_an_older_one_space_save_still_restores_and_a_damaged_new_one_is_dr
 // ---- Workspaces v2 (ADR-095): edge cases of the whole-window save and restore ----
 
 // A saved space of a whole-window workspace, its first tab shown.
-fn ws_space(name: &str, machine: Value, folder: &str, tabs: Value) -> Value {
+pub(super) fn ws_space(name: &str, machine: Value, folder: &str, tabs: Value) -> Value {
     json!({"name":name, "machine":machine, "folder":folder, "activeTab":0, "tabs":tabs})
 }
 
 // A window with no space open, on `platform`.
-fn empty_window(platform: &str) -> BTreeMap<String, Value> {
+pub(super) fn empty_window(platform: &str) -> BTreeMap<String, Value> {
     let mut values = sessions_values(Value::Null, "/none", platform);
     values.insert("spaces".into(), json!([]));
     values
 }
 
 // A window of `n` spaces on this computer: space i is "S<i>" in /s<i> with one shell tab; space `shown` is shown.
-fn many_spaces(n: usize, shown: usize) -> BTreeMap<String, Value> {
+pub(super) fn many_spaces(n: usize, shown: usize) -> BTreeMap<String, Value> {
     let mut values = sessions_values(Value::Null, "/s0", "linux");
     let spaces: Vec<Value> = (0..n)
         .map(|i| json!({"id":format!("s{i}"),"index":(i + 1),"name":format!("S{i}"),"named":true,"folder":format!("/s{i}"),"machine":null,"branch":null,"active":(i == shown),"status":null,"tabs":[{"id":format!("tb{i}"),"active":true}]}))
@@ -10042,7 +10085,7 @@ fn many_spaces(n: usize, shown: usize) -> BTreeMap<String, Value> {
 }
 
 // Two spaces on the same folder of this computer: s1 "A1" (t1 in tb1) and s2 "A2" (t2 in tb2), s2 shown.
-fn twin_values() -> BTreeMap<String, Value> {
+pub(super) fn twin_values() -> BTreeMap<String, Value> {
     let mut values = sessions_values(Value::Null, "/a", "linux");
     values.insert("spaces".into(), json!([
         {"id":"s1","index":1,"name":"A1","named":true,"folder":"/a","machine":null,"branch":null,"active":false,"status":null,"tabs":[{"id":"tb1","active":true}]},
@@ -10058,14 +10101,14 @@ fn twin_values() -> BTreeMap<String, Value> {
 }
 
 // What `twin_values` saves.
-fn twin_saved() -> Value {
+pub(super) fn twin_saved() -> Value {
     json!([
         {"name":"A1", "machine":null, "folder":"/a", "activeTab":0, "tabs":[{"name":"", "root":{"cwd":"/a", "argv":["bash"], "terminal":"t1"}}]},
         {"name":"A2", "machine":null, "folder":"/a", "activeTab":0, "tabs":[{"name":"", "root":{"cwd":"/a/web", "argv":["bash"], "terminal":"t2"}}]}
     ])
 }
 
-fn never_closes(host: &Rc<RefCell<SessionsHost>>) -> bool {
+pub(super) fn never_closes(host: &Rc<RefCell<SessionsHost>>) -> bool {
     run_names(host).iter().all(|n| !n.contains("close"))
 }
 
@@ -10379,7 +10422,7 @@ fn workspaces_restore_resumes_a_session_once_across_spaces(cx: &mut TestAppConte
 }
 
 // What a restore makes of this item in an empty window: A (one tab), B (two tabs, the first split) and B's shown tab 0.
-fn pair_item() -> Value {
+pub(super) fn pair_item() -> Value {
     json!({"id":"w1", "name":"Pair", "created":5, "saved":7, "active":1, "spaces":[
         {"name":"A", "machine":null, "folder":"/a", "activeTab":0, "tabs":[{"name":"", "root":{"cwd":"/a", "argv":["bash"], "terminal":"x1"}}]},
         {"name":"B", "machine":null, "folder":"/b", "activeTab":0, "tabs":[
@@ -10389,7 +10432,7 @@ fn pair_item() -> Value {
     ]})
 }
 
-fn bare_window() -> BTreeMap<String, Value> {
+pub(super) fn bare_window() -> BTreeMap<String, Value> {
     let mut values = sessions_values(Value::Null, "/none", "linux");
     values.insert("spaces".into(), json!([]));
     values
@@ -10439,7 +10482,7 @@ fn workspaces_two_spaces_on_one_folder_come_back_once_and_the_second_restore_fin
 }
 
 // Space s1 on /a with one tab showing terminal t9 (htop, in /a/web).
-fn open_tab_values(argv: Value, cwd: &str) -> BTreeMap<String, Value> {
+pub(super) fn open_tab_values(argv: Value, cwd: &str) -> BTreeMap<String, Value> {
     let mut values = sessions_values(Value::Null, "/a", "linux");
     values.insert("spaces".into(), json!([{"id":"s1","index":1,"name":"Here","named":true,"folder":"/a","machine":null,"branch":null,"active":true,"status":null,"tabs":[{"id":"tb1","active":true}]}]));
     values.insert("trees".into(), json!([{"id":"s1", "tabs":[{"id":"tb1", "name":"", "root":block("p1", "t9")}]}]));
@@ -10473,7 +10516,7 @@ fn workspaces_a_tab_with_a_stale_address_counts_as_open_when_shape_program_and_f
 }
 
 // Space s1 on /a whose one tab shows terminal t9, a pane the core brought back after a restart: it keeps the agent's label.
-fn lost_agent_values(program: Value, argv: Value) -> BTreeMap<String, Value> {
+pub(super) fn lost_agent_values(program: Value, argv: Value) -> BTreeMap<String, Value> {
     let mut values = open_tab_values(argv.clone(), "/a");
     values.insert("terminals".into(), json!([{"address":"t9", "argv":argv, "labels":{"h0x.agent":"claude"}, "state":"live", "program":program}]));
     values
@@ -10506,7 +10549,7 @@ fn workspaces_an_agent_pane_the_core_brought_back_as_a_shell_is_restarted_not_co
 }
 
 // `powershell_line` for words without spaces or quotes (src/programs.rs builds it: the program, then each argument quoted).
-fn ps_line(words: &[&str]) -> String {
+pub(super) fn ps_line(words: &[&str]) -> String {
     let args = words[1..].iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(", ");
     format!(
         "& {{ $PSNativeCommandArgumentPassing = 'Legacy'; $p = '{}'; $a = @({args}{}",
@@ -10857,7 +10900,7 @@ fn workspaces_import_the_sessions_panels_saved_layouts_once_up_to_the_limit(cx: 
     assert!(!host.borrow().shared.contains_key("workspaces") && host.borrow().shared["workspaces.imported"] == json!(true));
 }
 
-fn mark_key() -> String {
+pub(super) fn mark_key() -> String {
     json!([null, "/fixture/project", "claude", "a1"]).to_string()
 }
 
@@ -10964,7 +11007,7 @@ fn sessions_resume_all_agents_replaces_each_stale_agent_pane_once_per_session(cx
 }
 
 // One local claude session "a1" titled "Fix the build" in /fixture/project.
-fn one_session() -> Value {
+pub(super) fn one_session() -> Value {
     core_ok(json!({"sessions":[{"agent":"claude", "id":"a1", "title":"Fix the build", "last_used":now_ms() - MINUTE, "path":"/p/a1.jsonl"}]}))
 }
 
@@ -11224,7 +11267,7 @@ fn terminal_menu_offers_pane_items_only_for_a_pane_in_a_tab_and_never_on_a_sessi
 }
 
 // A pane menu on t1 (or a palette) with t1's labels set to `labels`.
-fn resume_values(labels: Value) -> BTreeMap<String, Value> {
+pub(super) fn resume_values(labels: Value) -> BTreeMap<String, Value> {
     let mut p = props();
     p["tab"] = json!("pane");
     p["target"] = json!({"pane":"p1", "terminal":"t1"});
@@ -11290,7 +11333,7 @@ fn palette_auto_resume_flips_the_focused_terminal_and_offers_nothing_without_one
 }
 
 // A pane menu or palette on `address` with its record set to `status` and `program`.
-fn restart_values(address: &str, status: &str, program: Value) -> BTreeMap<String, Value> {
+pub(super) fn restart_values(address: &str, status: &str, program: Value) -> BTreeMap<String, Value> {
     let mut values = resume_values(json!({}));
     let terminals = values.get_mut("terminals").unwrap().as_array_mut().unwrap();
     if !terminals.iter().any(|t| t["address"] == address) {
@@ -11611,21 +11654,21 @@ fn tab_bar_adds_sessions_to_a_stored_panel_list_once(cx: &mut TestAppContext) {
 /// The disk, shared values and host effects the to-do panel (and the tab bar and settings
 /// around it) meet: writes reject a stale `expected` like the app's, reads refuse over 1 MiB.
 #[derive(Default)]
-struct TodoHost {
-    files: BTreeMap<String, String>,
-    writes: Vec<(String, String, Value)>,
-    removes: Vec<String>,
-    effects: Vec<(String, Vec<Value>)>,
-    shared: BTreeMap<String, Value>,
-    commands: std::collections::VecDeque<String>,
-    notes: Vec<String>,
+pub(super) struct TodoHost {
+    pub(super) files: BTreeMap<String, String>,
+    pub(super) writes: Vec<(String, String, Value)>,
+    pub(super) removes: Vec<String>,
+    pub(super) effects: Vec<(String, Vec<Value>)>,
+    pub(super) shared: BTreeMap<String, Value>,
+    pub(super) commands: std::collections::VecDeque<String>,
+    pub(super) notes: Vec<String>,
 }
 
-const TODO_LISTS: &str = "/fixture/app/todo/lists.md";
-const TODO_TASKS: &str = "/fixture/app/todo/tasks.md";
-const TODO_READ_FAIL: &str = "This list can't be read (over 1 MB or unreadable). It is left untouched and read-only.";
+pub(super) const TODO_LISTS: &str = "/fixture/app/todo/lists.md";
+pub(super) const TODO_TASKS: &str = "/fixture/app/todo/tasks.md";
+pub(super) const TODO_READ_FAIL: &str = "This list can't be read (over 1 MB or unreadable). It is left untouched and read-only.";
 
-const TODO_SCENARIO: &str = r#"
+pub(super) const TODO_SCENARIO: &str = r#"
 import Real from './mods/todo/main.js';
 import { command, note } from 'fixture';
 export default class Scenario extends Real {
@@ -11678,7 +11721,7 @@ export default class Scenario extends Real {
 }
 "#;
 
-fn todo_host(files: &[(&str, &str)], shared: &[(&str, Value)]) -> Rc<RefCell<TodoHost>> {
+pub(super) fn todo_host(files: &[(&str, &str)], shared: &[(&str, Value)]) -> Rc<RefCell<TodoHost>> {
     Rc::new(RefCell::new(TodoHost {
         files: files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect(),
         shared: shared.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
@@ -11686,7 +11729,7 @@ fn todo_host(files: &[(&str, &str)], shared: &[(&str, Value)]) -> Rc<RefCell<Tod
     }))
 }
 
-fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<TodoHost>>) -> HostModule {
+pub(super) fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<TodoHost>>) -> HostModule {
     let mut module = HostModule::new("h0x");
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
@@ -11760,7 +11803,7 @@ fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<TodoHost>>) -> 
     })
 }
 
-fn todo_policy(staged: &Staged, values: BTreeMap<String, Value>, host: &Rc<RefCell<TodoHost>>) -> Policy {
+pub(super) fn todo_policy(staged: &Staged, values: BTreeMap<String, Value>, host: &Rc<RefCell<TodoHost>>) -> Policy {
     static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
     let (commands, notes) = (host.clone(), host.clone());
     Policy::new()
@@ -11782,13 +11825,13 @@ fn todo_policy(staged: &Staged, values: BTreeMap<String, Value>, host: &Rc<RefCe
 }
 
 // The to-do panel driven by TODO_SCENARIO's commands.
-fn todo_root(staged: &Staged) -> PathBuf {
+pub(super) fn todo_root(staged: &Staged) -> PathBuf {
     std::fs::write(staged.0.join("main.js"), TODO_SCENARIO).unwrap();
     staged.0.clone()
 }
 
 // Loads the mod at `root` on `host` and lets its first tasks (the first load) finish.
-fn load_todo(
+pub(super) fn load_todo(
     cx: &mut TestAppContext,
     staged: &Staged,
     root: PathBuf,
@@ -11807,7 +11850,7 @@ fn load_todo(
 }
 
 // Hands the scenario one command; its 50 ms poll runs it and every write it starts finishes.
-fn todo_step(cx: &mut TestAppContext, host: &Rc<RefCell<TodoHost>>, command: &str) {
+pub(super) fn todo_step(cx: &mut TestAppContext, host: &Rc<RefCell<TodoHost>>, command: &str) {
     host.borrow_mut().commands.push_back(command.into());
     cx.executor().advance_clock(std::time::Duration::from_millis(50));
     cx.run_until_parked();
@@ -11815,7 +11858,7 @@ fn todo_step(cx: &mut TestAppContext, host: &Rc<RefCell<TodoHost>>, command: &st
 
 // A fresh report, never the one before: a "state" the sandbox cut off (see TODO_SCENARIO's `cut`)
 // notes nothing, so it is asked again.
-fn todo_state(cx: &mut TestAppContext, host: &Rc<RefCell<TodoHost>>) -> Value {
+pub(super) fn todo_state(cx: &mut TestAppContext, host: &Rc<RefCell<TodoHost>>) -> Value {
     let before = host.borrow().notes.len();
     for _ in 0..20 {
         todo_step(cx, host, "state");
@@ -11828,31 +11871,31 @@ fn todo_state(cx: &mut TestAppContext, host: &Rc<RefCell<TodoHost>>) -> Value {
     serde_json::from_str(host.notes.last().unwrap()).unwrap()
 }
 
-fn todo_describe(cx: &mut TestAppContext, window: gpui::WindowHandle<Empty>, mut session: DescriptionSession) -> String {
+pub(super) fn todo_describe(cx: &mut TestAppContext, window: gpui::WindowHandle<Empty>, mut session: DescriptionSession) -> String {
     let tree = window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap();
     window.update(cx, |_, window, _| window.remove_window()).unwrap();
     tree
 }
 
-fn todo_values() -> BTreeMap<String, Value> {
+pub(super) fn todo_values() -> BTreeMap<String, Value> {
     fixture(true, props(), updates("current", "current"))
 }
 
 // What was written to the tasks list, in order.
-fn todo_written(host: &Rc<RefCell<TodoHost>>) -> Vec<String> {
+pub(super) fn todo_written(host: &Rc<RefCell<TodoHost>>) -> Vec<String> {
     host.borrow().writes.iter().filter(|(p, _, _)| p == TODO_TASKS).map(|(_, t, _)| t.clone()).collect()
 }
 
-fn todo_effects(host: &Rc<RefCell<TodoHost>>, name: &str) -> Vec<Value> {
+pub(super) fn todo_effects(host: &Rc<RefCell<TodoHost>>, name: &str) -> Vec<Value> {
     host.borrow().effects.iter().filter(|(n, _)| n == name).map(|(_, a)| json!(a)).collect()
 }
 
-fn todo_celebrations(host: &Rc<RefCell<TodoHost>>) -> usize {
+pub(super) fn todo_celebrations(host: &Rc<RefCell<TodoHost>>) -> usize {
     todo_effects(host, "openOverlay").iter().filter(|a| a[0]["props"].get("celebrate").is_some()).count()
 }
 
 // The described lines of the element with this id and of everything inside it.
-fn todo_element(tree: &str, id: &str) -> Vec<String> {
+pub(super) fn todo_element(tree: &str, id: &str) -> Vec<String> {
     let lines: Vec<&str> = tree.lines().collect();
     let tag = format!(":id[Str({id:?})]");
     let at = lines.iter().position(|l| l.contains(&tag)).unwrap_or_else(|| panic!("no {id}: {tree}"));
@@ -12780,13 +12823,13 @@ fn todo_key_presses_tick_and_add_tasks_in_a_mounted_panel(cx: &mut TestAppContex
     assert_eq!(host.borrow().files[TODO_TASKS], "# Tasks\n- [ ] Bread\n- [ ] Milk\n- [ ] one\n- [x] two\n");
 }
 
-const TODO_WORK: &str = "/fixture/app/todo/work.md";
-const TODO_TWO_LISTS: &str = "- [Tasks](tasks.md)\n- [Work](work.md)\n";
-const TODO_WORK_TEXT: &str = "# Work\n- [ ] ship\n- [ ] test\n- [x] plan\n";
+pub(super) const TODO_WORK: &str = "/fixture/app/todo/work.md";
+pub(super) const TODO_TWO_LISTS: &str = "- [Tasks](tasks.md)\n- [Work](work.md)\n";
+pub(super) const TODO_WORK_TEXT: &str = "# Work\n- [ ] ship\n- [ ] test\n- [x] plan\n";
 
 // The to-do panel (TODO_SCENARIO) mounted with real input and holding the keyboard, its first load done. Keys,
 // typing and clicks reach the panel's own handlers, whose cx the runtime retires when the call ends.
-fn mount_todo(
+pub(super) fn mount_todo(
     cx: &mut TestAppContext,
     staged: &Staged,
     host: &Rc<RefCell<TodoHost>>,
@@ -12807,7 +12850,7 @@ fn mount_todo(
     (visual, runtime, shell)
 }
 
-fn todo_mounted_state(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>) -> Value {
+pub(super) fn todo_mounted_state(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>) -> Value {
     host.borrow_mut().commands.push_back("state".into());
     files_wait(visual, 50);
     serde_json::from_str(host.borrow().notes.last().expect("the scenario reports its state")).unwrap()
@@ -12816,7 +12859,7 @@ fn todo_mounted_state(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<To
 // The panel's elements carry no test selectors, so this clicks down a column 20 px in from its right edge (where the
 // confirm and new-index bars keep their right-hand button), from just under the 46 px header, until `landed` says a
 // click did something. Nothing else in that column takes a click above those bars. Each click meets a fresh frame.
-fn todo_click_right_column(visual: &mut gpui::VisualTestContext, landed: impl Fn() -> bool) -> gpui::Point<gpui::Pixels> {
+pub(super) fn todo_click_right_column(visual: &mut gpui::VisualTestContext, landed: impl Fn() -> bool) -> gpui::Point<gpui::Pixels> {
     let x = visual.update(|window, _| window.viewport_size().width) - gpui::px(20.);
     for y in (48..400).step_by(2) {
         let at = gpui::point(x, gpui::px(y as f32));
@@ -12830,7 +12873,7 @@ fn todo_click_right_column(visual: &mut gpui::VisualTestContext, landed: impl Fn
 }
 
 // After deleting the open list (index entry and file, once), the next list is open, editable and without an error.
-fn assert_tasks_list_deleted_once(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>) {
+pub(super) fn assert_tasks_list_deleted_once(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>) {
     files_wait(visual, 100);
     {
         let h = host.borrow();
@@ -13176,21 +13219,21 @@ fn todo_wide_rows_wrap_their_title_without_a_strike_and_collapsed_rows_keep_toda
 }
 
 // Presses the left button at `at` on a fresh frame; a `click_count` of 2 is the second press of a double click.
-fn todo_press(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, click_count: usize) {
+pub(super) fn todo_press(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, click_count: usize) {
     let (modifiers, button) = (gpui::Modifiers::none(), gpui::MouseButton::Left);
     visual.update(|window, cx| window.draw(cx).clear(cx));
     visual.simulate_event(gpui::MouseDownEvent { position: at, modifiers, button, click_count, first_mouse: false });
     visual.simulate_event(gpui::MouseUpEvent { position: at, modifiers, button, click_count });
 }
 
-fn todo_wide(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>) -> Value {
+pub(super) fn todo_wide(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>) -> Value {
     todo_mounted_state(visual, host)["wide"].clone()
 }
 
 // Presses down the middle of the panel (clear of the tick circle on the left and a row's controls on the right) from
 // `from` px until the full titles read `want`; returns that press, which is within 2 px of the row's top edge. Above
 // the rows (header, progress, add box) nothing a press reaches toggles a title.
-fn todo_press_down_the_middle(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>, from: f32, want: Value) -> gpui::Point<gpui::Pixels> {
+pub(super) fn todo_press_down_the_middle(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>, from: f32, want: Value) -> gpui::Point<gpui::Pixels> {
     let x = visual.update(|window, _| window.viewport_size().width) * 0.5;
     for y in (from as i32..800).step_by(2) {
         let at = gpui::point(x, gpui::px(y as f32));
@@ -13471,20 +13514,20 @@ fn todo_mouse_selection_in_the_edit_box_keeps_the_edit_and_its_unsaved_text(cx: 
 }
 
 // The left button goes down at `at` on a fresh frame; a `click_count` of 2 is the second press of a double click.
-fn todo_down(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, click_count: usize) {
+pub(super) fn todo_down(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, click_count: usize) {
     visual.update(|window, cx| window.draw(cx).clear(cx));
     let (modifiers, button) = (gpui::Modifiers::none(), gpui::MouseButton::Left);
     visual.simulate_event(gpui::MouseDownEvent { position: at, modifiers, button, click_count, first_mouse: false });
 }
 
-fn todo_up(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+pub(super) fn todo_up(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>) {
     visual.update(|window, cx| window.draw(cx).clear(cx));
     let (modifiers, button) = (gpui::Modifiers::none(), gpui::MouseButton::Left);
     visual.simulate_event(gpui::MouseUpEvent { position: at, modifiers, button, click_count: 1 });
 }
 
 // The pointer moves to `at` on a fresh frame, the left button held when `held`.
-fn todo_move(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, held: bool) {
+pub(super) fn todo_move(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>, held: bool) {
     visual.update(|window, cx| window.draw(cx).clear(cx));
     let pressed_button = held.then_some(gpui::MouseButton::Left);
     visual.simulate_event(gpui::MouseMoveEvent { position: at, pressed_button, modifiers: gpui::Modifiers::none() });
@@ -13492,7 +13535,7 @@ fn todo_move(visual: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>
 
 // A drag not yet released: the left button goes down at `from`, moves 6 px down (past the 4 px that make a press a drag,
 // still inside a pressed row of 30 px or more when `from` is its middle), then over `to`.
-fn todo_drag_over(visual: &mut gpui::VisualTestContext, from: gpui::Point<gpui::Pixels>, to: gpui::Point<gpui::Pixels>) {
+pub(super) fn todo_drag_over(visual: &mut gpui::VisualTestContext, from: gpui::Point<gpui::Pixels>, to: gpui::Point<gpui::Pixels>) {
     todo_down(visual, from, 1);
     todo_move(visual, gpui::point(from.x, from.y + gpui::px(6.)), true);
     todo_move(visual, to, true);
@@ -13501,7 +13544,7 @@ fn todo_drag_over(visual: &mut gpui::VisualTestContext, from: gpui::Point<gpui::
 // The task and step rows down the middle of the panel from 48 px to `until`, found by hovering with no button held: each
 // row's hover key (`i.` a task, `i.j` a step) with the first and last y that hovered it, top to bottom. Add step rows and
 // the Completed head have no hover key; they are in the gaps between these.
-fn todo_rows(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>, until: i32) -> Vec<(String, f32, f32)> {
+pub(super) fn todo_rows(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>, until: i32) -> Vec<(String, f32, f32)> {
     let x = visual.update(|window, _| window.viewport_size().width) * 0.5;
     let mut rows: Vec<(String, f32, f32)> = Vec::new();
     for y in (48..until).step_by(2) {
@@ -13516,19 +13559,19 @@ fn todo_rows(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<TodoHost>>,
     rows
 }
 
-fn todo_row(rows: &[(String, f32, f32)], key: &str) -> (f32, f32) {
+pub(super) fn todo_row(rows: &[(String, f32, f32)], key: &str) -> (f32, f32) {
     let row = rows.iter().find(|r| r.0 == key).unwrap_or_else(|| panic!("no row {key} in {rows:?}"));
     (row.1, row.2)
 }
 
 // A point down the middle of the panel in row `key`, `at` of the way from its top (0.0) to its bottom (1.0).
-fn todo_at(visual: &mut gpui::VisualTestContext, rows: &[(String, f32, f32)], key: &str, at: f32) -> gpui::Point<gpui::Pixels> {
+pub(super) fn todo_at(visual: &mut gpui::VisualTestContext, rows: &[(String, f32, f32)], key: &str, at: f32) -> gpui::Point<gpui::Pixels> {
     let x = visual.update(|window, _| window.viewport_size().width) * 0.5;
     let (top, bottom) = todo_row(rows, key);
     gpui::point(x, gpui::px(top + (bottom - top) * at))
 }
 
-fn todo_row_keys(rows: &[(String, f32, f32)]) -> Vec<&str> {
+pub(super) fn todo_row_keys(rows: &[(String, f32, f32)]) -> Vec<&str> {
     rows.iter().map(|r| r.0.as_str()).collect()
 }
 
@@ -14220,7 +14263,7 @@ fn todo_key_is_a_shipped_mod_command_on_every_platform() {
 // ---- 0.1.31 edge tests (A31.3, A31.4, #113) ----
 
 // Saves the form with `command` as the command field's value (a tab or a control character the one-line field would not take).
-fn agents_save_raw(name: &str, command: &str) -> String {
+pub(super) fn agents_save_raw(name: &str, command: &str) -> String {
     format!("{} this.ag.command.value = () => {};", agents_save(name, "x"), serde_json::to_string(command).unwrap())
 }
 
@@ -14463,11 +14506,11 @@ fn files_panel_reveals_a_linked_program_and_open_again_never_forces_a_reveal(cx:
 }
 
 // Settings > Profile's agent activity graph: the real mod, with the record on a faked disk.
-fn describe_activity(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, record: Option<&str>, scenario: Option<&str>, setup: Option<&str>) -> String {
+pub(super) fn describe_activity(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, record: Option<&str>, scenario: Option<&str>, setup: Option<&str>) -> String {
     describe_activity_with(cx, staged, &Rc::new(RefCell::new(Calls::default())), values, record, scenario, setup)
 }
 
-fn describe_activity_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, record: Option<&str>, scenario: Option<&str>, setup: Option<&str>) -> String {
+pub(super) fn describe_activity_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, record: Option<&str>, scenario: Option<&str>, setup: Option<&str>) -> String {
     if let Some(text) = record {
         // Scripted replies are on, so a file put on the fake disk reads back.
         calls.borrow_mut().replies.insert("fixture-unused".into(), Value::Null);
@@ -14500,7 +14543,7 @@ fn describe_activity_with(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<R
 
 // The elements of the graph itself (the grid and what is inside it, text nodes not counted): a render has a
 // 50 ms budget, so days in a row with the same level are one element, not 371 elements.
-fn activity_graph_elements(tree: &str) -> usize {
+pub(super) fn activity_graph_elements(tree: &str) -> usize {
     let lines: Vec<&str> = tree.lines().collect();
     let at = lines.iter().position(|l| l.contains(r#":id[Str("st-prof-activity-grid")]"#)).unwrap_or_else(|| panic!("no grid: {tree}"));
     let indent = |l: &str| l.len() - l.trim_start().len();
@@ -14509,19 +14552,19 @@ fn activity_graph_elements(tree: &str) -> usize {
 }
 
 // The number in front of "<word>" in the tree's text, as the summary line writes it ("371 active days").
-fn number_before(tree: &str, word: &str) -> usize {
+pub(super) fn number_before(tree: &str, word: &str) -> usize {
     let end = tree.find(&format!(" {word}\"")).unwrap_or_else(|| panic!("no {word:?}: {tree}"));
     let digits: String = tree[..end].chars().rev().take_while(|c| c.is_ascii_digit() || *c == ',').collect::<Vec<_>>().into_iter().rev().filter(|c| *c != ',').collect();
     digits.parse().unwrap_or_else(|_| panic!("no number before {word:?}: {tree}"))
 }
 
-fn grouped(n: usize) -> String {
+pub(super) fn grouped(n: usize) -> String {
     let digits = n.to_string();
     digits.as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join(",")
 }
 
 // A record with the same day (42 min, 3 sessions, 18.2k tokens) on every date a grid can hold.
-fn full_record() -> String {
+pub(super) fn full_record() -> String {
     let today = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400) as i64;
     let days: serde_json::Map<String, Value> = (-420i64..=420)
         .map(|d| {
@@ -14533,7 +14576,7 @@ fn full_record() -> String {
     json!({"version": 1, "days": days}).to_string()
 }
 
-fn civil(z: i64) -> (i64, i64, i64) {
+pub(super) fn civil(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -14547,7 +14590,7 @@ fn civil(z: i64) -> (i64, i64, i64) {
 
 // The activity graph is a retained nested view of its own (so Profile's render stays under the 50 ms budget): it is
 // described as its own entry, with `setup` run after its init.
-fn describe_graph(cx: &mut TestAppContext, staged: &Staged, record: Option<&str>, setup: &str) -> String {
+pub(super) fn describe_graph(cx: &mut TestAppContext, staged: &Staged, record: Option<&str>, setup: &str) -> String {
     let scenario = format!(
         "import {{ ActivityGraph }} from './frame/settings/activity.js';\nexport default class Scenario extends ActivityGraph {{ init(props, cx) {{ super.init({{ shown: true }}, cx); {setup} }} }}\n"
     );
@@ -14592,7 +14635,7 @@ fn settings_profile_draws_the_53_by_7_activity_grid_with_its_empty_state_and_no_
 
 // The graph with core's config.toml (`file`) on the fake disk and `telemetry.stats` answered with `reply` (the whole
 // `{ok, result}` / `{ok, error}` object; None leaves the fixture's "core not connected"); `setup` runs after init.
-fn describe_agent_cost(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, reply: Option<Value>, setup: &str) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_agent_cost(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, reply: Option<Value>, setup: &str) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     {
         let mut c = calls.borrow_mut();
@@ -14610,17 +14653,17 @@ fn describe_agent_cost(cx: &mut TestAppContext, staged: &Staged, file: Option<&s
     (tree, calls)
 }
 
-fn usage_row(agent: &str, model: &str, requests: u64, cost: f64, input: u64, output: u64, cache_read: u64, cache_creation: u64) -> Value {
+pub(super) fn usage_row(agent: &str, model: &str, requests: u64, cost: f64, input: u64, output: u64, cache_read: u64, cache_creation: u64) -> Value {
     json!({"terminal": "t1", "agent": agent, "model": model, "session": "s", "usage": {
         "requests": requests, "cost_usd": cost, "input_tokens": input, "output_tokens": output,
         "cache_read_tokens": cache_read, "cache_creation_tokens": cache_creation}})
 }
 
-fn stats_reply(rows: Value) -> Value {
+pub(super) fn stats_reply(rows: Value) -> Value {
     json!({"ok": true, "result": {"rows": rows}})
 }
 
-const AGENT_COST_NOTE: &str = "Off by default. Counts only cost and tokens Claude Code reports in HyperOx terminals; stays on this computer; no prompts or account details. Takes effect the next time h0x-core starts.";
+pub(super) const AGENT_COST_NOTE: &str = "Off by default. Counts only cost and tokens Claude Code reports in HyperOx terminals; stays on this computer; no prompts or account details. Takes effect the next time h0x-core starts.";
 
 #[gpui::test]
 fn settings_profile_agent_cost_card_is_off_by_default_and_asks_the_core_nothing(cx: &mut TestAppContext) {
@@ -14731,7 +14774,7 @@ fn settings_profile_agent_cost_switch_writes_and_removes_telemetry_in_core_confi
 }
 
 // The graph with a test's own `calls` (files, refusals, cas, rpc answers) and `values`; `setup` runs after init.
-fn describe_agent_cost_in(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, setup: &str) -> String {
+pub(super) fn describe_agent_cost_in(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>, values: BTreeMap<String, Value>, setup: &str) -> String {
     calls.borrow_mut().replies.insert("fixture-unused".into(), Value::Null);
     let scenario = format!(
         "import {{ ActivityGraph }} from './frame/settings/activity.js';\nexport default class Scenario extends ActivityGraph {{ init(props, cx) {{ super.init({{ shown: true }}, cx); {setup} }} }}\n"
@@ -14740,7 +14783,7 @@ fn describe_agent_cost_in(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<R
 }
 
 // The card's part of the tree: it is the last child of the activity block.
-fn agent_cost_part(tree: &str) -> &str {
+pub(super) fn agent_cost_part(tree: &str) -> &str {
     &tree[tree.find("st-prof-agentcost").unwrap_or_else(|| panic!("no card: {tree}"))..]
 }
 
@@ -15123,7 +15166,7 @@ fn settings_profile_activity_treats_a_damaged_or_foreign_file_as_no_record(cx: &
 // The graph's pure parts, asked of the mod's own module through a probe scenario.
 // Each probe is its own scenario, so its own render: a render has a 50 ms budget (the Windows runner is slow), and
 // the date work of the grid alone is hundreds of Date objects. `{body}` is the object literal the scenario reports.
-fn activity_probe(body: &str) -> String {
+pub(super) fn activity_probe(body: &str) -> String {
     format!(
         r#"
 import Real from './frame/settings/main.js';
@@ -15141,7 +15184,7 @@ export default class Scenario extends Real {{
 }
 
 // The grid's days: one gridDays call, everything about the 371 days.
-const ACTIVITY_PROBE_GRID: &str = r#"(() => {
+pub(super) const ACTIVITY_PROBE_GRID: &str = r#"(() => {
       const sat = new Date(2026, 10, 14), grid = gridDays(sat), months = monthColumns(grid);
       return {
         summary: summarize(grid, { '2026-11-14': { seconds: 3600 }, '2026-11-13': { seconds: 600 }, '2026-11-12': { seconds: 60 }, '2026-11-10': { seconds: 120 } }),
@@ -15157,7 +15200,7 @@ const ACTIVITY_PROBE_GRID: &str = r#"(() => {
     })()"#;
 
 // The geometry: the cell step, hit-testing, the tooltip's place and a column's runs. No dates.
-const ACTIVITY_PROBE_GEOMETRY: &str = r#"(() => {
+pub(super) const ACTIVITY_PROBE_GEOMETRY: &str = r#"(() => {
       const g634 = geometry(634);
       return {
         runs: columnRuns([[1, 1, 1, 1, 1, 1, 1], [1, 1, 1, null, null, null, null]].map((w) => w.map((x) => (x ? {} : null))), [[0, 0, 2, 2, 2, 0, 3], [1, 1, 1, 0, 0, 0, 0]]),
@@ -15183,7 +15226,7 @@ const ACTIVITY_PROBE_GEOMETRY: &str = r#"(() => {
     })()"#;
 
 // The values: tooltip text, levels, minutes, colours, short numbers and parsing.
-const ACTIVITY_PROBE_VALUES: &str = r#"(() => {
+pub(super) const ACTIVITY_PROBE_VALUES: &str = r#"(() => {
       const day = { seconds: 2520, sessions: 3, tokens: 18200 };
       return {
         tip: tooltip(new Date(2026, 10, 3), day),
@@ -15294,7 +15337,7 @@ fn settings_profile_and_info_keep_every_id(cx: &mut TestAppContext) {
 
 // The Tokens card under the activity graph. `days` is a JS list of [days ago, day] pairs, dated by the scenario with
 // the local clock (like the app) and read through the same parser as the file; `period` is the card's period.
-fn describe_tokens(cx: &mut TestAppContext, staged: &Staged, days: &str, period: &str) -> String {
+pub(super) fn describe_tokens(cx: &mut TestAppContext, staged: &Staged, days: &str, period: &str) -> String {
     let scenario = format!(
         "import {{ ActivityGraph, parseActivity }} from './frame/settings/activity.js';\n\
          const p = (x) => String(x).padStart(2, '0');\n\
@@ -15362,7 +15405,7 @@ fn settings_profile_tokens_card_reads_saved_total_at_from_the_file(cx: &mut Test
 }
 
 // `describe_tokens` with the live lifetime total `live` (a JS value) as the last read left it.
-fn describe_tokens_live(cx: &mut TestAppContext, staged: &Staged, days: &str, period: &str, live: &str) -> String {
+pub(super) fn describe_tokens_live(cx: &mut TestAppContext, staged: &Staged, days: &str, period: &str, live: &str) -> String {
     let scenario = format!(
         "import {{ ActivityGraph, parseActivity }} from './frame/settings/activity.js';\n\
          const p = (x) => String(x).padStart(2, '0');\n\
@@ -15378,7 +15421,7 @@ fn describe_tokens_live(cx: &mut TestAppContext, staged: &Staged, days: &str, pe
 // The real graph (its own refresh) with `record` as the activity file (None: no file) and `gate` as the answer to
 // `gate stats --json` (None: the core rejects the call); `shown` and `setup` go to its init. Returns the description
 // and the calls made.
-fn describe_graph_replying(cx: &mut TestAppContext, staged: &Staged, record: Option<&str>, gate: Option<Value>, shown: bool, setup: &str) -> (String, Rc<RefCell<Calls>>) {
+pub(super) fn describe_graph_replying(cx: &mut TestAppContext, staged: &Staged, record: Option<&str>, gate: Option<Value>, shown: bool, setup: &str) -> (String, Rc<RefCell<Calls>>) {
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().replies.insert("fixture-unused".into(), Value::Null);
     // None: the core rejects the call (the mock's own default would answer 0 saved).
@@ -15406,7 +15449,7 @@ fn describe_graph_replying(cx: &mut TestAppContext, staged: &Staged, record: Opt
 }
 
 // The whole number at the start of the Saved row ("1,500 tokens ..."); None for a dash.
-fn saved_tokens(tree: &str) -> Option<u64> {
+pub(super) fn saved_tokens(tree: &str) -> Option<u64> {
     let text = text_under(tree, "st-prof-tokens-saved").strip_prefix("text \"")?;
     text.split(' ').next()?.replace(',', "").parse().ok()
 }
@@ -15544,7 +15587,7 @@ fn settings_profile_tokens_card_today_and_week_do_not_take_the_all_time_remainde
     }
 }
 
-const TOKEN_DAYS: &str = r#"[
+pub(super) const TOKEN_DAYS: &str = r#"[
   [0, { tokens: 1500, by_agent: { claude: 1000, codex: 500 }, cost_usd: 0.5, saved: 300 }],
   [3, { tokens: 2000, by_agent: { claude: 2000 }, cost_usd: 1.25, saved: 700 }],
   [7, { tokens: 50, by_agent: { claude: 50 } }],
@@ -15630,14 +15673,14 @@ fn settings_profile_tokens_card_saved_percent_with_zero_used_and_zero_saved(cx: 
 }
 
 // The text line drawn inside the element `id` (the `text "..."` line under it).
-fn text_under<'a>(tree: &'a str, id: &str) -> &'a str {
+pub(super) fn text_under<'a>(tree: &'a str, id: &str) -> &'a str {
     let mut lines = tree.lines().skip_while(|l| !l.contains(&format!(":id[Str({id:?})]")));
     lines.next().unwrap_or_else(|| panic!("no {id:?}: {tree}"));
     lines.next().map(str::trim).unwrap_or_default()
 }
 
 // The Tokens card's own lines: its root and everything drawn inside it.
-fn tokens_card_lines(tree: &str) -> Vec<&str> {
+pub(super) fn tokens_card_lines(tree: &str) -> Vec<&str> {
     let lines: Vec<&str> = tree.lines().collect();
     let at = lines.iter().position(|l| l.contains(r#":id[Str("st-prof-tokens")]"#)).unwrap_or_else(|| panic!("no card: {tree}"));
     let indent = |l: &str| l.len() - l.trim_start().len();
@@ -15969,36 +16012,36 @@ fn pane_header_divider_defaults_to_below_without_a_visible_frame(cx: &mut TestAp
 
 // Settings -> Security (SA-5) ---------------------------------------------------------------------------------
 
-fn security_values() -> BTreeMap<String, Value> {
+pub(super) fn security_values() -> BTreeMap<String, Value> {
     let mut p = props();
     p["section"] = json!("security");
     fixture(true, p, updates("current", "current"))
 }
 
 // Names the page's switches by their state: st-sec-safe-on, st-sec-block-off, ...
-const SECURITY_IDS: &str = "const toggle = this.toggle.bind(this); \
+pub(super) const SECURITY_IDS: &str = "const toggle = this.toggle.bind(this); \
     this.toggle = (t, id, on, f) => toggle(t, id.startsWith('st-sec-') ? id + (on ? '-on' : '-off') : id, on, f);";
 
-const ENTERPRISE: &str = "enterprise_preview = true\n";
+pub(super) const ENTERPRISE: &str = "enterprise_preview = true\n";
 
-fn safe_status(installed: bool, last_error: Value) -> Value {
+pub(super) fn safe_status(installed: bool, last_error: Value) -> Value {
     core_ok(json!({"installed":installed, "path":null, "uv":false, "needs":{"uv_mb":25, "total_download_mb":81, "disk_mb":212},
         "targets":["G:/tools/uv", "G:/tools/python"], "proxies":[{"port":41001, "upstream":"https://api.anthropic.com", "mode":"log"}], "last_error":last_error}))
 }
 
-fn skills_report(skills: Value, mcp_color: &str, mcp_findings: Value, notes: Value) -> Value {
+pub(super) fn skills_report(skills: Value, mcp_color: &str, mcp_findings: Value, notes: Value) -> Value {
     core_ok(json!({"skills":skills, "mcp":{"color":mcp_color, "findings":mcp_findings}, "notes":notes}))
 }
 
-fn skill(name: &str, color: &str, findings: Value) -> Value {
+pub(super) fn skill(name: &str, color: &str, findings: Value) -> Value {
     json!({"name":name, "root":"~/.claude/skills", "path":format!("/home/u/.claude/skills/{name}"), "digest":"d", "reused":false, "result":{"color":color, "findings":findings, "scanner":null}})
 }
 
-fn skills_calls(calls: &Rc<RefCell<Calls>>, sub: &str) -> usize {
+pub(super) fn skills_calls(calls: &Rc<RefCell<Calls>>, sub: &str) -> usize {
     calls.borrow().cores.iter().filter(|c| c.first().map(String::as_str) == Some("skills") && c.get(1).map(String::as_str) == Some(sub)).count()
 }
 
-fn security_page(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, replies: &[(&str, Value)], setup: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+pub(super) fn security_page(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, replies: &[(&str, Value)], setup: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
     let files: Vec<(&str, &str)> = file.map(|f| (CORE_CONFIG, f)).into_iter().collect();
     // The skills report is empty unless a test says otherwise.
     let mut replies = replies.to_vec();
@@ -16008,7 +16051,7 @@ fn security_page(cx: &mut TestAppContext, staged: &Staged, file: Option<&str>, r
     describe_pressing_replying(cx, staged, "frame/settings", security_values(), None, &files, &replies, &format!("{SECURITY_IDS}{setup}"), presses)
 }
 
-fn safe_calls(calls: &Rc<RefCell<Calls>>, sub: &str) -> usize {
+pub(super) fn safe_calls(calls: &Rc<RefCell<Calls>>, sub: &str) -> usize {
     calls.borrow().cores.iter().filter(|c| c.first().map(String::as_str) == Some("safe") && c.get(1).map(String::as_str) == Some(sub)).count()
 }
 
@@ -16157,7 +16200,7 @@ fn security_polls_every_five_seconds_and_never_while_a_round_is_running(cx: &mut
 
 // Settings -> Profile: the Agent security card (sec-profile) --------------------------------------------------------
 
-fn profile_security(cx: &mut TestAppContext, staged: &Staged, mode: Option<&str>, replies: &[(&str, Value)], buttons: &[&str], presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+pub(super) fn profile_security(cx: &mut TestAppContext, staged: &Staged, mode: Option<&str>, replies: &[(&str, Value)], buttons: &[&str], presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
     let one = account_value(&[("u1", "google.com", "vijay")], Some("u1"));
     let mut values = profile_values(one);
     let config = mode.map(|m| format!("safe_agents = \"{m}\"\n"));
@@ -16169,7 +16212,7 @@ fn profile_security(cx: &mut TestAppContext, staged: &Staged, mode: Option<&str>
     describe_pressing_replying(cx, staged, "frame/settings", values, None, &files, &replies, &skills_buttons(buttons), presses)
 }
 
-fn sec_call(time_ms: i64, agent: Value, subject: Value, verdict: &str, finding: &str) -> Value {
+pub(super) fn sec_call(time_ms: i64, agent: Value, subject: Value, verdict: &str, finding: &str) -> Value {
     json!({"time_ms":time_ms, "terminal":"t1", "agent":agent, "tool":"Bash", "command":"masked", "verdict":verdict, "finding":finding, "subject":subject})
 }
 
@@ -16269,7 +16312,7 @@ fn profile_security_points_to_settings_when_off_not_installed_or_the_core_is_old
 // Settings -> Profile: Agent security, "This session" (sec-review-ui) ---------------------------------------------
 
 // The Profile page, Safe agents on, the focused terminal labelled `label`, pressing `buttons` in order.
-fn session_page(cx: &mut TestAppContext, staged: &Staged, label: Option<&str>, extra: &[(&str, Value)], buttons: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+pub(super) fn session_page(cx: &mut TestAppContext, staged: &Staged, label: Option<&str>, extra: &[(&str, Value)], buttons: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
     let mut values = profile_values(account_value(&[("u1", "google.com", "vijay")], Some("u1")));
     if let Some(label) = label {
         values.get_mut("terminals").unwrap()[0]["labels"] = json!({"h0x.session": label});
@@ -16280,7 +16323,7 @@ fn session_page(cx: &mut TestAppContext, staged: &Staged, label: Option<&str>, e
     describe_pressing_replying(cx, staged, "frame/settings", values, None, &[(CORE_CONFIG, "safe_agents = \"log\"\n")], &replies, buttons, presses)
 }
 
-fn review_reply(n: usize) -> Value {
+pub(super) fn review_reply(n: usize) -> Value {
     let findings: Vec<Value> = (0..n).map(|i| json!({"id":format!("f{i}"), "severity":(["high", "medium", "low", "critical"][i % 4]), "title":format!("finding {i}"), "step":i + 1, "line":i + 10})).collect();
     core_ok(json!({"session":"abc", "steps":7, "skipped_lines":0, "findings":findings}))
 }
@@ -16388,7 +16431,7 @@ fn profile_session_result_stays_after_switching_sections_and_back(cx: &mut TestA
 // "This session" edge cases (sec-review-ui) -----------------------------------------------------------------------
 
 // The Profile page's values: terminal t1 (focused, in `cwd`) and t2 labelled `labels`.
-fn session_values(labels: [&str; 2], cwd: Value) -> BTreeMap<String, Value> {
+pub(super) fn session_values(labels: [&str; 2], cwd: Value) -> BTreeMap<String, Value> {
     let mut values = profile_values(account_value(&[("u1", "google.com", "vijay")], Some("u1")));
     for (i, label) in labels.into_iter().enumerate() {
         values.get_mut("terminals").unwrap()[i]["labels"] = json!({"h0x.session": label});
@@ -16399,7 +16442,7 @@ fn session_values(labels: [&str; 2], cwd: Value) -> BTreeMap<String, Value> {
 
 // `session_page` for `values` with Safe agents `mode` (None: no config file), the usual replies and then `extra`.
 // The page runs through the "focus" entry, whose `this.focus(f)` moves the focus (setShared "fixture.focused").
-fn session_page_with(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, mode: Option<&str>, extra: &[(&str, Value)], setup: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+pub(super) fn session_page_with(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, mode: Option<&str>, extra: &[(&str, Value)], setup: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
     std::fs::create_dir_all(staged.0.join("focus")).unwrap();
     std::fs::write(
         staged.0.join("focus").join("main.js"),
@@ -16420,7 +16463,7 @@ fn session_page_with(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<
 
 // Runs the JS `steps` in order, each after a fresh draw of the session buttons. In a step, `h.review(cx)` and
 // `h.scrub(cx)` press the buttons as last drawn and `this.focus(f)` moves the focus.
-fn session_steps(steps: &[&str]) -> String {
+pub(super) fn session_steps(steps: &[&str]) -> String {
     let steps = steps.iter().map(|s| format!("(cx) => {{ {s} }}")).collect::<Vec<_>>().join(", ");
     format!(
         "const button = this.button.bind(this); const h = {{}}; let drawn = 0, seen = 0, step = 0; const steps = [{steps}]; \
@@ -16432,13 +16475,13 @@ fn session_steps(steps: &[&str]) -> String {
 }
 
 // A step for `session_steps`: focus terminal t1 or t2, in `cwd`.
-fn focus_on(terminal: &str, cwd: &str) -> String {
+pub(super) fn focus_on(terminal: &str, cwd: &str) -> String {
     let n = &terminal[1..];
     format!("this.focus({});", json!({"space":format!("s{n}"), "tab":format!("tab{n}"), "pane":format!("p{n}"), "terminal":terminal, "agent":terminal, "shown":null, "cwd":cwd}))
 }
 
 // The core's `safe review` arguments, each call.
-fn review_args(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
+pub(super) fn review_args(calls: &Rc<RefCell<Calls>>) -> Vec<Vec<String>> {
     calls.borrow().cores.iter().filter(|a| a.first().map(String::as_str) == Some("safe") && a.get(1).map(String::as_str) == Some("review")).cloned().collect()
 }
 
@@ -16485,7 +16528,7 @@ fn profile_session_result_lands_under_the_session_it_was_started_for(cx: &mut Te
 }
 
 // The `safe review` call for the session id `id`, run from the page.
-fn reviewed_id(cx: &mut TestAppContext, staged: &Staged, id: &str) -> (String, Vec<String>) {
+pub(super) fn reviewed_id(cx: &mut TestAppContext, staged: &Staged, id: &str) -> (String, Vec<String>) {
     let label = format!("claude:{id}");
     let (trees, c) = session_page(cx, staged, Some(&label), &[("safe review", review_reply(1))], &skills_buttons(&["st-prof-rv-review"]), 4);
     let args = review_args(&c);
@@ -16680,7 +16723,7 @@ fn profile_session_error_clears_when_a_retry_succeeds(cx: &mut TestAppContext) {
 
 // The Profile page for `account` with safe_agents = `mode` (None: no config), `replies` (a skills report added when
 // none is given) and `setup` run after init.
-fn profile_security_with(cx: &mut TestAppContext, staged: &Staged, account: Value, mode: Option<&str>, replies: &[(&str, Value)], setup: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
+pub(super) fn profile_security_with(cx: &mut TestAppContext, staged: &Staged, account: Value, mode: Option<&str>, replies: &[(&str, Value)], setup: &str, presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
     let config = mode.map(|m| format!("safe_agents = \"{m}\"\n"));
     let files: Vec<(&str, &str)> = config.as_deref().map(|f| (CORE_CONFIG, f)).into_iter().collect();
     let mut replies = replies.to_vec();
@@ -16690,7 +16733,7 @@ fn profile_security_with(cx: &mut TestAppContext, staged: &Staged, account: Valu
     describe_pressing_replying(cx, staged, "frame/settings", profile_values(account), None, &files, &replies, setup, presses)
 }
 
-fn safe_unexpected(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
+pub(super) fn safe_unexpected(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
     calls.borrow().unexpected.iter().filter(|m| m.contains("\"safe\"") || m.contains("\"skills\"")).cloned().collect()
 }
 
@@ -17516,7 +17559,7 @@ fn security_install_failure_shows_core_s_json_message_or_the_plain_line_and_old_
     assert!(trees[1].contains("Update HyperOx core"), "{}", trees[1]);
 }
 
-fn finding(id: &str, severity: &str, title: &str) -> Value {
+pub(super) fn finding(id: &str, severity: &str, title: &str) -> Value {
     json!({"id":id, "severity":severity, "title":title, "file":"SKILL.md", "line":3})
 }
 
@@ -17654,7 +17697,7 @@ fn skills_report_path_is_shown_with_copy_and_the_timer_never_reads_the_report(cx
 
 // Presses the page's buttons `ids` in order, one per render, each through its real click handler; an id ending in
 // "!!" is clicked twice in a row (a double click).
-fn skills_buttons(ids: &[&str]) -> String {
+pub(super) fn skills_buttons(ids: &[&str]) -> String {
     let ids = serde_json::to_string(ids).unwrap();
     format!(
         "const button = this.button.bind(this); const ids = {ids}; let step = 0; \
@@ -17666,16 +17709,16 @@ fn skills_buttons(ids: &[&str]) -> String {
 
 // Runs `body` as a press three timer ticks in, once the page's opening reads are done.
 // A press that comes after two draws of the page (6 timer ticks), for the id-keyed handlers drawing registers.
-fn after_draws(body: &str) -> String {
+pub(super) fn after_draws(body: &str) -> String {
     format!("let n = 0; const go = (_e, cx) => {{ if (++n < 6) {{ this.press = go; return; }} {body} }}; this.press = go;")
 }
 
-fn skills_later(body: &str) -> String {
+pub(super) fn skills_later(body: &str) -> String {
     format!("this.press = () => {{ this.press = () => {{ this.press = (_e, cx) => {{ {body} }}; }}; }};")
 }
 
 // The lines of one skills row (from its id to the next row), so a text can be tied to its row.
-fn skills_row(tree: &str, id: &str) -> String {
+pub(super) fn skills_row(tree: &str, id: &str) -> String {
     let lines: Vec<&str> = tree.lines().collect();
     let at = lines.iter().position(|l| l.contains(&format!("\"st-sk-row-{id}-"))).unwrap_or_else(|| panic!("no row {id}: {tree}"));
     let end = lines.iter().skip(at + 1).position(|l| l.contains("\"st-sk-row-")).map_or(lines.len(), |n| at + 1 + n);
@@ -17683,16 +17726,16 @@ fn skills_row(tree: &str, id: &str) -> String {
 }
 
 // The Skills & MCP part of the page (the Safe agents part above it says "safe" by name).
-fn skills_part(tree: &str) -> &str {
+pub(super) fn skills_part(tree: &str) -> &str {
     tree.split("SKILLS & MCP CHECK").nth(1).unwrap_or_else(|| panic!("no skills section: {tree}"))
 }
 
 // A text node as the tree prints it.
-fn skills_text(s: &str) -> String {
+pub(super) fn skills_text(s: &str) -> String {
     format!("text {s:?}")
 }
 
-fn scanner_missing() -> Value {
+pub(super) fn scanner_missing() -> Value {
     json!({"id":"scanner-missing", "severity":"low", "title":"SkillSpector not installed: only HyperOx's own checks ran", "file":".", "line":null})
 }
 
@@ -18507,7 +18550,7 @@ fn an_agent_row_shows_a_shield_badge_only_while_calls_were_blocked(cx: &mut Test
 
 // SEC-SHOW-2 edge cases: the fixture's agents with `guard` / `guard_seen` set per agent index.
 // t1 is idle, so no busy verb (it turns every 4 s) makes two trees differ.
-fn guard_fixture(guards: &[(usize, Value, Value)]) -> BTreeMap<String, Value> {
+pub(super) fn guard_fixture(guards: &[(usize, Value, Value)]) -> BTreeMap<String, Value> {
     let mut values = fixture(true, props(), updates("current", "current"));
     let agents = values.get_mut("agents").unwrap().as_array_mut().unwrap();
     agents[0]["status"] = json!("idle");
@@ -18519,7 +18562,7 @@ fn guard_fixture(guards: &[(usize, Value, Value)]) -> BTreeMap<String, Value> {
 }
 
 // The badge of `address`: its own line and every line under it.
-fn guard_badge(tree: &str, address: &str) -> Option<String> {
+pub(super) fn guard_badge(tree: &str, address: &str) -> Option<String> {
     let lines: Vec<&str> = tree.lines().collect();
     let indent = |l: &str| l.len() - l.trim_start().len();
     let at = lines.iter().position(|l| l.contains(&format!(":id[Str(\"guard-{address}\")]")))?;

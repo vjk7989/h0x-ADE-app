@@ -1279,7 +1279,19 @@ impl DescriptionSession {
     pub fn describe(&mut self, window: &mut Window, cx: &mut App) -> Result<String> {
         let object = self.view.read(cx).object().clone();
         let policy = self.view.read(cx).policy();
-        let snapshot = self.runtime.build_snapshot(&object, Some(self.view.clone()), policy, window, cx)?;
+        // HyperOx: the render budget is wall-clock time, so a loaded CI runner can
+        // interrupt a fast render. Retry only that error; a render that is always
+        // too slow still fails. build_snapshot cleans up after an error.
+        let mut attempts = 1;
+        let snapshot = loop {
+            match self.runtime.build_snapshot(&object, Some(self.view.clone()), policy.clone(), window, cx) {
+                // The first line is the whole exception message; the rest is the stack.
+                Err(error) if attempts < 5 && error.to_string().lines().next() == Some("interrupted") => {
+                    attempts += 1;
+                }
+                result => break result?,
+            }
+        };
         let tree = snapshot.debug_tree();
         self.snapshot = Some(snapshot);
         Ok(tree)

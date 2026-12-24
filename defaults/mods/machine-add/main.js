@@ -253,6 +253,7 @@ export default class MachineAdd extends View {
         ? h_flex().gap(6).items_center().text_size(12).text_color(t.muted).child(svg(I("spinner")).size(12).text_color(t.working).spin(900)).child("Connecting")
         : div()
               .id(`ma-add-${target}`)
+              .flex_none()
               .px(10)
               .h(26)
               .flex()
@@ -281,7 +282,7 @@ export default class MachineAdd extends View {
           .hover((s) => s.bg(t.hover))
           .when(idle, (el) => el.cursor_pointer().on_click((_e, cx) => this.add(target, cx)))
           .child(svg(I("server")).size(15).text_color(t.muted))
-          .child(div().flex_none().text_size(13).text_color(t.foreground).child(label))
+          .child(div().flex_shrink(1).min_w(0).truncate().tooltip(label).text_size(13).text_color(t.foreground).child(label))
           .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(sub ?? ""))
           .child(right),
       )

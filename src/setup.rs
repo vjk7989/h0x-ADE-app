@@ -91,6 +91,178 @@ try again without elevation";
         let error = anyhow::Error::new(crate::core_link::ConnectError(String::new()));
         assert!(matches!(Need::connection(error), Need::Connect(text) if text.is_empty()));
     }
+
+    // ---- the buttons, clicked where they are drawn ----
+
+    /// Runs `setup::tests::<name>` alone in a test process of its own, on a fresh app home,
+    /// with `env`: the core the app runs and the install folder are process-wide.
+    fn in_own_process(name: &str, env: &[(&str, &str)]) {
+        let temp = if cfg!(target_os = "linux") { std::path::PathBuf::from("/var/tmp") } else { std::env::temp_dir() };
+        let home = temp.join(format!("h0x-setup-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("setup::tests::{name}"), "--nocapture", "--test-threads=1"])
+            .env("H0X_ADE_HOME", &home)
+            .env("H0X_ADE_TEST_WINDOW", name)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+    }
+
+    fn running_alone(name: &str) -> bool {
+        std::env::var("H0X_ADE_TEST_WINDOW").as_deref() == Ok(name)
+    }
+
+    /// The setup window at its 620 x 460 size, built the way `open` builds it.
+    fn open(cx: &mut gpui::TestAppContext, need: Need, state: super::State) -> (gpui::Entity<super::Setup>, &mut gpui::VisualTestContext) {
+        let (_, requests) = async_channel::unbounded();
+        let icon = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, super::ICON.to_vec()));
+        let (view, cx) = cx.add_window_view(|_, _| super::Setup { need, state, requests: Some(requests), icon });
+        cx.simulate_resize(gpui::size(gpui::px(620.0), gpui::px(460.0)));
+        (view, cx)
+    }
+
+    /// The centers of the drawn buttons (38 px high, 9 px corners), left to right. One button is
+    /// several quads with the same bounds (its background and the strips of its border): it counts once.
+    fn buttons(cx: &mut gpui::VisualTestContext) -> Vec<gpui::Point<gpui::Pixels>> {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let mut kept: Vec<[f32; 4]> = Vec::new();
+            for q in window.painted_quads() {
+                let b = [q.bounds.origin.x.0, q.bounds.origin.y.0, q.bounds.size.width.0, q.bounds.size.height.0].map(|v| v / scale);
+                let button = (b[3] - 38.0).abs() < 0.5 && (q.corner_radii.top_left.0 / scale - 9.0).abs() < 0.5;
+                if button && !kept.iter().any(|k| k.iter().zip(&b).all(|(k, b)| (k - b).abs() < 0.5)) {
+                    kept.push(b);
+                }
+            }
+            let mut found: Vec<_> = kept.into_iter().map(|[x, y, w, h]| gpui::point(gpui::px(x + w / 2.0), gpui::px(y + h / 2.0))).collect();
+            found.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+            found
+        })
+    }
+
+    fn click(cx: &mut gpui::VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// The error line under the buttons, if any.
+    fn failed(view: &gpui::Entity<super::Setup>, cx: &mut gpui::VisualTestContext) -> Option<String> {
+        view.update(cx, |this, _| match &this.state {
+            super::State::Failed(e) => Some(e.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn install_is_pressed_once_ready_and_its_failure_is_shown() {
+        // A relative install folder fails the installer before it downloads anything.
+        in_own_process("install_click", &[("H0X_CORE_INSTALL_DIR", "relative core dir")]);
+    }
+
+    /// `install`: nothing happens while busy; once ready it runs the installer and shows its error.
+    #[gpui::test]
+    fn install_click(cx: &mut gpui::TestAppContext) {
+        if !running_alone("install_click") {
+            return;
+        }
+        let (view, cx) = open(cx, Need::Install, super::State::Busy("Installing h0x-core…"));
+        let shown = buttons(cx);
+        assert_eq!(shown.len(), 2, "Install it for me and I have it somewhere…");
+        click(cx, shown[0]);
+        click(cx, shown[1]);
+        assert!(view.update(cx, |this, _| matches!(this.state, super::State::Busy(_))), "a busy screen ignores its buttons");
+        assert!(!cx.did_prompt_for_paths(), "a busy screen doesn't ask for a core");
+
+        view.update(cx, |this, cx| {
+            this.state = super::State::Ready;
+            cx.notify();
+        });
+        let shown = buttons(cx);
+        click(cx, shown[0]);
+        let error = failed(&view, cx).expect("the failed install is shown");
+        assert!(error.contains("H0X_CORE_INSTALL_DIR must be an absolute folder") && error.contains("relative core dir"), "{error}");
+        assert_eq!(buttons(cx).len(), 2, "after a failure both buttons are there to try again");
+    }
+
+    /// `choose`: it asks for a file; a cancelled pick changes nothing; a file that isn't h0x-core
+    /// (here a missing one in a folder with a space) is named in the error and not used.
+    #[gpui::test]
+    fn choose_click(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open(cx, Need::Install, super::State::Ready);
+        let shown = buttons(cx);
+        assert_eq!(shown.len(), 2);
+        click(cx, shown[1]);
+        assert!(cx.did_prompt_for_paths(), "I have it somewhere… asks for the file");
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert!(view.update(cx, |this, _| matches!(this.state, super::State::Ready) && matches!(this.need, Need::Install)), "a cancelled pick changes nothing");
+
+        let missing = std::env::temp_dir().join("h0x setup test, no core").join(if cfg!(windows) { "h0x-core.exe" } else { "h0x-core" });
+        let choose = buttons(cx)[1];
+        click(cx, choose);
+        assert!(cx.did_prompt_for_paths());
+        let pick = missing.clone();
+        cx.simulate_path_prompt_response(move |_| Some(vec![pick]));
+        cx.run_until_parked();
+        let error = failed(&view, cx).expect("a file that isn't h0x-core is refused");
+        assert!(error.contains("isn't h0x-core") && error.contains(&missing.display().to_string()), "{error}");
+        assert!(view.update(cx, |this, _| matches!(this.need, Need::Install)), "the screen still asks for a core");
+    }
+
+    #[test]
+    fn retry_update_and_quit_are_pressed_on_their_screens() {
+        in_own_process("retry_update_quit_click", &[]);
+    }
+
+    /// `retry` connects again (a core that can't run turns the screen into the install one);
+    /// `update` runs `h0x-core update` and shows why it failed, for a too-old core and for one
+    /// missing methods (none named, too); `quit` is the only button for a newer core.
+    #[gpui::test]
+    fn retry_update_quit_click(cx: &mut gpui::TestAppContext) {
+        use crate::core_link::Mismatch;
+        if !running_alone("retry_update_quit_click") {
+            return;
+        }
+        crate::core_bin::use_core(crate::mods::app_dir().join("no core here").join("h0x-core"));
+        let (view, cx) = open(cx, Need::Connect("the core pipe cannot be accessed".into()), super::State::Ready);
+        let shown = buttons(cx);
+        assert_eq!(shown.len(), 1, "Retry");
+        click(cx, shown[0]);
+        assert!(view.update(cx, |this, _| matches!(this.need, Need::Install)), "a core that can't run needs installing");
+        assert_eq!(buttons(cx).len(), 2);
+
+        for mismatch in [Mismatch::TooOld { have: "0.0.1".into(), need: "0.1.0".into() }, Mismatch::Missing(Vec::new())] {
+            view.update(cx, |this, cx| {
+                this.need = Need::Fix(mismatch);
+                this.state = super::State::Ready;
+                cx.notify();
+            });
+            let shown = buttons(cx);
+            assert_eq!(shown.len(), 1, "Update h0x-core");
+            click(cx, shown[0]);
+            let error = failed(&view, cx).expect("the failed update is shown");
+            assert!(error.starts_with("cannot run h0x-core update"), "{error}");
+        }
+
+        view.update(cx, |this, cx| {
+            this.need = Need::Fix(Mismatch::Newer { generation: u64::MAX });
+            this.state = super::State::Ready;
+            cx.notify();
+        });
+        let shown = buttons(cx);
+        assert_eq!(shown.len(), 1, "Quit is the only button");
+        // The test platform's quit does nothing; the press must not change the screen.
+        click(cx, shown[0]);
+        click(cx, shown[0]);
+        assert!(view.update(cx, |this, _| matches!(this.need, Need::Fix(Mismatch::Newer { generation: u64::MAX })) && matches!(this.state, super::State::Ready)));
+    }
 }
 
 enum State {

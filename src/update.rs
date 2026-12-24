@@ -358,6 +358,13 @@ fn set_app_error(result: &Result<Option<String>, String>) {
     set_app_error_kind("download", result);
 }
 
+/// For window tests: an app update waiting for a restart (`ready`) and the core's last update error.
+#[cfg(test)]
+pub(crate) fn set_for_test(ready: Option<String>, core_error: Option<String>) {
+    *READY.lock().unwrap() = ready;
+    CORE.lock().unwrap().error = core_error;
+}
+
 /// The core the app runs, from its `server.status`, and a newer release waiting.
 #[derive(Clone, Default, PartialEq, serde::Serialize)]
 pub struct CoreInfo {
