@@ -320,8 +320,8 @@ export default class Spaces extends View {
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered() {
-    const sp = spaces(), ps = panes();
+  ordered(sp = spaces()) {
+    const ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
@@ -360,9 +360,12 @@ export default class Spaces extends View {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed) {
-    const rows = this.ordered();
-    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
+  grouped(t, collapsed, sp, colors) {
+    const rows = this.ordered(sp);
+    // Each of these copies its whole table from the host: once here, not per row.
+    const counts = collapsed ? null : shared("sessions.count");
+    const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
+    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t, colors, counts, fromIndex));
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
@@ -371,7 +374,7 @@ export default class Spaces extends View {
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
-        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+        || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
@@ -462,15 +465,13 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t) {
+  row({ w, i, g, tree }, t, colors = shared("space.colors") ?? {}, counts = shared("sessions.count"),
+    fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed)) {
     const on = w.active;
-    const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
-    const colors = shared("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     // Its folder's agent sessions, as the sessions panel last counted them.
     // Only a number it wrote counts (the store is a file people can edit).
-    const counts = shared("sessions.count");
     const at = JSON.stringify([w.machine ?? null, w.folder]);
     const n = counts && typeof counts === "object" && Object.prototype.hasOwnProperty.call(counts, at) ? counts[at] : 0;
     const sessions = typeof n === "number" && Number.isFinite(n) ? n : 0;
@@ -548,16 +549,20 @@ export default class Spaces extends View {
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
     const ids = new Set(sp.map(p => p.id));
-    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
+    const stored = shared("space.colors") ?? {};
+    const kept = Object.fromEntries(Object.entries(stored).filter(([id]) => ids.has(id)));
+    let changed = Object.keys(kept).length !== Object.keys(stored).length;
+    const uses = new Map(palette.map(c => [c, 0]));
+    for (const c of Object.values(kept)) if (uses.has(c)) uses.set(c, uses.get(c) + 1);
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
-      const uses = c => Object.values(kept).filter(v => v === c).length;
-      kept[p.id] = palette.reduce((best, c) => uses(c) < uses(best) ? c : best);
+      const color = palette.reduce((best, c) => uses.get(c) < uses.get(best) ? c : best);
+      kept[p.id] = color;
+      uses.set(color, uses.get(color) + 1);
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
-    const list = this.grouped(t, collapsed);
+    const list = this.grouped(t, collapsed, sp, kept);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
     if (active !== this.revealed || this.activeAt !== this.revealedAt) {
