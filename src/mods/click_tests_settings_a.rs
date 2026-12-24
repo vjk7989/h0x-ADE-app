@@ -55,25 +55,36 @@ export default class Clickable extends Real {
 
 type HostEdit = Box<dyn FnOnce(HostModule, Rc<RefCell<Calls>>) -> HostModule>;
 
-// Settings (or the Profile page's activity graph on its own: it is a nested view) with its fixture, files on the
+// Settings (or a nested view of it on its own: Profile's activity graph, or the Voice page) with its fixture, files on the
 // fake disk, scripted replies and refusals, and host functions a test replaces.
 struct Page {
-    graph: bool,
+    nested: Option<(&'static str, &'static str)>, // its imports (`Real` is the view), and its init
     values: BTreeMap<String, Value>,
     calls: Rc<RefCell<Calls>>,
     setup: String,
     host: Option<HostEdit>,
+    wait_ms: u64, // before the first press
 }
 
 impl Page {
     fn settings(section: &str) -> Self {
         let mut p = props();
         p["section"] = json!(section);
-        Self { graph: false, values: fixture(true, p, updates("current", "current")), calls: Rc::default(), setup: String::new(), host: None }
+        Self { nested: None, values: fixture(true, p, updates("current", "current")), calls: Rc::default(), setup: String::new(), host: None, wait_ms: 0 }
     }
 
     fn graph() -> Self {
-        Self { graph: true, ..Self::settings("profile") }
+        let real = "import { ActivityGraph as Real } from '../frame/settings/activity.js';";
+        Self { nested: Some((real, "init(props, cx) { super.init({ shown: true }, cx); }")), ..Self::settings("profile") }
+    }
+
+    // The Voice page switched on, with `models` as `voice()` lists them.
+    fn voice(models: Value) -> Self {
+        let real = "import Settings from '../frame/settings/main.js';\nimport { VoicePage as Real } from '../frame/settings/voice.js';";
+        let init = "init(_props, cx) { const page = Object.assign(Object.create(Settings.prototype), { handlers: {}, handle: cx.focus_handle() }); super.init({ shown: true, page: () => page }, cx); }";
+        Self { nested: Some((real, init)), ..Self::settings("voice") }
+            .setting("voice", json!({"enabled": true, "shortcut": "ctrl-shift-m"}))
+            .value("voice", json!({"models": models, "shortcut": "Ctrl+Shift+M", "problem": null}))
     }
 
     fn value(mut self, key: &str, value: Value) -> Self {
@@ -139,14 +150,10 @@ impl Page {
     // Fails unless every one was found and pressed.
     fn pressing(self, cx: &mut TestAppContext, staged: &Staged, ids: &[&str], twice: bool) -> (Vec<String>, Rc<RefCell<Calls>>) {
         static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
-        let Page { graph, values, calls, setup, host } = self;
+        let Page { nested, values, calls, setup, host, wait_ms } = self;
         // Scripted replies are on, so files put on the fake disk read back and every write is recorded.
         calls.borrow_mut().replies.insert("fixture-unused".into(), Value::Null);
-        let (real, init) = if graph {
-            ("import { ActivityGraph as Real } from '../frame/settings/activity.js';", "init(props, cx) { super.init({ shown: true }, cx); }")
-        } else {
-            ("import Real from '../frame/settings/main.js';", "")
-        };
+        let (real, init) = nested.unwrap_or(("import Real from '../frame/settings/main.js';", ""));
         std::fs::create_dir_all(staged.0.join("clicks")).unwrap();
         std::fs::write(staged.0.join("clicks/main.js"), CLICKABLE.replace("REAL", real).replace("INIT", init)).unwrap();
         let mut host_module = module(values, calls.clone());
@@ -169,6 +176,7 @@ impl Page {
             .update(cx, |_, window, cx| DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), root, policy, window, cx))
             .unwrap()
             .unwrap();
+        advance(cx, wait_ms);
         let mut trees = Vec::new();
         for _ in 0..ids.len() + 2 {
             advance(cx, 150);
@@ -990,6 +998,174 @@ fn settings_info_the_i_button_opens_the_data_note_and_a_second_click_closes_it(c
     assert!(calls.borrow().writes.is_empty() && actions(&calls).is_empty(), "reading about it changes nothing");
 }
 
+// Voice ----------------------------------------------------------------
+
+fn voice_model(id: &str, state: &str) -> Value {
+    json!({"id": id, "name": id, "size": 29_000_000, "languages": "English", "licence": "MIT", "attribution": null,
+        "recommended": false, "state": state, "done": 1_000_000, "total": 29_000_000, "reason": "No space left."})
+}
+
+#[gpui::test]
+fn settings_voice_switch_writes_enabled_and_keeps_everything_else_in_the_file(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let file = json!({"theme": "graphite", "not_known": {"a": [1, null]}, "voice": {"enabled": false, "shortcut": "alt-f8", "model": "whisper-base", "later": {"b": 2}}});
+    for (on, want) in [(false, true), (true, false)] {
+        for twice in [false, true] {
+            let page = Page::voice(json!([])).setting("voice", json!({"enabled": on, "shortcut": "alt-f8", "model": "whisper-base"})).settings_file(Some(&file.to_string())).cas();
+            let (_, calls) = page.pressing(cx, &staged, &["st-voice"], twice);
+            let mut expected = file.clone();
+            expected["voice"]["enabled"] = json!(want);
+            assert_eq!(last_written(&calls), expected, "on: {on}, twice: {twice}");
+            assert!(actions(&calls).is_empty(), "{:?}", actions(&calls));
+        }
+    }
+    // No file yet, and a file without a `voice`.
+    for (text, expected) in [(None, json!({"voice": {"enabled": false}})), (Some("{\"zoom\":2,\"voice\":null}"), json!({"zoom": 2, "voice": {"enabled": false}}))] {
+        let (_, calls) = Page::voice(json!([])).settings_file(text).press(cx, &staged, &["st-voice"]);
+        assert_eq!(last_written(&calls), expected);
+    }
+}
+
+#[gpui::test]
+fn settings_voice_says_on_its_page_why_a_change_was_not_saved(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, _) = Page::voice(json!([])).refuse(SETTINGS_FILE, "the disk is full").press(cx, &staged, &["st-voice"]);
+    assert!(trees.last().unwrap().contains("settings.json couldn't be saved: ") && trees.last().unwrap().contains("the disk is full"), "{}", trees.last().unwrap());
+    let (trees, calls) = Page::voice(json!([])).settings_file(Some("{ not json")).press(cx, &staged, &["st-voice"]);
+    assert!(trees.last().unwrap().contains("settings.json can't be read"), "{}", trees.last().unwrap());
+    assert!(calls.borrow().writes.is_empty());
+}
+
+#[gpui::test]
+fn settings_voice_reset_removes_only_the_shortcut(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let page = Page::voice(json!([])).setting("voice", json!({"enabled": true, "shortcut": "alt-f8"}));
+    let file = r#"{"zoom":2,"voice":{"enabled":true,"shortcut":"alt-f8","model":"whisper-base","later":1}}"#;
+    let (trees, calls) = page.settings_file(Some(file)).press(cx, &staged, &["st-voice-edit", "st-voice-reset"]);
+    assert_eq!(last_written(&calls), json!({"zoom": 2, "voice": {"enabled": true, "model": "whisper-base", "later": 1}}));
+    assert!(trees.last().unwrap().contains("\"st-voice-edit\""), "editing ended: {}", trees.last().unwrap());
+}
+
+#[gpui::test]
+fn settings_voice_edit_pressed_twice_waits_for_keys_once_and_cancel_ends_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, calls) = Page::voice(json!([])).press_twice(cx, &staged, &["st-voice-edit"]);
+    assert!(trees.last().unwrap().contains("Press the new keys, or Esc to cancel."), "{}", trees.last().unwrap());
+    assert!(!trees.last().unwrap().contains("\"st-voice-edit\""), "{}", trees.last().unwrap());
+    assert!(calls.borrow().writes.is_empty());
+    let (trees, calls) = Page::voice(json!([])).press(cx, &staged, &["st-voice-edit", "st-voice-cancel-edit", "st-voice-edit", "st-voice-cancel-edit"]);
+    assert!(trees.last().unwrap().contains("\"st-voice-edit\"") && !trees.last().unwrap().contains("Press the new keys"), "{}", trees.last().unwrap());
+    assert!(calls.borrow().writes.is_empty() && actions(&calls).is_empty());
+}
+
+#[gpui::test]
+fn settings_voice_model_buttons_run_their_command_with_their_own_model(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (state, button, command) in [("none", "download", "voice.download"), ("failed", "retry", "voice.download"), ("downloading", "cancel", "voice.cancel-download")] {
+        let models = json!([voice_model("one", state), voice_model("two.v3-x", state)]);
+        let (_, calls) = Page::voice(models).press(cx, &staged, &[&format!("st-voice-{button}-two.v3-x"), &format!("st-voice-{button}-one")]);
+        assert_eq!(actions(&calls), [("run".to_owned(), json!([command, {"model": "two.v3-x"}])), ("run".to_owned(), json!([command, {"model": "one"}]))], "{state}");
+        assert!(calls.borrow().writes.is_empty(), "{state}");
+    }
+    // Voice typing off: a download that runs on can still be stopped.
+    let off = Page::voice(json!([voice_model("one", "downloading")])).setting("voice", json!({"enabled": false, "shortcut": "ctrl-shift-m"}));
+    let (_, calls) = off.press(cx, &staged, &["st-voice-cancel-one"]);
+    assert_eq!(actions(&calls), [("run".to_owned(), json!(["voice.cancel-download", {"model": "one"}]))]);
+}
+
+#[gpui::test]
+fn settings_voice_use_saves_that_model_and_keeps_the_other_voice_values(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let page = Page::voice(json!([voice_model("one", "ready"), voice_model("two", "ready")]))
+        .setting("voice", json!({"enabled": true, "shortcut": "alt-f8", "model": "one"}))
+        .settings_file(Some(r#"{"zoom":2,"voice":{"enabled":true,"shortcut":"alt-f8","model":"one","later":1}}"#));
+    let (_, calls) = page.press(cx, &staged, &["st-voice-use-two"]);
+    assert_eq!(last_written(&calls), json!({"zoom": 2, "voice": {"enabled": true, "shortcut": "alt-f8", "model": "two", "later": 1}}));
+    assert!(actions(&calls).is_empty());
+}
+
+#[gpui::test]
+fn settings_voice_delete_asks_first_and_only_yes_deletes(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let page = || Page::voice(json!([voice_model("one", "ready"), voice_model("two", "ready")]));
+    let (trees, calls) = page().press(cx, &staged, &["st-voice-delete-one"]);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains("Delete this model?") && !tree.contains("\"st-voice-use-one\"") && tree.contains("\"st-voice-use-two\""), "{tree}");
+    assert!(actions(&calls).is_empty(), "asking deletes nothing");
+    // A double click on Delete does not answer the question.
+    let (_, calls) = page().press_twice(cx, &staged, &["st-voice-delete-one"]);
+    assert!(actions(&calls).is_empty());
+
+    let (trees, calls) = page().press(cx, &staged, &["st-voice-delete-one", "st-voice-delete-no-one"]);
+    assert!(actions(&calls).is_empty() && trees.last().unwrap().contains("\"st-voice-use-one\"") && !trees.last().unwrap().contains("Delete this model?"), "{}", trees.last().unwrap());
+
+    let (trees, calls) = page().press(cx, &staged, &["st-voice-delete-one", "st-voice-delete-yes-one"]);
+    assert_eq!(actions(&calls), [("run".to_owned(), json!(["voice.delete-model", {"model": "one"}]))]);
+    assert!(!trees.last().unwrap().contains("Delete this model?"), "{}", trees.last().unwrap());
+
+    // Asked for one, then the other: one question, and Yes deletes the one it is about.
+    let (trees, calls) = page().press(cx, &staged, &["st-voice-delete-one", "st-voice-delete-two", "st-voice-delete-yes-two"]);
+    let asked = trees.iter().find(|t| t.contains("\"st-voice-delete-yes-two\"")).unwrap();
+    assert_eq!(asked.matches("Delete this model?").count(), 1, "{asked}");
+    assert!(asked.contains("\"st-voice-delete-one\""), "{asked}");
+    assert_eq!(actions(&calls), [("run".to_owned(), json!(["voice.delete-model", {"model": "two"}]))]);
+}
+
+// The page of `one`, whose state turns to `then` once the first control was pressed.
+fn voice_moving(then: &'static str) -> Page {
+    Page::voice(json!([])).host(move |host, calls| {
+        host.function("voice", move |_| {
+            let state = if calls.borrow().shared.contains_key("test.clicked") { then } else { "ready" };
+            Ok(super::to_host(&json!({"models": [voice_model("one", state)], "shortcut": "Ctrl+Shift+M", "problem": null})))
+        })
+    })
+}
+
+#[gpui::test]
+fn settings_voice_drops_the_delete_question_of_a_model_that_is_gone(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (then, button) in [("none", "download"), ("downloading", "cancel"), ("failed", "retry")] {
+        let (trees, calls) = voice_moving(then).press(cx, &staged, &["st-voice-delete-one", &format!("st-voice-{button}-one")]);
+        let tree = trees.last().unwrap();
+        assert!(!tree.contains("Delete this model?") && !tree.contains("st-voice-delete"), "{then}: {tree}");
+        assert_eq!(actions(&calls).len(), 1, "{then}");
+    }
+}
+
+// How often `voice()` is asked in 3 s with the page `shown` and the window `visible`.
+fn voice_looks(cx: &mut TestAppContext, staged: &Staged, shown: bool, visible: bool) -> usize {
+    let looks = Rc::new(std::cell::Cell::new(0));
+    let count = looks.clone();
+    let mut page = Page::voice(json!([])).value("windowVisible", json!(visible)).setup(&format!("this.update({{ shown: {shown} }});")).host(move |host, _| {
+        host.function("voice", move |_| {
+            count.set(count.get() + 1);
+            Ok(super::to_host(&json!({"models": [], "shortcut": "Ctrl+Shift+M", "problem": null})))
+        })
+    });
+    page.wait_ms = 3000;
+    page.press(cx, staged, &[]);
+    looks.get()
+}
+
+#[gpui::test]
+fn settings_voice_looks_for_changes_only_while_its_page_and_the_window_are_on_screen(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let shown = voice_looks(cx, &staged, true, true);
+    let left = voice_looks(cx, &staged, false, true);
+    let hidden = voice_looks(cx, &staged, true, false);
+    assert_eq!(left, hidden, "neither looks: only the test's own drawing asks");
+    assert!((10..=12).contains(&(shown - left)), "every 300 ms while shown: {shown}, {left}");
+}
+
 // Nav ------------------------------------------------------------------
 
 #[gpui::test]
@@ -1004,6 +1180,7 @@ fn settings_nav_each_item_opens_its_page_and_marks_itself(cx: &mut TestAppContex
         ("machines", "\"st-m-add\""),
         ("remote", "Control your terminals from your phone"),
         ("alerts", "\"st-sounds\""),
+        ("voice", "\"st-s-voice\""), // its page is a nested view, not drawn here
         ("modes", "\"st-token-saver\""),
         ("security", "text \"SECURITY\""),
         ("mods", "text \"MODS YOU WERE ASKED ABOUT\""),

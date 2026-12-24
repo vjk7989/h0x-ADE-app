@@ -683,6 +683,28 @@ impl TerminalView {
         }
     }
 
+    /// Pastes dictated text; false when no running program is there to take it.
+    pub(crate) fn type_text(&self, text: &str) -> bool {
+        if self.ended.is_some() || self.lost || self.grid.borrow().channel.is_none() {
+            return false;
+        }
+        let bytes = self.grid.borrow().vt.paste_bytes(text);
+        self.send(&bytes);
+        true
+    }
+
+    /// Stands in for an attach, which no test core answers.
+    #[cfg(test)]
+    pub(crate) fn plug_in(&mut self) {
+        self.grid.borrow_mut().channel = Some(1);
+        (self.ended, self.lost, self._reader) = (None, false, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn was_typed_into(&self) -> bool {
+        self.typed_at.get().is_some()
+    }
+
     /// Files dropped on the terminal: their paths typed in, quoted, as a paste
     /// (agents read a dropped image that way). A terminal on another machine
     /// gets each file copied there first (`h0x-core put`), and its path there.

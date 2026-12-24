@@ -1367,6 +1367,11 @@ fn account_json(a: &crate::auth::Account) -> Value {
     json!({ "uid": a.uid, "provider": a.provider, "name": a.name, "email": a.email, "picture": a.picture })
 }
 
+/// Why voice can't be bound to `keys`, or None.
+fn voice_shortcut_problem(keys: &str) -> Option<String> {
+    gpui_shell::with_current_app(|cx| crate::keys::shortcut_problem(keys, cx).err()).flatten()
+}
+
 /// null on success (re-identifying analytics when the current account changed), else the reason.
 fn account_change(done: Result<(), String>, identity_changed: bool) -> HostValue {
     match done {
@@ -1634,6 +1639,11 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))
         })
+        .function("voice", |_| {
+            let keys = crate::settings::get().voice.shortcut.clone();
+            Ok(to_host(&crate::voice::listing(&keys, voice_shortcut_problem(&keys))))
+        })
+        .function("voiceShortcutProblem", |a| Ok(to_host(&json!(voice_shortcut_problem(a.string(0)?)))))
         .function("openOverlay", |a| {
             let mut spec = from_host(a.value(0)?);
             if spec.get("mod").is_none()

@@ -5,6 +5,7 @@ import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
+import { VoicePage } from "./voice.js";
 import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
 const I = (name) => `frame/settings/${name}.svg`;
@@ -17,6 +18,7 @@ const SECTIONS = [
   { id: "machines", title: "Machines", icon: "server" },
   { id: "remote", title: "Remote", icon: "smartphone" },
   { id: "alerts", title: "Alerts", icon: "bell" },
+  { id: "voice", title: "Voice", icon: "microphone" },
   { id: "modes", title: "0x Modes", icon: "gauge" },
   { id: "security", title: "Security", icon: "shield-check" },
   { id: "mods", title: "Mods", icon: "blocks" },
@@ -141,6 +143,7 @@ export default class Settings extends View {
     securityInit(this);
     // The agent activity graph is a nested view of its own (see activity.js), kept for as long as this page is open.
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
+    this.voiceView = cx.new(VoicePage, { shown: this.section === "voice", page: () => this }); // voice.js
     if (this.section === "agents") loadAgents(this, cx);
     if (this.section === "security") securityRefresh(this, cx, true);
     if (this.section === "profile") profileSecurityLoad(this, cx);
@@ -204,6 +207,7 @@ export default class Settings extends View {
     if (id === "security") securityRefresh(this, cx, true);
     if (id === "profile") profileSecurityLoad(this, cx, this.sec.prof.open);
     this.graph.set_props({ shown: id === "profile" });
+    this.voiceView.set_props({ shown: id === "voice" });
     cx.notify();
   }
 
@@ -2050,7 +2054,7 @@ export default class Settings extends View {
                 div()
                   .px(28)
                   .py(22)
-                  .when(Boolean(this.error), (el) => el.child(div().pb(12).text_size(12.5).text_color(t.blocked).child(this.error)))
+                  .when(Boolean(this.error) && this.section !== "voice", (el) => el.child(div().pb(12).text_size(12.5).text_color(t.blocked).child(this.error)))
                   .child(
                     this.section === "profile"
                       ? this.profile(t)
@@ -2066,6 +2070,8 @@ export default class Settings extends View {
                         ? this.remotePage(t)
                       : this.section === "alerts"
                         ? this.alerts(t)
+                      : this.section === "voice"
+                        ? div().w_full().child(this.voiceView)
                       : this.section === "security"
                         ? securityPage(this, t, cx)
                       : this.section === "modes"

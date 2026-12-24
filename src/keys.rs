@@ -16,7 +16,7 @@
 //! (the program gets the key: the binding is switched off where this section
 //! applies).
 
-use gpui::{App, KeyBinding, KeyBindingContextPredicate, NoAction};
+use gpui::{App, KeyBinding, KeyBindingContextPredicate, Keystroke, Modifiers, NoAction};
 use std::rc::Rc;
 use gpui_shell::action::ShellAction;
 use std::collections::BTreeMap;
@@ -248,29 +248,332 @@ pub fn parse(text: &str) -> Result<Vec<KeyBinding>, String> {
     if problems.is_empty() { Ok(out) } else { Err(problems.join("; ")) }
 }
 
-/// The UI kit's own keys (text editing in inputs, lists): bound at its init,
-/// kept across every reload of keys.json.
-struct KitKeys(Vec<KeyBinding>);
-impl gpui::Global for KitKeys {}
+/// keys.json's bindings as last installed, to bind again when only voice's setting changes.
+struct UserKeys(Vec<KeyBinding>);
+impl gpui::Global for UserKeys {}
 
-/// Restores kit bindings, installs user bindings, then adds reserved bindings.
+/// Where the last `rebind` put HyperOx's bindings in the keymap. The rest are the UI kit's and mods',
+/// bound before or after, and stay as they are.
+struct OurKeys(std::ops::Range<usize>);
+impl gpui::Global for OurKeys {}
+
+/// The bindings before ours and after them; before the first `install`, all of them.
+fn others(cx: &App) -> (Vec<KeyBinding>, Vec<KeyBinding>) {
+    let mut before: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect();
+    let ours = cx.try_global::<OurKeys>().map_or(before.len()..before.len(), |keys| keys.0.clone());
+    let after = before.split_off(ours.end);
+    before.truncate(ours.start);
+    (before, after)
+}
+
+/// Installs user bindings, voice's and the reserved ones in place of the last ones.
 pub fn install(bindings: Vec<KeyBinding>, cx: &mut App) {
-    if !cx.has_global::<KitKeys>() {
-        let kit = cx.key_bindings().borrow().bindings().cloned().collect();
-        cx.set_global(KitKeys(kit));
-    }
-    let kit = cx.global::<KitKeys>().0.clone();
+    cx.set_global(UserKeys(bindings));
+    rebind(cx);
+}
+
+/// Binds everything again with the settings as they are now; nothing before the first `install`.
+pub fn rebind(cx: &mut App) {
+    let Some(bindings) = cx.try_global::<UserKeys>().map(|keys| keys.0.clone()) else { return };
+    let settings = crate::settings::get();
+    let voice = &settings.voice;
+    let voice = (voice.enabled && shortcut_problem(&voice.shortcut, cx).is_ok())
+        .then(|| KeyBinding::new(&voice.shortcut, ShellAction::new("voice.toggle"), Some("HyperOx")));
+    let (before, after) = others(cx);
+    let start = before.len();
     cx.clear_key_bindings();
-    cx.bind_keys(kit);
+    cx.bind_keys(before);
+    // Before the person's own, so theirs win.
+    cx.bind_keys(voice);
     cx.bind_keys(bindings);
     cx.bind_keys([
         KeyBinding::new(ESCAPE_HATCH, ShellAction::new("app.reset"), None),
         KeyBinding::new("escape", ShellAction::new("overlay.close"), Some("Overlay")),
+        // A row recording a key gets these too, not the shell's move to the next control.
+        KeyBinding::new("tab", NoAction, Some("KeyCapture")),
+        KeyBinding::new("shift-tab", NoAction, Some("KeyCapture")),
     ]);
+    let end = cx.key_bindings().borrow().bindings().len();
+    cx.set_global(OurKeys(start..end));
+    cx.bind_keys(after);
+}
+
+/// Whether voice can be bound to `keys`, or why not in plain words.
+pub fn shortcut_problem(keys: &str, cx: &App) -> Result<(), String> {
+    let (mut kit, after) = others(cx);
+    kit.extend(after);
+    clash(keys, &listing(), &kit)
+}
+
+fn clash(keys: &str, bound: &[(String, String, String)], kit: &[KeyBinding]) -> Result<(), String> {
+    let wanted = crate::voice::shortcut(keys)?;
+    let same = |held: &Modifiers, key: &str| *held == wanted.modifiers && key == wanted.key;
+    let taken = |longer: bool, by: String| {
+        let keys = crate::voice::label(&wanted);
+        Err(if longer { format!("{keys} already starts a longer shortcut, used by {by}.") } else { format!("{keys} is already used by {by}.") })
+    };
+    for (_, strokes, action) in bound {
+        let mut strokes = strokes.split_whitespace();
+        let first = strokes.next().and_then(|stroke| Keystroke::parse(stroke).ok());
+        if command_of(action) != "voice.toggle" && first.is_some_and(|s| same(&s.modifiers, &s.key)) {
+            return taken(strokes.next().is_some(), format!("\"{}\"", title(action)));
+        }
+    }
+    for binding in kit {
+        if let [first, rest @ ..] = binding.keystrokes()
+            && same(first.modifiers(), first.key())
+        {
+            return taken(!rest.is_empty(), "HyperOx's text fields and lists".into());
+        }
+    }
+    Ok(())
+}
+
+/// What an action in keys.json runs: itself, or an object's `command`.
+fn command_of(action: &str) -> String {
+    let object: Option<serde_json::Value> = serde_json::from_str(action).ok();
+    object.as_ref().and_then(|o| o["command"].as_str()).unwrap_or(action).to_owned()
+}
+
+/// An action in keys.json as words: `tab.new` is "New tab", as the palette says it.
+fn title(action: &str) -> String {
+    if action.starts_with("send:") {
+        return "Type into the terminal".into();
+    }
+    if action == "terminal" {
+        return "Give the key to the terminal".into();
+    }
+    let action = command_of(action);
+    let (name, value) = action.split_once(':').map_or((action.as_str(), None), |(n, v)| (n, Some(v)));
+    let (noun, verb) = name.split_once('.').unwrap_or(("", name));
+    let noun = Some(noun).filter(|n| !matches!(*n, "" | "app"));
+    let words = [Some(verb), noun, value].into_iter().flatten().collect::<Vec<_>>().join(" ").replace('_', " ");
+    let mut words = words.chars();
+    words.next().map(|c| c.to_uppercase().chain(words).collect()).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
+    /// Runs `keys::tests::<name>` again in a process with an app home of its own: `listing` reads the
+    /// person's keys.json. True in that process; false in this one once it passed.
+    fn in_own_home(name: &str) -> bool {
+        const CHILD: &str = "H0X_TEST_KEYS_OWN_HOME";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let home = std::env::temp_dir().join(format!("h0x-ade-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("keys::tests::{name}"), "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("H0X_ADE_HOME", &home)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        false
+    }
+
+    /// A keys.json's bindings as `listing` gives them.
+    fn bound(text: &str) -> Vec<(String, String, String)> {
+        let sections: super::Sections = serde_json::from_str(text).unwrap();
+        sections.into_iter().flat_map(|(section, keys)| keys.into_iter().map(move |(k, a)| (section.clone(), k, match a {
+            super::Binding::String(a) => a,
+            super::Binding::Object(a) => serde_json::Value::Object(a).to_string(),
+        }))).collect()
+    }
+
+    /// The action `keys` runs with the keyboard in `contexts` (outermost first).
+    fn runs(keys: &str, contexts: &[&str], cx: &gpui::App) -> Option<String> {
+        let contexts: Vec<_> = contexts.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
+        let keymap = cx.key_bindings();
+        let (found, _) = keymap.borrow().bindings_for_input(&[gpui::Keystroke::parse(keys).unwrap()], &contexts);
+        found.first().map(|b| b.action().as_any().downcast_ref::<gpui_shell::action::ShellAction>().expect("a HyperOx action").id().to_owned())
+    }
+
+    fn set_voice(enabled: bool, shortcut: &str) {
+        let voice = crate::settings::Voice { enabled, shortcut: shortcut.into(), model: None };
+        crate::settings::set(crate::settings::Settings { voice, ..Default::default() });
+    }
+
+    #[test]
+    fn a_voice_shortcut_is_refused_when_any_section_uses_it_and_the_user_is_told_what_for() {
+        for (section, action, used_by) in [
+            (r#""global""#, r#""tab.new""#, "New tab"),
+            (r#""global""#, r#""space.select:3""#, "Select space 3"),
+            (r#""global""#, r#""app.zoom_in""#, "Zoom in"),
+            (r#""global""#, r#""app.settings""#, "Settings"),
+            (r#""terminal""#, r#""terminal.paste_image""#, "Paste image terminal"),
+            (r#""terminal""#, r#""send:tab.new {\"command\":1}""#, "Type into the terminal"),
+            (r#""mod:todo""#, r#""terminal""#, "Give the key to the terminal"),
+            (r#""layout:main""#, r#""pane.split:right""#, "Split pane right"),
+            (r#""global""#, r#"{"command":"tab.new","args":{"mod":"editor"}}"#, "New tab"),
+        ] {
+            let bound = bound(&format!(r#"{{{section}:{{"Shift-CTRL-f7":{action}}}}}"#));
+            assert_eq!(super::clash("ctrl-shift-f7", &bound, &[]), Err(format!("{} is already used by \"{used_by}\".", if cfg!(target_os = "macos") { "⌃⇧F7" } else { "Ctrl+Shift+F7" })), "{section} {action}");
+            // The same key with other modifiers is free.
+            for free in ["f7", "ctrl-f7", "ctrl-shift-alt-f7", "ctrl-shift-f8"] {
+                assert_eq!(super::clash(free, &bound, &[]), Ok(()), "{free}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_first_key_of_a_sequence_is_in_use() {
+        let bound = bound(r#"{"terminal":{"ctrl-shift-f7 f9 f10":"tab.new"}, "global":{"not a key-":"tab.new", "":"tab.close"}}"#);
+        let used = super::clash("ctrl-shift-f7", &bound, &[]).unwrap_err();
+        assert!(used.contains("already starts a longer shortcut, used by \"New tab\"."), "{used}");
+        assert_eq!(super::clash("f9", &bound, &[]), Ok(()));
+        assert_eq!(super::clash("f10", &bound, &[]), Ok(()));
+        // What can't be a shortcut at all says that, not what uses it.
+        assert_eq!(super::clash("ctrl-shift-f7 f9", &bound, &[]), crate::voice::shortcut("a b").map(|_| ()));
+    }
+
+    // Both systems' defaults against both shipped files, whichever system this runs on.
+    #[test]
+    fn the_default_voice_shortcuts_are_free_in_both_shipped_keys_files() {
+        for text in [include_str!("../defaults/keys.json"), include_str!("../defaults/keys.macos.json")] {
+            let bound = bound(text);
+            assert!(bound.len() > 40);
+            for keys in ["ctrl-shift-m", "cmd-shift-m", crate::voice::DEFAULT_SHORTCUT] {
+                assert_eq!(super::clash(keys, &bound, &[]), Ok(()), "{keys}");
+            }
+            // Every shipped key that could be voice's is refused, by a name that says something.
+            for (section, keys, action) in &bound {
+                if crate::voice::shortcut(keys).is_ok() {
+                    let used = super::clash(keys, &bound, &[]).expect_err(keys);
+                    let name = used.split('"').nth(1).unwrap();
+                    assert!(name.len() > 2 && !name.contains(['_', ':', '.', '{']), "{section} {keys} {action}: {used}");
+                }
+            }
+        }
+    }
+
+    // The person may bind voice in keys.json too, as a string or as an object.
+    #[test]
+    fn voice_does_not_clash_with_itself() {
+        for action in [r#""voice.toggle""#, r#"{"command":"voice.toggle"}"#, r#"{"command":"voice.toggle","args":{}}"#] {
+            let bound = bound(&format!(r#"{{"global":{{"ctrl-shift-m":{action}}}}}"#));
+            assert_eq!(super::clash("ctrl-shift-m", &bound, &[]), Ok(()), "{action}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_voice_shortcut_the_ui_kit_or_hyperox_reserves_is_refused_and_the_default_is_not(cx: &mut gpui::TestAppContext) {
+        if !in_own_home("a_voice_shortcut_the_ui_kit_or_hyperox_reserves_is_refused_and_the_default_is_not") {
+            return;
+        }
+        cx.update(|cx| {
+            gpui_shell::init(cx);
+            std::fs::write(super::path(), "{}").unwrap();
+            set_voice(true, "f8");
+            // Before the first install there is nothing to bind again.
+            let kit = cx.key_bindings().borrow().bindings().count();
+            assert!(kit > 20, "the kit's own keys: {kit}");
+            super::rebind(cx);
+            assert_eq!(cx.key_bindings().borrow().bindings().count(), kit);
+            super::install(vec![], cx);
+            assert_eq!(super::shortcut_problem(crate::voice::DEFAULT_SHORTCUT, cx), Ok(()));
+            for keys in if cfg!(target_os = "macos") { ["cmd-z", "cmd-shift-z", "alt-backspace"] } else { ["ctrl-shift-home", "ctrl-delete", "shift-ctrl-LEFT"] } {
+                let why = super::shortcut_problem(keys, cx).expect_err(keys);
+                assert!(why.ends_with(" is already used by HyperOx's text fields and lists."), "{why}");
+            }
+            let why = super::shortcut_problem(super::ESCAPE_HATCH, cx).unwrap_err();
+            assert!(why.ends_with(" is already used by \"Reset\"."), "{why}");
+        });
+    }
+
+    #[gpui::test]
+    fn the_voice_key_is_bound_only_while_voice_is_on_and_the_persons_own_key_wins(cx: &mut gpui::TestAppContext) {
+        if !in_own_home("the_voice_key_is_bound_only_while_voice_is_on_and_the_persons_own_key_wins") {
+            return;
+        }
+        let key = crate::voice::DEFAULT_SHORTCUT;
+        let toggle = Some("voice.toggle".to_owned());
+        cx.update(|cx| {
+            gpui_shell::init(cx);
+            let everywhere: [&[&str]; 4] = [&["HyperOx layout=main"], &["HyperOx layout=main", "Terminal"], &["HyperOx layout=main", "Mod mod=todo"], &["HyperOx layout=main", "Input"]];
+            let reload = |cx: &mut gpui::App| super::install(super::load().unwrap(), cx);
+            reload(cx);
+            let off = cx.key_bindings().borrow().bindings().count();
+            assert!(everywhere.iter().all(|at| runs(key, at, cx).is_none()), "off by default");
+
+            set_voice(true, key);
+            super::rebind(cx);
+            super::rebind(cx);
+            reload(cx);
+            assert!(everywhere.iter().all(|at| runs(key, at, cx) == toggle), "on, in terminals too");
+            assert_eq!(cx.key_bindings().borrow().bindings().count(), off + 1, "bound once");
+
+            set_voice(true, "alt-f8");
+            super::rebind(cx);
+            assert_eq!((runs(key, everywhere[1], cx), runs("alt-f8", everywhere[1], cx)), (None, toggle.clone()));
+
+            // The person's own binding of that key wins in every section, and voice says why it has none.
+            for (section, action, at, runs_now) in [
+                ("global", "pane.zoom", everywhere[1], Some("pane.zoom")),
+                ("terminal", "send:x", everywhere[1], Some("send:x")),
+                ("layout:main", "tab.new", everywhere[0], Some("tab.new")),
+                ("mod:todo", "terminal", everywhere[2], None),
+                // "terminal" in global leaves the key to the program.
+                ("global", "terminal", everywhere[1], None),
+            ] {
+                std::fs::write(super::path(), serde_json::json!({section: {"alt-f8": action}}).to_string()).unwrap();
+                reload(cx);
+                assert_eq!(runs("alt-f8", at, cx).as_deref(), runs_now, "{section} {action}");
+                assert!(everywhere.iter().all(|at| runs("alt-f8", at, cx) != toggle), "{section} {action}");
+                assert!(super::shortcut_problem("alt-f8", cx).unwrap_err().contains("already used by"));
+            }
+            // A binding taken away again gives voice its key back.
+            std::fs::write(super::path(), "{}").unwrap();
+            reload(cx);
+            assert_eq!(runs("alt-f8", everywhere[1], cx), toggle);
+
+            set_voice(false, "alt-f8");
+            super::rebind(cx);
+            assert!(everywhere.iter().all(|at| runs("alt-f8", at, cx).is_none()), "off again");
+        });
+    }
+
+    #[gpui::test]
+    fn a_binding_added_after_the_first_install_survives_the_next_ones(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let bind = |keys: &str| gpui::KeyBinding::new(keys, gpui_shell::action::ShellAction::new("x"), None);
+            let all = |cx: &gpui::App| cx.key_bindings().borrow().bindings().map(|b| b.keystrokes()[0].inner().unparse()).collect::<Vec<_>>();
+            cx.bind_keys([bind("f1")]);
+            super::install(vec![bind("f2")], cx);
+            cx.bind_keys([bind("f3")]);
+            super::install(vec![bind("f4")], cx);
+            let once = all(cx);
+            assert_eq!((once.first().map(String::as_str), once.last().map(String::as_str)), (Some("f1"), Some("f3")), "{once:?}");
+            assert!(once.contains(&"f4".to_owned()) && !once.contains(&"f2".to_owned()), "{once:?}");
+            super::rebind(cx);
+            super::rebind(cx);
+            assert_eq!(all(cx), once);
+        });
+    }
+
+    #[test]
+    fn a_voice_shortcut_in_use_is_refused_with_what_uses_it() {
+        let text = if cfg!(target_os = "macos") { r#"{"global":{"cmd-shift-t":"tab.new","cmd-shift-k cmd-s":"space.new"}}"# } else { r#"{"global":{"ctrl-shift-t":"tab.new","ctrl-shift-k ctrl-s":"space.new"}}"# };
+        let sections: super::Sections = serde_json::from_str(text).unwrap();
+        let bound: Vec<_> = sections["global"].iter().map(|(k, a)| match a {
+            super::Binding::String(a) => ("global".to_owned(), k.clone(), a.clone()),
+            super::Binding::Object(_) => unreachable!(),
+        }).collect();
+        let main = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        // The order the modifiers are written in doesn't matter.
+        let used = super::clash(&format!("shift-{main}-t"), &bound, &[]).unwrap_err();
+        assert!(used.ends_with("is already used by \"New tab\"."), "{used}");
+        let chord = super::clash(&format!("{main}-shift-k"), &bound, &[]).unwrap_err();
+        assert!(chord.contains("longer shortcut") && chord.contains("\"New space\""), "{chord}");
+        assert_eq!(super::clash(crate::voice::DEFAULT_SHORTCUT, &bound, &[]), Ok(()));
+        // The shipped keys leave the default free.
+        assert!(!super::DEFAULTS.contains(&format!("\"{}\"", crate::voice::DEFAULT_SHORTCUT)));
+    }
+
     #[test]
     fn only_byte_identical_shipped_keys_are_upgraded() {
         let dir = std::env::temp_dir().join(format!("h0x-ade-keys-migration-{}", std::process::id()));

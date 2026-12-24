@@ -387,6 +387,7 @@ pub struct Person {
     pub zoom: f32,
     pub sounds: Sounds,
     pub notifications: Notifications,
+    pub voice: Voice,
     /// The h0x-core to use, when it isn't where HyperOx looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -597,6 +598,7 @@ impl Default for Person {
             zoom: 1.0,
             sounds: Sounds::default(),
             notifications: Notifications::default(),
+            voice: Voice::default(),
             core: None,
             font: None,
             font_size: None,
@@ -661,6 +663,7 @@ pub struct Settings {
     pub option_as_alt: OptionAsAlt,
     pub sounds: Sounds,
     pub notifications: Notifications,
+    pub voice: Voice,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -696,6 +699,34 @@ impl Default for Notifications {
     }
 }
 
+/// Voice typing: whether its key is bound, the key, and the chosen speech model's id.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Voice {
+    pub enabled: bool,
+    pub shortcut: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice { enabled: false, shortcut: crate::voice::DEFAULT_SHORTCUT.into(), model: None }
+    }
+}
+
+/// Each value that can't be used is its default, never an error: a typo here must not discard the file.
+impl<'de> Deserialize<'de> for Voice {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        let default = Voice::default();
+        Ok(Voice {
+            enabled: v["enabled"].as_bool().unwrap_or(default.enabled),
+            shortcut: v["shortcut"].as_str().filter(|s| crate::voice::shortcut(s).is_ok()).map_or(default.shortcut, str::to_owned),
+            model: v["model"].as_str().filter(|id| crate::voice::model(id).is_some()).map(str::to_owned),
+        })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -724,6 +755,7 @@ impl Default for Settings {
             option_as_alt: OptionAsAlt::Auto,
             sounds: Sounds::default(),
             notifications: Notifications::default(),
+            voice: Voice::default(),
         }
     }
 }
@@ -760,6 +792,7 @@ impl Settings {
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
             notifications: person.notifications.clone(),
+            voice: person.voice.clone(),
             clipboard_write: person.clipboard_write,
             check_updates: person.check_updates,
             share_analytics: person.share_analytics,
@@ -1487,6 +1520,70 @@ mod tests {
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();
         let missing: Vec<&String> = keys.iter().filter(|k| !section.contains(&format!("`{k}`"))).collect();
         assert!(missing.is_empty(), "defaults/AGENTS.md (## The person) doesn't explain: {missing:?}");
+    }
+
+    #[test]
+    fn each_voice_field_falls_back_alone() {
+        use serde_json::json;
+        let key = crate::voice::DEFAULT_SHORTCUT;
+        assert_eq!(Voice::default(), Voice { enabled: false, shortcut: key.into(), model: None });
+        let voice = |v: serde_json::Value| {
+            let person = parse_person(&json!({"zoom": 1.5, "voice": v}).to_string()).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(person.zoom, 1.5, "{v}");
+            person.voice
+        };
+        let good = Voice { enabled: true, shortcut: "f8".into(), model: Some("whisper-base".into()) };
+        for bad in [json!(null), json!(0), json!(1), json!("true"), json!([true]), json!({})] {
+            let read = voice(json!({"enabled": bad, "shortcut": "f8", "model": "whisper-base"}));
+            assert_eq!(read, Voice { enabled: false, ..good.clone() }, "enabled {bad}");
+        }
+        for bad in [json!(null), json!(8), json!(["f8"]), json!({}), json!(""), json!(" "), json!("m"), json!("ctrl-c"), json!("f8 f9"), json!("f36"), json!("m".repeat(100_000))] {
+            let read = voice(json!({"enabled": true, "shortcut": bad, "model": "whisper-base"}));
+            assert_eq!(read, Voice { shortcut: key.into(), ..good.clone() });
+        }
+        for bad in [json!(null), json!(7), json!(["whisper-base"]), json!({}), json!(""), json!("Whisper-Base"), json!(" whisper-base "), json!("../whisper-base")] {
+            let read = voice(json!({"enabled": true, "shortcut": "f8", "model": bad}));
+            assert_eq!(read, Voice { model: None, ..good.clone() }, "model {bad}");
+        }
+        assert_eq!(voice(json!({"enabled": true, "shortcut": "f8", "model": "whisper-base", "speed": 2, "": null})), good);
+        for bad in [json!([]), json!([true, "f8"]), json!(true), json!(3.5)] {
+            assert_eq!(voice(bad), Voice::default());
+        }
+    }
+
+    #[test]
+    fn voice_survives_a_save_and_a_reload_with_the_other_settings() {
+        if !in_own_theme_home("voice_survives_a_save_and_a_reload_with_the_other_settings") {
+            return;
+        }
+        let saved = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path()).unwrap()).unwrap();
+        // The file a first start writes: off, and no `model` rather than a null one.
+        assert_eq!(load_person().unwrap().voice, Voice::default());
+        assert_eq!(saved()["voice"], serde_json::json!({"enabled": false, "shortcut": crate::voice::DEFAULT_SHORTCUT}));
+        std::fs::write(path(), r#"{"zoom":1.25,"theme":"sodium","notifications":{"desktop":false},"check_updates":false,"voice":{"enabled":true,"shortcut":"Shift-CTRL-f8","model":"whisper-base"}}"#).unwrap();
+        let person = load_person().unwrap();
+        write_person(&person).unwrap();
+        let again = load_person().unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&person).unwrap());
+        assert_eq!(again.voice, Voice { enabled: true, shortcut: "Shift-CTRL-f8".into(), model: Some("whisper-base".into()) });
+        assert!(again.zoom == 1.25 && !again.notifications.desktop && !again.check_updates);
+        assert_eq!(saved()["theme"], "sodium");
+        let mut unchosen = again;
+        unchosen.voice.model = None;
+        write_person(&unchosen).unwrap();
+        assert!(saved()["voice"].get("model").is_none());
+        assert_eq!(load_person().unwrap().voice, unchosen.voice);
+    }
+
+    #[test]
+    fn voice_values_that_cannot_be_used_are_their_defaults_and_the_file_is_kept() {
+        for bad in [r#"{"zoom":1.5}"#, r#"{"zoom":1.5,"voice":null}"#, r#"{"zoom":1.5,"voice":"on"}"#, r#"{"zoom":1.5,"voice":{}}"#, r#"{"zoom":1.5,"voice":{"enabled":"yes","shortcut":"m","model":"gpt"}}"#] {
+            let person = parse_person(bad).unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert!(person.voice == Voice::default() && person.zoom == 1.5, "{bad}");
+        }
+        let on = parse_person(r#"{"voice":{"enabled":true,"shortcut":"f8","model":"whisper-base"}}"#).unwrap();
+        let shown = Settings::compose(&on, &crate::layout::Look::default(), true).voice;
+        assert_eq!(shown, Voice { enabled: true, shortcut: "f8".into(), model: Some("whisper-base".into()) });
     }
 
     #[test]

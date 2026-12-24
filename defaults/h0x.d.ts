@@ -387,6 +387,22 @@ export function settings(): Record<string, unknown>;
 /** Every key binding: { section, keys, action }. */
 export function keys(): { section: string; keys: string; action: string }[];
 
+/** Voice typing for Settings. `settings().voice` is what is set: `{ enabled, shortcut, model? }`.
+ *  `models`: every model offered, `size` in bytes; `done` and `total` (bytes) while
+ *  "downloading", `reason` when "failed". `run("voice.download" | "voice.cancel-download" |
+ *  "voice.delete-model", { model: id })` changes them, and mods redraw as they move.
+ *  `shortcut`: the set shortcut as shown to people. `problem`: why it isn't bound, or null. */
+export function voice(): {
+  models: {
+    id: string; name: string; size: number; languages: string; licence: string; attribution: string | null; recommended: boolean;
+    state: "none" | "downloading" | "ready" | "failed"; done?: number; total?: number; reason?: string;
+  }[];
+  shortcut: string;
+  problem: string | null;
+};
+/** Why voice typing can't use this key ("ctrl-shift-m", as in keys.json), or null when it can. */
+export function voiceShortcutProblem(keys: string): string | null;
+
 export interface OverlaySpec {
   /** One mod, or `layout`. */
   mod?: string;
