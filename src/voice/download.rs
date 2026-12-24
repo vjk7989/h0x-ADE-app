@@ -173,7 +173,7 @@ fn finish(model: &Model, part: &Path, file: &Path) -> Result<(), String> {
     let read = std::io::copy(&mut std::fs::File::open(part).map_err(unreadable)?, &mut hash).map_err(unreadable)?;
     if read != model.size || format!("{:x}", hash.finalize()) != model.sha256 {
         let _ = std::fs::remove_file(part);
-        return Err(format!("the download of {} was damaged and has been deleted; download it again", model.name));
+        return Err("The download was damaged and has been deleted. Try again.".into());
     }
     std::fs::rename(part, file).map_err(|e| format!("{}: {e}", file.display()))
 }

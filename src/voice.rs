@@ -53,7 +53,7 @@ pub fn shortcut(keys: &str) -> Result<Keystroke, String> {
     }
     let held = stroke.modifiers;
     if !(held.control || held.alt || held.platform || function_key) {
-        let with = if cfg!(target_os = "macos") { "Control, Option or Command" } else { "Ctrl, Alt or Super" };
+        let with = if cfg!(target_os = "macos") { "Control, Option or Command" } else { "Ctrl or Alt" };
         return Err(format!("{} would get in the way of typing: hold {with} with it, or use a function key.", label(&stroke)));
     }
     if cfg!(not(target_os = "macos")) && held.control && held.alt && character {
@@ -159,7 +159,7 @@ fn stop_downloads() {
     }
 }
 
-const STOPPED: &str = "Voice typing stopped unexpectedly";
+const STOPPED: &str = "It stopped unexpectedly. Start it again to go on.";
 /// A helper that owes its text (stopped, or after an error) and is silent this
 /// long counts as crashed.
 const SILENCE: Duration = Duration::from_secs(30);
