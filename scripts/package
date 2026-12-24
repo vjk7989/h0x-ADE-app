@@ -4,10 +4,10 @@
 #   scripts/package            -> dist/h0x-ade-<os>-<arch>.tar.gz
 #   scripts/package <triple>   -> the same for another supported Rust target
 #
-# Linux: a folder holding h0x-ade and the icon.
+# Linux: a folder holding h0x-ade, h0x-voice (voice typing) and the icon.
 # macOS: HyperOx.app, signed with APPLE_CERTIFICATE_P12 when available,
 # otherwise ad hoc. The notarized DMG is a separate, non-blocking CI job.
-# Windows (Git Bash): a folder holding h0x-ade.exe and the icon.
+# Windows (Git Bash): a folder holding h0x-ade.exe, h0x-voice.exe and the icon.
 # Windows has curl and tar too, so the app updates the same way.
 # No core inside: the installer and the app install the core's own release
 # (distribution/core-version is the oldest core this app works with).
@@ -55,6 +55,17 @@ for notice in LICENSE THIRD-PARTY-NOTICES; do
 done
 # Only release builds update themselves (src/update.rs).
 H0X_ADE_RELEASE=1 cargo build --release --locked ${triple:+--target "$triple"}
+# The voice typing helper, which the app looks for beside itself (src/voice/helper.rs).
+voice_build=(cargo build --release --locked -p h0x-voice ${triple:+--target "$triple"})
+if [[ $os == windows ]]; then
+  # Static C and C++ runtimes, so it starts on a PC without the Visual C++ Redistributable.
+  # This TRANSCRIBE_CMAKE_ARGS replaces .cargo/config.toml's, so its processor flags come along.
+  cmake_args=$(tr -d '\r' < .cargo/config.toml | sed -n 's/^TRANSCRIBE_CMAKE_ARGS = "\(.*\)"$/\1/p')
+  [[ -n $cmake_args ]] || { echo "package: no TRANSCRIBE_CMAKE_ARGS in .cargo/config.toml" >&2; exit 1; }
+  RUSTFLAGS="-C target-feature=+crt-static" TRANSCRIBE_CMAKE_ARGS="$cmake_args -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" "${voice_build[@]}"
+else
+  "${voice_build[@]}"
+fi
 
 if [[ $os == linux ]]; then export TMPDIR=${TMPDIR:-/var/tmp}; fi
 work=$(mktemp -d)
@@ -64,7 +75,7 @@ out="dist/h0x-ade-$target.tar.gz"
 if [[ $os == linux || $os == windows ]]; then
   dir="$work/h0x-ade"
   mkdir -p "$dir"
-  if [[ $os == windows ]]; then cp "$bin/h0x-ade.exe" assets/icons/h0x-ade.ico assets/icons/h0x-ade-notify.png "$dir/"; else cp "$bin/h0x-ade" "$dir/"; fi
+  if [[ $os == windows ]]; then cp "$bin/h0x-ade.exe" "$bin/h0x-voice.exe" assets/icons/h0x-ade.ico assets/icons/h0x-ade-notify.png "$dir/"; else cp "$bin/h0x-ade" "$bin/h0x-voice" "$dir/"; fi
   cp assets/icons/h0x-ade-icon.svg "$dir/h0x-ade.svg"
   cp LICENSE THIRD-PARTY-NOTICES "$dir/"
   notices_path=h0x-ade/THIRD-PARTY-NOTICES
@@ -73,6 +84,7 @@ else
   app="$work/HyperOx.app"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
   cp "$bin/h0x-ade" "$app/Contents/MacOS/HyperOx"
+  cp "$bin/h0x-voice" "$app/Contents/MacOS/h0x-voice"
   cp assets/icons/HyperOx.icns "$app/Contents/Resources/HyperOx.icns"
   cp LICENSE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
   notices_path=HyperOx.app/Contents/Resources/THIRD-PARTY-NOTICES
@@ -88,7 +100,7 @@ else
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
-    <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in HyperOx can use the microphone, for example for voice input.</string>
+    <key>NSMicrophoneUsageDescription</key><string>HyperOx uses the microphone for voice typing and lets programs running in its terminals use it too.</string>
     <key>NSCameraUsageDescription</key><string>Terminal programs running in HyperOx can use the camera.</string>
     <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in HyperOx can use AppleScript to control other apps.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>

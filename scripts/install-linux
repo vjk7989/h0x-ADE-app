@@ -6,6 +6,8 @@ set -euo pipefail
 [[ $(uname -s) == Linux ]] || { echo 'This installer is for Linux.' >&2; exit 1; }
 cd "$(dirname "$0")/.."
 cargo build --release
+# Voice typing's helper: the app looks for it beside the binary the link points to.
+cargo build --release --locked -p h0x-voice
 
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 mkdir -p "$HOME/.local/bin" "$data/applications" "$data/icons/hicolor/scalable/apps"

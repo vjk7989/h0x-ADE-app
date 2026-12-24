@@ -42,6 +42,7 @@ ChangesEnvironment=yes
 
 [Files]
 Source: "{#SourceDir}\h0x-ade.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\h0x-voice.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\h0x-ade.svg"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\h0x-ade.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\h0x-ade-notify.png"; DestDir: "{app}"; Flags: ignoreversion

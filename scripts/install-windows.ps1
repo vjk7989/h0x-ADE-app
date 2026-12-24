@@ -47,9 +47,11 @@ Push-Location "$PSScriptRoot\.."
 try {
     cargo build --release --locked --target-dir target
     if ($LASTEXITCODE) { throw "HyperOx build failed (exit $LASTEXITCODE)." }
+    cargo build --release --locked --target-dir target -p h0x-voice
+    if ($LASTEXITCODE) { throw "HyperOx voice helper build failed (exit $LASTEXITCODE)." }
     $dir = Join-Path $env:LOCALAPPDATA "Programs\h0x-ade"
     Install-H0xAdeFiles "target\release\h0x-ade.exe" "assets\icons\h0x-ade-icon.svg" $dir
-    Copy-Item -LiteralPath "assets\icons\h0x-ade.ico", "assets\icons\h0x-ade-notify.png" -Destination $dir
+    Copy-Item -LiteralPath "target\release\h0x-voice.exe", "assets\icons\h0x-ade.ico", "assets\icons\h0x-ade-notify.png" -Destination $dir
 } finally {
     Pop-Location
 }
