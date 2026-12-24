@@ -169,11 +169,12 @@ fn real() -> Option<(PathBuf, PathBuf)> {
 fn bad_lines_give_an_error_each_and_the_helper_goes_on() {
     let mut h = Helper::new(None);
     let long = [vec![b'x'; 3_000_000], vec![b'\n']].concat();
-    let bad: [&[u8]; 8] = [
+    let bad: [&[u8]; 9] = [
         b"\n",
         b"\r\n",
         b"not json\n",
         b"{\"type\":\"dance\"}\n",
+        b"{\"type\":\"cancel\"}\n",
         b"{\"type\":\"start\"}\n",
         b"{\"type\":\"start\",\"model\":[]}\n",
         b"\xff\xfe\0\n",
@@ -185,9 +186,10 @@ fn bad_lines_give_an_error_each_and_the_helper_goes_on() {
         let event = h.event().unwrap();
         assert_eq!(event["type"], "error", "{shown}");
         assert!(!event["reason"].as_str().unwrap().is_empty(), "{shown}");
+        assert_eq!(event["ended"], false, "{shown}");
     }
-    // Cancel says nothing; stop without start gives an empty final, even without a line end.
-    h.send(b"{\"type\":\"cancel\"}\n{\"type\":\"stop\"}");
+    // Stop without start gives an empty final, even without a line end.
+    h.send(b"{\"type\":\"stop\"}");
     assert_eq!(h.end(), (Some(0), vec![final_text("")]));
 }
 
@@ -215,6 +217,7 @@ fn an_unusable_model_is_an_error_and_the_helper_goes_on() {
         h.start(model);
         let event = h.event().unwrap_or_else(|| panic!("died on {model:?}"));
         assert_eq!(event["type"], "error", "{model:?}");
+        assert_eq!(event["ended"], true, "{model:?}");
         let reason = event["reason"].as_str().unwrap();
         assert!(reason.contains("model"), "{model:?}: {reason}");
     }
@@ -228,8 +231,8 @@ fn an_unusable_sound_source_is_an_error_and_the_helper_goes_on() {
     let good = wav(1, 16000, 16, 1600);
     let mut no_format = good.clone();
     no_format[12..16].copy_from_slice(b"junk");
+    // Never without --wav: that would open this computer's microphone.
     let sources = [
-        None,
         Some(dir.0.join("missing.wav")),
         Some(dir.0.clone()),
         Some(dir.file("empty.wav", b"")),
@@ -246,7 +249,8 @@ fn an_unusable_sound_source_is_an_error_and_the_helper_goes_on() {
         let event = h.event().unwrap();
         assert_eq!(event["type"], "error", "{source:?}");
         let reason = event["reason"].as_str().unwrap();
-        assert!(source.is_none() || reason.contains("WAV"), "{reason}");
+        assert_eq!(event["ended"], true, "{source:?}");
+        assert!(reason.contains("WAV"), "{reason}");
         h.send(b"{\"type\":\"stop\"}\n");
         assert_eq!(h.end(), (Some(0), vec![final_text("")]), "{source:?}");
     }
@@ -297,9 +301,6 @@ fn recordings_follow_each_other_without_mixing() {
     let mut h = Helper::new(Some(&wav));
     let start = start_line(&model);
     let stop = "{\"type\":\"stop\"}\n";
-    // Loads the model, so that the recordings below begin at once.
-    h.send(format!("{start}{{\"type\":\"cancel\"}}\n").as_bytes());
-
     // Stopped at once, then after 0.1 s: too short for any word.
     h.send(format!("{start}{stop}").as_bytes());
     assert_eq!(h.until("final"), [final_text("")]);
@@ -313,6 +314,8 @@ fn recordings_follow_each_other_without_mixing() {
     let events = h.until("error");
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[0], final_text(""));
+    // It is about the refused start, not the recording.
+    assert_eq!(events[1]["ended"], false);
     h.until("partial");
 
     // Stopped twice, and started again before the text is ready.
@@ -322,33 +325,7 @@ fn recordings_follow_each_other_without_mixing() {
     let events = h.until("partial");
     assert_eq!(events.len(), 1, "one final for two stops: {events:?}");
 
-    // Right after a partial the engine rests, so nothing is on its way.
-    h.send(b"{\"type\":\"cancel\"}\nmark\n");
-    let events = h.until("error");
-    assert_eq!(events.len(), 1, "after cancel: {events:?}");
-
-    h.start(&model);
-    h.until("level");
     assert_eq!(h.end(), (Some(0), vec![]), "closed while listening");
-}
-
-#[test]
-fn cancel_during_the_last_run_is_silent() {
-    let Some((model, wav)) = real() else { return };
-    let mut h = Helper::new(Some(&wav));
-    h.start(&model);
-    h.until("partial");
-    h.send(b"{\"type\":\"stop\"}\n");
-    // Long enough for the run to begin, far too short for it to end.
-    std::thread::sleep(Duration::from_millis(20));
-    let before: Vec<_> = h.lines.try_iter().map(|l| checked(&l)).collect();
-    h.send(b"{\"type\":\"cancel\"}\nmark\n");
-    let events = h.until("error");
-    assert_eq!(
-        events.len(),
-        1,
-        "after cancel: {events:?}, before: {before:?}"
-    );
 }
 
 #[test]
@@ -369,6 +346,7 @@ fn a_stopped_recording_is_finished_after_stdin_closes() {
     h.start(&cut);
     let event = h.event().expect("died on a cut model");
     assert_eq!(event["type"], "error");
+    assert_eq!(event["ended"], true);
     h.start(&linked);
     let events = h.until("partial");
     assert_eq!(events.len(), 1, "{events:?}");

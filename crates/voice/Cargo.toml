@@ -9,3 +9,8 @@ publish.workspace = true
 transcribe-cpp = { version = "=0.6.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+handy-recorder = "=0.1.2"
+
+[dev-dependencies]
+# A fake microphone for the tests; not in the real build.
+handy-recorder = { version = "=0.1.2", features = ["test-backend"] }

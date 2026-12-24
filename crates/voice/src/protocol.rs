@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 pub enum Command {
     Start { model: String },
     Stop,
-    Cancel,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -25,6 +24,8 @@ pub enum Event {
     },
     Error {
         reason: String,
+        /// Nothing more comes of the recording this was about (VADR-16).
+        ended: bool,
     },
 }
 
@@ -105,6 +106,7 @@ mod tests {
             Event::Final { text: text.into() },
             Event::Error {
                 reason: text.into(),
+                ended: false,
             },
             Event::Partial {
                 committed: text.into(),

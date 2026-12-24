@@ -103,10 +103,6 @@ impl Session {
             .extend(std::mem::take(&mut self.phrases).finish());
     }
 
-    pub fn stopping(&self) -> bool {
-        self.stopping
-    }
-
     /// Whether `step` has work that must not wait for more audio.
     pub fn busy(&self) -> bool {
         self.stopping || !self.pending.is_empty()
