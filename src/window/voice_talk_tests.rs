@@ -167,7 +167,7 @@ fn in_own_process_with_a_silent_voice(name: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&voice, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+        std::fs::write(&voice, "#!/bin/sh\n# Keeps its output open: closed, it would count as crashed.\nwhile read -r _; do :; done\n").unwrap();
         std::fs::set_permissions(&voice, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let home = std::path::PathBuf::from(format!("/var/tmp/h0x-window-test-{name}-{}", std::process::id()));
