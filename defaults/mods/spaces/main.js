@@ -320,7 +320,7 @@ export default class Spaces extends View {
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered(sp) {
+  ordered(sp = spaces()) {
     const ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
@@ -465,7 +465,8 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, colors, counts, fromIndex) {
+  row({ w, i, g, tree }, t, colors = shared("space.colors") ?? {}, counts = shared("sessions.count"),
+    fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed)) {
     const on = w.active;
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
