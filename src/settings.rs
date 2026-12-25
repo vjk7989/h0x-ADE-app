@@ -184,7 +184,13 @@ fn install_theme(path: &std::path::Path, name: &str, text: &str) {
     let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
     // A copy from before `wave` was added is still the shipped one.
     let before_wave: String = text.split_inclusive('\n').filter(|line| !line.starts_with("  \"wave\":")).collect();
-    if !path.exists() || std::fs::read_to_string(path).ok().as_deref().is_some_and(|s| Some(s) == previous || (s != text && s == before_wave)) {
+    // A checkout or an editor may end lines with CRLF: that alone is no difference.
+    let lf = |s: &str| s.replace("\r\n", "\n");
+    let outdated = |s: String| {
+        let s = lf(&s);
+        s != lf(text) && (previous.is_some_and(|p| s == lf(p)) || s == lf(&before_wave))
+    };
+    if !path.exists() || std::fs::read_to_string(path).ok().is_some_and(outdated) {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
     }
 }
@@ -2356,30 +2362,44 @@ mod tests {
         let root = std::env::temp_dir().join(format!("h0x-ade-theme-wave-copies-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let mut waved = 0;
-        for (name, current) in THEMES {
+        // Both line endings, whichever this checkout has: they are no edit.
+        let endings: &[(&str, fn(&str) -> String)] = &[("LF", |text| text.replace("\r\n", "\n")), ("CRLF", |text| text.replace("\r\n", "\n").replace('\n', "\r\n"))];
+        let (mut waved, mut previous) = (0, 0);
+        for ((name, text), (built, embed), (there, ending)) in THEMES.iter().flat_map(move |theme| endings.iter().flat_map(move |e| endings.iter().map(move |f| (theme, e, f)))) {
+            let case = |what: &str| format!("{name}: {what}; {built} in the app, {there} on disk");
             let path = root.join(format!("{name}.json"));
-            let before: String = current.split_inclusive('\n').filter(|line| !line.contains("\"wave\"")).collect();
+            // As it is in the app, and as on disk: the same one, and the one from before the wave.
+            let (current, same) = (embed(text), ending(text));
+            let before: String = same.split_inclusive('\n').filter(|line| !line.contains("\"wave\"")).collect();
+            assert_eq!(current == same, built == there, "{}", case("the endings differ"));
             let install = |found: &[u8]| {
                 std::fs::write(&path, found).unwrap();
-                install_theme(&path, name, current);
+                install_theme(&path, name, &current);
                 std::fs::read(&path).unwrap()
             };
-            install_theme(&path, name, current);
-            assert_eq!(std::fs::read(&path).unwrap(), current.as_bytes(), "{name}: there was none");
-            assert_eq!(install(before.as_bytes()), current.as_bytes(), "{name}: from before the wave");
-            assert_eq!(install(current.as_bytes()), current.as_bytes(), "{name}: as shipped");
+            let _ = std::fs::remove_file(&path);
+            install_theme(&path, name, &current);
+            assert_eq!(std::fs::read(&path).unwrap(), current.as_bytes(), "{}", case("there was none"));
+            assert_eq!(install(same.as_bytes()), same.as_bytes(), "{}", case("the current one"));
+            if before != same {
+                waved += 1;
+                assert_eq!(install(before.as_bytes()), current.as_bytes(), "{}", case("from before the wave"));
+            }
+            if let Some((_, old)) = PREVIOUS_THEMES.iter().find(|(n, _)| n == name) {
+                previous += 1;
+                assert_eq!(install(ending(old).as_bytes()), current.as_bytes(), "{}", case("a previous one"));
+            }
 
-            let other = THEMES.iter().find(|(n, _)| n != name).unwrap().1;
+            let end = ending("\n");
+            let other = ending(THEMES.iter().find(|(n, _)| n != name).unwrap().1);
             let mut not_text = before.clone().into_bytes();
             not_text.push(0xff);
             let mut theirs: Vec<(&str, Vec<u8>)> = vec![
                 ("one colour edited", before.replacen("\"background\": \"#", "\"background\": \" #", 1).into()),
                 ("a space at the end", format!("{before} ").into()),
-                ("a line at the end", format!("{before}\n").into()),
+                ("a line at the end", format!("{before}{end}").into()),
                 ("no line end at the end", before.trim_end().into()),
                 ("two spaces for one", before.replacen(": ", ":  ", 1).into()),
-                ("CRLF", before.replace("\r\n", "\n").replace('\n', "\r\n").into()),
                 ("a BOM", format!("\u{feff}{before}").into()),
                 ("cut off", before[..before.len() / 2].into()),
                 ("broken", "{not json".into()),
@@ -2387,18 +2407,21 @@ mod tests {
                 ("not text", not_text),
                 ("another theme under this name", other.into()),
             ];
-            if before != *current {
-                waved += 1;
-                theirs.push(("another wave", current.replacen("\"wave\": [\"#", "\"wave\": [\"#000000\", \"#", 1).into()));
-                theirs.push(("an empty wave", before.replacen("{\n", "{\n  \"wave\": [],\n", 1).into()));
+            if before != same {
+                theirs.push(("another wave", same.replacen("\"wave\": [\"#", "\"wave\": [\"#000000\", \"#", 1).into()));
+                theirs.push(("an empty wave", before.replacen(&format!("{{{end}"), &format!("{{{end}  \"wave\": [],{end}"), 1).into()));
             }
+            // It is no edit unless more than the line endings differs.
+            let plain = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
             for (what, found) in theirs {
-                assert_ne!(found, before.as_bytes(), "{name}: {what}");
-                assert_ne!(found, current.as_bytes(), "{name}: {what}");
-                assert_eq!(install(&found), found, "{name}: {what}");
+                assert_ne!(plain(&found), plain(before.as_bytes()), "{}", case(what));
+                assert_ne!(plain(&found), plain(same.as_bytes()), "{}", case(what));
+                assert_eq!(install(&found), found, "{}", case(what));
             }
         }
-        assert!(waved > 0, "some theme has a wave");
+        // Each in the four ways.
+        assert!(waved >= 4 && waved % 4 == 0, "some theme has a wave: {waved}");
+        assert_eq!(previous, 4 * PREVIOUS_THEMES.len());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
