@@ -610,4 +610,34 @@ Maximize the window, or back.
 
 No arguments.
 
+## `voice.toggle`
+
+Start or stop voice typing. Its key is `voice.shortcut` in settings.json, bound while `voice.enabled` is true.
+
+No arguments.
+
+## `voice.download`
+
+Download a voice typing model (its id from `voice()`) in the background.
+
+| Argument | Required |
+|---|---|
+| `model` | yes |
+
+## `voice.cancel-download`
+
+Stop a voice model's download; what arrived is kept for the next try.
+
+| Argument | Required |
+|---|---|
+| `model` | yes |
+
+## `voice.delete-model`
+
+Delete a voice model; if it was the chosen one, none is.
+
+| Argument | Required |
+|---|---|
+| `model` | yes |
+
 [Back to HyperOx](../README.md)

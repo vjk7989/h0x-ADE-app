@@ -7,6 +7,7 @@
     "#494848", "#ef4444", "#5dc879", "#e7bf4a", "#818cf8", "#d27de6", "#5fc9db", "#c5c9d0",
     "#767779", "#ff5d59", "#75df8f", "#ffd663", "#96a2ff", "#ea94fe", "#77e0f2", "#e2e8f0"
   ],
+  "wave": ["#818cf8", "#5fc9db", "#5dc879", "#e7bf4a", "#d27de6"],
   "colors": {
     "background": "#1e1b18",
     "foreground": "#e2e8f0",

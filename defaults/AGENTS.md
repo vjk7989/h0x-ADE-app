@@ -361,8 +361,9 @@ layout's look and a block can differ:
   both appearances, so name theme colors (`chrome`, `canvas`) rather than
   writing hex when a layout should work light and dark.
 - `themes/<name>.json`: `{ "background", "foreground", "selection",
-  "cursor"?, "ansi": [16 colors], "colors"?: {...} }`, all `#rrggbb`; panel
-  colors are derived from these, `colors` overrides them. HyperOx ships
+  "cursor"?, "ansi": [16 colors], "colors"?: {...}, "wave"?: [5 colors] }`, all `#rrggbb`; panel
+  colors are derived from these, `colors` overrides them. `wave` colors the five
+  bars of the voice typing wave; without it they take the accent color. HyperOx ships
   `atom-one-dark`, and the colour themes `amber-minimal`, `candyland`,
   `claymorphism`, `darkmatter` (dark), `soft-pop` and `neo-brutalism` (light). The original unedited Atom One Dark and Win98 theme files
   are upgraded to readable terminal colors; edited theme files are kept.
@@ -672,6 +673,11 @@ The main ones:
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
   `app.start_at_login {on}` (open the HyperOx window at login; off by default; a failure leaves the setting as it was),
   `app.update` (restart into a downloaded update).
+- Voice: `voice.toggle` (the voice shortcut: hold it and let go, or tap to start and again to stop;
+  records for the terminal that has the keyboard and pastes the words there; Enter pressed while
+  talking sends them, else no Enter is pressed; Esc cancels), `voice.download {model}`, `voice.cancel-download {model}`
+  (what arrived is kept for the next try), `voice.delete-model {model}` (deleting the chosen model
+  leaves none chosen). Model ids and their state come from `voice()`.
   Add machine lists all named ssh-config hosts in a scrollable list. Machines
   that need a password, a new host key or h0x-core installed show what to run
   in your own terminal; the picker updates once it is added. Other machines are
@@ -719,6 +725,13 @@ What's about the user, never a look:
   including the Play buttons in Settings > Alerts.
 - `notifications`: `{ "desktop": true }`. Show a system notification when an agent
   finishes or needs you and HyperOx isn't in front (default true).
+- `voice`: voice typing, `{ "enabled": false, "shortcut": "ctrl-shift-m", "model": "<id>" }`
+  (macOS: `"cmd-shift-m"`). While `enabled` is true the shortcut runs
+  `voice.toggle`, in terminals too; changes apply live. It is one key
+  combination with Ctrl, Alt or Cmd/Super, or a function key (not Ctrl+Alt
+  with a character outside macOS: that is AltGr), and one nothing else uses: a
+  `keys.json` binding of the same key wins. `model`: the speech model's id;
+  the first one downloaded is chosen. A value that can't be used counts as left out.
 - `core`: the h0x-core binary to use, when it isn't where HyperOx looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
@@ -1041,7 +1054,8 @@ All of it is in `h0x.d.ts`. In short:
   accent_foreground, solid and solid_foreground (a primary button),
   selection, working, blocked, done, idle, unknown, ansi0..15; light and
   dark themes name the same ones), `settings()` (with `dark`: the
-  appearance now), `keys()`, `commands()` (every app
+  appearance now), `keys()`, `voice()` (the speech models with their download state,
+  the voice shortcut as shown and why it isn't bound), `voiceShortcutProblem(keys)`, `commands()` (every app
   command, its arguments and what it does), `layouts()` (the layout names).
   `focused().agent` is the agent an agent block shows.
   `focused().space`/`tab` describe the current window context. With a layout terminal

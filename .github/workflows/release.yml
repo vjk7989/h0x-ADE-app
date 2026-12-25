@@ -132,7 +132,7 @@ jobs:
           sudo apt-get $apt update
           sudo apt-get $apt install -y --no-install-recommends \
             pkg-config clang libclang-dev \
-            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libfontconfig-dev libfreetype-dev
       # bindgen's libclang: the runner image's LLVM.
       - name: Windows build dependencies
@@ -166,6 +166,22 @@ jobs:
           fi
           tar -xOf "$archive" "$prefix/THIRD-PARTY-NOTICES" | cmp - THIRD-PARTY-NOTICES
           tar -xOf "$archive" "$prefix/LICENSE" | cmp - LICENSE
+      # The voice typing helper is in the archive and starts: with no commands
+      # on stdin it exits at once, without opening the microphone.
+      - name: Verify the voice helper
+        run: |
+          case '${{ runner.os }}' in
+            macOS) helper=HyperOx.app/Contents/MacOS/h0x-voice ;;
+            Windows) helper=h0x-ade/h0x-voice.exe ;;
+            *) helper=h0x-ade/h0x-voice ;;
+          esac
+          mkdir -p dist/check
+          tar -xzf "dist/h0x-ade-${{ matrix.target }}.tar.gz" -C dist/check "$helper"
+          "dist/check/$helper" </dev/null
+          if [[ '${{ runner.os }}' == Windows ]] && grep -a -q -i -E 'MSVCP140|VCRUNTIME140' "dist/check/$helper"; then
+            echo "h0x-voice needs the Visual C++ Redistributable" >&2
+            exit 1
+          fi
       - name: Note the sources the cache was built from
         if: github.ref == 'refs/heads/main'
         run: scripts/ci-sources record
@@ -220,6 +236,7 @@ jobs:
           function UserPath { ([string](Get-ItemProperty HKCU:\Environment).Path) -split ';' | ForEach-Object { $_.TrimEnd('\') } }
           Install
           Assert (Test-Path "$ade\h0x-ade.exe") 'h0x-ade.exe installed'
+          Assert (Test-Path "$ade\h0x-voice.exe") 'h0x-voice.exe installed'
           Assert (Test-Path "$core\h0x-core.exe") 'h0x-core.exe installed'
           Assert (Test-Path "$core\conpty\conpty.dll") 'conpty installed'
           # h0x-ade is a GUI-subsystem exe: PowerShell's & closes its stdout, so capture it through a file.
@@ -233,6 +250,7 @@ jobs:
           Assert (@(Get-ChildItem $uninstall | Where-Object { $_.PSChildName -like 'h0x-ade*' }).Count -eq 1) 'uninstall entry'
           Install
           Assert (Test-Path "$ade\h0x-ade.exe") 'h0x-ade.exe after upgrade'
+          Assert (Test-Path "$ade\h0x-voice.exe") 'h0x-voice.exe after upgrade'
           Assert (Test-Path "$core\h0x-core.exe") 'h0x-core.exe after upgrade'
           Start-Process "$ade\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait
           # The uninstaller hands over to a temporary copy of itself: wait for it.

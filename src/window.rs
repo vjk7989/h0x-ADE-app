@@ -10,6 +10,7 @@ mod movable;
 mod pane_drag;
 mod pane_size;
 mod titlebar;
+mod voice_strip;
 #[cfg(test)]
 mod click_tests;
 
@@ -505,6 +506,10 @@ pub struct AppWindow {
     update_success: bool,
     update_status: String,
     update_status_key: Option<crate::update::StatusKey>,
+    /// The voice models' states as mods last saw them.
+    voice_states: Vec<crate::voice::download::State>,
+    /// Voice typing's shortcut, strip and timer.
+    talk: voice_strip::Talk,
     focus: FocusHandle,
     _tasks: Vec<Task<()>>,
     /// Gives the keyboard back when what had it leaves the screen (`restore_focus`).
@@ -612,6 +617,8 @@ impl AppWindow {
             update_success: false,
             update_status: String::new(),
             update_status_key: None,
+            voice_states: crate::voice::states(),
+            talk: voice_strip::Talk::new(window, cx),
             focus: cx.focus_handle(),
             _tasks: Vec::new(),
             _focus_lost: None,
@@ -626,6 +633,7 @@ impl AppWindow {
         }));
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            crate::voice::cancel();
             // macOS: the red button hides the app instead, so alerts keep ringing;
             // the Dock icon or a new launch brings it back, Cmd+Q quits.
             if cfg!(target_os = "macos") {
@@ -944,6 +952,7 @@ impl AppWindow {
         if !problems.is_empty() {
             self.report_layout(&problems.join("; "));
         }
+        let voice = settings::get().voice.clone();
         if settings::set(s) {
             for term in self.terms.values() {
                 term.view.read(cx).refresh_theme();
@@ -951,6 +960,13 @@ impl AppWindow {
             mods::apply_theme(cx);
             self.refresh_mods(cx);
             window.refresh();
+        }
+        let now = &settings::get().voice;
+        if !now.enabled {
+            crate::voice::cancel();
+        }
+        if (voice.enabled, &voice.shortcut) != (now.enabled, &now.shortcut) {
+            crate::keys::rebind(cx);
         }
     }
 
@@ -3829,6 +3845,8 @@ impl AppWindow {
             },
             "app.quit" => cx.quit(),
             "app.update" => {
+                // A running voice helper is a program in the folder being replaced.
+                crate::voice::cancel();
                 match crate::update::apply() {
                     Ok(true) => {}
                     Ok(false) => return self.fail("no update is ready yet"),
@@ -3842,6 +3860,34 @@ impl AppWindow {
                 cx.quit();
             }
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
+            "voice.toggle" => {
+                match self.voice_toggle(window, cx) {
+                    // The toast a failed recording gets; a script gets the error, as from any command.
+                    Err(error) if person => self.error_toast("Voice typing", &error, window, cx),
+                    Err(error) => self.fail(error),
+                    Ok(()) => {}
+                }
+                return;
+            }
+            "voice.download" | "voice.cancel-download" | "voice.delete-model" => {
+                let id = Self::arg(a, "model").unwrap_or_default();
+                let Some(model) = crate::voice::model(id) else { return self.fail(format!("no voice model {id:?}")) };
+                match name {
+                    "voice.download" => crate::voice::start_download(model, cx),
+                    "voice.cancel-download" => crate::voice::download::cancel(model),
+                    _ => {
+                        // The helper keeps the model open, which blocks deleting it on Windows.
+                        crate::voice::cancel();
+                        if let Err(e) = crate::voice::download::delete(model) {
+                            return self.fail(e);
+                        }
+                        if self.person.voice.model.as_deref() == Some(model.id) {
+                            self.write_person(|p| p.voice.model = None, window, cx);
+                        }
+                    }
+                }
+                return;
+            }
             // Hiding apps is macOS's (bound natively there).
             "app.hide" | "app.hide_others" | "app.show_all" => return,
             other => {
@@ -4342,6 +4388,20 @@ impl AppWindow {
                 self.update_status = status;
                 self.refresh_mods(cx);
             }
+        }
+        // The first model downloaded is the one used until the person picks another.
+        if let Some(model) = crate::voice::take_downloaded()
+            && self.person.voice.model.is_none()
+            // It may have been deleted since its download ended.
+            && crate::voice::download::state(model) == crate::voice::download::State::Ready
+        {
+            self.write_person(|p| p.voice.model = Some(model.id.into()), window, cx);
+        }
+        // The settings screen shows downloads: redraw mods when they move.
+        let voice_states = crate::voice::states();
+        if voice_states != self.voice_states {
+            self.voice_states = voice_states;
+            self.refresh_mods(cx);
         }
         if let Some(r) = &self.runtime {
             crate::bench::note_mods(&r.read_metrics());
@@ -5542,6 +5602,12 @@ fn home() -> String {
     mods::home().to_string_lossy().into_owned()
 }
 
+/// A key being recorded (Settings' voice shortcut row) goes to that row's `on_key_down`, not to the
+/// command it is bound to. Closing and the escape hatch still work.
+fn records_key(command: &str, window: &Window) -> bool {
+    !matches!(command, "overlay.close" | "app.reset") && window.context_stack().iter().any(|context| context.contains("KeyCapture"))
+}
+
 /// A shell in HyperOx's own folder blocks the updater's folder swap on Windows:
 /// a new local terminal that would start there starts in home instead.
 fn outside_install(folder: String) -> String {
@@ -5830,6 +5896,7 @@ impl Render for AppWindow {
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
+        let voice_strip = self.render_voice_strip(window.viewport_size(), cx);
         div()
             .id("h0x")
             .track_focus(&self.focus)
@@ -5841,6 +5908,10 @@ impl Render for AppWindow {
             .text_color(c("foreground"))
             .font_family(settings::get().ui_font_family.clone())
             .on_action(cx.listener(|this, a: &ShellAction, w, cx| {
+                if records_key(a.id(), w) {
+                    cx.propagate();
+                    return;
+                }
                 // Nothing selected: the copy chord goes to the program (#216).
                 if a.id() == "terminal.copy" {
                     if !this.copy_key(w, cx) {
@@ -5853,6 +5924,10 @@ impl Render for AppWindow {
             .on_action(cx.listener(|this, a: &crate::keys::CommandBinding, w, cx| {
                 match a.command() {
                     Ok((name, args)) => {
+                        if records_key(&name, w) {
+                            cx.propagate();
+                            return;
+                        }
                         #[cfg(target_os = "macos")]
                         if let Some(action) = crate::macos::action(&name) {
                             w.dispatch_action(action, cx);
@@ -5864,7 +5939,8 @@ impl Render for AppWindow {
                 }
             }))
             // Ctrl (Cmd) alone shows links in the pane under the pointer, focused or not.
-            .on_modifiers_changed(cx.listener(|this, _: &ModifiersChangedEvent, _, cx| {
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+                this.voice_let_go(None, ev.modifiers, cx);
                 for t in this.terms.values() {
                     if t.view.read(cx).hovered() {
                         t.view.update(cx, |_, cx| cx.notify());
@@ -5877,6 +5953,7 @@ impl Render for AppWindow {
                     cx.stop_propagation();
                 }
             }))
+            .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| this.voice_let_go(Some(&ev.keystroke.key), ev.keystroke.modifiers, cx)))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.pointer = ev.position))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 this.drag_window(ev, window);
@@ -5902,6 +5979,7 @@ impl Render for AppWindow {
                 }
             }))
             .child(tree)
+            .children(voice_strip)
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
@@ -8773,6 +8851,8 @@ export default class Files extends View {
     }
 
     include!("window/drag_tests.rs");
+    include!("window/voice_tests.rs");
+    include!("window/voice_talk_tests.rs");
 
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one

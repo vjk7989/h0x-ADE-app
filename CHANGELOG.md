@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Voice typing, off by default: turn it on in Settings → Voice, download a speech model, then press `Ctrl+Shift+M` (`Cmd+Shift+M` on a Mac) and speak. Speech is turned into text on your computer. On Linux it needs the `libasound2` package.
+
 ## [0.1.50] - 2026-12-23
 
 The notch island is set aside for now. Everything else from 0.1.49 stays. Bundles h0x-core 0.1.29.

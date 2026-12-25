@@ -184,6 +184,7 @@ pub(super) fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<
         ("settings".into(), serde_json::to_value(crate::settings::Settings::default()).unwrap()),
         ("themes".into(), json!([{"name":"graphite", "colors": &*crate::settings::theme()}])),  ("fonts".into(), json!(["Monospace", "Sans"])),
         ("updates".into(), update),
+        ("voice".into(), json!({"models": [], "shortcut": "Ctrl+Shift+M", "problem": null})),
         // Signed in by default, so the pairing buttons are live; a test signs out by replacing it.
         ("account".into(), account_value(&[("u1", "google.com", "vijay")], Some("u1"))),
         ("window".into(), json!({"platform":"linux","titlebar":"none","buttons":true,"maximized":false,"fullscreen":false,"active":true})),
@@ -225,6 +226,7 @@ pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Call
         ))
     });
     module = module.function("busyVerb", busy_verb_call);
+    module = module.function("voiceShortcutProblem", |_| Ok(HostValue::Null));
     let shared = calls.clone();
     module = module.function("shared", move |a| {
         Ok(shared.borrow().shared.get(a.string(0)?).map(to_host).unwrap_or(HostValue::Null))
@@ -11730,7 +11732,7 @@ pub(super) fn todo_host(files: &[(&str, &str)], shared: &[(&str, Value)]) -> Rc<
 }
 
 pub(super) fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<TodoHost>>) -> HostModule {
-    let mut module = HostModule::new("h0x");
+    let mut module = HostModule::new("h0x").function("voiceShortcutProblem", |_| Ok(HostValue::Null));
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
     }
@@ -14223,6 +14225,176 @@ fn todo_turned_off_in_settings_stays_off_in_the_tab_bar(cx: &mut TestAppContext)
     let (window, session) = load_todo(cx, &staged, staged.wrapper("mods/tabs", ""), todo_values(), &host);
     let tree = todo_describe(cx, window, session);
     assert!(tree.contains("panel-todo"), "{:?}: {tree}", host.borrow().shared);
+}
+
+// Settings > Voice is a retained nested view of its own, described as its own entry.
+fn describe_voice(cx: &mut TestAppContext, staged: &Staged, enabled: bool, models: Value) -> String {
+    describe_voice_with(cx, staged, json!({"enabled": enabled, "shortcut": "ctrl-shift-m"}), json!({"models": models, "shortcut": "Ctrl+Shift+M", "problem": null}), "")
+}
+
+// `set` is settings.json's `voice`, `info` what `voice()` answers; `setup` runs after the page's init.
+fn describe_voice_with(cx: &mut TestAppContext, staged: &Staged, set: Value, info: Value, setup: &str) -> String {
+    let scenario = "import { setShared } from 'h0x';\nimport Settings from '../frame/settings/main.js';\nimport { VoicePage } from '../frame/settings/voice.js';\n\
+        export default class Scenario extends VoicePage { init(_props, cx) { const page = Object.assign(Object.create(Settings.prototype), { handlers: {} }); super.init({ shown: true, page: () => page }, cx); SETUP } }\n";
+    std::fs::create_dir_all(staged.0.join("voice-page")).unwrap();
+    std::fs::write(staged.0.join("voice-page/main.js"), scenario.replace("SETUP", setup)).unwrap();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("settings").unwrap()["voice"] = set;
+    values.insert("voice".into(), info);
+    describe_with_values(cx, staged, "voice-page", values, Some("")).unwrap()
+}
+
+#[gpui::test]
+fn settings_voice_draws_the_switch_alone_when_off_and_each_model_state_its_buttons_when_on(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let model = |id: &str, state: &str| {
+        json!({"id": id, "name": id, "size": 29_000_000, "languages": "English", "licence": "MIT", "attribution": null,
+            "recommended": id == "a", "state": state, "done": 12_000_000, "total": 29_000_000, "reason": "No space left."})
+    };
+    let models = json!([model("a", "none"), model("b", "downloading"), model("c", "ready"), model("d", "failed")]);
+
+    let off = describe_voice(cx, &staged, false, models.clone());
+    assert!(off.contains("\"st-voice\"") && off.contains("Voice typing"), "{off}");
+    assert!(off.contains("\"st-voice-cancel-b\""), "a running download stays visible: {off}");
+    for hidden in ["st-voice-shortcut", "st-voice-edit", "st-voice-download-a", "st-voice-use-c", "st-voice-retry-d", "Download a model first"] {
+        assert!(!off.contains(hidden), "{hidden}: {off}");
+    }
+
+    let on = describe_voice(cx, &staged, true, models);
+    for shown in ["\"st-voice-edit\"", "Ctrl+Shift+M", "\"st-voice-download-a\"", "\"st-voice-cancel-b\"", "Downloading: 41%", "12 of 29 MB", "\"st-voice-use-c\"", "\"st-voice-delete-c\"", "\"st-voice-retry-d\"", "No space left.", "Recommended"] {
+        assert!(on.contains(shown), "{shown}: {on}");
+    }
+    assert!(!on.contains("st-voice-reset") && !on.contains("Download a model first"), "{on}");
+
+    let empty = describe_voice(cx, &staged, true, json!([]));
+    assert!(empty.contains("Download a model first"), "{empty}");
+}
+
+// The ids of the Voice page's buttons for one model, as drawn; the ones that only show something included.
+fn voice_model_controls(tree: &str, model: &str) -> Vec<String> {
+    tree.lines()
+        .filter_map(|l| l.split(":id[Str(\"st-voice-").nth(1)?.split('"').next())
+        .filter_map(|id| id.strip_suffix(&format!("-{model}")).filter(|kind| *kind != "model").map(str::to_owned))
+        .collect()
+}
+
+fn voice_model(id: &str, state: &str) -> Value {
+    json!({"id": id, "name": id, "size": 29_000_000, "languages": "English", "licence": "MIT", "attribution": null,
+        "recommended": false, "state": state, "done": 1_000_000, "total": 29_000_000, "reason": "No space left."})
+}
+
+#[gpui::test]
+fn settings_voice_gives_each_model_exactly_the_buttons_of_its_state(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Chosen or not: only a model that is there can be in use.
+    for (state, plain, chosen) in [
+        ("none", vec!["download"], vec!["download"]),
+        ("downloading", vec!["cancel"], vec!["cancel"]),
+        ("failed", vec!["retry"], vec!["retry"]),
+        ("ready", vec!["use", "delete"], vec!["used", "delete"]),
+    ] {
+        let info = json!({"models": [voice_model("one", state), voice_model("two", state)], "shortcut": "Ctrl+Shift+M", "problem": null});
+        let tree = describe_voice_with(cx, &staged, json!({"enabled": true, "shortcut": "ctrl-shift-m", "model": "two"}), info, "");
+        assert_eq!((voice_model_controls(&tree, "one"), voice_model_controls(&tree, "two")), (plain.iter().map(|s| s.to_string()).collect(), chosen.iter().map(|s| s.to_string()).collect()), "{state}: {tree}");
+        assert_eq!(tree.matches("text \"In use\"").count(), usize::from(state == "ready"), "{state}: {tree}");
+        // The hint is there only while nothing is ready.
+        assert_eq!(tree.contains("Download a model first"), state != "ready", "{state}: {tree}");
+    }
+    // A choice that names no model marks nothing.
+    let info = json!({"models": [voice_model("one", "ready")], "shortcut": "Ctrl+Shift+M", "problem": null});
+    for model in [json!(null), json!(""), json!("gone")] {
+        let tree = describe_voice_with(cx, &staged, json!({"enabled": true, "shortcut": "ctrl-shift-m", "model": model}), info.clone(), "");
+        assert_eq!(voice_model_controls(&tree, "one"), ["use", "delete"], "{model}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_voice_off_draws_the_switch_and_a_running_download_and_nothing_else(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let states = ["none", "downloading", "ready", "failed"];
+    let models: Vec<Value> = states.iter().map(|s| voice_model(s, s)).collect();
+    let set = json!({"enabled": false, "shortcut": "alt-f8", "model": "ready"});
+    let ids = |tree: &str| tree.lines().filter_map(|l| l.split(":id[Str(\"").nth(1)?.split('"').next().map(str::to_owned)).collect::<Vec<_>>();
+    let tree = describe_voice_with(cx, &staged, set.clone(), json!({"models": models, "shortcut": "Alt+F8", "problem": "Alt+F8 is already used."}), "");
+    assert_eq!(ids(&tree), ["st-voice-page", "st-voice", "st-voice-model-downloading", "st-voice-cancel-downloading"], "{tree}");
+    let tree = describe_voice_with(cx, &staged, set, json!({"models": [voice_model("ready", "ready")], "shortcut": "Alt+F8", "problem": null}), "");
+    assert_eq!(ids(&tree), ["st-voice-page", "st-voice"], "{tree}");
+    assert!(!tree.contains("MODELS"), "no heading over nothing: {tree}");
+}
+
+#[gpui::test]
+fn settings_voice_shows_why_the_key_is_not_bound_and_reset_only_for_another_key(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let problem = "Alt+F8 is already used by \"New tab\".";
+    for (platform, keys, reset) in [("linux", "ctrl-shift-m", false), ("windows", "ctrl-shift-m", false), ("windows", "alt-f8", true), ("macos", "cmd-shift-m", false), ("macos", "ctrl-shift-m", true), ("linux", "", true)] {
+        let setup = format!("setShared('fixture.window', {{ platform: '{platform}', active: true }});");
+        let info = json!({"models": [], "shortcut": "THE KEY", "problem": problem});
+        let tree = describe_voice_with(cx, &staged, json!({"enabled": true, "shortcut": keys}), info, &setup);
+        assert_eq!(tree.contains("\"st-voice-reset\""), reset, "{platform} {keys:?}: {tree}");
+        assert!(tree.contains("text \"THE KEY\"") && tree.contains(&format!("text {problem:?}")), "{tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_voice_progress_stays_between_0_and_100_percent(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let models: Vec<Value> = [
+        (json!(0), json!(0), 0),
+        (json!(5), json!(0), 0),
+        (json!(null), json!(null), 0),
+        (json!(28_999_999), json!(29_000_000), 99),
+        (json!(29_000_000), json!(29_000_000), 100),
+        (json!(1u64 << 62), json!(u64::MAX), 25),
+        (json!(30_000_000), json!(29_000_000), 100),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (done, total, percent))| {
+        let mut model = voice_model(&format!("m{i}"), "downloading");
+        (model["done"], model["total"], model["want"]) = (done, total, json!(percent));
+        model
+    })
+    .collect();
+    let info = json!({"models": models, "shortcut": "Ctrl+Shift+M", "problem": null});
+    let tree = describe_voice_with(cx, &staged, json!({"enabled": true, "shortcut": "ctrl-shift-m"}), info, "");
+    let lines: Vec<&str> = tree.lines().filter(|l| l.contains("Downloading: ")).collect();
+    assert_eq!(lines.len(), models.len(), "{tree}");
+    for (line, model) in lines.iter().zip(&models) {
+        assert!(line.contains(&format!("Downloading: {}%", model["want"])), "{} of {}: {line}", model["done"], model["total"]);
+        assert!(!line.contains("NaN") && !line.contains("undefined") && !line.contains("Infinity"), "{line}");
+    }
+}
+
+// A page that takes longer than the render limit fails to describe.
+#[gpui::test]
+fn settings_voice_long_and_odd_failures_are_shown_whole_and_stay_inside_the_render_limit(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = "could not write to the folder ".repeat(200);
+    let reasons = [long.as_str(), r"C:\Users\Ünï 用户\AppData\voice\models: Access is denied. (os error 5)", "\"quotes\" <b>&amp; ${x} `y` %s {0}", "\u{202e}right to left \u{1f600}\u{200b}\ttab", ""];
+    let models: Vec<Value> = reasons.iter().enumerate().map(|(i, reason)| {
+        let mut model = voice_model(&format!("m{i}"), "failed");
+        (model["reason"], model["name"], model["attribution"], model["recommended"]) = (json!(reason), json!(long), json!(long), json!(true));
+        model
+    }).collect();
+    let info = json!({"models": models, "shortcut": "Ctrl+Shift+M", "problem": long});
+    let editing = "this.editing = true; this.refusal = 'x '.repeat(3000); this.page().error = 'e '.repeat(3000);";
+    let tree = describe_voice_with(cx, &staged, json!({"enabled": true, "shortcut": "alt-f8"}), info, editing);
+    for (i, reason) in reasons.iter().enumerate() {
+        assert_eq!(voice_model_controls(&tree, &format!("m{i}")), ["retry"], "{tree}");
+        assert!(tree.contains(&format!("text {reason:?}")), "{reason:?}: {tree}");
+    }
+    // And all of them downloading, or asking.
+    for (state, setup) in [("downloading", ""), ("ready", "this.deleting = 'm4';")] {
+        let models: Vec<Value> = models.iter().map(|m| { let mut m = m.clone(); m["state"] = json!(state); m }).collect();
+        let info = json!({"models": models, "shortcut": "Ctrl+Shift+M", "problem": long});
+        describe_voice_with(cx, &staged, json!({"enabled": true, "shortcut": "alt-f8"}), info, setup);
+    }
 }
 
 #[test]

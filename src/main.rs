@@ -45,6 +45,7 @@ mod feedback;
 mod terminal;
 mod update;
 mod update_notes;
+mod voice;
 mod vt;
 mod win32_keys;
 mod window;
@@ -258,6 +259,8 @@ fn main() {
                 analytics::event("app_closed", serde_json::json!({ "session_seconds": analytics::session_seconds() }));
                 analytics::flush();
                 update::clean_exit();
+                // Before the update: a running helper is a program in the folder it replaces.
+                voice::cancel();
                 let _ = update::apply();
                 async {}
             })

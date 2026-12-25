@@ -408,7 +408,7 @@ printf 'dev PATH added' >> "$3"''')
     def test_packages_keep_full_notices_on_every_platform(self):
         checkout = self.bin / "checkout"
         for path in [
-            "Cargo.toml", "LICENSE", "THIRD-PARTY-NOTICES", "scripts/package",
+            "Cargo.toml", ".cargo/config.toml", "LICENSE", "THIRD-PARTY-NOTICES", "scripts/package",
             "assets/icons/h0x-ade-icon.svg", "assets/icons/h0x-ade.ico", "assets/icons/h0x-ade-notify.png", "assets/icons/HyperOx.icns",
         ]:
             destination = checkout / path
@@ -419,18 +419,19 @@ printf 'dev PATH added' >> "$3"''')
         sign.chmod(0o755)
         release = checkout / "target/release"
         release.mkdir(parents=True)
-        for name in ("h0x-ade", "h0x-ade.exe"):
+        for name in ("h0x-ade", "h0x-ade.exe", "h0x-voice", "h0x-voice.exe"):
             (release / name).write_bytes(b"test binary")
         self.stub("cargo", "exit 0")
-        for os_name, arch, target, prefix in (
-            ("Linux", "x86_64", "linux-x86_64", "h0x-ade"),
-            ("Darwin", "arm64", "macos-aarch64", "HyperOx.app/Contents/Resources"),
-            ("MINGW64_NT", "x86_64", "windows-x86_64", "h0x-ade"),
+        for os_name, arch, target, prefix, helper in (
+            ("Linux", "x86_64", "linux-x86_64", "h0x-ade", "h0x-ade/h0x-voice"),
+            ("Darwin", "arm64", "macos-aarch64", "HyperOx.app/Contents/Resources", "HyperOx.app/Contents/MacOS/h0x-voice"),
+            ("MINGW64_NT", "x86_64", "windows-x86_64", "h0x-ade", "h0x-ade/h0x-voice.exe"),
         ):
             with self.subTest(target=target):
                 result = self.run_script(checkout / "scripts/package", os_name, arch)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 with tarfile.open(checkout / f"dist/h0x-ade-{target}.tar.gz") as archive:
+                    self.assertIn(helper, archive.getnames())
                     for name in ("LICENSE", "THIRD-PARTY-NOTICES"):
                         self.assertEqual(
                             archive.extractfile(f"{prefix}/{name}").read(),

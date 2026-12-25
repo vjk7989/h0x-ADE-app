@@ -119,6 +119,9 @@ struct ThemeFile {
     ansi: [String; 16],
     #[serde(default)]
     colors: BTreeMap<String, String>,
+    /// The voice wave's five colours; anything else leaves the wave in the accent colour.
+    #[serde(default)]
+    wave: serde_json::Value,
 }
 
 fn theme_path(name: &str) -> std::path::PathBuf {
@@ -179,7 +182,15 @@ pub fn install_themes() {
 
 fn install_theme(path: &std::path::Path, name: &str, text: &str) {
     let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
-    if !path.exists() || std::fs::read_to_string(path).ok().as_deref().is_some_and(|s| Some(s) == previous) {
+    // A copy from before `wave` was added is still the shipped one.
+    let before_wave: String = text.split_inclusive('\n').filter(|line| !line.starts_with("  \"wave\":")).collect();
+    // A checkout or an editor may end lines with CRLF: that alone is no difference.
+    let lf = |s: &str| s.replace("\r\n", "\n");
+    let outdated = |s: String| {
+        let s = lf(&s);
+        s != lf(text) && (previous.is_some_and(|p| s == lf(p)) || s == lf(&before_wave))
+    };
+    if !path.exists() || std::fs::read_to_string(path).ok().is_some_and(outdated) {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
     }
 }
@@ -228,7 +239,44 @@ fn parse_theme_file(name: &str, text: &str) -> Result<(Palette, BTreeMap<String,
         ansi,
         status: None,
     };
-    Ok((p, f.colors))
+    let mut colors = f.colors;
+    // A `wave` that is not five colours is left out, not an error.
+    if let Ok(wave) = serde_json::from_value::<[String; 5]>(f.wave)
+        && wave.iter().all(|v| parse_hex(v).is_some())
+    {
+        colors.extend(wave.into_iter().enumerate().map(|(i, v)| (format!("wave{}", i + 1), v)));
+    }
+    Ok((p, colors))
+}
+
+#[test]
+fn a_theme_s_wave_is_five_colours_or_left_out() {
+    let text = THEMES.iter().find(|(n, _)| *n == "soft-pop").unwrap().1;
+    let colors = |wave: serde_json::Value| {
+        let mut file: serde_json::Value = serde_json::from_str(text).unwrap();
+        file["wave"] = wave;
+        parse_theme_file("soft-pop", &file.to_string()).unwrap().1
+    };
+    let five = ["#4f46e5", "#14b8a6", "#f59e0b", "#ec4899", "#22c55e"];
+    let themed = parse_theme_file("soft-pop", text).unwrap().1;
+    assert_eq!([1, 2, 3, 4, 5].map(|n| themed[&format!("wave{n}")].as_str()), five);
+    for bad in [serde_json::Value::Null, "#4f46e5".into(), five[..4].into(), [five.as_slice(), &["#000000"]].concat().into(), ["red"; 5].as_slice().into()] {
+        assert!(!colors(bad.clone()).contains_key("wave1"), "{bad}");
+    }
+}
+
+#[test]
+fn an_unedited_theme_from_before_the_wave_gets_it() {
+    let path = std::env::temp_dir().join(format!("h0x-ade-theme-wave-{}.json", std::process::id()));
+    let current = THEMES.iter().find(|(n, _)| *n == "soft-pop").unwrap().1;
+    let before: String = current.split_inclusive('\n').filter(|line| !line.contains("\"wave\"")).collect();
+    assert_ne!(before, current);
+    for (found, left) in [(before.clone(), current.to_owned()), (before.replace("#000000", "#010101"), before.replace("#000000", "#010101"))] {
+        std::fs::write(&path, found).unwrap();
+        install_theme(&path, "soft-pop", current);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -387,6 +435,7 @@ pub struct Person {
     pub zoom: f32,
     pub sounds: Sounds,
     pub notifications: Notifications,
+    pub voice: Voice,
     /// The h0x-core to use, when it isn't where HyperOx looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -597,6 +646,7 @@ impl Default for Person {
             zoom: 1.0,
             sounds: Sounds::default(),
             notifications: Notifications::default(),
+            voice: Voice::default(),
             core: None,
             font: None,
             font_size: None,
@@ -661,6 +711,7 @@ pub struct Settings {
     pub option_as_alt: OptionAsAlt,
     pub sounds: Sounds,
     pub notifications: Notifications,
+    pub voice: Voice,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -696,6 +747,34 @@ impl Default for Notifications {
     }
 }
 
+/// Voice typing: whether its key is bound, the key, and the chosen speech model's id.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Voice {
+    pub enabled: bool,
+    pub shortcut: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice { enabled: false, shortcut: crate::voice::DEFAULT_SHORTCUT.into(), model: None }
+    }
+}
+
+/// Each value that can't be used is its default, never an error: a typo here must not discard the file.
+impl<'de> Deserialize<'de> for Voice {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        let default = Voice::default();
+        Ok(Voice {
+            enabled: v["enabled"].as_bool().unwrap_or(default.enabled),
+            shortcut: v["shortcut"].as_str().filter(|s| crate::voice::shortcut(s).is_ok()).map_or(default.shortcut, str::to_owned),
+            model: v["model"].as_str().filter(|id| crate::voice::model(id).is_some()).map(str::to_owned),
+        })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -724,6 +803,7 @@ impl Default for Settings {
             option_as_alt: OptionAsAlt::Auto,
             sounds: Sounds::default(),
             notifications: Notifications::default(),
+            voice: Voice::default(),
         }
     }
 }
@@ -760,6 +840,7 @@ impl Settings {
             terminal_opacity: look.terminal_opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             sounds: person.sounds.clone(),
             notifications: person.notifications.clone(),
+            voice: person.voice.clone(),
             clipboard_write: person.clipboard_write,
             check_updates: person.check_updates,
             share_analytics: person.share_analytics,
@@ -1490,6 +1571,70 @@ mod tests {
     }
 
     #[test]
+    fn each_voice_field_falls_back_alone() {
+        use serde_json::json;
+        let key = crate::voice::DEFAULT_SHORTCUT;
+        assert_eq!(Voice::default(), Voice { enabled: false, shortcut: key.into(), model: None });
+        let voice = |v: serde_json::Value| {
+            let person = parse_person(&json!({"zoom": 1.5, "voice": v}).to_string()).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(person.zoom, 1.5, "{v}");
+            person.voice
+        };
+        let good = Voice { enabled: true, shortcut: "f8".into(), model: Some("whisper-base".into()) };
+        for bad in [json!(null), json!(0), json!(1), json!("true"), json!([true]), json!({})] {
+            let read = voice(json!({"enabled": bad, "shortcut": "f8", "model": "whisper-base"}));
+            assert_eq!(read, Voice { enabled: false, ..good.clone() }, "enabled {bad}");
+        }
+        for bad in [json!(null), json!(8), json!(["f8"]), json!({}), json!(""), json!(" "), json!("m"), json!("ctrl-c"), json!("f8 f9"), json!("f36"), json!("m".repeat(100_000))] {
+            let read = voice(json!({"enabled": true, "shortcut": bad, "model": "whisper-base"}));
+            assert_eq!(read, Voice { shortcut: key.into(), ..good.clone() });
+        }
+        for bad in [json!(null), json!(7), json!(["whisper-base"]), json!({}), json!(""), json!("Whisper-Base"), json!(" whisper-base "), json!("../whisper-base")] {
+            let read = voice(json!({"enabled": true, "shortcut": "f8", "model": bad}));
+            assert_eq!(read, Voice { model: None, ..good.clone() }, "model {bad}");
+        }
+        assert_eq!(voice(json!({"enabled": true, "shortcut": "f8", "model": "whisper-base", "speed": 2, "": null})), good);
+        for bad in [json!([]), json!([true, "f8"]), json!(true), json!(3.5)] {
+            assert_eq!(voice(bad), Voice::default());
+        }
+    }
+
+    #[test]
+    fn voice_survives_a_save_and_a_reload_with_the_other_settings() {
+        if !in_own_theme_home("voice_survives_a_save_and_a_reload_with_the_other_settings") {
+            return;
+        }
+        let saved = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path()).unwrap()).unwrap();
+        // The file a first start writes: off, and no `model` rather than a null one.
+        assert_eq!(load_person().unwrap().voice, Voice::default());
+        assert_eq!(saved()["voice"], serde_json::json!({"enabled": false, "shortcut": crate::voice::DEFAULT_SHORTCUT}));
+        std::fs::write(path(), r#"{"zoom":1.25,"theme":"sodium","notifications":{"desktop":false},"check_updates":false,"voice":{"enabled":true,"shortcut":"Shift-CTRL-f8","model":"whisper-base"}}"#).unwrap();
+        let person = load_person().unwrap();
+        write_person(&person).unwrap();
+        let again = load_person().unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&person).unwrap());
+        assert_eq!(again.voice, Voice { enabled: true, shortcut: "Shift-CTRL-f8".into(), model: Some("whisper-base".into()) });
+        assert!(again.zoom == 1.25 && !again.notifications.desktop && !again.check_updates);
+        assert_eq!(saved()["theme"], "sodium");
+        let mut unchosen = again;
+        unchosen.voice.model = None;
+        write_person(&unchosen).unwrap();
+        assert!(saved()["voice"].get("model").is_none());
+        assert_eq!(load_person().unwrap().voice, unchosen.voice);
+    }
+
+    #[test]
+    fn voice_values_that_cannot_be_used_are_their_defaults_and_the_file_is_kept() {
+        for bad in [r#"{"zoom":1.5}"#, r#"{"zoom":1.5,"voice":null}"#, r#"{"zoom":1.5,"voice":"on"}"#, r#"{"zoom":1.5,"voice":{}}"#, r#"{"zoom":1.5,"voice":{"enabled":"yes","shortcut":"m","model":"gpt"}}"#] {
+            let person = parse_person(bad).unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert!(person.voice == Voice::default() && person.zoom == 1.5, "{bad}");
+        }
+        let on = parse_person(r#"{"voice":{"enabled":true,"shortcut":"f8","model":"whisper-base"}}"#).unwrap();
+        let shown = Settings::compose(&on, &crate::layout::Look::default(), true).voice;
+        assert_eq!(shown, Voice { enabled: true, shortcut: "f8".into(), model: Some("whisper-base".into()) });
+    }
+
+    #[test]
     fn token_saver_defaults_on_and_round_trips() {
         let absent: Person = serde_json::from_str(r#"{"zoom":1.5}"#).unwrap();
         assert!(absent.token_saver && Person::default().token_saver && Settings::default().token_saver);
@@ -2154,5 +2299,129 @@ mod tests {
         let person: Person = serde_json::from_str(r#"{"theme":"voltage"}"#).unwrap();
         let s = Settings::compose(&person, &crate::layout::Look::default(), true);
         assert!(s.problems().iter().any(|p| p.contains("voltage")), "{:?}", s.problems());
+    }
+
+    #[test]
+    fn a_theme_loads_whatever_its_wave_is_and_only_five_colours_are_used_in_their_order() {
+        let text = THEMES.iter().find(|(n, _)| *n == "sodium").unwrap().1;
+        let mut file: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert!(file.get("wave").is_none(), "sodium has none of its own");
+        let mut with = |wave: Option<serde_json::Value>| {
+            match wave {
+                Some(wave) => { file["wave"] = wave; }
+                None => { file.as_object_mut().unwrap().remove("wave"); }
+            }
+            let (p, o) = parse_theme_file("sodium", &file.to_string()).unwrap_or_else(|e| panic!("{e}"));
+            resolve(&p, &o)
+        };
+        let plain = with(None);
+        assert!(!plain.keys().any(|k| k.starts_with("wave")), "all bars in the accent colour");
+        let five = ["#010203", "#ff0000", "#00FF00", "#0000ff", "#fefefe"];
+        let mut bad = vec![
+            serde_json::Value::Null, "".into(), "#010203".into(), 5.into(), true.into(), serde_json::json!({}), serde_json::json!({"wave1": "#010203"}),
+            serde_json::json!([]), five[..1].into(), five[..4].into(), [five.as_slice(), &["#010203"]].concat().into(), serde_json::json!([five]),
+        ];
+        // One of the five is no colour, wherever it is.
+        for at in 0..5 {
+            for odd in [serde_json::Value::Null, 0x010203.into(), "".into(), "red".into(), "#12345".into(), "#1234567".into(), "#gggggg".into(), serde_json::json!(["#010203"])] {
+                let mut wave = serde_json::json!(five);
+                wave[at] = odd;
+                bad.push(wave);
+            }
+        }
+        for wave in bad {
+            assert_eq!(with(Some(wave.clone())), plain, "{wave}");
+        }
+        let mut waved = with(Some(five.into()));
+        for (n, colour) in five.iter().enumerate() {
+            assert_eq!(waved.remove(&format!("wave{}", n + 1)).as_deref(), Some(*colour));
+        }
+        assert_eq!(waved, plain, "nothing else changes");
+    }
+
+    #[test]
+    fn every_shipped_theme_has_a_wave_of_five_distinct_colours_or_of_its_accent() {
+        for (name, text) in THEMES {
+            let (_, theme) = shipped(name);
+            let wave: Vec<_> = theme.iter().filter(|(k, _)| k.starts_with("wave")).map(|(k, v)| (k.as_str(), parse_hex(v).unwrap())).collect();
+            // A `wave` that was left out for a mistake in it would go unseen.
+            assert_eq!(wave.is_empty(), !text.contains("\"wave\""), "{name}");
+            if wave.is_empty() {
+                assert!(parse_hex(&theme["accent"]).is_some(), "{name}");
+                continue;
+            }
+            assert_eq!(wave.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["wave1", "wave2", "wave3", "wave4", "wave5"], "{name}");
+            for (n, (_, colour)) in wave.iter().enumerate() {
+                assert!(wave[..n].iter().all(|(_, other)| other != colour), "{name}: wave{} is there twice", n + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_theme_file_that_is_the_shipped_one_without_its_wave_gets_the_wave() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-theme-wave-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Both line endings, whichever this checkout has: they are no edit.
+        let endings: &[(&str, fn(&str) -> String)] = &[("LF", |text| text.replace("\r\n", "\n")), ("CRLF", |text| text.replace("\r\n", "\n").replace('\n', "\r\n"))];
+        let (mut waved, mut previous) = (0, 0);
+        for ((name, text), (built, embed), (there, ending)) in THEMES.iter().flat_map(move |theme| endings.iter().flat_map(move |e| endings.iter().map(move |f| (theme, e, f)))) {
+            let case = |what: &str| format!("{name}: {what}; {built} in the app, {there} on disk");
+            let path = root.join(format!("{name}.json"));
+            // As it is in the app, and as on disk: the same one, and the one from before the wave.
+            let (current, same) = (embed(text), ending(text));
+            let before: String = same.split_inclusive('\n').filter(|line| !line.contains("\"wave\"")).collect();
+            assert_eq!(current == same, built == there, "{}", case("the endings differ"));
+            let install = |found: &[u8]| {
+                std::fs::write(&path, found).unwrap();
+                install_theme(&path, name, &current);
+                std::fs::read(&path).unwrap()
+            };
+            let _ = std::fs::remove_file(&path);
+            install_theme(&path, name, &current);
+            assert_eq!(std::fs::read(&path).unwrap(), current.as_bytes(), "{}", case("there was none"));
+            assert_eq!(install(same.as_bytes()), same.as_bytes(), "{}", case("the current one"));
+            if before != same {
+                waved += 1;
+                assert_eq!(install(before.as_bytes()), current.as_bytes(), "{}", case("from before the wave"));
+            }
+            if let Some((_, old)) = PREVIOUS_THEMES.iter().find(|(n, _)| n == name) {
+                previous += 1;
+                assert_eq!(install(ending(old).as_bytes()), current.as_bytes(), "{}", case("a previous one"));
+            }
+
+            let end = ending("\n");
+            let other = ending(THEMES.iter().find(|(n, _)| n != name).unwrap().1);
+            let mut not_text = before.clone().into_bytes();
+            not_text.push(0xff);
+            let mut theirs: Vec<(&str, Vec<u8>)> = vec![
+                ("one colour edited", before.replacen("\"background\": \"#", "\"background\": \" #", 1).into()),
+                ("a space at the end", format!("{before} ").into()),
+                ("a line at the end", format!("{before}{end}").into()),
+                ("no line end at the end", before.trim_end().into()),
+                ("two spaces for one", before.replacen(": ", ":  ", 1).into()),
+                ("a BOM", format!("\u{feff}{before}").into()),
+                ("cut off", before[..before.len() / 2].into()),
+                ("broken", "{not json".into()),
+                ("empty", Vec::new()),
+                ("not text", not_text),
+                ("another theme under this name", other.into()),
+            ];
+            if before != same {
+                theirs.push(("another wave", same.replacen("\"wave\": [\"#", "\"wave\": [\"#000000\", \"#", 1).into()));
+                theirs.push(("an empty wave", before.replacen(&format!("{{{end}"), &format!("{{{end}  \"wave\": [],{end}"), 1).into()));
+            }
+            // It is no edit unless more than the line endings differs.
+            let plain = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+            for (what, found) in theirs {
+                assert_ne!(plain(&found), plain(before.as_bytes()), "{}", case(what));
+                assert_ne!(plain(&found), plain(same.as_bytes()), "{}", case(what));
+                assert_eq!(install(&found), found, "{}", case(what));
+            }
+        }
+        // Each in the four ways.
+        assert!(waved >= 4 && waved % 4 == 0, "some theme has a wave: {waved}");
+        assert_eq!(previous, 4 * PREVIOUS_THEMES.len());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -70,7 +70,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ci-v2-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**', '.github/workflows/ci.yml') }}
+          key: ci-v2-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**', '.cargo/**', '.github/workflows/ci.yml') }}
           restore-keys: ci-v2-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
       # Zig has no download timeout: a stalled GitHub fetch hung macOS builds.
       # Fetch the packages here, with time limits and retries, before cargo's
@@ -99,7 +99,7 @@ jobs:
           sudo apt-get $apt update
           sudo apt-get $apt install -y --no-install-recommends \
             pkg-config clang libclang-dev \
-            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev
       - name: Windows build dependencies
         if: runner.os == 'Windows'
@@ -112,6 +112,11 @@ jobs:
         # A stuck build fails here, not at the job's limit.
         timeout-minutes: 25
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' --no-run
+      # Its own workspace package: the root build and tests skip it. Before the
+      # cache is saved, so the C++ speech library it builds is cached too.
+      - name: Voice helper tests
+        timeout-minutes: 25
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p h0x-voice
       - name: Note the sources the cache was built from
         if: env.SAVE_CACHES == 'true' && steps.cache.outputs.cache-hit != 'true'
         run: scripts/ci-sources record
@@ -205,7 +210,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ci-v2-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**', '.github/workflows/ci.yml') }}
+          key: ci-v2-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/**', 'crates/**', '.cargo/**', '.github/workflows/ci.yml') }}
           restore-keys: ci-v2-${{ matrix.platform }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
       - name: Restore Zig packages
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -223,7 +228,7 @@ jobs:
           sudo apt-get $apt update
           sudo apt-get $apt install -y --no-install-recommends \
             pkg-config clang libclang-dev \
-            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev \
             xvfb xauth
       - name: Windows build dependencies
