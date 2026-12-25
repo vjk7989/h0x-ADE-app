@@ -3,6 +3,7 @@
 //! Nothing said here is logged or saved.
 
 use super::*;
+use super::movable::{VOICE_BAR, remember_voice, voice_place};
 use crate::voice::{self, Phase, Update};
 
 /// A shortcut held this long ends the recording when let go; sooner, it was a tap.
@@ -20,6 +21,10 @@ const WORDLESS: Duration = Duration::from_secs(3);
 /// The pill's coming and going (VADR-23).
 const FADE_IN: Duration = Duration::from_millis(180);
 const FADE_OUT: Duration = Duration::from_millis(140);
+/// How much of the words' colour the quieter text has: enough to read on the see-through bar.
+pub(super) const DIM: f32 = 0.75;
+/// The line of keys as it usually is: with words there, it is not shown.
+const USUAL_KEYS: &str = "Enter sends · Esc cancels";
 
 /// What the pill says, kept while it fades out.
 enum Face {
@@ -32,6 +37,8 @@ pub(super) struct Talk {
     shown: Option<(Face, Instant)>,
     leaving: Option<Instant>,
     fade: Option<Task<()>>,
+    /// Where the bar was dragged to, as shares of the free room; read from windows.json as a recording begins.
+    pub(super) place: Option<Point<f32>>,
     /// The shortcut, while it is still down.
     pub(super) held: Option<Held>,
     pub(super) strip: Option<Strip>,
@@ -136,6 +143,28 @@ fn ease(from: f32, to: f32) -> f32 {
     from + (to - from) * if to > from { 0.5 } else { 0.2 }
 }
 
+/// WCAG contrast of two opaque colours.
+pub(super) fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let light = |color: Hsla| {
+        let color = gpui::Rgba::from(color);
+        let ch = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * ch(color.r) + 0.7152 * ch(color.g) + 0.0722 * ch(color.b)
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The alpha of the bar's fill (VADR-28): the lowest, never under 0.80, at which
+/// `ink` on `surface` keeps 4.5 : 1 with each of `behind` showing through.
+pub(super) fn bar_alpha(surface: Hsla, ink: Hsla, behind: [Hsla; 2]) -> f32 {
+    (80..100u8).map(|a| f32::from(a) / 100.0).find(|&a| behind.iter().all(|under| contrast(ink, under.blend(surface.opacity(a))) >= 4.5)).unwrap_or(1.0)
+}
+
+/// Where `at` lies in the free room, 0 to 1; with no room, what it `was`.
+fn share(at: Pixels, free: Pixels, was: f32) -> f32 {
+    if free > Pixels::ZERO { (at / free).clamp(0.0, 1.0) } else { was }
+}
+
 fn runs_voice(action: &dyn Action) -> bool {
     let action = action.as_any();
     action.downcast_ref::<ShellAction>().is_some_and(|a| a.id() == "voice.toggle")
@@ -171,7 +200,7 @@ impl Talk {
                 this.voice_stop(cx);
             }
         });
-        Talk { shown: None, leaving: None, fade: None, held: None, strip: None, asking: false, submit: false, enter_down: None, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
+        Talk { shown: None, leaving: None, fade: None, place: None, held: None, strip: None, asking: false, submit: false, enter_down: None, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
     }
 }
 
@@ -268,6 +297,7 @@ impl AppWindow {
                     .map(|t| t.address.clone())
                     .ok_or("Click into a terminal first, then start voice typing.")?;
                 voice::start(settings.voice.model.as_deref())?;
+                self.talk.place = voice_place();
                 self.talk.strip = Some(Strip::Live { address, level: 0.0, committed: String::new(), tentative: String::new() });
                 (self.talk.wave, self.talk.frames, self.talk.asking, self.talk.submit, self.talk.aimed) = ([BAR_LOW; BARS], 0, false, false, true);
                 (self.talk.started, self.talk.levelled, self.talk.ready, self.talk.preparing, self.talk.unworded) = (cx.background_executor().now(), false, false, None, None);
@@ -443,9 +473,9 @@ impl AppWindow {
                     (false, true) if !said.is_empty() && !self.talk.aimed => "Finishing... · Esc cancels",
                     (false, true) if !said.is_empty() => "Finishing... · Enter sends · Esc cancels",
                     _ if !self.talk.aimed => "Esc cancels",
-                    _ => "Enter sends · Esc cancels",
-                }
-                .to_owned();
+                    _ => USUAL_KEYS,
+                };
+                let hint = if hint == USUAL_KEYS && !said.is_empty() { "" } else { hint }.to_owned();
                 Face::Live { address: address.clone(), said, dim_from, status, dots: self.voice_dots(), hint, asking, change: !finishing && !asking }
             }
             Strip::Kept(text) => Face::Kept(text.clone()),
@@ -471,11 +501,26 @@ impl AppWindow {
         }));
     }
 
-    /// The pill, over the terminal it is for: it rises in, and fades once the strip is gone.
+    /// The bar was let go at `at`: that is its place from now on.
+    pub(super) fn voice_bar_dropped(&mut self, at: Point<Pixels>, viewport: Size<Pixels>) {
+        let Some(bar) = self.bounds.borrow().get(VOICE_BAR).map(|b| b.size) else { return };
+        let was = self.talk.place.unwrap_or(point(0.5, 0.5));
+        let place = point(share(at.x, viewport.width - bar.width, was.x), share(at.y, viewport.height - bar.height, was.y));
+        self.talk.place = Some(place);
+        remember_voice(Some(place));
+    }
+
+    /// The bar, over the terminal it is for or where it was dragged to: it rises in, and fades once the strip is gone.
     pub(super) fn render_voice_strip(&mut self, viewport: Size<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let now = cx.background_executor().now();
         let reduced = cx.reduce_motion();
-        let live = match self.voice_face() {
+        let face = self.voice_face();
+        // The recording ended under a drag: nothing stays grabbed, and the bar stays where it is.
+        let same = matches!((&face, &self.talk.shown), (Some(Face::Live { .. }), Some((Face::Live { .. }, _))) | (Some(Face::Kept(_)), Some((Face::Kept(_), _))));
+        if !same && self.voice_bar_drag().is_some() {
+            self.window_release(viewport, cx);
+        }
+        let live = match face {
             Some(face) => {
                 let since = match &self.talk.shown {
                     Some((_, since)) if self.talk.leaving.is_none() => *since,
@@ -519,7 +564,8 @@ impl AppWindow {
         };
 
         let light = c("popover").l > 0.5;
-        // A wide soft shadow and a close one, of the theme's darker colour.
+        // A wide soft shadow and a close one, of the theme's darker colour. They lie
+        // under the whole bar, so strong ones would leave nothing to see through it.
         let shade = if light { c("foreground") } else { c("canvas") };
         let shadow = |strength: f32, down: f32, blur: f32, spread: f32| BoxShadow {
             color: shade.opacity(strength),
@@ -531,17 +577,18 @@ impl AppWindow {
         let shadows = if light {
             vec![shadow(0.18, 12.0, 32.0, -4.0), shadow(0.12, 3.0, 8.0, 0.0)]
         } else {
-            vec![shadow(0.7, 12.0, 32.0, -4.0), shadow(0.5, 3.0, 8.0, 0.0)]
+            vec![shadow(0.3, 12.0, 32.0, -4.0), shadow(0.2, 3.0, 8.0, 0.0)]
         };
-        // Some dark themes draw popovers in the terminal's own colour: lift the pill off it.
-        let surface = if light { c("popover") } else { c("popover").blend(c("foreground").opacity(0.1)) };
+        let surface = bar_surface();
         // Quieter words. Opaque: a see-through highlight would blend back to the full colour.
         let faint = |strength: f32| surface.blend(c("foreground").opacity(strength));
+        let see_through = surface.opacity(bar_alpha(surface, c("foreground"), [c("background"), c("terminal_foreground")]));
         let pill = div()
             .flex()
             .items_center()
             .gap(settings::z(12.0))
-            .bg(surface)
+            .bg(see_through)
+            .rounded(settings::z(14.0))
             .border_1()
             .border_color(if light { c("border") } else { c("foreground").opacity(0.16) })
             .shadow(shadows)
@@ -550,30 +597,23 @@ impl AppWindow {
             .line_height(settings::z(18.0))
             .text_color(c("foreground"));
 
-        // The button that needs room, and the others.
+        // Over the end of the words, while the pointer is over the bar.
         let mut change = None;
         let (address, pill) = match face {
             Face::Live { address, said, dim_from, status, dots, hint, asking, change: may_change } => {
-                if !*asking {
-                    change = Some(if !*may_change {
-                        // Its room stays, so the words do not move.
-                        quiet_pill("Change shortcut").invisible().into_any_element()
-                    } else if live {
-                        strip_button("voice-shortcut", "Change shortcut")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                // As a second press: the words are still typed.
-                                this.voice_stop(cx);
-                                this.run("app.settings", json!({ "section": "voice" }), window, cx);
-                            }))
-                            .into_any_element()
-                    } else {
-                        quiet_pill("Change shortcut").into_any_element()
-                    });
+                if live && *may_change {
+                    change = Some(
+                        strip_button("voice-shortcut", "Change shortcut").on_click(cx.listener(|this, _, window, cx| {
+                            // As a second press: the words are still typed.
+                            this.voice_stop(cx);
+                            this.run("app.settings", json!({ "section": "voice" }), window, cx);
+                        })),
+                    );
                 }
                 let words = if said.is_empty() {
-                    div().text_color(faint(0.65)).child(*status)
+                    div().text_color(faint(DIM)).child(*status)
                 } else {
-                    let dim = HighlightStyle { color: Some(faint(0.65)), ..Default::default() };
+                    let dim = HighlightStyle { color: Some(faint(DIM)), ..Default::default() };
                     let end = said.len();
                     div().child(StyledText::new(said.clone()).with_highlights((*dim_from < end).then_some((*dim_from..end, dim))))
                 };
@@ -595,7 +635,7 @@ impl AppWindow {
                         .pb(settings::z(5.0))
                         .pl(settings::z(3.0))
                         .gap(settings::z(2.0))
-                        .children((0..3).map(|dot| div().size(settings::z(3.0)).rounded_full().bg(faint(0.65).opacity(pulse(dot)))));
+                        .children((0..3).map(|dot| div().size(settings::z(3.0)).rounded_full().bg(faint(DIM).opacity(pulse(dot)))));
                     let words = div()
                         .flex()
                         .child(words.flex_none())
@@ -622,15 +662,14 @@ impl AppWindow {
                         .child(fade.absolute().top_0().w(settings::z(24.0)).h_full().left_0())
                 };
                 let pill = pill
-                    .rounded_full()
-                    .pl(settings::z(20.0))
+                    .px(settings::z(20.0))
                     .py(settings::z(8.0))
                     .map(|p| if *asking { p.min_h(settings::z(52.0)) } else { p.h(settings::z(52.0)) })
                     .child(self.render_wave())
                     .child(
                         div().flex_1().min_w_0()
                             .child(line)
-                            .child(div().text_size(settings::z(11.0)).line_height(settings::z(14.0)).text_color(faint(0.6)).child(hint.clone())),
+                            .when(!hint.is_empty(), |d| d.child(div().text_size(settings::z(11.0)).line_height(settings::z(14.0)).text_color(faint(DIM)).child(hint.clone()))),
                     );
                 (Some(address), pill)
             }
@@ -650,13 +689,13 @@ impl AppWindow {
                     [quiet_pill("Copy").into_any_element(), quiet_pill("Dismiss").into_any_element()]
                 };
                 let pill = pill
-                    .rounded(settings::z(24.0))
                     .pl(settings::z(20.0))
+                    .pr(settings::z(13.0))
                     .py(settings::z(10.0))
                     .min_h(settings::z(52.0))
                     .child(
                         div().flex_1().min_w_0()
-                            .child(div().text_size(settings::z(11.0)).text_color(faint(0.6)).child("Not typed: that terminal is gone."))
+                            .child(div().text_size(settings::z(11.0)).text_color(faint(DIM)).child("Not typed: that terminal is gone."))
                             .child(div().line_clamp(3).text_ellipsis().child(text.chars().take(400).collect::<String>())),
                     )
                     .children(buttons);
@@ -664,10 +703,33 @@ impl AppWindow {
             }
         };
 
-        let recording = address.is_some();
+        // Taken by the pointer only while it is more than a picture: nothing under it
+        // gets a press, and the keyboard stays where it is.
+        let held = self.voice_bar_drag().is_some();
+        let pill = pill.relative().when(live, |d| {
+            d.group("voice-bar")
+                .block_mouse_except_scroll()
+                .cursor(if held { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
+                .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if ev.button != MouseButton::Left {
+                        return;
+                    }
+                    if ev.click_count == 2 {
+                        this.talk.place = None;
+                        remember_voice(None);
+                        cx.notify();
+                    } else {
+                        this.voice_bar_press(ev.position, cx);
+                    }
+                }))
+        });
+
         let slot = address.and_then(|address| self.voice_slot(address, cx));
         let panes = self.bounds.clone();
         let drop = settings::z(8.0 * (1.0 - risen));
+        let (dragged, place) = (self.voice_bar_drag().flatten(), self.talk.place);
         // Placed while painting, when this frame's panes are measured.
         let placed = canvas(
             move |_, window, cx| {
@@ -675,15 +737,24 @@ impl AppWindow {
                 let area = pane.unwrap_or(Bounds::new(Point::default(), viewport));
                 // The window's bottom is further from the terminal's last row than a pane's.
                 let bottom = if pane.is_some() { 72.0 } else { 109.0 };
-                let width = settings::z(460.0).min(area.size.width - settings::z(32.0));
-                // Narrower, the words would get less than half the strip.
-                let change = change.filter(|_| width >= settings::z(450.0));
-                // A button sits as far from the end as from the top and bottom; words alone keep clear of the round end.
-                let end = if recording && change.is_none() { 20.0 } else { 13.0 };
-                let pill = pill.w(width).pr(settings::z(end)).relative().top(drop).children(change);
-                // No hitbox but the buttons': other clicks reach what is underneath.
-                let mut over = div().w(area.size.width).h(area.size.height).pb(settings::z(bottom)).flex().justify_center().items_end().child(pill).into_any_element();
-                over.prepaint_as_root(area.origin, area.size.into(), window, cx);
+                // A place of its own is in the window, and so is its width: the same over any pane.
+                let within = if dragged.is_some() || place.is_some() { viewport.width } else { area.size.width };
+                let width = settings::z(460.0).min(within - settings::z(32.0));
+                // Narrower, it would cover most of the words.
+                let change = change.filter(|_| width >= settings::z(450.0)).map(|button| {
+                    let at = div().absolute().top_0().bottom_0().right(settings::z(13.0)).flex().items_center();
+                    at.invisible().group_hover("voice-bar", |s| s.visible()).child(button)
+                });
+                let mut over = pill.w(width).children(change).into_any_element();
+                let bar = over.layout_as_root(size(AvailableSpace::Definite(viewport.width), AvailableSpace::MinContent), window, cx);
+                let free = size(viewport.width - bar.width, viewport.height - bar.height);
+                let at = dragged.or_else(|| place.map(|share| point(free.width * share.x, free.height * share.y)));
+                let at = at.unwrap_or_else(|| point(area.origin.x + (area.size.width - bar.width) / 2.0, area.bottom() - settings::z(bottom) - bar.height));
+                // Wholly inside, also while it rises; a window smaller than the bar shows its left and top.
+                let inside = |at: Pixels, free: Pixels| at.min(free).max(Pixels::ZERO);
+                let origin = point(inside(at.x, free.width), inside(inside(at.y, free.height) + drop, free.height));
+                panes.borrow_mut().insert(VOICE_BAR.to_owned(), Bounds::new(origin, bar));
+                over.prepaint_at(origin, window, cx);
                 over
             },
             |_, mut over, window, cx| over.paint(window, cx),
@@ -692,14 +763,21 @@ impl AppWindow {
     }
 }
 
-/// A button's look, without a hard border: on the pill's lifted dark surface, one step lighter again.
+/// The bar's fill when nothing shows through it.
+fn bar_surface() -> Hsla {
+    // Some dark themes draw popovers in the terminal's own colour: lift the bar off it.
+    if c("popover").l > 0.5 { c("popover") } else { c("popover").blend(c("foreground").opacity(0.1)) }
+}
+
+/// A button's look, without a hard border: on the bar's surface, one step off it again.
+/// Opaque, so the words it lies over do not show through.
 fn quiet_pill(label: &'static str) -> Div {
     div()
         .flex_none()
         .px(settings::z(10.0))
         .py(settings::z(3.0))
         .rounded_full()
-        .bg(if c("popover").l > 0.5 { c("raised") } else { c("foreground").opacity(0.1) })
+        .bg(bar_surface().blend(if c("popover").l > 0.5 { c("raised") } else { c("foreground").opacity(0.1) }))
         .text_size(settings::z(11.0))
         .text_color(c("foreground").opacity(0.65))
         .child(label)
@@ -709,8 +787,7 @@ fn strip_button(id: &'static str, label: &'static str) -> Stateful<Div> {
     quiet_pill(label)
         .id(id)
         .cursor_pointer()
-        .hover(|s| s.bg(if c("popover").l > 0.5 { c("hover") } else { c("foreground").opacity(0.18) }).text_color(c("foreground")))
-        .occlude()
+        .hover(|s| s.bg(bar_surface().blend(if c("popover").l > 0.5 { c("hover") } else { c("foreground").opacity(0.18) })).text_color(c("foreground")))
         // The keyboard stays where it is.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();

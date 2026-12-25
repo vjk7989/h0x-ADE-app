@@ -11,6 +11,8 @@ use super::*;
 const DRAG_START: f32 = 4.0;
 /// How much of a window stays on screen however far it's dragged, px.
 const KEEP_SHOWN: f32 = 48.0;
+/// The voice bar's name as a drag and among the drawn bounds; no window has it.
+pub const VOICE_BAR: &str = "voice:bar";
 
 pub struct WinDrag {
     pub id: String,
@@ -46,6 +48,24 @@ pub fn place_of(key: &str) -> Option<Point<Pixels>> {
 
 fn remember(key: &str, at: Point<Pixels>) {
     edit(|v| v["places"][key] = json!([f32::from(at.x).round(), f32::from(at.y).round()]));
+}
+
+/// The voice bar's place, as shares of the free room; none without a good one.
+pub fn voice_place() -> Option<Point<f32>> {
+    let v = read();
+    let [x, y] = v.get("voice")?.as_array()?.as_slice() else { return None };
+    let share = |v: &Value| v.as_f64().filter(|s| (0.0..=1.0).contains(s)).map(|s| s as f32);
+    Some(point(share(x)?, share(y)?))
+}
+
+/// Keeps the voice bar's place, or with none forgets it.
+pub fn remember_voice(at: Option<Point<f32>>) {
+    edit(|v| match at {
+        Some(at) => v["voice"] = json!([at.x, at.y]),
+        None => {
+            v.as_object_mut().map(|o| o.remove("voice"));
+        }
+    });
 }
 
 pub fn keep(layout: &str, key: &str, spec: &Value) {
@@ -149,6 +169,18 @@ impl AppWindow {
         cx.notify();
     }
 
+    /// A press on the voice bar: a window's drag, under the bar's own name.
+    pub(super) fn voice_bar_press(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(b) = self.bounds.borrow().get(VOICE_BAR).copied() else { return };
+        self.win_drag = Some(WinDrag { id: VOICE_BAR.to_owned(), grab: at - b.origin, down: at, pointer: at, moving: false });
+        cx.notify();
+    }
+
+    /// The voice bar's press, if there is one: with where it has dragged the bar to.
+    pub(super) fn voice_bar_drag(&self) -> Option<Option<Point<Pixels>>> {
+        self.win_drag.as_ref().filter(|d| d.id == VOICE_BAR).map(|d| d.moving.then(|| d.pointer - d.grab))
+    }
+
     fn window_move(&mut self, at: Point<Pixels>, pressed: bool, cx: &mut Context<Self>) {
         let Some(d) = &mut self.win_drag else { return };
         if !pressed {
@@ -166,14 +198,16 @@ impl AppWindow {
 
     /// Ends a press: a drag leaves the window there (and remembers it under its
     /// key); returns true so the release doesn't also click what's under it.
-    fn window_release(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn window_release(&mut self, viewport: Size<Pixels>, cx: &mut Context<Self>) -> bool {
         let Some(d) = self.win_drag.take() else { return false };
         cx.notify();
         if !d.moving {
             return false;
         }
         let at = d.pointer - d.grab;
-        if let Some(o) = self.overlays.iter_mut().find(|o| o.id == d.id) {
+        if d.id == VOICE_BAR {
+            self.voice_bar_dropped(at, viewport);
+        } else if let Some(o) = self.overlays.iter_mut().find(|o| o.id == d.id) {
             o.place = Some(at);
             if let Some(k) = &o.key {
                 remember(k, at);
@@ -197,8 +231,9 @@ impl AppWindow {
                         }
                     });
                     let t = this.clone();
-                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Capture && ev.button == MouseButton::Left && t.update(cx, |this, cx| this.window_release(cx)).unwrap_or(false) {
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                        let viewport = window.viewport_size();
+                        if phase == DispatchPhase::Capture && ev.button == MouseButton::Left && t.update(cx, |this, cx| this.window_release(viewport, cx)).unwrap_or(false) {
                             cx.stop_propagation();
                         }
                     });

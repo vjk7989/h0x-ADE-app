@@ -638,7 +638,7 @@ fn voice_failures(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
-fn the_voice_strip_fits_a_narrow_window_and_only_its_buttons_take_clicks() {
+fn the_voice_strip_fits_a_narrow_window_and_takes_only_the_clicks_on_it() {
     in_own_process("voice_strip_on_screen");
 }
 
@@ -701,7 +701,7 @@ fn voice_strip_on_screen(cx: &mut gpui::TestAppContext) {
         assert!(focused("a", cx), "the buttons leave the keyboard where it is");
     }
 
-    // On the strip but beside its buttons, and beside the strip: the terminal underneath gets the click.
+    // On the strip but beside its buttons the click stops there; beside the strip the terminal underneath gets it.
     for (strip, over) in [(live(words(3)), "a"), (Some(Strip::Kept(words(3))), "b")] {
         let drawn = added(strip, cx);
         let pill = talk_pill(cx).expect("the strip is there").0;
@@ -711,12 +711,12 @@ fn voice_strip_on_screen(cx: &mut gpui::TestAppContext) {
         let points = [pill.origin.x + 4.0, pill.origin.x + pill.size.width / 2.0 + 10.0, pill.origin.x - 8.0, pill.origin.x + pill.size.width + 8.0].map(|x| point(px(x), px(middle)));
         let under = |at: gpui::Point<gpui::Pixels>, cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| ["a", "b"].into_iter().find(|slot| this.bounds.borrow()[*slot].contains(&at)).expect("a terminal is under it"));
         assert_eq!(under(points[1], cx), over);
-        for at in points {
+        for (n, at) in points.into_iter().enumerate() {
             let (hit, other) = if under(at, cx) == "a" { ("a", "b") } else { ("b", "a") };
             talk_focus(&view, other, cx);
             assert!(focused(other, cx), "the strip leaves the keyboard where it is");
             cx.simulate_click(at, Modifiers::default());
-            assert!(focused(hit, cx), "the click at {at:?} went through");
+            assert!(focused(if n < 2 { other } else { hit }, cx), "the click at {at:?}");
             assert!(talk_strip(&view, cx).is_some());
         }
     }
@@ -892,7 +892,19 @@ fn the_voice_wave_travels_from_right_to_left_while_the_text_is_coming() {
 /// The pill's own colour: a dark one is a little lighter than the panels.
 fn talk_fill() -> gpui::Hsla {
     use crate::settings::color;
-    if color("popover").l > 0.5 { color("popover") } else { color("popover").blend(color("foreground").opacity(0.1)) }
+    let surface = if color("popover").l > 0.5 { color("popover") } else { color("popover").blend(color("foreground").opacity(0.1)) };
+    // Every shipped theme reads through the most see-through fill (VADR-28).
+    surface.opacity(0.8)
+}
+
+/// The pointer comes to rest on the bar: "Change shortcut" shows only then.
+fn talk_hover(cx: &mut gpui::VisualTestContext) {
+    talk_settles(cx);
+    let (bar, _) = talk_pill(cx).expect("the bar is there");
+    let zoom = crate::settings::get().zoom;
+    // Left of the wave, where no button is.
+    cx.simulate_mouse_move(gpui::point(gpui::px(bar.origin.x + 8.0 * zoom), gpui::px(bar.origin.y + bar.size.height / 2.0)), None, gpui::Modifiers::default());
+    cx.run_until_parked();
 }
 
 /// The strip once it stands still, in pixels as designed for zoom 1: its box, the wave's bars with their colours,
@@ -958,6 +970,7 @@ fn voice_wave_on_screen(cx: &mut gpui::TestAppContext) {
     talk_run(&view, "voice.toggle", false, cx);
 
     // Whatever is heard and said, only the bars' heights change.
+    talk_hover(cx);
     let first = talk_card(cx);
     let button = first.button.expect("Change shortcut is there");
     assert_eq!(first.bars.len(), 5);
@@ -1040,11 +1053,13 @@ fn voice_change_shortcut(cx: &mut gpui::TestAppContext) {
         cx.simulate_resize(size(px(width), px(900.0)));
         cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.zoom = zoom, window, cx)));
         cx.run_until_parked();
+        talk_hover(cx);
         let strip = talk_card(cx);
         assert_eq!((strip.button.is_some(), strip.bars.len()), (there.unwrap_or(strip.card.size.width >= 450.0), 5), "{width} wide at zoom {zoom}, the strip {}", strip.card.size.width);
     }
     // Ended another way its place stays, empty: nothing moves, and a click there is the terminal's.
     talk_feed(&view, Update::Partial { committed: "word ".repeat(40), tentative: String::new() }, cx);
+    talk_hover(cx);
     let before = talk_card(cx);
     let b = before.button.expect("it is there while listening");
     talk_run(&view, "voice.toggle", false, cx);
@@ -1060,7 +1075,8 @@ fn voice_change_shortcut(cx: &mut gpui::TestAppContext) {
     cx.update(|window, cx| view.read(cx).terms["b"].focus.clone().focus(window, cx));
     assert!(!focused(cx));
     cx.simulate_click(point(px(b.origin.x + b.size.width / 2.0), px(b.origin.y + b.size.height / 2.0)), Modifiers::default());
-    assert_eq!((focused(cx), opened(cx), phase()), (true, 0, Phase::Finishing));
+    // The bar's own now: no button, and nothing under the bar is pressed.
+    assert_eq!((focused(cx), opened(cx), phase()), (false, 0, Phase::Finishing));
     crate::voice::cancel();
     talk_tick(cx);
 
@@ -1069,6 +1085,7 @@ fn voice_change_shortcut(cx: &mut gpui::TestAppContext) {
         talk_focus(&view, "a", cx);
         if held { cx.simulate_keystrokes(DEFAULT_SHORTCUT) } else { talk_run(&view, "voice.toggle", false, cx); }
         talk_feed(&view, Update::Partial { committed: "said".into(), tentative: "so far".into() }, cx);
+        talk_hover(cx);
         for _ in 0..5 {
             talk_tick(cx);
             talk_card(cx);
@@ -1180,12 +1197,12 @@ fn talk_pill(cx: &mut gpui::VisualTestContext) -> Option<(gpui::Bounds<f32>, f32
         window.draw(cx).clear(cx);
         let (scale, zoom) = (window.scale_factor(), crate::settings::get().zoom);
         let popover = talk_fill();
-        // Nothing else is this round and this big.
+        // Nothing else is of this colour, this round and this big.
         window.painted_quads().into_iter().rev().find_map(|q| {
             let (b, fill) = (q.bounds, q.background.as_solid()?);
             let like = (fill.h - popover.h).abs() < 0.001 && (fill.s - popover.s).abs() < 0.001 && (fill.l - popover.l).abs() < 0.001;
-            (like && q.corner_radii.top_left.0 / scale > 20.0 * zoom && b.size.height.0 / scale > 50.0 * zoom).then(|| {
-                (gpui::bounds(gpui::point(b.origin.x.0 / scale, b.origin.y.0 / scale), gpui::size(b.size.width.0 / scale, b.size.height.0 / scale)), fill.a)
+            (like && (q.corner_radii.top_left.0 / scale - 14.0 * zoom).abs() < 0.5 && b.size.height.0 / scale > 50.0 * zoom).then(|| {
+                (gpui::bounds(gpui::point(b.origin.x.0 / scale, b.origin.y.0 / scale), gpui::size(b.size.width.0 / scale, b.size.height.0 / scale)), fill.a / popover.a)
             })
         })
     })
@@ -1199,7 +1216,10 @@ fn talk_pill_place(pane: Option<gpui::Bounds<f32>>, cx: &mut gpui::VisualTestCon
     let area_is_pane = pane.is_some();
     let area = pane.unwrap_or(gpui::bounds(gpui::point(0.0, 0.0), gpui::size(f32::from(window.width), f32::from(window.height))));
     let (width, height) = ((460.0 * zoom).min(area.size.width - 32.0 * zoom), 52.0 * zoom);
-    gpui::bounds(gpui::point(area.origin.x + (area.size.width - width) / 2.0, area.origin.y + area.size.height - if area_is_pane { 72.0 } else { 109.0 } * zoom - height), gpui::size(width, height))
+    let (x, y) = (area.origin.x + (area.size.width - width) / 2.0, area.origin.y + area.size.height - if area_is_pane { 72.0 } else { 109.0 } * zoom - height);
+    // Never out of the window (VADR-28).
+    let inside = |at: f32, room: f32| at.min(room).max(0.0);
+    gpui::bounds(gpui::point(inside(x, f32::from(window.width) - width), inside(y, f32::from(window.height) - height)), gpui::size(width, height))
 }
 
 /// The same place, but for a pixel's rounding.
@@ -1241,6 +1261,7 @@ fn voice_pill_place(cx: &mut gpui::TestAppContext) {
         assert_eq!((first.size.width, first.size.height), (460.0, 52.0));
         assert!(talk_same_place(first, talk_pill_place(Some(pane), cx)), "{slot}: {first:?} over {pane:?}");
         // No words, few, many, and one that has no place to break.
+        talk_hover(cx);
         let button = talk_card(cx).button;
         assert!(button.is_some());
         for (committed, tentative) in [("", ""), ("a few words", "and more"), (&*"word ".repeat(2000), ""), (&*"w".repeat(5000), ""), ("", &*"w".repeat(5000)), ("one\nand\r\ntwo", "\n")] {
@@ -1426,6 +1447,7 @@ fn voice_pill_comes_and_goes(cx: &mut gpui::TestAppContext) {
 
     // It fades where it was, and what is clicked is what is under it, its button's place too.
     talk_feed(&view, Update::Partial { committed: "secret words".into(), tentative: String::new() }, cx);
+    talk_hover(cx);
     let button = talk_card(cx).button.unwrap();
     cx.update(|window, cx| view.read(cx).terms["b"].focus.clone().focus(window, cx));
     let (there, _) = talk_pill(cx).unwrap();
@@ -1900,7 +1922,7 @@ fn voice_hints(cx: &mut gpui::TestAppContext) {
     talk_start(&view, "a", cx);
     assert_eq!(hint(cx).unwrap(), "Enter sends · Esc cancels");
     talk_feed(&view, words(), cx);
-    assert_eq!(hint(cx).unwrap(), "Enter sends · Esc cancels");
+    assert_eq!(hint(cx).unwrap(), "", "the usual keys leave once there are words");
     talk_run(&view, "voice.toggle", false, cx);
     assert_eq!(hint(cx).unwrap(), "Finishing... · Enter sends · Esc cancels");
     cx.simulate_keystrokes("enter");
@@ -2200,5 +2222,209 @@ fn voice_enter_lost_up(cx: &mut gpui::TestAppContext) {
     cx.simulate_keystrokes("enter");
     deliver(cx);
     assert_eq!(sent(cx), 5, "pasted and sent");
+    crate::voice::cancel();
+}
+
+#[test]
+fn the_voice_bar_is_as_see_through_as_its_words_allow_in_every_shipped_theme() {
+    in_own_process("voice_bar_contrast");
+}
+
+#[gpui::test]
+fn voice_bar_contrast(cx: &mut gpui::TestAppContext) {
+    use super::voice_strip::{DIM, bar_alpha, contrast};
+    use crate::settings::{PRESETS, Settings, color};
+    use gpui::{black, white};
+    if !running_alone("voice_bar_contrast") { return; }
+    // The rule itself: never under 0.80, more where letters behind would swallow the words, opaque at worst.
+    assert!((contrast(black(), white()) - 21.0).abs() < 0.01);
+    assert_eq!(bar_alpha(black(), white(), [black(), black()]), 0.8);
+    let more = bar_alpha(gpui::hsla(0.0, 0.0, 0.35, 1.0), white(), [black(), white()]);
+    assert!(more > 0.8 && more < 1.0, "{more}");
+    assert!(contrast(white(), white().blend(gpui::hsla(0.0, 0.0, 0.35, more))) >= 4.5);
+    assert!(contrast(white(), white().blend(gpui::hsla(0.0, 0.0, 0.35, more - 0.01))) < 4.5);
+    assert_eq!(bar_alpha(white(), white(), [black(), white()]), 1.0);
+
+    let (_view, _cx) = open_window(cx, "unused", "", serde_json::json!({"id": "root", "type": "block", "content": {"terminal": "there/a"}}));
+    let shipped = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/defaults/themes")).unwrap().map(|e| e.unwrap().path().file_stem().unwrap().to_string_lossy().into_owned());
+    let names: Vec<String> = PRESETS.iter().map(|n| n.to_string()).chain(shipped).collect();
+    assert!(names.len() > 10, "{names:?}");
+    for name in names {
+        crate::settings::set(Settings { theme: name.clone(), ..Default::default() });
+        let surface = if color("popover").l > 0.5 { color("popover") } else { color("popover").blend(color("foreground").opacity(0.1)) };
+        let (ink, behind) = (color("foreground"), [color("background"), color("terminal_foreground")]);
+        let alpha = bar_alpha(surface, ink, behind);
+        assert_eq!(alpha, 0.8, "{name}");
+        let dim = surface.blend(ink.opacity(DIM));
+        assert!(contrast(dim, surface) >= 4.5, "{name}: quiet text on the bar itself");
+        for (under, least) in behind.into_iter().zip([4.5, 3.0]) {
+            let fill = under.blend(surface.opacity(alpha));
+            let (words, quiet) = (contrast(ink, fill), contrast(dim, fill));
+            println!("{name}: words {words:.2}, quiet {quiet:.2}");
+            assert!(words >= 4.5 && quiet >= least, "{name}: words {words:.2}, quiet {quiet:.2}");
+        }
+    }
+}
+
+/// The bar as it stands now.
+fn talk_bar(cx: &mut gpui::VisualTestContext) -> gpui::Bounds<f32> {
+    talk_settles(cx);
+    talk_pill(cx).expect("the bar is there").0
+}
+
+/// The left button goes down at `from` and is held on to `to`.
+fn talk_drag(from: (f32, f32), to: (f32, f32), cx: &mut gpui::VisualTestContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    cx.simulate_mouse_down(point(px(from.0), px(from.1)), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_mouse_move(point(px(to.0), px(to.1)), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn talk_drop(at: (f32, f32), cx: &mut gpui::VisualTestContext) {
+    cx.simulate_mouse_up(gpui::point(gpui::px(at.0), gpui::px(at.1)), gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[test]
+fn the_voice_bar_is_dragged_by_its_body_and_nothing_else_happens() {
+    in_own_process_with_a_silent_voice("voice_bar_drag");
+}
+
+#[gpui::test]
+fn voice_bar_drag(cx: &mut gpui::TestAppContext) {
+    use super::movable::voice_place;
+    use crate::voice::{Phase, Update, phase};
+    if !running_alone("voice_bar_drag") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let focused = |slot: &str, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.read(cx).terms[slot].focus.is_focused(window));
+    let held = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| this.win_drag.is_some());
+    talk_start(&view, "a", cx);
+    talk_focus(&view, "b", cx);
+    let home = talk_bar(cx);
+    let at = (home.origin.x + 8.0, home.origin.y + 10.0);
+
+    // A press, and one that moves less than 4 px, leave it and save nothing.
+    for to in [at, (at.0 + 3.0, at.1 - 3.0)] {
+        talk_drag(at, to, cx);
+        assert_eq!(talk_bar(cx), home, "{to:?}");
+        talk_drop(to, cx);
+        assert_eq!((talk_bar(cx), voice_place(), held(cx)), (home, None, false));
+        assert!(focused("b", cx), "the press is not the terminal's");
+    }
+
+    // From 4 px on it follows, held where it was taken, and saves only when let go.
+    for (dx, dy) in [(4.0, 0.0), (-50.0, -300.0), (637.0, -500.0)] {
+        talk_drag(at, (at.0 + dx, at.1 + dy), cx);
+        let now = talk_bar(cx);
+        assert!(talk_same_place(now, gpui::bounds(gpui::point(home.origin.x + dx, home.origin.y + dy), home.size)), "{now:?} for {dx}, {dy}");
+        assert_eq!(voice_place(), None);
+        talk_drop((at.0 + dx, at.1 + dy), cx);
+        let place = voice_place().expect("saved");
+        assert!((place.x - (home.origin.x + dx) / (1200.0 - 460.0)).abs() < 0.005 && (place.y - (home.origin.y + dy) / (900.0 - 52.0)).abs() < 0.005, "{place:?}");
+        assert!(talk_same_place(talk_bar(cx), now) && !held(cx));
+        super::movable::remember_voice(None);
+        view.update(cx, |this, cx| {
+            this.talk.place = None;
+            cx.notify();
+        });
+    }
+    assert!(focused("b", cx));
+
+    // Beyond the window it stops at the edge.
+    talk_drag(at, (-500.0, 5000.0), cx);
+    let now = talk_bar(cx);
+    assert_eq!((now.origin.x, now.origin.y + now.size.height), (0.0, 900.0));
+    talk_drop((-500.0, 5000.0), cx);
+    assert_eq!(voice_place(), Some(gpui::point(0.0, 1.0)));
+
+    // Keys work while it is held, and the words arriving end the drag where it is.
+    let at = (8.0, 860.0);
+    talk_focus(&view, "a", cx);
+    talk_drag(at, (300.0, 400.0), cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(phase(), Phase::Finishing);
+    talk_enter_up(cx);
+    let dragged = talk_bar(cx);
+    talk_feed(&view, Update::Text("said".into()), cx);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(!held(cx), "nothing stays grabbed");
+    assert!(talk_typed(&view, "a", cx));
+    let (fading, _) = talk_pill(cx).expect("it fades where it was dragged to");
+    assert!(talk_same_place(fading, dragged), "{fading:?}, not {dragged:?}");
+    cx.simulate_mouse_move(gpui::point(gpui::px(900.0), gpui::px(100.0)), gpui::MouseButton::Left, gpui::Modifiers::default());
+    talk_drop((900.0, 100.0), cx);
+    crate::voice::cancel();
+    talk_tick(cx);
+
+    // Esc while it is held.
+    talk_start(&view, "a", cx);
+    let bar = talk_bar(cx);
+    let at = (bar.origin.x + 8.0, bar.origin.y + 10.0);
+    talk_drag(at, (at.0 + 50.0, at.1), cx);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(phase(), Phase::Idle);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(!held(cx));
+    talk_drop(at, cx);
+}
+
+#[test]
+fn the_voice_bars_place_holds_at_any_size_until_a_double_click_forgets_it() {
+    in_own_process_with_a_silent_voice("voice_bar_place");
+}
+
+#[gpui::test]
+fn voice_bar_place(cx: &mut gpui::TestAppContext) {
+    use super::movable::voice_place;
+    use gpui::{Modifiers, MouseButton, point, px, size};
+    if !running_alone("voice_bar_place") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let file = crate::mods::app_dir().join("windows.json");
+    talk_start(&view, "a", cx);
+    let home = talk_bar(cx);
+
+    // Missing, broken or out of range: the usual place.
+    for text in ["", "{", "[]", "{}", r#"{"voice": null}"#, r#"{"voice": [0.5]}"#, r#"{"voice": [0.5, 0.5, 0.5]}"#, r#"{"voice": ["0", "0"]}"#, r#"{"voice": [-0.1, 0]}"#, r#"{"voice": [0, 1.01]}"#, r#"{"voice": [1e99, 0]}"#] {
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(voice_place(), None, "{text}");
+        talk_start(&view, "a", cx);
+        assert_eq!(talk_bar(cx), home, "{text}");
+    }
+
+    std::fs::write(&file, r#"{"voice": [1, 0.25]}"#).unwrap();
+    talk_start(&view, "a", cx);
+    for (width, height, zoom) in [(1200.0, 900.0, 1.0), (700.0, 500.0, 1.0), (1600.0, 1000.0, 2.0), (1200.0, 900.0, 0.5), (400.0, 300.0, 1.0), (60.0, 40.0, 1.0)] {
+        cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.zoom = zoom, window, cx)));
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        talk_settles(cx);
+        let Some((bar, _)) = talk_pill(cx) else {
+            assert!(width < 100.0, "no bar at {width} x {height}");
+            continue;
+        };
+        let free = (width - bar.size.width, height - bar.size.height);
+        assert!((bar.origin.x - free.0.max(0.0)).abs() <= 1.0 && (bar.origin.y - free.1.max(0.0) * 0.25).abs() <= 1.0, "{bar:?} in {width} x {height} at {zoom}");
+    }
+    cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.zoom = 1.0, window, cx)));
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    cx.run_until_parked();
+
+    // Reduced motion: at its place in the first frame.
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    talk_start(&view, "b", cx);
+    let (bar, opaque) = talk_pill(cx).unwrap();
+    assert_eq!((bar.origin.x, bar.origin.y, opaque), (740.0, 212.0, 1.0));
+
+    // A double-click on it forgets the place.
+    let at = point(px(bar.origin.x + 8.0), px(bar.origin.y + 10.0));
+    cx.simulate_event(gpui::MouseDownEvent { position: at, modifiers: Modifiers::default(), button: MouseButton::Left, click_count: 2, first_mouse: false });
+    cx.run_until_parked();
+    assert_eq!(voice_place(), None);
+    assert!(view.read_with(cx, |this, _| this.win_drag.is_none()));
+    let pane = talk_pane(&view, "b", cx);
+    let (bar, _) = talk_pill(cx).unwrap();
+    assert!(talk_same_place(bar, talk_pill_place(Some(pane), cx)), "{bar:?}");
     crate::voice::cancel();
 }
