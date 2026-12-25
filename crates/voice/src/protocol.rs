@@ -32,7 +32,22 @@ pub enum Event {
         reason: String,
         /// Nothing more comes of the recording this was about (VADR-16).
         ended: bool,
+        /// Set when it is the microphone that failed.
+        #[serde(flatten)]
+        fault: Option<Fault>,
     },
+}
+
+/// What failed about the microphone, for the app's log: never the platform's
+/// text or a device's name.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Fault {
+    pub kind: String,
+    /// The platform's number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<i64>,
+    /// How often the microphone was asked to open.
+    pub tries: u32,
 }
 
 pub fn parse(line: &[u8]) -> Result<Command, String> {
@@ -65,6 +80,31 @@ mod tests {
             (Event::Ready, r#"{"type":"ready"}"#),
         ] {
             assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        }
+        let fault = |code| {
+            Some(Fault {
+                kind: "Backend".into(),
+                code,
+                tries: 11,
+            })
+        };
+        for (fault, more) in [
+            (None, ""),
+            (fault(None), r#","kind":"Backend","tries":11"#),
+            (
+                fault(Some(-50)),
+                r#","kind":"Backend","code":-50,"tries":11"#,
+            ),
+        ] {
+            let event = Event::Error {
+                reason: "no".into(),
+                ended: true,
+                fault,
+            };
+            assert_eq!(
+                serde_json::to_string(&event).unwrap(),
+                format!(r#"{{"type":"error","reason":"no","ended":true{more}}}"#)
+            );
         }
         let event = Event::Final { text: "hi".into() };
         assert_eq!(
@@ -120,6 +160,7 @@ mod tests {
             Event::Error {
                 reason: text.into(),
                 ended: false,
+                fault: None,
             },
             Event::Partial {
                 committed: text.into(),

@@ -209,7 +209,7 @@ Open **To-do** next to Files and Changes, or press `Ctrl+Shift+J` (`Cmd+Shift+J`
 
 ## Voice typing
 
-Speak instead of typing. It is off by default: turn it on in **Settings → Voice** and download a speech model there. Then hold `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS), speak and let go, or tap it to start and again to stop; press `Enter` while talking to send what you said too; `Esc` cancels. You can change the shortcut on the same page. Your speech is turned into text on your computer and never leaves it. On Linux it needs the `libasound2` package; building it from source also needs cmake, a C++ compiler and, on Linux, `libasound2-dev`.
+Speak instead of typing. It is off by default: turn it on in **Settings → 0x Modes** and choose a speech model there. Then press `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to start and again to stop; in **Settings → Voice** you can choose to talk only while you hold it, or both ways. Each phrase is typed as you pause; what you type yourself meanwhile is left alone, and the rest follows when you stop. Press `Enter` while talking to send what you said too; `Esc` cancels what is not typed yet. You can change the shortcut in **Settings → Voice**. Your speech is turned into text on your computer and never leaves it. On Linux it needs the `libasound2` package; building it from source also needs cmake, a C++ compiler and, on Linux, `libasound2-dev`.
 
 ## Work on another machine
 

@@ -11,13 +11,143 @@ use handy_recorder::{
 };
 
 use crate::phrases::Phrases;
+use crate::protocol::Fault;
 
 /// After a stop the microphone stays open this long at most, so that the last
 /// word is not cut off.
 const TAIL: Duration = Duration::from_millis(350);
 
+/// How often, and for how long from the first try, a microphone that does not
+/// start is tried again (VADR-33).
+#[derive(Clone, Copy)]
+pub struct Retry {
+    every: Duration,
+    within: Duration,
+}
+
+pub const RETRY: Retry = Retry {
+    every: Duration::from_millis(200),
+    within: Duration::from_secs(2),
+};
+
+/// A failure of the microphone, as it is told.
+#[derive(Debug, PartialEq)]
+pub struct Broken {
+    pub reason: String,
+    pub fault: Fault,
+}
+
+impl Broken {
+    fn new(kind: ErrorKind, code: Option<i64>, tries: u32) -> Self {
+        Broken {
+            reason: reason(kind).into(),
+            fault: Fault {
+                kind: format!("{kind:?}"),
+                code,
+                tries,
+            },
+        }
+    }
+
+    fn of(error: &Error, tries: u32) -> Self {
+        Self::new(error.kind(), error.detail().and_then(code), tries)
+    }
+
+    /// It did not open or start.
+    fn at_start(error: &Error, tries: u32) -> Self {
+        let mut broken = Self::of(error, tries);
+        if error.kind() == ErrorKind::Backend {
+            broken.reason = not_started(broken.fault.code, memory_pressure());
+        }
+        broken
+    }
+
+    /// Refused access, known without trying to open.
+    pub fn denied() -> Self {
+        Self::new(ErrorKind::PermissionDenied, None, 0)
+    }
+}
+
+/// Core Audio's "unspecified error", 'what'.
+const UNSPECIFIED: i64 = 2_003_329_396;
+
+/// What is told when an unnamed platform error kept the microphone from
+/// starting. `pressure` is macOS' memory pressure level.
+fn not_started(code: Option<i64>, pressure: i32) -> String {
+    match code {
+        Some(UNSPECIFIED) if pressure >= 2 => "Your Mac is low on memory, so the microphone \
+            couldn't start. Close something and try again."
+            .into(),
+        Some(code) => format!("The microphone couldn't start (error {code}). Try again."),
+        None => "The microphone couldn't start. Try again.".into(),
+    }
+}
+
+/// 1 is normal, 2 a warning, 4 critical; 0 where there is no such level.
+fn memory_pressure() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_int, c_void};
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                old: *mut c_void,
+                old_len: *mut usize,
+                new: *const c_void,
+                new_len: usize,
+            ) -> c_int;
+        }
+        let mut level: c_int = 0;
+        let mut len = size_of::<c_int>();
+        let name = c"kern.memorystatus_vm_pressure_level";
+        // SAFETY: reads one int into `level`, whose size `len` says.
+        let read = unsafe {
+            let level = (&raw mut level).cast();
+            sysctlbyname(name.as_ptr(), level, &mut len, std::ptr::null(), 0)
+        };
+        if read == 0 {
+            return level;
+        }
+    }
+    0
+}
+
+/// The platform's number in an error's detail: an HRESULT or an OSStatus.
+fn code(detail: &str) -> Option<i64> {
+    // Core Audio statuses that reach the text as a word only.
+    const WORDS: [(&str, i64); 11] = [
+        ("Unspecified", UNSPECIFIED),
+        ("An unspecified error has occurred", -1500),
+        ("Memory full", -108),
+        ("Too many files open", -42),
+        ("State", 561_214_580),
+        ("Not enough buffer space", 560_100_710),
+        ("Bad data", 1_650_549_857),
+        ("Uninitialized", -10867),
+        ("Invalid file", -10871),
+        ("Cannot do in current context", -10863),
+        ("Initialized", -10849),
+    ];
+    for mark in ["(os error ", "OSStatus: "] {
+        if let Some((_, rest)) = detail.rsplit_once(mark) {
+            let end = rest.find(|c: char| c != '-' && !c.is_ascii_digit());
+            return rest[..end.unwrap_or(rest.len())].parse().ok();
+        }
+    }
+    // A WASAPI code the system has no text for is named, in hex.
+    if let Some((_, hex)) = detail.rsplit_once(", 0x") {
+        let code = u32::from_str_radix(hex.strip_suffix(')')?, 16).ok()?;
+        return Some(i64::from(code.cast_signed()));
+    }
+    let word = detail.rsplit(": ").next()?;
+    WORDS
+        .iter()
+        .find(|(w, _)| *w == word)
+        .map(|&(_, code)| code)
+}
+
 /// What a sound source sends: samples, or why it stopped working.
-pub type Audio = Result<Vec<f32>, String>;
+pub type Audio = Result<Vec<f32>, Broken>;
 
 pub struct Chunks {
     audio: Sender<Audio>,
@@ -49,34 +179,56 @@ pub fn open(failed: Failed) -> Result<Recorder<Chunks>, Error> {
 /// Records until `closed` ends (stop, or a dropped recording) or the microphone fails.
 /// The microphone is open only inside this call, which may take seconds to open it.
 pub fn record(
-    open: impl FnOnce(Failed) -> Result<Recorder<Chunks>, Error>,
+    open: impl FnMut(Failed) -> Result<Recorder<Chunks>, Error>,
+    retry: Retry,
     audio: Sender<Audio>,
     closed: Receiver<()>,
 ) {
-    if let Err(kind) = capture(open, &audio, &closed) {
-        let _ = audio.send(Err(reason(kind).into()));
+    if let Err(broken) = capture(open, retry, &audio, &closed) {
+        let _ = audio.send(Err(broken));
     }
 }
 
 fn capture(
-    open: impl FnOnce(Failed) -> Result<Recorder<Chunks>, Error>,
+    mut open: impl FnMut(Failed) -> Result<Recorder<Chunks>, Error>,
+    retry: Retry,
     audio: &Sender<Audio>,
     closed: &Receiver<()>,
-) -> Result<(), ErrorKind> {
-    let (broke, failed) = mpsc::channel();
-    let recorder = open(Box::new(move |_| {
-        let _ = broke.send(());
-    }))
-    .map_err(|e| e.kind())?;
+) -> Result<(), Broken> {
     // Nothing heard yet, so nothing to wait for.
     let quiet = Arc::new(AtomicBool::new(true));
-    let sink = Chunks {
-        audio: audio.clone(),
-        heard: false,
-        phrases: Phrases::default(),
-        quiet: quiet.clone(),
+    let first = Instant::now();
+    let mut tries = 0;
+    let (recorder, failed) = loop {
+        tries += 1;
+        let (broke, failed) = mpsc::channel();
+        let sink = Chunks {
+            audio: audio.clone(),
+            heard: false,
+            phrases: Phrases::default(),
+            quiet: quiet.clone(),
+        };
+        let opened = open(Box::new(move |_| {
+            let _ = broke.send(());
+        }));
+        let started = opened.and_then(|recorder| match recorder.start(sink) {
+            Ok(()) => Ok(recorder),
+            Err(e) => Err(e.error),
+        });
+        match started {
+            Ok(recorder) => break (recorder, failed),
+            Err(e)
+                if e.kind() == ErrorKind::Backend
+                    && first.elapsed() + retry.every <= retry.within =>
+            {
+                // Stopped while waiting: an empty recording, not a failure.
+                if closed.recv_timeout(retry.every) != Err(RecvTimeoutError::Timeout) {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(Broken::at_start(&e, tries)),
+        }
     };
-    recorder.start(sink).map_err(|e| e.error.kind())?;
     let mut broken = false;
     while !broken
         && closed.recv_timeout(Duration::from_millis(20)) == Err(RecvTimeoutError::Timeout)
@@ -90,16 +242,16 @@ fn capture(
         broken = failed.try_recv().is_ok();
     }
     // The last of the audio reaches the sink before this returns.
-    let stopped = recorder.stop().map_err(|e| e.kind())?;
+    let stopped = recorder.stop().map_err(|e| Broken::of(&e, tries))?;
     match stopped.end_reason {
         // Stopped before a slow device gave its first sound: just an empty recording.
         EndReason::RecorderFailed(e) if e.kind() == ErrorKind::Stalled && !stopped.sink.heard => {
             Ok(())
         }
-        EndReason::RecorderFailed(e) => Err(e.kind()),
+        EndReason::RecorderFailed(e) => Err(Broken::of(&e, tries)),
         // macOS: after "no" to its question, the open microphone gives only silence.
         _ if cfg!(target_os = "macos") && permission_status() == Permission::Denied => {
-            Err(ErrorKind::PermissionDenied)
+            Err(Broken::new(ErrorKind::PermissionDenied, None, tries))
         }
         _ => Ok(()),
     }
@@ -116,7 +268,7 @@ pub fn ask(
     match open(Box::new(|_| {})) {
         // A time-out may be the question itself holding up the opening.
         Err(e) if e.kind() != ErrorKind::OpenTimedOut => {
-            let _ = audio.send(Err(reason(e.kind()).into()));
+            let _ = audio.send(Err(Broken::at_start(&e, 1)));
         }
         _recorder => {
             let _ = closed.recv();
@@ -147,6 +299,8 @@ pub fn reason(kind: ErrorKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use handy_recorder::testing::{FakeError, FakeMic};
 
     use super::*;
@@ -160,7 +314,7 @@ mod tests {
         let mic = mic.clone();
         std::thread::spawn(move || {
             let open = |failed| mic.open(RecorderConfig::speech(), Some(failed), WAIT);
-            record(open, audio, closed);
+            record(open, RETRY, audio, closed);
         });
         (close, heard)
     }
@@ -209,7 +363,7 @@ mod tests {
         let rest: Vec<_> = std::iter::from_fn(|| heard.recv_timeout(WAIT).ok()).collect();
         assert_eq!(
             rest.last(),
-            Some(&Err(reason(ErrorKind::DeviceLost).into()))
+            Some(&Err(Broken::new(ErrorKind::DeviceLost, None, 1)))
         );
         assert!(!mic.is_streaming());
     }
@@ -220,7 +374,7 @@ mod tests {
         mic.fail_next_open(FakeError::DeviceBusy);
         let (_close, heard) = run(&mic);
         let all: Vec<_> = std::iter::from_fn(|| heard.recv_timeout(WAIT).ok()).collect();
-        assert_eq!(all, [Err(reason(ErrorKind::DeviceBusy).into())]);
+        assert_eq!(all, [Err(Broken::new(ErrorKind::DeviceBusy, None, 1))]);
     }
 
     #[test]
@@ -253,7 +407,10 @@ mod tests {
         let open = |failed| mic.open(RecorderConfig::speech(), Some(failed), WAIT);
         ask(open, audio, closed);
         let all: Vec<_> = heard.iter().collect();
-        assert_eq!(all, [Err(reason(ErrorKind::DeviceUnavailable).into())]);
+        assert_eq!(
+            all,
+            [Err(Broken::new(ErrorKind::DeviceUnavailable, None, 1))]
+        );
 
         let held = mic.hang_next_start();
         let (audio, heard) = mpsc::channel();
@@ -334,7 +491,10 @@ mod tests {
         assert!(mic.push(&[0.25; 700]));
         assert!(mic.report_error(FakeError::DeviceNotAvailable));
         let mut all = rest(&mic, &heard, &[]);
-        assert_eq!(all.pop(), Some(Err(reason(ErrorKind::DeviceLost).into())));
+        assert_eq!(
+            all.pop(),
+            Some(Err(Broken::new(ErrorKind::DeviceLost, None, 1)))
+        );
         let tail = samples(all);
         assert_eq!(tail.iter().filter(|&&s| s == 0.25).count(), 700);
         assert!(!mic.is_streaming());
@@ -452,13 +612,12 @@ mod tests {
         for (error, kind) in [
             (FakeError::DeviceNotAvailable, ErrorKind::DeviceUnavailable),
             (FakeError::PermissionDenied, ErrorKind::PermissionDenied),
-            (FakeError::Other, ErrorKind::Backend),
         ] {
             let mic = FakeMic::new(16000, 1);
             mic.fail_next_open(error);
             let (_close, heard) = run(&mic);
             let all = rest(&mic, &heard, &[0.5; 480]);
-            assert_eq!(all, [Err(reason(kind).into())], "{error:?}");
+            assert_eq!(all, [Err(Broken::new(kind, None, 1))], "{error:?}");
             assert!(!mic.is_streaming(), "opened again after {error:?}");
         }
     }
@@ -477,7 +636,11 @@ mod tests {
             assert!(mic.push(&[0.25; 100]));
             assert!(mic.report_error(error));
             let mut all: Vec<_> = std::iter::from_fn(|| heard.recv_timeout(WAIT).ok()).collect();
-            assert_eq!(all.pop(), Some(Err(reason(kind).into())), "{error:?}");
+            assert_eq!(
+                all.pop(),
+                Some(Err(Broken::new(kind, None, 1))),
+                "{error:?}"
+            );
             let tail = samples(all);
             assert_eq!(tail.iter().filter(|&&s| s == 0.25).count(), 100);
             assert!(!mic.is_streaming());
@@ -499,9 +662,9 @@ mod tests {
                 assert!(mic.report_error(FakeError::DeviceNotAvailable));
                 recorder
             };
-            record(open, audio, closed);
+            record(open, RETRY, audio, closed);
             let all: Vec<_> = heard.iter().collect();
-            assert_eq!(all, [Err(reason(ErrorKind::DeviceLost).into())]);
+            assert_eq!(all, [Err(Broken::new(ErrorKind::DeviceLost, None, 1))]);
             assert!(!mic.is_streaming());
         }
     }
@@ -514,10 +677,10 @@ mod tests {
         let (_, closed) = mpsc::channel();
         let short = Duration::from_millis(20);
         let open = |failed| mic.open(RecorderConfig::speech(), Some(failed), short);
-        record(open, audio, closed);
+        record(open, RETRY, audio, closed);
         held.release();
         let all: Vec<_> = heard.iter().collect();
-        assert_eq!(all, [Err(reason(ErrorKind::OpenTimedOut).into())]);
+        assert_eq!(all, [Err(Broken::new(ErrorKind::OpenTimedOut, None, 1))]);
     }
 
     #[test]
@@ -526,12 +689,13 @@ mod tests {
         let mic = FakeMic::new(16000, 1);
         let (audio, heard) = mpsc::channel();
         let (close, closed) = mpsc::channel();
+        let mut close = Some(close);
         let open = |failed| {
             let recorder = mic.open(RecorderConfig::speech(), Some(failed), WAIT);
-            drop(close);
+            close = None;
             recorder
         };
-        record(open, audio, closed);
+        record(open, RETRY, audio, closed);
         assert_eq!(heard.iter().count(), 0);
         assert!(!mic.is_streaming());
     }
@@ -542,15 +706,16 @@ mod tests {
             let mic = FakeMic::new(16000, 1);
             let (audio, heard) = mpsc::channel();
             let (close, closed) = mpsc::channel();
+            let mut ends = Some((close, heard));
             let open = |failed| {
                 let recorder = mic.open(RecorderConfig::speech(), Some(failed), WAIT);
-                drop((close, heard));
+                ends = None;
                 if fails {
                     assert!(mic.report_error(FakeError::DeviceNotAvailable));
                 }
                 recorder
             };
-            record(open, audio, closed);
+            record(open, RETRY, audio, closed);
             assert!(!mic.is_streaming());
         }
     }
@@ -606,5 +771,251 @@ mod tests {
             let level = all.iter().sum::<f32>() / all.len() as f32;
             assert!((level + 0.5).abs() < 0.01, "{rate} Hz, {channels}: {level}");
         }
+    }
+
+    const SOON: Retry = Retry {
+        every: Duration::from_millis(5),
+        within: Duration::from_millis(100),
+    };
+
+    /// An `open` that fails with `error` in the calls `fails` names (from 1), and
+    /// counts them all.
+    fn counted<'a>(
+        mic: &'a FakeMic,
+        calls: &'a AtomicUsize,
+        error: FakeError,
+        fails: impl Fn(usize) -> bool + 'a,
+    ) -> impl FnMut(Failed) -> Result<Recorder<Chunks>, Error> + 'a {
+        move |failed| {
+            if fails(calls.fetch_add(1, Ordering::SeqCst) + 1) {
+                mic.fail_next_open(error);
+            }
+            mic.open(RecorderConfig::speech(), Some(failed), WAIT)
+        }
+    }
+
+    /// Records with such an `open`, plays until sound arrives, and stops.
+    fn hears(mic: &FakeMic, open: impl FnMut(Failed) -> Result<Recorder<Chunks>, Error> + Send) {
+        let (audio, heard) = mpsc::channel();
+        let (close, closed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || record(open, SOON, audio, closed));
+            play(mic, &heard);
+            drop(close);
+            samples(rest(mic, &heard, &[0.0; 160]));
+        });
+    }
+
+    #[test]
+    fn a_microphone_that_does_not_start_is_tried_again() {
+        let mic = FakeMic::new(16000, 1);
+        let calls = AtomicUsize::new(0);
+        hears(&mic, counted(&mic, &calls, FakeError::Other, |n| n == 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn it_fails_on_the_second_recording_only_and_then_recovers() {
+        let mic = FakeMic::new(16000, 1);
+        let calls = AtomicUsize::new(0);
+        for _ in 0..3 {
+            hears(&mic, counted(&mic, &calls, FakeError::Other, |n| n == 2));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn one_that_never_starts_is_told_once_after_the_time_for_it() {
+        let mic = FakeMic::new(16000, 1);
+        let calls = AtomicUsize::new(0);
+        let (audio, heard) = mpsc::channel();
+        let (_close, closed) = mpsc::channel();
+        let began = Instant::now();
+        record(
+            counted(&mic, &calls, FakeError::Other, |_| true),
+            SOON,
+            audio,
+            closed,
+        );
+        assert!(began.elapsed() >= SOON.within - SOON.every);
+        let tries = calls.load(Ordering::SeqCst) as u32;
+        assert!((2..=21).contains(&tries), "{tries}");
+        let told: Vec<_> = heard.iter().collect();
+        let broken = Broken {
+            reason: "The microphone couldn't start. Try again.".into(),
+            fault: Fault {
+                kind: "Backend".into(),
+                code: None,
+                tries,
+            },
+        };
+        assert_eq!(told, [Err(broken)]);
+    }
+
+    #[test]
+    fn other_failures_to_start_are_not_tried_again() {
+        for error in [
+            FakeError::DeviceBusy,
+            FakeError::DeviceNotAvailable,
+            FakeError::PermissionDenied,
+        ] {
+            let mic = FakeMic::new(16000, 1);
+            let calls = AtomicUsize::new(0);
+            let (audio, heard) = mpsc::channel();
+            let (_close, closed) = mpsc::channel();
+            let open = counted(&mic, &calls, error, |_| true);
+            record(open, SOON, audio, closed);
+            assert_eq!(heard.iter().count(), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_the_next_try_without_a_word() {
+        let slow = Retry {
+            every: Duration::from_secs(5),
+            within: Duration::from_secs(20),
+        };
+        let mic = FakeMic::new(16000, 1);
+        let calls = AtomicUsize::new(0);
+        let (audio, heard) = mpsc::channel();
+        let (close, closed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let open = counted(&mic, &calls, FakeError::Other, |_| true);
+            scope.spawn(move || record(open, slow, audio, closed));
+            while calls.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let stopped = Instant::now();
+            drop(close);
+            assert_eq!(heard.recv(), Err(mpsc::RecvError));
+            assert!(stopped.elapsed() < Duration::from_secs(1));
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_code_is_read_from_the_platforms_text() {
+        for (detail, number) in [
+            (
+                "Failed to start microphone stream: Unspecified",
+                Some(UNSPECIFIED),
+            ),
+            ("Unspecified", Some(UNSPECIFIED)),
+            ("Failed to build input stream: Memory full", Some(-108)),
+            (
+                "Failed to build input stream: An error unknown to the coreaudio-rs API occurred, OSStatus: -66681",
+                Some(-66681),
+            ),
+            (
+                "Failed to build input stream: Unspecified error (os error -2147467259)",
+                Some(-2147467259),
+            ),
+            (
+                "Failed to start microphone stream: another application has exclusive use of the device (AUDCLNT_E_DEVICE_IN_USE, 0x8889000A)",
+                Some(-2004287478),
+            ),
+            (
+                "Element not found. (os error -2147023728): the audio endpoint is gone (ERROR_NOT_FOUND, 0x80070490)",
+                Some(-2147023728),
+            ),
+            ("reported by the fake microphone", None),
+            ("Failed to fetch preferred config: Invalid property", None),
+            ("cannot spawn a thread: no more", None),
+            ("OSStatus: ", None),
+            ("(os error Zoë)", None),
+            (", 0x)", None),
+            ("", None),
+        ] {
+            assert_eq!(code(detail), number, "{detail}");
+        }
+    }
+
+    #[test]
+    fn low_memory_is_blamed_only_for_an_unspecified_error_under_pressure() {
+        let memory = "Your Mac is low on memory, so the microphone couldn't start. \
+            Close something and try again.";
+        for level in [2, 4] {
+            assert_eq!(not_started(Some(UNSPECIFIED), level), memory);
+        }
+        for level in [0, 1] {
+            assert_eq!(
+                not_started(Some(UNSPECIFIED), level),
+                "The microphone couldn't start (error 2003329396). Try again."
+            );
+        }
+        assert_eq!(
+            not_started(Some(-50), 4),
+            "The microphone couldn't start (error -50). Try again."
+        );
+        assert_eq!(
+            not_started(None, 4),
+            "The microphone couldn't start. Try again."
+        );
+    }
+
+    #[test]
+    fn a_retry_that_fails_for_a_named_reason_is_told_at_once_with_its_tries() {
+        for (error, kind) in [
+            (FakeError::DeviceBusy, ErrorKind::DeviceBusy),
+            (FakeError::DeviceNotAvailable, ErrorKind::DeviceUnavailable),
+            (FakeError::PermissionDenied, ErrorKind::PermissionDenied),
+        ] {
+            let mic = FakeMic::new(16000, 1);
+            let mut calls = 0;
+            let (audio, heard) = mpsc::channel();
+            let (_close, closed) = mpsc::channel();
+            let open = |failed| {
+                calls += 1;
+                mic.fail_next_open(if calls < 3 { FakeError::Other } else { error });
+                mic.open(RecorderConfig::speech(), Some(failed), WAIT)
+            };
+            record(open, SOON, audio, closed);
+            let all: Vec<_> = heard.iter().collect();
+            assert_eq!(all, [Err(Broken::new(kind, None, 3))]);
+            assert_eq!(calls, 3);
+        }
+    }
+
+    #[test]
+    fn a_microphone_out_for_the_whole_time_works_again_at_the_next_recording() {
+        let mic = FakeMic::new(16000, 1);
+        for _ in 0..2 {
+            let calls = AtomicUsize::new(0);
+            let (audio, heard) = mpsc::channel();
+            let (_close, closed) = mpsc::channel();
+            let open = counted(&mic, &calls, FakeError::Other, |_| true);
+            record(open, SOON, audio, closed);
+            assert_eq!(heard.iter().count(), 1);
+            assert!(!mic.is_streaming());
+        }
+        let calls = AtomicUsize::new(0);
+        hears(&mic, counted(&mic, &calls, FakeError::Other, |_| false));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn no_retry_begins_once_the_time_for_them_is_over() {
+        let mic = FakeMic::new(16000, 1);
+        for (every, within) in [(5, 0), (5, 4), (0, 0)] {
+            let calls = AtomicUsize::new(0);
+            let (audio, heard) = mpsc::channel();
+            let (_close, closed) = mpsc::channel();
+            let mut fails = counted(&mic, &calls, FakeError::Other, |_| true);
+            // Each try is slow, too.
+            let open = |failed| {
+                std::thread::sleep(Duration::from_millis(1));
+                fails(failed)
+            };
+            let retry = Retry {
+                every: Duration::from_millis(every),
+                within: Duration::from_millis(within),
+            };
+            record(open, retry, audio, closed);
+            assert_eq!(heard.iter().count(), 1);
+            drop(fails);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{every} {within}");
+        }
+        assert!(RETRY.within <= Duration::from_secs(2));
     }
 }

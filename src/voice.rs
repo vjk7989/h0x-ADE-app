@@ -2,7 +2,9 @@
 
 pub mod download;
 pub mod helper;
+mod log;
 pub mod models;
+pub mod shortcut;
 
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, mpsc};
@@ -13,7 +15,7 @@ use gpui::{App, Keystroke};
 use serde_json::{Value, json};
 
 use download::State;
-use helper::{Event, Helper};
+use helper::{Event, Helper, Why};
 use models::{MODELS, Model};
 
 /// VADR-5.
@@ -196,6 +198,8 @@ struct Recorder {
     /// A helper being started on a thread of its own: it can take most of a second.
     starting: Option<mpsc::Receiver<Result<Helper, String>>>,
     job: Option<Job>,
+    /// Where failures are noted (VADR-33).
+    log: PathBuf,
 }
 
 struct Job {
@@ -205,14 +209,14 @@ struct Job {
     /// left for being idle just as it was asked, so a new one is started.
     unheard_reuse: bool,
     committed: String,
-    error: Option<String>,
+    error: Option<(String, Why)>,
     /// The last event, or the stop.
     since: Instant,
 }
 
 impl Recorder {
     fn new(program: PathBuf, args: &'static [&'static str]) -> Self {
-        Recorder { program, args, helper: None, starting: None, job: None }
+        Recorder { program, args, helper: None, starting: None, job: None, log: PathBuf::new() }
     }
 
     fn phase(&self) -> Phase {
@@ -294,7 +298,17 @@ impl Recorder {
     fn fail(&mut self, reason: String) -> Option<Update> {
         let job = self.job.take()?;
         (self.helper, self.starting) = (None, None);
-        Some(Update::Failed { reason: job.error.unwrap_or(reason), text: job.committed })
+        Some(self.failed(job.error, reason, job.committed))
+    }
+
+    /// Notes the failure, the helper's own if it told of one, and gives what to show of it.
+    fn failed(&self, error: Option<(String, Why)>, reason: String, text: String) -> Update {
+        let (reason, stage, why) = match error {
+            Some((reason, why)) => (reason, if why.kind.is_some() { "microphone" } else { "model" }, why),
+            None => (reason, "helper", Why::default()),
+        };
+        log::failure(&self.log, stage, &why);
+        Update::Failed { reason, text }
     }
 
     /// The next thing to show, if there is one.
@@ -340,23 +354,29 @@ impl Recorder {
                 // Neither stopped nor failed, so it is not this recording's (VADR-12).
                 Event::Final { .. } if !job.finishing && job.error.is_none() => {}
                 Event::Final { text } => {
-                    let Some(reason) = self.job.take()?.error else { return Some(Update::Text(text)) };
-                    self.helper = None;
-                    return Some(Update::Failed { reason, text });
+                    let Some(error) = self.job.take()?.error else { return Some(Update::Text(text)) };
+                    // After a failure of the microphone the helper is as good as before.
+                    if error.1.kind.is_none() {
+                        self.helper = None;
+                    }
+                    return Some(self.failed(Some(error), String::new(), text));
                 }
-                Event::Error { reason, ended: true } => {
-                    job.error = None;
-                    return self.fail(reason);
+                Event::Error { reason, ended: true, why } => {
+                    let committed = self.job.take()?.committed;
+                    if why.kind.is_none() {
+                        self.helper = None;
+                    }
+                    return Some(self.failed(Some((reason, why)), String::new(), committed));
                 }
-                Event::Error { reason, ended: false } => {
-                    job.error.get_or_insert(reason);
+                Event::Error { reason, ended: false, why } => {
+                    job.error.get_or_insert((reason, why));
                 }
             }
         }
     }
 }
 
-static RECORDER: LazyLock<Mutex<Recorder>> = LazyLock::new(|| Mutex::new(Recorder::new(helper::program(), &[])));
+static RECORDER: LazyLock<Mutex<Recorder>> = LazyLock::new(|| Mutex::new(Recorder { log: crate::mods::app_dir().join("logs").join("voice.log"), ..Recorder::new(helper::program(), &[]) }));
 
 fn recorder() -> std::sync::MutexGuard<'static, Recorder> {
     RECORDER.lock().unwrap()
@@ -526,6 +546,175 @@ mod tests {
 
     fn said(text: &str) -> String {
         json!({ "type": "final", "text": text }).to_string()
+    }
+
+    /// The microphone's failure, as the helper tells it.
+    fn mic(kind: &str, code: &str) -> String {
+        json!({ "type": "error", "reason": "no microphone", "ended": true, "kind": kind, "code": code, "tries": 10 }).to_string()
+    }
+
+    fn noted(name: &str) -> (PathBuf, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("h0x-voice-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        (folder.join("logs").join("voice.log"), folder)
+    }
+
+    #[test]
+    fn a_failure_of_the_microphone_keeps_the_helper_for_the_next_start() {
+        let mut recorder = scripted();
+        let mut first = None;
+        let backend = mic("backend", "2003329396");
+        for script in [vec!["wait", &said("one")], vec![backend.as_str()], vec!["wait", &said("three")]] {
+            play(&mut recorder, &script);
+            let failing = script.len() == 1;
+            if !failing {
+                recorder.stop();
+            }
+            let update = next(&mut recorder);
+            assert_eq!(matches!(update, Update::Failed { .. }), failing, "{update:?}");
+            assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
+            let helper = recorder.helper.as_ref().unwrap().id();
+            assert_eq!(*first.get_or_insert(helper), helper);
+        }
+        // Failing every time: one message a press, in the same process.
+        for _ in 0..3 {
+            play(&mut recorder, &[&backend]);
+            assert_eq!(next(&mut recorder), failed("no microphone", ""));
+            assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
+            assert_eq!(recorder.helper.as_ref().map(|h| h.id()), first);
+        }
+        // Told before the final, the helper is kept too; without `kind` it is not.
+        let early = json!({ "type": "error", "reason": "cut off", "ended": false, "kind": "stalled" }).to_string();
+        play(&mut recorder, &[&early, "wait", &said("so far")]);
+        recorder.stop();
+        assert_eq!(next(&mut recorder), failed("cut off", "so far"));
+        assert_eq!(recorder.helper.as_ref().map(|h| h.id()), first);
+        play(&mut recorder, &[&error("broken", true)]);
+        assert_eq!(next(&mut recorder), failed("broken", ""));
+        assert!(recorder.helper.is_none());
+    }
+
+    #[test]
+    fn each_failure_is_noted_without_a_word_a_path_or_a_name() {
+        let (log, folder) = noted("lines");
+        let mut recorder = scripted();
+        recorder.log = log.clone();
+        let secret = "secret words C:/Users/me/model.gguf Blue Yeti";
+        let said_all = json!({ "type": "error", "reason": secret, "ended": true, "kind": secret, "code": "/etc/mic0", "tries": secret }).to_string();
+        for script in [
+            vec![mic("backend", "2003329396").as_str()],
+            vec![said_all.as_str()],
+            vec![&words(secret, secret), &error(secret, true)],
+            vec![&words(secret, secret), "exit"],
+        ] {
+            play(&mut recorder, &script);
+            assert!(matches!(next_failed(&mut recorder), Update::Failed { .. }));
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let noted: Vec<&str> = text.lines().map(|line| {
+            let (time, rest) = line.split_once(' ').unwrap();
+            assert!(time.len() == 24 && time.ends_with('Z') && time.as_bytes()[10] == b'T', "{time}");
+            rest
+        }).collect();
+        assert_eq!(noted, ["microphone kind=backend code=2003329396 tries=10", "microphone", "model", "helper"]);
+
+        // Never past 64 KB, and the newest stays.
+        for old in [1_000_000, 64 * 1024] {
+            std::fs::write(&log, "old line\n".repeat(old / 9)).unwrap();
+            play(&mut recorder, &[&mic("backend", "7")]);
+            next(&mut recorder);
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(text.len() < 64 * 1024 && text.starts_with("old line\n") && text.ends_with("kind=backend code=7 tries=10\n"), "{}", text.len());
+        }
+
+        // A log that cannot be written changes nothing.
+        recorder.log = log.join("under-a-file");
+        play(&mut recorder, &[&mic("backend", "7")]);
+        assert_eq!(next(&mut recorder), failed("no microphone", ""));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn twenty_recordings_in_a_row_use_one_helper_and_a_failure_among_them_changes_nothing() {
+        let mut recorder = scripted();
+        let mut first = None;
+        let backend = mic("Backend", "2003329396");
+        for round in 0..20 {
+            let text = format!("words {round}");
+            if round % 3 == 1 {
+                play(&mut recorder, &[&backend]);
+                assert_eq!(next(&mut recorder), failed("no microphone", ""), "{round}");
+            } else {
+                play(&mut recorder, &["wait", &said(&text)]);
+                recorder.stop();
+                // A press before the text starts nothing here.
+                assert!(recorder.start("wait".into()).is_err());
+                assert_eq!(next(&mut recorder), Update::Text(text), "{round}");
+            }
+            assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None), "{round}");
+            let helper = recorder.helper.as_ref().map(|h| h.id());
+            assert!(helper.is_some() && *first.get_or_insert(helper) == helper, "{round}: another process");
+        }
+    }
+
+    #[test]
+    fn a_stop_that_crosses_the_microphones_failure_costs_the_next_recording_nothing() {
+        let (log, folder) = noted("crossed");
+        let mut recorder = scripted();
+        recorder.log = log.clone();
+        play(&mut recorder, &[&mic("Backend", "2003329396")]);
+        queued(&recorder, 1);
+        // The helper answers it with an empty text of its own, for a recording that has failed.
+        recorder.stop();
+        assert_eq!(next(&mut recorder), failed("no microphone", ""));
+        let helper = recorder.helper.as_ref().map(|h| h.id());
+        // Asked for while finishing, so it starts at once.
+        recorder.start(["mark-less", "wait", &said("the next words")].join("\n").into()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert_eq!(recorder.poll(), None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(recorder.phase(), Phase::Listening);
+        recorder.stop();
+        assert_eq!(next(&mut recorder), Update::Text("the next words".into()));
+        assert_eq!(recorder.helper.as_ref().map(|h| h.id()), helper);
+        assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn two_failures_at_once_are_told_once() {
+        let (log, folder) = noted("two");
+        let mut recorder = scripted();
+        recorder.log = log.clone();
+        let lost = |ended: bool| json!({ "type": "error", "reason": "device lost", "ended": ended, "kind": "DeviceLost", "tries": 1 }).to_string();
+        // The microphone's and then the engine's: the helper is not to be trusted after that.
+        play(&mut recorder, &[&words("so far", ""), &lost(false), &error("engine broken", true), &said("late")]);
+        queued(&recorder, 4);
+        assert!(matches!(next_failed(&mut recorder), Update::Failed { text, .. } if text == "so far"));
+        assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
+        assert!(recorder.helper.is_none(), "a broken engine ends the helper");
+        // Twice the microphone's, with the text.
+        play(&mut recorder, &[&lost(false), &lost(false), &said("the rest"), &lost(true)]);
+        queued(&recorder, 4);
+        assert_eq!(next(&mut recorder), failed("device lost", "the rest"));
+        assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
+        assert!(recorder.helper.is_some());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.lines().count() == 2 && text.ends_with(" microphone kind=DeviceLost tries=1\n"), "{text}");
+        ended(&mut recorder);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The failure, past the words before it.
+    fn next_failed(recorder: &mut Recorder) -> Update {
+        loop {
+            match next(recorder) {
+                Update::Partial { .. } => {}
+                update => return update,
+            }
+        }
     }
 
     fn error(reason: &str, ended: bool) -> String {

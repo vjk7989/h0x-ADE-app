@@ -6,10 +6,8 @@ use std::collections::VecDeque;
 const FRAME: usize = 1600;
 /// Frames the quiet level is taken from (10 s).
 const HISTORY: usize = 100;
-/// Quiet frames that end a phrase.
-const PAUSE: usize = 6;
-/// A pause ends a phrase only once it is this long (3 s).
-const SHORTEST: usize = 30;
+/// Quiet frames that end a phrase with sound (1.2 s): at less, a pause to think broke sentences.
+pub(crate) const PAUSE: usize = 12;
 /// A phrase is cut here even without a pause (10 s): runs stay under a second.
 const LONGEST: usize = 100;
 /// Where to look for the quietest frame at that cut (last 5 s).
@@ -51,7 +49,7 @@ impl Phrases {
             while self.audio.len() >= (self.frames.len() + 1) * FRAME {
                 self.frame();
                 let len = self.frames.len();
-                if self.quiet >= PAUSE && len >= SHORTEST {
+                if self.quiet >= PAUSE && self.sound() {
                     done.extend(self.cut(len - 2));
                 } else if len >= LONGEST {
                     let level = |i: &usize| self.frames[*i].0;
@@ -173,7 +171,7 @@ mod tests {
         assert!(p.push(&tone(35)).is_empty());
         let done = p.push(&silence(PAUSE));
         assert_eq!(done.len(), 1);
-        assert_eq!(done[0].len(), 39 * FRAME);
+        assert_eq!(done[0].len(), (35 + PAUSE - 2) * FRAME);
         assert_eq!(p.open(), None);
         assert_eq!(p.finish(), None);
     }
@@ -204,7 +202,13 @@ mod tests {
     #[test]
     fn any_chunk_size_gives_the_same_phrases_and_loses_nothing() {
         // Pauses too short, just long enough and one more, and a stretch that needs forced cuts.
-        let mut sound = speech(&[(35, 6), (10, 5), (20, 7), (230, 6), (12, 0)]);
+        let mut sound = speech(&[
+            (35, PAUSE),
+            (10, PAUSE - 1),
+            (20, PAUSE + 1),
+            (230, PAUSE),
+            (12, 0),
+        ]);
         sound.extend([0.2; 777]);
         let run = |size: usize| {
             let mut p = Phrases::default();
@@ -221,17 +225,22 @@ mod tests {
     }
 
     #[test]
-    fn a_pause_cuts_only_from_three_seconds_and_six_tenths() {
-        let mut p = Phrases::default();
-        p.push(&tone(35));
-        assert!(p.push(&silence(PAUSE)[1..]).is_empty(), "pause too short");
-        assert_eq!(p.push(&[0.0]).len(), 1);
-
-        let mut p = Phrases::default();
-        p.push(&tone(SHORTEST - PAUSE - 1));
-        assert!(p.push(&silence(PAUSE)).is_empty(), "phrase too short");
-        assert!(p.push(&silence(1)[1..]).is_empty(), "phrase too short");
-        assert_eq!(p.push(&[0.0]).len(), 1);
+    fn a_pause_ends_a_phrase_of_any_length_and_not_a_frame_sooner() {
+        for sound in [SOUND, 5, 35] {
+            let mut p = Phrases::default();
+            p.push(&tone(sound));
+            assert!(
+                p.push(&silence(PAUSE)[1..]).is_empty(),
+                "{sound}: pause too short"
+            );
+            let done = p.push(&[0.0]);
+            assert_eq!(done.len(), 1, "{sound}");
+            assert_eq!(done[0].len(), (sound + PAUSE - 2) * FRAME);
+            assert_eq!(p.open(), None);
+            // Nothing more comes of the quiet after it.
+            assert!(p.push(&silence(100)).is_empty());
+            assert_eq!(p.finish(), None);
+        }
     }
 
     #[test]
@@ -270,7 +279,7 @@ mod tests {
         }
         // Also over the cut of a phrase at a pause, and long after it.
         let mut p = Phrases::default();
-        p.push(&tone(SHORTEST));
+        p.push(&tone(30));
         for frame in 1..=3 * HISTORY {
             p.push(&silence(1));
             assert_eq!(p.ends_quiet(), frame >= 2, "{frame}");
@@ -323,6 +332,22 @@ mod tests {
             "a 0.1 s click gave phrases of {lengths:?} s"
         );
         assert_eq!(p.finish(), None);
+    }
+
+    #[test]
+    fn a_sound_in_a_pause_starts_the_pause_over_and_stays_in_the_phrase() {
+        // A knock, and a short word after a pause to think, just before the pause was long enough.
+        for sound in [1, SOUND] {
+            let mut p = Phrases::default();
+            p.push(&tone(20));
+            assert!(p.push(&silence(PAUSE - 1)).is_empty(), "{sound}");
+            p.push(&tone(sound));
+            assert!(p.push(&silence(PAUSE - 1)).is_empty(), "{sound}");
+            let done = p.push(&silence(1));
+            assert_eq!(done.len(), 1, "{sound}");
+            assert_eq!(done[0].len(), (20 + PAUSE - 1 + sound + PAUSE - 2) * FRAME);
+            assert_eq!(p.finish(), None);
+        }
     }
 
     #[test]

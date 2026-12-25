@@ -7,7 +7,7 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -22,7 +22,21 @@ pub enum Event {
     Partial { committed: String, tentative: String },
     Final { text: String },
     /// `ended`: nothing more comes of the recording.
-    Error { reason: String, ended: bool },
+    Error {
+        reason: String,
+        ended: bool,
+        #[serde(flatten)]
+        why: Why,
+    },
+}
+
+/// What a failure of the microphone carries besides its reason (VADR-33): the
+/// helper is still good for the next start. Without `kind`, it was something else.
+#[derive(Debug, Default, PartialEq, Deserialize)]
+pub struct Why {
+    pub kind: Option<Value>,
+    pub code: Option<Value>,
+    pub tries: Option<Value>,
 }
 
 /// A running helper. Dropping it ends the process and closes `events`.
@@ -129,7 +143,7 @@ impl Drop for Helper {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, program};
+    use super::{Event, Why, program};
 
     fn event(line: &str) -> Option<Event> {
         serde_json::from_str(line).ok()
@@ -137,9 +151,11 @@ mod tests {
 
     #[test]
     fn an_event_needs_all_its_fields_and_may_have_more() {
-        let lost = |ended| Some(Event::Error { reason: "lost".into(), ended });
+        let lost = |ended| Some(Event::Error { reason: "lost".into(), ended, why: Why::default() });
         assert_eq!(event(r#"{"type":"error","reason":"lost","ended":true}"#), lost(true));
-        assert_eq!(event(r#"{"ended":false,"reason":"lost","type":"error","code":7}"#), lost(false));
+        assert_eq!(event(r#"{"ended":false,"reason":"lost","type":"error","new":7}"#), lost(false));
+        let why = Why { kind: Some("backend".into()), code: Some("7".into()), tries: Some(10.into()) };
+        assert_eq!(event(r#"{"type":"error","reason":"lost","ended":true,"kind":"backend","code":"7","tries":10}"#), Some(Event::Error { reason: "lost".into(), ended: true, why }));
         assert_eq!(event("{\"type\":\"level\",\"level\":1}\r\n"), Some(Event::Level { level: 1.0 }));
         assert_eq!(event(r#"{"type":"asking"}"#), Some(Event::Asking));
         assert_eq!(event(r#"{"type":"ready"}"#), Some(Event::Ready));

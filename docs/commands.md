@@ -618,11 +618,12 @@ No arguments.
 
 ## `voice.download`
 
-Download a voice typing model (its id from `voice()`) in the background.
+Download a voice typing model (its id from `voice()`) in the background. `choose` true: use it once it has arrived, unless another is chosen first.
 
 | Argument | Required |
 |---|---|
 | `model` | yes |
+| `choose` | no |
 
 ## `voice.cancel-download`
 

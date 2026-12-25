@@ -673,9 +673,11 @@ The main ones:
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
   `app.start_at_login {on}` (open the HyperOx window at login; off by default; a failure leaves the setting as it was),
   `app.update` (restart into a downloaded update).
-- Voice: `voice.toggle` (the voice shortcut: hold it and let go, or tap to start and again to stop;
-  records for the terminal that has the keyboard and pastes the words there; Enter pressed while
-  talking sends them, else no Enter is pressed; Esc cancels), `voice.download {model}`, `voice.cancel-download {model}`
+- Voice: `voice.toggle` (the voice shortcut: by `voice.mode`, press to start and again to stop, hold, or either; pressed while the last words are
+  coming, the next recording starts after them;
+  records for the terminal that has the keyboard and pastes each phrase there as the person pauses, the
+  rest when it stops (all of it then, if the person types there meanwhile); Enter pressed while
+  talking sends them, else no Enter is pressed; Esc drops what is not typed yet), `voice.download {model, choose}` (`choose` true: use it once it has arrived, unless another is chosen first), `voice.cancel-download {model}`
   (what arrived is kept for the next try), `voice.delete-model {model}` (deleting the chosen model
   leaves none chosen). Model ids and their state come from `voice()`.
   Add machine lists all named ssh-config hosts in a scrollable list. Machines
@@ -725,12 +727,14 @@ What's about the user, never a look:
   including the Play buttons in Settings > Alerts.
 - `notifications`: `{ "desktop": true }`. Show a system notification when an agent
   finishes or needs you and HyperOx isn't in front (default true).
-- `voice`: voice typing, `{ "enabled": false, "shortcut": "ctrl-shift-m", "model": "<id>" }`
+- `voice`: voice typing, `{ "enabled": false, "shortcut": "ctrl-shift-m", "mode": "toggle", "model": "<id>" }`
   (macOS: `"cmd-shift-m"`). While `enabled` is true the shortcut runs
   `voice.toggle`, in terminals too; changes apply live. It is one key
   combination with Ctrl, Alt or Cmd/Super, or a function key (not Ctrl+Alt
   with a character outside macOS: that is AltGr), and one nothing else uses: a
-  `keys.json` binding of the same key wins. `model`: the speech model's id;
+  `keys.json` binding of the same key wins. `mode`: `"toggle"` (press to start,
+  again to stop), `"hold"` (records while held) or `"auto"` (hold and let go, or
+  tap to start and again to stop). `model`: the speech model's id;
   the first one downloaded is chosen. A value that can't be used counts as left out.
 - `core`: the h0x-core binary to use, when it isn't where HyperOx looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
