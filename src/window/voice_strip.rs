@@ -11,13 +11,19 @@ const HOLD: Duration = Duration::from_millis(400);
 const BARS: usize = 5;
 const BAR_LOW: f32 = 5.0;
 const BAR_HIGH: f32 = 28.0;
+/// A level clearly above a quiet room's: something is being said.
+const HEARD: f32 = 0.08;
+/// How long the model may load unremarked, and the least time the remark then stays.
+const LOADING: Duration = Duration::from_millis(500);
+/// Sound that brings no words for this long was not speech: a cough, a knock.
+const WORDLESS: Duration = Duration::from_secs(3);
 /// The pill's coming and going (VADR-23).
 const FADE_IN: Duration = Duration::from_millis(180);
 const FADE_OUT: Duration = Duration::from_millis(140);
 
 /// What the pill says, kept while it fades out.
 enum Face {
-    Live { address: String, said: String, dim_from: usize, status: &'static str, hint: String, asking: bool, change: bool },
+    Live { address: String, said: String, dim_from: usize, status: &'static str, dots: bool, hint: String, asking: bool, change: bool },
     Kept(String),
 }
 
@@ -36,6 +42,13 @@ pub(super) struct Talk {
     enter_down: bool,
     /// Whether the terminal the words are for has the keyboard, as of the last frame of the wave.
     aimed: bool,
+    /// Since the recording began: when, whether sound has come and the model is
+    /// loaded, since when that is remarked on, and when sound not yet in the words was last heard.
+    started: Instant,
+    levelled: bool,
+    ready: bool,
+    preparing: Option<Instant>,
+    unworded: Option<Instant>,
     /// The bars' heights as drawn, and the frames since the recording began.
     wave: [f32; BARS],
     frames: u32,
@@ -157,7 +170,7 @@ impl Talk {
                 this.voice_stop(cx);
             }
         });
-        Talk { shown: None, leaving: None, fade: None, held: None, strip: None, asking: false, submit: false, enter_down: false, aimed: false, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
+        Talk { shown: None, leaving: None, fade: None, held: None, strip: None, asking: false, submit: false, enter_down: false, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
     }
 }
 
@@ -252,6 +265,7 @@ impl AppWindow {
                 voice::start(settings.voice.model.as_deref())?;
                 self.talk.strip = Some(Strip::Live { address, level: 0.0, committed: String::new(), tentative: String::new() });
                 (self.talk.wave, self.talk.frames, self.talk.asking, self.talk.submit, self.talk.aimed) = ([BAR_LOW; BARS], 0, false, false, true);
+                (self.talk.started, self.talk.levelled, self.talk.ready, self.talk.preparing, self.talk.unworded) = (cx.background_executor().now(), false, false, None, None);
                 // It draws the wave too, about 30 times a second, and ends with the recording.
                 self.talk.timer = Some(cx.spawn_in(window, async move |this, cx| {
                     loop {
@@ -279,6 +293,19 @@ impl AppWindow {
                 self.talk.aimed = aimed;
                 cx.notify();
             }
+            let now = cx.background_executor().now();
+            let preparing = match self.talk.preparing {
+                Some(shown) => (!self.talk.ready || now.duration_since(shown) < LOADING).then_some(shown),
+                None => (!self.talk.ready && self.talk.levelled && now.duration_since(self.talk.started) >= LOADING).then_some(now),
+            };
+            if preparing != self.talk.preparing {
+                self.talk.preparing = preparing;
+                cx.notify();
+            }
+            if self.talk.unworded.is_some_and(|heard| now.duration_since(heard) >= WORDLESS) {
+                self.talk.unworded = None;
+                cx.notify();
+            }
             self.voice_wave(cx);
             return true;
         }
@@ -303,9 +330,15 @@ impl AppWindow {
         for (bar, height) in self.talk.wave.iter_mut().enumerate() {
             *height = ease(*height, wave_height(heard, time, bar, reduced));
         }
-        if self.talk.wave != before {
+        // The dots pulse with the same frames.
+        if self.talk.wave != before || (!reduced && self.voice_dots()) {
             cx.notify();
         }
+    }
+
+    /// Whether what was said is still being worked on.
+    fn voice_dots(&self) -> bool {
+        !self.talk.asking && (self.talk.unworded.is_some() || voice::phase() == Phase::Finishing)
     }
 
     /// The bars, each glowing in its own colour: the theme's `wave`, else its accent.
@@ -343,8 +376,19 @@ impl AppWindow {
                 self.layout_notice("Voice typing", &format!("The microphone is ready. Hold or tap {shortcut} and talk."), window, cx);
             }
             // The wave's next frame shows it.
-            Update::Level(heard) => *level = heard,
+            Update::Level(heard) => {
+                (*level, self.talk.levelled) = (heard, true);
+                if heard > HEARD && self.talk.unworded.replace(cx.background_executor().now()).is_none() {
+                    cx.notify();
+                }
+            }
+            Update::Ready => self.talk.ready = true,
             Update::Partial { committed: now, tentative: next } => {
+                // An older helper says no `ready`: words show the model is loaded.
+                self.talk.ready = true;
+                if (&*committed, &*tentative) != (&now, &next) {
+                    self.talk.unworded = None;
+                }
                 (*committed, *tentative) = (now, next);
                 cx.notify();
             }
@@ -374,8 +418,10 @@ impl AppWindow {
                 let asking = self.talk.asking;
                 let status = match (asking, finishing) {
                     (true, _) => "Your Mac is asking to use the microphone. Choose Allow.",
-                    (false, true) => "Finishing...",
-                    (false, false) => "Listening...",
+                    // The dots stand for "...".
+                    (false, true) => "Finishing",
+                    (false, false) if self.talk.preparing.is_some() => "Getting ready, keep talking",
+                    (false, false) => "Listening",
                 };
                 // Only the end is shown, so only the end is laid out.
                 let (said, dim_from) = shown_words(committed, tentative);
@@ -396,7 +442,7 @@ impl AppWindow {
                     _ => "Enter sends · Esc cancels",
                 }
                 .to_owned();
-                Face::Live { address: address.clone(), said, dim_from, status, hint, asking, change: !finishing && !asking }
+                Face::Live { address: address.clone(), said, dim_from, status, dots: self.voice_dots(), hint, asking, change: !finishing && !asking }
             }
             Strip::Kept(text) => Face::Kept(text.clone()),
         })
@@ -503,7 +549,7 @@ impl AppWindow {
         // The button that needs room, and the others.
         let mut change = None;
         let (address, pill) = match face {
-            Face::Live { address, said, dim_from, status, hint, asking, change: may_change } => {
+            Face::Live { address, said, dim_from, status, dots, hint, asking, change: may_change } => {
                 if !*asking {
                     change = Some(if !*may_change {
                         // Its room stays, so the words do not move.
@@ -535,7 +581,21 @@ impl AppWindow {
                     // Where they are cut off, they fade into the pill instead of ending inside a letter.
                     let start = Rc::new(std::cell::Cell::new(Pixels::ZERO));
                     let measured = start.clone();
-                    let words = words
+                    // One after the other, softly; their room stays while they are away.
+                    let pulse = |dot: usize| if reduced { 1.0 } else { 0.65 + 0.35 * (self.talk.frames as f32 * 0.2 - dot as f32 * 1.4).sin() };
+                    let waiting = div()
+                        .flex_none()
+                        .flex()
+                        .items_end()
+                        .h(settings::z(18.0))
+                        .pb(settings::z(5.0))
+                        .pl(settings::z(3.0))
+                        .gap(settings::z(2.0))
+                        .children((0..3).map(|dot| div().size(settings::z(3.0)).rounded_full().bg(faint(0.65).opacity(pulse(dot)))));
+                    let words = div()
+                        .flex()
+                        .child(words.flex_none())
+                        .child(if *dots { waiting } else { waiting.invisible() })
                         .relative()
                         .flex_none()
                         .min_w_full()
@@ -664,6 +724,14 @@ impl Talk {
 
 #[cfg(test)]
 impl AppWindow {
+    /// The words' place while there are none, and whether the dots show.
+    pub(super) fn voice_status(&self) -> Option<(&'static str, bool)> {
+        match self.voice_face()? {
+            Face::Live { status, dots, .. } => Some((status, dots)),
+            Face::Kept(_) => None,
+        }
+    }
+
     /// The line of keys under the words.
     pub(super) fn voice_hint(&self) -> Option<String> {
         match self.voice_face()? {

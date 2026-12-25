@@ -16,6 +16,8 @@ pub enum Event {
     Asking,
     /// It may; the recording ended without hearing anything.
     Allowed,
+    /// The model is loaded; once a recording.
+    Ready,
     Level { level: f32 },
     Partial { committed: String, tentative: String },
     Final { text: String },
@@ -140,6 +142,7 @@ mod tests {
         assert_eq!(event(r#"{"ended":false,"reason":"lost","type":"error","code":7}"#), lost(false));
         assert_eq!(event("{\"type\":\"level\",\"level\":1}\r\n"), Some(Event::Level { level: 1.0 }));
         assert_eq!(event(r#"{"type":"asking"}"#), Some(Event::Asking));
+        assert_eq!(event(r#"{"type":"ready"}"#), Some(Event::Ready));
         assert_eq!(event(r#"{"type":"allowed","new":1}"#), Some(Event::Allowed));
         for bad in [
             "",

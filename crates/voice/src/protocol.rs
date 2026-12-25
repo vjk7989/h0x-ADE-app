@@ -16,6 +16,8 @@ pub enum Event {
     Asking,
     /// The answer was yes. It ends the recording, which heard nothing.
     Allowed,
+    /// The model is loaded: once a recording, before any words.
+    Ready,
     Level {
         level: f32,
     },
@@ -60,6 +62,7 @@ mod tests {
         for (event, line) in [
             (Event::Asking, r#"{"type":"asking"}"#),
             (Event::Allowed, r#"{"type":"allowed"}"#),
+            (Event::Ready, r#"{"type":"ready"}"#),
         ] {
             assert_eq!(serde_json::to_string(&event).unwrap(), line);
         }

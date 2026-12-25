@@ -1161,6 +1161,8 @@ fn voice_wave_frames(cx: &mut gpui::TestAppContext) {
     start(cx);
     cx.update(|_, cx| cx.set_reduce_motion(true));
     frames(cx);
+    // Dots of sound that brought no words go after 3 s, with a frame of their own.
+    frames(cx);
     assert_eq!(frames(cx), 0, "the same level");
     talk_feed(&view, Update::Level(1.0), cx);
     assert!(frames(cx) > 0, "a louder one");
@@ -1971,4 +1973,188 @@ fn voice_pill_leaves_early(cx: &mut gpui::TestAppContext) {
             }
         }
     }
+}
+
+#[test]
+fn the_voice_pill_says_when_it_is_getting_ready_and_dots_what_has_no_words_yet() {
+    in_own_process_with_a_silent_voice("voice_waiting");
+}
+
+#[gpui::test]
+fn voice_waiting(cx: &mut gpui::TestAppContext) {
+    use crate::voice::Update;
+    if !running_alone("voice_waiting") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let shows = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| this.voice_status().unwrap());
+    let later = |ms, cx: &mut gpui::VisualTestContext| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    talk_start(&view, "a", cx);
+    later(600, cx);
+    assert_eq!(shows(cx), ("Listening", false), "no sound yet");
+    talk_feed(&view, Update::Level(0.5), cx);
+    later(100, cx);
+    assert_eq!(shows(cx), ("Getting ready, keep talking", true));
+    talk_feed(&view, Update::Ready, cx);
+    later(100, cx);
+    assert_eq!(shows(cx).0, "Getting ready, keep talking", "not for a flash");
+    later(500, cx);
+    assert_eq!(shows(cx), ("Listening", true));
+    talk_feed(&view, Update::Partial { committed: "one".into(), tentative: String::new() }, cx);
+    talk_feed(&view, Update::Level(0.01), cx);
+    assert!(!shows(cx).1, "silence after the words");
+    talk_run(&view, "voice.toggle", false, cx);
+    assert_eq!(shows(cx), ("Finishing", true));
+    crate::voice::cancel();
+}
+
+#[test]
+fn the_voice_pills_dots_end_when_a_sound_brings_no_words() {
+    in_own_process_with_a_silent_voice("voice_cough");
+}
+
+#[gpui::test]
+fn voice_cough(cx: &mut gpui::TestAppContext) {
+    use crate::voice::Update;
+    if !running_alone("voice_cough") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let dots = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| this.voice_status().unwrap().1);
+    let later = |ms, cx: &mut gpui::VisualTestContext| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+    talk_start(&view, "a", cx);
+    talk_feed(&view, Update::Level(0.5), cx);
+    later(2500, cx);
+    talk_feed(&view, Update::Level(0.01), cx);
+    assert!(dots(cx), "the words may still come");
+    later(600, cx);
+    assert!(!dots(cx), "no words for 3 s");
+    talk_feed(&view, Update::Level(0.5), cx);
+    later(3500, cx);
+    talk_run(&view, "voice.toggle", false, cx);
+    assert!(dots(cx), "finishing");
+    crate::voice::cancel();
+}
+
+#[test]
+fn getting_ready_starts_afresh_with_each_voice_recording() {
+    in_own_process_with_a_silent_voice("voice_afresh");
+}
+
+#[gpui::test]
+fn voice_afresh(cx: &mut gpui::TestAppContext) {
+    use crate::voice::Update;
+    if !running_alone("voice_afresh") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let shows = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| this.voice_status().unwrap());
+    let getting_ready = "Getting ready, keep talking";
+    // It ends while getting ready, and once it was ready: neither is seen of it in the next.
+    for ready in [false, true, false] {
+        talk_start(&view, "a", cx);
+        assert_eq!(shows(cx), ("Listening", false));
+        talk_later(700, cx);
+        assert_eq!(shows(cx), ("Listening", false), "no level yet");
+        talk_feed(&view, Update::Level(0.01), cx);
+        talk_later(40, cx);
+        assert_eq!(shows(cx), (getting_ready, false), "a quiet level will do");
+        talk_feed(&view, Update::Level(0.5), cx);
+        if ready {
+            talk_feed(&view, Update::Ready, cx);
+            talk_later(400, cx);
+            assert_eq!(shows(cx), (getting_ready, true), "for half a second");
+            talk_later(150, cx);
+            assert_eq!(shows(cx), ("Listening", true));
+        } else {
+            talk_later(5000, cx);
+            assert_eq!(shows(cx).0, getting_ready, "as long as it takes");
+            talk_feed(&view, Update::Level(0.5), cx);
+        }
+        cx.simulate_keystrokes("escape");
+    }
+    // Not before half a second, and not at all if the model is there by then. An older
+    // helper shows that with its first words only.
+    for update in [Update::Ready, Update::Partial { committed: String::new(), tentative: "one".into() }] {
+        talk_start(&view, "a", cx);
+        talk_feed(&view, Update::Level(0.5), cx);
+        talk_later(450, cx);
+        assert_eq!(shows(cx).0, "Listening", "{update:?}");
+        talk_feed(&view, update, cx);
+        for _ in 0..4 {
+            talk_later(300, cx);
+            assert_eq!(shows(cx).0, "Listening");
+        }
+    }
+    crate::voice::cancel();
+}
+
+#[test]
+fn the_voice_pills_dots_follow_sound_without_words_and_show_with_reduced_motion() {
+    in_own_process_with_a_silent_voice("voice_dots");
+}
+
+#[gpui::test]
+fn voice_dots(cx: &mut gpui::TestAppContext) {
+    use crate::voice::Update;
+    if !running_alone("voice_dots") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    // As said, and as drawn: three of 3 pixels.
+    let dots = |cx: &mut gpui::VisualTestContext| {
+        let said = view.read_with(cx, |this, _| this.voice_status().unwrap().1);
+        let zoom = crate::settings::get().zoom;
+        let small = |v: gpui::Pixels| (f32::from(v) / zoom - 3.0).abs() < 0.5;
+        let drawn = talk_boxes(cx).iter().filter(|b| small(b.size.width) && small(b.size.height)).count();
+        assert_eq!(drawn, if said { 3 } else { 0 });
+        said
+    };
+    let words = |text: &str| Update::Partial { committed: String::new(), tentative: text.into() };
+    for reduced in [false, true] {
+        cx.update(|_, cx| cx.set_reduce_motion(reduced));
+        talk_start(&view, "a", cx);
+        talk_settles(cx);
+        for quiet in [0.0, 0.08, -1.0, f32::NAN] {
+            talk_feed(&view, Update::Level(quiet), cx);
+            assert!(!dots(cx), "{quiet}");
+        }
+        talk_feed(&view, Update::Level(0.081), cx);
+        assert!(dots(cx));
+        // Each sound counts from its own time, a quiet level does not.
+        talk_later(2900, cx);
+        talk_feed(&view, Update::Level(0.5), cx);
+        talk_later(2900, cx);
+        talk_feed(&view, Update::Level(0.0), cx);
+        assert!(dots(cx), "3 s from the last sound");
+        talk_later(150, cx);
+        assert!(!dots(cx), "no longer than 3 s");
+        // Words end them, the same words again do not.
+        talk_feed(&view, Update::Level(0.5), cx);
+        talk_feed(&view, words("one"), cx);
+        assert!(!dots(cx));
+        talk_feed(&view, Update::Level(0.5), cx);
+        talk_feed(&view, words("one"), cx);
+        assert!(dots(cx), "nothing new");
+        talk_feed(&view, words("one two"), cx);
+        assert!(!dots(cx));
+        // While the text is coming, however long that takes.
+        talk_run(&view, "voice.toggle", false, cx);
+        talk_later(10_000, cx);
+        assert!(dots(cx), "finishing");
+        crate::voice::cancel();
+        talk_tick(cx);
+        // Not while the system asks.
+        talk_start(&view, "a", cx);
+        talk_feed(&view, Update::Level(0.5), cx);
+        talk_feed(&view, Update::Asking, cx);
+        assert!(!dots(cx), "asking");
+    }
+    // Not for kept text.
+    talk_start(&view, "a", cx);
+    talk_feed(&view, Update::Level(0.5), cx);
+    view.update(cx, |this, cx| this.terms["a"].view.update(cx, |t, _| t.lost = true));
+    talk_ends(&view, Update::Text("kept".into()), cx);
+    assert_eq!(talk_strip(&view, cx).as_deref(), Some("kept:kept"));
+    talk_settles(cx);
+    let zoom = crate::settings::get().zoom;
+    assert!(talk_boxes(cx).iter().all(|b| (f32::from(b.size.width) / zoom - 3.0).abs() > 0.5 || (f32::from(b.size.height) / zoom - 3.0).abs() > 0.5));
 }

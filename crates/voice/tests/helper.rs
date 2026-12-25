@@ -63,14 +63,15 @@ impl Helper {
         Some(checked(&line))
     }
 
-    /// Events up to and with the first of `kind`, without the level events in between.
+    /// Events up to and with the first of `kind`, without the level and ready events
+    /// in between.
     fn until(&self, kind: &str) -> Vec<Value> {
         let mut seen = Vec::new();
         loop {
             let event = self.event();
             let event = event.unwrap_or_else(|| panic!("gone before {kind}, after {seen:?}"));
             let found = event["type"] == kind;
-            if found || event["type"] != "level" {
+            if found || !matches!(event["type"].as_str(), Some("level" | "ready")) {
                 seen.push(event);
             }
             if found {
@@ -83,7 +84,8 @@ impl Helper {
     fn end(mut self) -> (Option<i32>, Vec<Value>) {
         self.stdin = None;
         let rest = std::iter::from_fn(|| self.event());
-        let rest = rest.filter(|e| e["type"] != "level").collect();
+        let rest = rest.filter(|e| e["type"] != "level" && e["type"] != "ready");
+        let rest = rest.collect();
         (self.child.wait().unwrap().code(), rest)
     }
 }
@@ -103,7 +105,7 @@ fn checked(line: &[u8]) -> Value {
             let level = event["level"].as_f64().unwrap();
             assert!((0.0..=1.0).contains(&level), "{shown}");
         }
-        Some("partial" | "final" | "error") => {}
+        Some("ready" | "partial" | "final" | "error") => {}
         _ => panic!("not an event: {shown}"),
     }
     event
@@ -215,8 +217,10 @@ fn an_unusable_model_is_an_error_and_the_helper_goes_on() {
     let mut h = Helper::new(Some(&sound));
     for model in &models {
         h.start(model);
-        let event = h.event().unwrap_or_else(|| panic!("died on {model:?}"));
-        assert_eq!(event["type"], "error", "{model:?}");
+        // The sound may be heard before the model turns out to be unusable.
+        let events = h.until("error");
+        assert_eq!(events.len(), 1, "{model:?}: {events:?}");
+        let event = &events[0];
         assert_eq!(event["ended"], true, "{model:?}");
         let reason = event["reason"].as_str().unwrap();
         assert!(reason.contains("model"), "{model:?}: {reason}");
@@ -261,7 +265,16 @@ fn live_words_come_first_and_the_final_has_them_all() {
     let Some((model, wav)) = real() else { return };
     let mut h = Helper::new(Some(&wav));
     h.start(&model);
-    assert_eq!(h.until("level").len(), 1, "an event before any sound");
+    // The model is loaded while the sound comes in; either may be told first.
+    let (mut level, mut ready) = (false, false);
+    while !(level && ready) {
+        let event = h.event().unwrap();
+        match event["type"].as_str() {
+            Some("level") => level = true,
+            Some("ready") if !ready => ready = true,
+            _ => panic!("{event} before the sound and the model"),
+        }
+    }
     // The file plays in real time and started before the first level event.
     std::thread::sleep(Duration::from_millis(11_200));
     h.send(b"{\"type\":\"stop\"}\n");
@@ -344,9 +357,10 @@ fn a_stopped_recording_is_finished_after_stdin_closes() {
 
     let mut h = Helper::new(Some(&sound));
     h.start(&cut);
-    let event = h.event().expect("died on a cut model");
-    assert_eq!(event["type"], "error");
-    assert_eq!(event["ended"], true);
+    // The sound may be heard before the model turns out to be unusable.
+    let events = h.until("error");
+    assert_eq!(events.len(), 1, "died on a cut model: {events:?}");
+    assert_eq!(events[0]["ended"], true);
     h.start(&linked);
     let events = h.until("partial");
     assert_eq!(events.len(), 1, "{events:?}");
@@ -355,4 +369,30 @@ fn a_stopped_recording_is_finished_after_stdin_closes() {
     assert_eq!(code, Some(0));
     let text = events.last().unwrap()["text"].as_str().unwrap();
     assert!(!text.is_empty(), "{events:?}");
+}
+
+#[test]
+fn each_recording_is_told_once_that_the_model_is_ready_before_its_words() {
+    let Some((model, wav)) = real() else { return };
+    let mut h = Helper::new(Some(&wav));
+    // The model is loaded for the first, and still there for the second.
+    for recording in 1..=2 {
+        h.start(&model);
+        let mut told: Vec<String> = Vec::new();
+        while told.last().is_none_or(|kind| kind != "final") {
+            let event = h.event().unwrap();
+            let kind = event["type"].as_str().unwrap();
+            if kind == "partial" && !told.iter().any(|kind| kind == "partial") {
+                h.send(b"{\"type\":\"stop\"}\n");
+            }
+            if kind != "level" {
+                told.push(kind.to_owned());
+            }
+        }
+        assert_eq!(told[0], "ready", "{recording}: {told:?}");
+        let ready = told.iter().filter(|kind| *kind == "ready").count();
+        assert_eq!(ready, 1, "{recording}: {told:?}");
+        assert!(told.len() > 2, "{recording}: no words: {told:?}");
+    }
+    assert_eq!(h.end(), (Some(0), vec![]));
 }

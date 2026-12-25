@@ -4,8 +4,8 @@ pub mod download;
 pub mod helper;
 pub mod models;
 
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -178,6 +178,8 @@ pub enum Update {
     Asking,
     /// It may: a new recording will hear.
     Allowed,
+    /// The model is loaded: words follow as they are said.
+    Ready,
     Level(f32),
     Partial { committed: String, tentative: String },
     /// All that was said; may be empty.
@@ -191,6 +193,8 @@ struct Recorder {
     program: PathBuf,
     args: &'static [&'static str],
     helper: Option<Helper>,
+    /// A helper being started on a thread of its own: it can take most of a second.
+    starting: Option<mpsc::Receiver<Result<Helper, String>>>,
     job: Option<Job>,
 }
 
@@ -208,7 +212,7 @@ struct Job {
 
 impl Recorder {
     fn new(program: PathBuf, args: &'static [&'static str]) -> Self {
-        Recorder { program, args, helper: None, job: None }
+        Recorder { program, args, helper: None, starting: None, job: None }
     }
 
     fn phase(&self) -> Phase {
@@ -219,10 +223,34 @@ impl Recorder {
         }
     }
 
-    fn launch(&self, model: &Path) -> Result<Helper, String> {
-        let helper = Helper::spawn(&self.program, self.args)?;
-        helper.start(model);
-        Ok(helper)
+    fn launch(&mut self, model: PathBuf) -> Result<(), String> {
+        let (started, starting) = mpsc::channel();
+        let (program, args) = (self.program.clone(), self.args);
+        std::thread::Builder::new()
+            .name("voice-start".into())
+            .spawn(move || {
+                // Nobody waits for one that was cancelled: it ends as it is dropped here.
+                let _ = started.send(Helper::spawn(&program, args).inspect(|helper| helper.start(&model)));
+            })
+            .map_err(|e| format!("Voice typing could not start: {e}"))?;
+        (self.helper, self.starting) = (None, Some(starting));
+        Ok(())
+    }
+
+    /// Takes the helper that was being started; true while it is still to come.
+    fn adopt(&mut self) -> Result<bool, String> {
+        let Some(starting) = &self.starting else { return Ok(false) };
+        let helper = match starting.try_recv() {
+            Ok(helper) => helper?,
+            Err(mpsc::TryRecvError::Empty) => return Ok(true),
+            Err(mpsc::TryRecvError::Disconnected) => return Err(STOPPED.into()),
+        };
+        self.starting = None;
+        if self.job.as_ref().is_some_and(|job| job.finishing) {
+            helper.stop();
+        }
+        self.helper = Some(helper);
+        Ok(false)
     }
 
     fn start(&mut self, model: PathBuf) -> Result<(), String> {
@@ -231,57 +259,61 @@ impl Recorder {
         }
         let kept = self.helper.take().and_then(|mut helper| helper.reusable().then_some(helper));
         let unheard_reuse = kept.is_some();
-        self.helper = Some(match kept {
+        match kept {
             Some(helper) => {
                 helper.start(&model);
-                helper
+                self.helper = Some(helper);
             }
-            None => self.launch(&model)?,
-        });
+            None => self.launch(model.clone())?,
+        }
         self.job = Some(Job { model, finishing: false, unheard_reuse, committed: String::new(), error: None, since: Instant::now() });
         Ok(())
     }
 
     fn stop(&mut self) {
-        if let (Some(job), Some(helper)) = (&mut self.job, &self.helper)
+        if let Some(job) = &mut self.job
             && !job.finishing
         {
             job.finishing = true;
             job.since = Instant::now();
-            helper.stop();
+            // One still being started is told as it arrives.
+            if let Some(helper) = &self.helper {
+                helper.stop();
+            }
         }
     }
 
     /// VADR-15: ends the helper, and any recording with it, without a word.
     fn cancel(&mut self) {
         self.job = None;
+        self.starting = None;
         self.helper = None;
     }
 
     /// Ends the recording as failed, and the helper, whose state is not known.
     fn fail(&mut self, reason: String) -> Option<Update> {
         let job = self.job.take()?;
-        self.helper = None;
+        (self.helper, self.starting) = (None, None);
         Some(Update::Failed { reason: job.error.unwrap_or(reason), text: job.committed })
     }
 
     /// The next thing to show, if there is one.
     fn poll(&mut self) -> Option<Update> {
         loop {
+            self.job.as_ref()?;
+            match self.adopt() {
+                Ok(true) => return None,
+                Ok(false) => {}
+                Err(reason) => return self.fail(reason),
+            }
             let job = self.job.as_mut()?;
             let event = match self.helper.as_ref()?.events.try_recv() {
                 Ok(event) => event,
                 Err(async_channel::TryRecvError::Closed) if job.unheard_reuse => {
                     job.unheard_reuse = false;
-                    let (model, finishing) = (job.model.clone(), job.finishing);
-                    match self.launch(&model) {
-                        Ok(helper) => {
-                            if finishing {
-                                helper.stop();
-                            }
-                            self.helper = Some(helper);
-                            continue;
-                        }
+                    let model = job.model.clone();
+                    match self.launch(model) {
+                        Ok(()) => continue,
                         Err(reason) => return self.fail(reason),
                     }
                 }
@@ -299,6 +331,7 @@ impl Recorder {
                     self.job = None;
                     return Some(Update::Allowed);
                 }
+                Event::Ready => return Some(Update::Ready),
                 Event::Level { level } => return Some(Update::Level(level)),
                 Event::Partial { committed, tentative } => {
                     job.committed.clone_from(&committed);
@@ -499,8 +532,16 @@ mod tests {
         json!({ "type": "error", "reason": reason, "ended": ended }).to_string()
     }
 
+    /// Waits until the helper being started is there.
+    fn begun(recorder: &mut Recorder) {
+        while recorder.adopt().expect("started") {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn play(recorder: &mut Recorder, script: &[&str]) {
         recorder.start(script.join("\n").into()).unwrap();
+        begun(recorder);
     }
 
     fn failed(reason: &str, text: &str) -> Update {
@@ -919,6 +960,7 @@ mod tests {
         play(&mut recorder, &[&link, &words("one", ""), "sleep"]);
         assert_eq!(next(&mut recorder), shown("one", ""));
         // More than any pipe holds.
+        begun(&mut recorder);
         recorder.helper.as_ref().unwrap().start(&PathBuf::from("x".repeat(4_000_000)));
         recorder.stop();
         assert_eq!((recorder.phase(), recorder.poll()), (Phase::Finishing, None));
@@ -940,13 +982,76 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_before_the_helper_is_there_reaches_it_after_the_start_and_ready_is_passed_on() {
+        let mut recorder = scripted();
+        recorder.start([r#"{"type":"ready"}"#, "wait", &said("late")].join("\n").into()).unwrap();
+        recorder.stop();
+        assert_eq!(next(&mut recorder), Update::Ready);
+        assert_eq!(next(&mut recorder), Update::Text("late".into()));
+    }
+
+    #[test]
+    fn a_cancel_before_the_helper_is_there_leaves_none_behind_and_a_second_start_is_refused() {
+        let (listener, link) = listener();
+        let mut recorder = scripted();
+        for running in [true, false] {
+            recorder.start([&link, "sleep"].join("\n").into()).unwrap();
+            assert!(recorder.start("other.gguf".into()).is_err());
+            assert_eq!(recorder.phase(), Phase::Listening);
+            // Its process runs, but has not been taken over; or it is only being started.
+            let process = running.then(|| listener.accept().unwrap().0);
+            assert!(recorder.helper.is_none());
+            recorder.cancel();
+            assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
+            if let Some(process) = process {
+                gone(process);
+            }
+            ended(&mut recorder);
+            // Not kept for the next round.
+            recorder.cancel();
+        }
+        // The second may have come as far as its link.
+        listener.set_nonblocking(true).unwrap();
+        while let Ok((process, _)) = listener.accept() {
+            process.set_nonblocking(false).unwrap();
+            gone(process);
+        }
+    }
+
+    #[test]
+    fn a_failed_start_after_a_stop_is_told_once_and_after_a_cancel_not_at_all() {
+        let mut recorder = scripted();
+        let good = recorder.program.clone();
+        let missing = std::env::temp_dir().join("h0x no such folder").join("h0x-voice.exe");
+        for cancelled in [false, true] {
+            recorder.program = missing.clone();
+            recorder.start("model.gguf".into()).unwrap();
+            if cancelled {
+                recorder.cancel();
+            } else {
+                recorder.stop();
+                assert_eq!(recorder.phase(), Phase::Finishing);
+                let Update::Failed { reason, text } = next(&mut recorder) else { panic!("not failed") };
+                assert!(reason.contains("is missing") && text.is_empty(), "{reason}: {text}");
+            }
+            assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
+            recorder.program = good.clone();
+            // The kept one is gone: this starts another.
+            ended(&mut recorder);
+            recorder.cancel();
+        }
+    }
+
+    #[test]
     fn a_program_that_cannot_be_started_is_told_and_no_recording_begins() {
         let missing = std::env::temp_dir().join("h0x no such folder").join("h0x-voice.exe");
         for (program, part) in [(missing, "is missing"), (std::env::temp_dir(), "could not start"), (PathBuf::new(), "Voice typing")] {
             let mut recorder = Recorder::new(program.clone(), &[]);
             for _ in 0..2 {
-                let why = recorder.start("model.gguf".into()).expect_err("started");
-                assert!(why.contains(part) && why.starts_with("Voice typing"), "{program:?}: {why}");
+                // The recording begins at once; the failed start ends it.
+                recorder.start("model.gguf".into()).unwrap();
+                let Update::Failed { reason: why, text } = next(&mut recorder) else { panic!("started") };
+                assert!(why.contains(part) && why.starts_with("Voice typing") && text.is_empty(), "{program:?}: {why}");
                 recorder.stop();
                 assert_eq!((recorder.phase(), recorder.poll()), (Phase::Idle, None));
                 assert!(recorder.helper.is_none());
@@ -1008,7 +1113,7 @@ mod tests {
                 match next(&mut recorder) {
                     Update::Level(level) => levels += i32::from(level > 0.0),
                     Update::Partial { committed, tentative } if format!("{committed} {tentative}").to_lowercase().contains("americans") => break committed,
-                    Update::Partial { .. } => {}
+                    Update::Ready | Update::Partial { .. } => {}
                     end => panic!("ended before it was stopped: {end:?}"),
                 }
             };

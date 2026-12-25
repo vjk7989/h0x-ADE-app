@@ -23,6 +23,8 @@ const RATE: u32 = 16000;
 
 struct Recording {
     session: Session,
+    /// The number of its job in the engine.
+    job: Option<u64>,
     /// Gone once stopped; dropping it tells the source to close.
     open: Option<Sender<()>>,
     /// Gone once the source has sent all it had.
@@ -65,10 +67,13 @@ fn main() {
     // Commands taken in and not handled yet, oldest first.
     let mut waiting = VecDeque::new();
     let mut idle_since = Instant::now();
+    // Set when the engine's result may have left something to do at once.
+    let mut again = false;
     loop {
         let wait = match &recording {
-            Some(r) if r.session.busy() => Duration::ZERO,
-            Some(_) => Duration::from_millis(20),
+            Some(_) if again => Duration::ZERO,
+            // Also how late a result of the engine is seen.
+            Some(_) => Duration::from_millis(10),
             // A start that was held until the final can go now.
             None if !waiting.is_empty() => Duration::ZERO,
             None => IDLE.saturating_sub(idle_since.elapsed()),
@@ -87,12 +92,12 @@ fn main() {
         waiting.extend(lines.try_iter());
         let was_recording = recording.is_some();
         // All waiting commands come before the next engine run.
-        commands(&mut waiting, &mut recording, &mut engine, wav.as_deref());
+        commands(&mut waiting, &mut recording, wav.as_deref());
         listen(&mut recording);
         if let Some(event) = answer(&mut recording) {
             send(&event);
         }
-        step(&mut recording, &mut engine);
+        again = step(&mut recording, &mut engine);
         if recording.is_some() || was_recording {
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= IDLE {
@@ -105,7 +110,6 @@ fn main() {
 fn commands(
     waiting: &mut VecDeque<Vec<u8>>,
     recording: &mut Option<Recording>,
-    engine: &mut Engine,
     wav: Option<&Path>,
 ) {
     while let Some(line) = waiting.front() {
@@ -118,7 +122,7 @@ fn commands(
                 break;
             }
         }
-        command(line, recording, engine, wav);
+        command(line, recording, wav);
         waiting.pop_front();
     }
 }
@@ -127,12 +131,7 @@ fn stopping(recording: &Option<Recording>) -> bool {
     recording.as_ref().is_some_and(|r| r.open.is_none())
 }
 
-fn command(
-    line: &[u8],
-    recording: &mut Option<Recording>,
-    engine: &mut Engine,
-    wav: Option<&Path>,
-) {
+fn command(line: &[u8], recording: &mut Option<Recording>, wav: Option<&Path>) {
     match protocol::parse(line) {
         Err(reason) => send(&Event::Error {
             reason,
@@ -146,7 +145,7 @@ fn command(
                     ended: false,
                 });
             }
-            match start(&model, engine, wav) {
+            match start(&model, wav) {
                 Ok(r) => {
                     if r.asking.is_some() {
                         send(&Event::Asking);
@@ -161,7 +160,10 @@ fn command(
         }
         Ok(Command::Stop) => match recording {
             // The text follows once the source has handed over the rest.
-            Some(r) if r.asking.is_none() => r.open = None,
+            Some(r) if r.asking.is_none() => {
+                r.open = None;
+                r.session.close();
+            }
             // Nothing was heard, or is being: nothing to wait for.
             _ => {
                 *recording = None;
@@ -173,7 +175,7 @@ fn command(
     }
 }
 
-fn start(model: &str, engine: &mut Engine, wav: Option<&Path>) -> Result<Recording, String> {
+fn start(model: &str, wav: Option<&Path>) -> Result<Recording, String> {
     if !processor_is_new_enough() {
         return Err("this computer's processor is too old for voice typing".into());
     }
@@ -182,9 +184,11 @@ fn start(model: &str, engine: &mut Engine, wav: Option<&Path>) -> Result<Recordi
     }
     // The source opens first, so words said while the model loads are kept.
     let (open, audio) = source(wav)?;
-    engine.load(model)?;
+    let mut session = Session::new();
+    session.load(model.to_owned());
     Ok(Recording {
-        session: Session::new(),
+        session,
+        job: None,
         open: Some(open),
         audio: Some(audio),
         any: false,
@@ -214,6 +218,7 @@ fn ask(
     std::thread::spawn(move || mic::ask(open, tx, closed));
     Recording {
         session: Session::new(),
+        job: None,
         open: Some(close),
         audio: Some(rx),
         any: false,
@@ -285,21 +290,46 @@ fn listen(recording: &mut Option<Recording>) {
     }
 }
 
-/// One engine run.
-fn step(recording: &mut Option<Recording>, engine: &mut Engine) {
-    let Some(r) = recording else { return };
-    let event = match r.session.step(|samples| engine.transcribe(samples)) {
-        Ok(Some(event)) => event,
-        Ok(None) => return,
-        Err(reason) => Event::Error {
-            reason,
-            ended: false,
-        },
-    };
-    send(&event);
-    if matches!(event, Event::Final { .. }) {
-        *recording = None;
+/// Takes the engine's result or gives it the next job, and says what follows.
+/// True after a result: there may be more to do at once.
+fn step(recording: &mut Option<Recording>, engine: &mut Engine) -> bool {
+    // A job of a recording that is gone is nobody's.
+    if engine.running() != recording.as_ref().and_then(|r| r.job) {
+        engine.cancel();
     }
+    let done = engine.poll();
+    let Some(r) = recording else { return false };
+    let mut taken = false;
+    if let Some(done) = done
+        && r.job == Some(done.id)
+    {
+        (r.job, taken) = (None, true);
+        if let Err(reason) = r.session.done(done.result) {
+            send(&Event::Error {
+                reason,
+                ended: true,
+            });
+            *recording = None;
+            return false;
+        }
+    } else {
+        if r.session.cancels() {
+            engine.cancel();
+        }
+        if engine.running().is_some() {
+            r.session.advance();
+        } else if let Some(job) = r.session.job() {
+            r.job = Some(engine.start(job));
+        }
+    }
+    while let Some(event) = r.session.event() {
+        send(&event);
+        if matches!(event, Event::Final { .. }) {
+            *recording = None;
+            return false;
+        }
+    }
+    taken
 }
 
 fn send(event: &Event) {
@@ -406,6 +436,7 @@ mod tests {
         sent.into_iter().for_each(|a| tx.send(a).unwrap());
         Some(Recording {
             session: Session::new(),
+            job: None,
             open: Some(mpsc::channel().0),
             audio: Some(rx),
             any: false,
@@ -642,12 +673,17 @@ mod tests {
 
     fn tell(line: &str, r: &mut Option<Recording>) {
         let line = format!("{{\"type\":{line}}}\n");
-        command(line.as_bytes(), r, &mut Engine::default(), None);
+        command(line.as_bytes(), r, None);
     }
 
-    /// Runs `step` with no speech model.
+    /// Runs `step` with no speech model, until the engine has done its job.
     fn step_alone(r: &mut Option<Recording>) {
-        step(r, &mut Engine::default());
+        let mut engine = Engine::default();
+        step(r, &mut engine);
+        while engine.running().is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+            step(r, &mut engine);
+        }
     }
 
     #[test]
@@ -768,7 +804,7 @@ mod tests {
     /// Handles one line as the main loop does.
     fn queue(line: &str, r: &mut Option<Recording>) {
         let mut waiting = VecDeque::from([format!("{{\"type\":{line}}}").into_bytes()]);
-        commands(&mut waiting, r, &mut Engine::default(), None);
+        commands(&mut waiting, r, None);
         assert!(waiting.is_empty());
     }
 
@@ -781,12 +817,12 @@ mod tests {
         let mut waiting: VecDeque<_> = lines
             .map(|line| format!("{{\"type\":{line}}}").into_bytes())
             .into();
-        commands(&mut waiting, &mut r, &mut Engine::default(), None);
+        commands(&mut waiting, &mut r, None);
         assert!(mic.push(&[0.25; 8000]), "closed before the tail");
         while !thread.is_finished() {
             mic.push(&[-0.5; 1]);
             std::thread::sleep(Duration::from_millis(5));
-            commands(&mut waiting, &mut r, &mut Engine::default(), None);
+            commands(&mut waiting, &mut r, None);
             assert_eq!(waiting.len(), 2);
         }
         listen(&mut r);

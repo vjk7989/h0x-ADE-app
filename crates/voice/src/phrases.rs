@@ -38,6 +38,8 @@ pub struct Phrases {
     frames: Vec<(f32, bool)>,
     history: VecDeque<f32>,
     quiet: usize,
+    /// Frames with sound so far, over all phrases.
+    sounds: usize,
 }
 
 impl Phrases {
@@ -87,6 +89,29 @@ impl Phrases {
         loud(&self.frames) >= SOUND
     }
 
+    /// Goes up with every frame that has sound.
+    pub fn sounds(&self) -> usize {
+        self.sounds
+    }
+
+    /// Samples of the open phrase from its first sound on.
+    pub fn sounding(&self) -> usize {
+        let first = self.frames.iter().position(|f| f.1);
+        first.map_or(0, |at| (self.frames.len() - at) * FRAME)
+    }
+
+    /// Samples of the open phrase up to its last sound.
+    pub fn sound_end(&self) -> usize {
+        let last = self.frames.iter().rposition(|f| f.1);
+        last.map_or(0, |at| (at + 1) * FRAME)
+    }
+
+    /// Whether the open phrase would be kept if it ended here, and its last
+    /// 0.2 s were quiet.
+    pub fn paused(&self) -> bool {
+        self.sound() && self.frames.len() * FRAME >= SCRAP && self.quiet >= 2
+    }
+
     /// Three times the lowest level of the last 10 s, within bounds.
     fn quiet_level(&self, newest: f32) -> f32 {
         let lowest = self.history.iter().copied().fold(newest, f32::min);
@@ -102,6 +127,7 @@ impl Phrases {
             self.history.pop_front();
         }
         self.quiet = if loud { 0 } else { self.quiet + 1 };
+        self.sounds += usize::from(loud);
         self.frames.push((level, loud));
         if !self.sound() {
             // At most LEAD quiet frames stay before the first sound, and a lone click goes
@@ -260,6 +286,19 @@ mod tests {
         assert!(p.ends_quiet());
         p.push(&tone(1)[1..]);
         assert!(!p.ends_quiet());
+    }
+
+    #[test]
+    fn two_tenths_of_a_second_of_quiet_are_a_pause() {
+        let mut p = Phrases::default();
+        p.push(&tone(5));
+        assert!(!p.paused());
+        p.push(&silence(1));
+        assert!(!p.paused());
+        p.push(&silence(1)[1..]);
+        assert!(!p.paused());
+        p.push(&[0.0]);
+        assert!(p.paused());
     }
 
     #[test]
