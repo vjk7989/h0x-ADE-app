@@ -786,7 +786,9 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         crate::core_bin::use_core(bin);
         let started = std::time::Instant::now();
-        let error = match Core::connect_within(Duration::from_millis(500)) {
+        // macOS checks a new executable on its first run, which can take about a second:
+        // the wait must outlast that, or the core is killed before it writes its pid.
+        let error = match Core::connect_within(Duration::from_secs(5)) {
             Ok(_) => panic!("a silent core connected"),
             Err(e) => e,
         };
