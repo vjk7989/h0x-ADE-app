@@ -2,9 +2,29 @@
 
 ## [Unreleased]
 
+## [0.1.51] - 2026-12-25
+
+Voice typing: talk, and your words are typed into the terminal. Also a faster Spaces list and long names that no longer push buttons out. Bundles h0x-core 0.1.29.
+
 ### Added
 
-- Voice typing, off by default: turn it on in Settings → Voice, download a speech model, then press `Ctrl+Shift+M` (`Cmd+Shift+M` on a Mac) and speak. Speech is turned into text on your computer. On Linux it needs the `libasound2` package.
+- Voice typing, off by default. Turn it on in Settings → 0x Modes and choose a speech model; it is downloaded only when you press Download. Speech is turned into text on your computer and never leaves it. On Linux it needs the `libasound2` package.
+- Press `Ctrl+Shift+M` (`Cmd+Shift+M` on a Mac) to start and again to stop, or hold it while you talk. You can change the shortcut in Settings → Voice.
+- Your words show on a small bar while you speak, and each phrase is typed when you pause. `Enter` stops and sends; `Esc` drops what is not typed yet. If you type there yourself meanwhile, the rest waits until you stop.
+- Drag the bar anywhere in the window and it stays there. Double-click it to put it back.
+- The welcome screen now introduces agent security: Safe agents, skill checks and masking a session before you share it. It says that Safe agents is off until you turn it on.
+
+### Changed
+
+- The Spaces list draws two to three times faster with many spaces.
+- The welcome screen says more clearly what happens to your h0x sessions when you try HyperOx: nothing is moved or deleted.
+
+### Fixed
+
+- When a setting can't be saved, Settings says why instead of silently going back.
+- Long names of layouts, fonts, machines, agents, tabs, branches and menu entries stay on one line and no longer push buttons out of view.
+- Settings → Machines explains problems in plain words, such as "Update h0x-core to manage machines."
+- "open-source notices" in Info no longer looks like a link; it never was one.
 
 ## [0.1.50] - 2026-12-23
 
