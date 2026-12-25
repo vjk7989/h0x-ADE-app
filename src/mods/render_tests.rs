@@ -14245,7 +14245,7 @@ fn describe_voice_with(cx: &mut TestAppContext, staged: &Staged, set: Value, inf
 }
 
 #[gpui::test]
-fn settings_voice_draws_the_switch_alone_when_off_and_each_model_state_its_buttons_when_on(cx: &mut TestAppContext) {
+fn settings_voice_says_on_or_off_and_draws_each_model_state_its_buttons(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let model = |id: &str, state: &str| {
@@ -14255,11 +14255,11 @@ fn settings_voice_draws_the_switch_alone_when_off_and_each_model_state_its_butto
     let models = json!([model("a", "none"), model("b", "downloading"), model("c", "ready"), model("d", "failed")]);
 
     let off = describe_voice(cx, &staged, false, models.clone());
-    assert!(off.contains("\"st-voice\"") && off.contains("Voice typing"), "{off}");
-    assert!(off.contains("\"st-voice-cancel-b\""), "a running download stays visible: {off}");
-    for hidden in ["st-voice-shortcut", "st-voice-edit", "st-voice-download-a", "st-voice-use-c", "st-voice-retry-d", "Download a model first"] {
-        assert!(!off.contains(hidden), "{hidden}: {off}");
+    assert!(!off.contains("\"st-voice\"") && off.contains("Voice typing is off.") && off.contains("\"st-voice-modes\""), "{off}");
+    for shown in ["\"st-voice-edit\"", "\"st-voice-download-a\"", "\"st-voice-cancel-b\"", "\"st-voice-use-c\"", "\"st-voice-retry-d\""] {
+        assert!(off.contains(shown), "{shown}: {off}");
     }
+    assert!(!off.contains("Download a model first"), "{off}");
 
     let on = describe_voice(cx, &staged, true, models);
     for shown in ["\"st-voice-edit\"", "Ctrl+Shift+M", "\"st-voice-download-a\"", "\"st-voice-cancel-b\"", "Downloading: 41%", "12 of 29 MB", "\"st-voice-use-c\"", "\"st-voice-delete-c\"", "\"st-voice-retry-d\"", "No space left.", "Recommended"] {
@@ -14311,7 +14311,7 @@ fn settings_voice_gives_each_model_exactly_the_buttons_of_its_state(cx: &mut Tes
 }
 
 #[gpui::test]
-fn settings_voice_off_draws_the_switch_and_a_running_download_and_nothing_else(cx: &mut TestAppContext) {
+fn settings_voice_off_draws_the_shortcut_and_models_and_no_switch(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let states = ["none", "downloading", "ready", "failed"];
@@ -14319,9 +14319,11 @@ fn settings_voice_off_draws_the_switch_and_a_running_download_and_nothing_else(c
     let set = json!({"enabled": false, "shortcut": "alt-f8", "model": "ready"});
     let ids = |tree: &str| tree.lines().filter_map(|l| l.split(":id[Str(\"").nth(1)?.split('"').next().map(str::to_owned)).collect::<Vec<_>>();
     let tree = describe_voice_with(cx, &staged, set.clone(), json!({"models": models, "shortcut": "Alt+F8", "problem": "Alt+F8 is already used."}), "");
-    assert_eq!(ids(&tree), ["st-voice-page", "st-voice", "st-voice-model-downloading", "st-voice-cancel-downloading"], "{tree}");
-    let tree = describe_voice_with(cx, &staged, set, json!({"models": [voice_model("ready", "ready")], "shortcut": "Alt+F8", "problem": null}), "");
-    assert_eq!(ids(&tree), ["st-voice-page", "st-voice"], "{tree}");
+    assert_eq!(ids(&tree), ["st-voice-page", "st-voice-modes", "st-voice-shortcut", "st-voice-reset", "st-voice-edit",
+        "st-voice-model-none", "st-voice-download-none", "st-voice-model-downloading", "st-voice-cancel-downloading",
+        "st-voice-model-ready", "st-voice-used-ready", "st-voice-delete-ready", "st-voice-model-failed", "st-voice-retry-failed"], "{tree}");
+    let tree = describe_voice_with(cx, &staged, set, json!({"models": [], "shortcut": "Alt+F8", "problem": null}), "");
+    assert_eq!(ids(&tree), ["st-voice-page", "st-voice-modes", "st-voice-shortcut", "st-voice-reset", "st-voice-edit"], "{tree}");
     assert!(!tree.contains("MODELS"), "no heading over nothing: {tree}");
 }
 

@@ -5,7 +5,7 @@ import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
-import { VoicePage } from "./voice.js";
+import { VoicePage, voiceModes } from "./voice.js";
 import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
 const I = (name) => `frame/settings/${name}.svg`;
@@ -74,7 +74,8 @@ export default class Settings extends View {
   init(_props, cx) {
     const asked = props()?.section;
     this.section = SECTIONS.some((s) => s.id === asked) ? asked : "look";
-    this.picking = null; // "font" | "ui_font" while its list is open
+    this.picking = null; // "font" | "ui_font" | "voice" while its list is open
+    this.voiceWanted = null; // voice.js: the model picked on 0x Modes that was not downloaded
     this.filter = "";
     this.fontInput = InputState.new({ placeholder: "Type to search fonts" });
     this.fontInput.on("change", (_e, cx) => { this.filter = this.fontInput.value(); cx.notify(); });
@@ -1625,6 +1626,7 @@ export default class Settings extends View {
       .when(on && this.saved !== null && typeof this.saved === "object" && !(Number(this.saved.tokens_saved) > 0), (el) =>
         el.child(div().id("st-modes-zero-hint").pb(4).text_size(12.5).line_height("18px").text_color(t.dim)
           .child("Counts Claude Code started in a HyperOx tab, when a Bash, Read or Grep output is big enough to shrink.")))
+      .child(voiceModes(this, t))
       .child(soon("ZK Proofs"))
       .child(soon("Observability"));
   }

@@ -87,6 +87,13 @@ impl Page {
             .value("voice", json!({"models": models, "shortcut": "Ctrl+Shift+M", "problem": null}))
     }
 
+    // 0x Modes with voice typing on and `models` as `voice()` lists them.
+    fn modes_voice(models: Value) -> Self {
+        Self::settings("modes")
+            .setting("voice", json!({"enabled": true, "shortcut": "ctrl-shift-m"}))
+            .value("voice", json!({"models": models, "shortcut": "Ctrl+Shift+M", "problem": null}))
+    }
+
     fn value(mut self, key: &str, value: Value) -> Self {
         self.values.insert(key.into(), value);
         self
@@ -1012,7 +1019,7 @@ fn settings_voice_switch_writes_enabled_and_keeps_everything_else_in_the_file(cx
     let file = json!({"theme": "graphite", "not_known": {"a": [1, null]}, "voice": {"enabled": false, "shortcut": "alt-f8", "model": "whisper-base", "later": {"b": 2}}});
     for (on, want) in [(false, true), (true, false)] {
         for twice in [false, true] {
-            let page = Page::voice(json!([])).setting("voice", json!({"enabled": on, "shortcut": "alt-f8", "model": "whisper-base"})).settings_file(Some(&file.to_string())).cas();
+            let page = Page::modes_voice(json!([])).setting("voice", json!({"enabled": on, "shortcut": "alt-f8", "model": "whisper-base"})).settings_file(Some(&file.to_string())).cas();
             let (_, calls) = page.pressing(cx, &staged, &["st-voice"], twice);
             let mut expected = file.clone();
             expected["voice"]["enabled"] = json!(want);
@@ -1022,7 +1029,7 @@ fn settings_voice_switch_writes_enabled_and_keeps_everything_else_in_the_file(cx
     }
     // No file yet, and a file without a `voice`.
     for (text, expected) in [(None, json!({"voice": {"enabled": false}})), (Some("{\"zoom\":2,\"voice\":null}"), json!({"zoom": 2, "voice": {"enabled": false}}))] {
-        let (_, calls) = Page::voice(json!([])).settings_file(text).press(cx, &staged, &["st-voice"]);
+        let (_, calls) = Page::modes_voice(json!([])).settings_file(text).press(cx, &staged, &["st-voice"]);
         assert_eq!(last_written(&calls), expected);
     }
 }
@@ -1031,9 +1038,9 @@ fn settings_voice_switch_writes_enabled_and_keeps_everything_else_in_the_file(cx
 fn settings_voice_says_on_its_page_why_a_change_was_not_saved(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let (trees, _) = Page::voice(json!([])).refuse(SETTINGS_FILE, "the disk is full").press(cx, &staged, &["st-voice"]);
+    let (trees, _) = Page::modes_voice(json!([])).refuse(SETTINGS_FILE, "the disk is full").press(cx, &staged, &["st-voice"]);
     assert!(trees.last().unwrap().contains("settings.json couldn't be saved: ") && trees.last().unwrap().contains("the disk is full"), "{}", trees.last().unwrap());
-    let (trees, calls) = Page::voice(json!([])).settings_file(Some("{ not json")).press(cx, &staged, &["st-voice"]);
+    let (trees, calls) = Page::modes_voice(json!([])).settings_file(Some("{ not json")).press(cx, &staged, &["st-voice"]);
     assert!(trees.last().unwrap().contains("settings.json can't be read"), "{}", trees.last().unwrap());
     assert!(calls.borrow().writes.is_empty());
 }
@@ -1164,6 +1171,92 @@ fn settings_voice_looks_for_changes_only_while_its_page_and_the_window_are_on_sc
     let hidden = voice_looks(cx, &staged, true, false);
     assert_eq!(left, hidden, "neither looks: only the test's own drawing asks");
     assert!((10..=12).contains(&(shown - left)), "every 300 ms while shown: {shown}, {left}");
+}
+
+// 0x Modes: voice typing ----------------------------------------------
+
+#[gpui::test]
+fn settings_0x_modes_voice_is_off_by_default_and_the_model_row_is_there_only_while_on(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, calls) = Page::settings("modes").press(cx, &staged, &[]);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains("text \"Voice typing\"") && tree.contains("\"st-voice\"") && !tree.contains("st-voice-row") && !tree.contains("st-voice-pick"), "{tree}");
+    assert!(calls.borrow().writes.is_empty() && actions(&calls).is_empty());
+    let (trees, _) = Page::modes_voice(json!([])).press(cx, &staged, &[]);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains("st-voice-row") && tree.contains("No speech model is downloaded.") && tree.contains("Choose a model"), "{tree}");
+}
+
+#[gpui::test]
+fn settings_0x_modes_and_voice_link_to_each_other(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, calls) = Page::settings("modes").press(cx, &staged, &["st-voice-open"]);
+    assert!(trees.last().unwrap().contains("\"st-s-voice\"") && !trees.last().unwrap().contains("0X MODES"), "{}", trees.last().unwrap());
+    assert!(actions(&calls).is_empty());
+    let (trees, calls) = Page::voice(json!([])).press(cx, &staged, &["st-voice-modes"]);
+    assert!(trees.last().unwrap().contains("Voice typing is on.") && !trees.last().unwrap().contains("\"st-voice\""), "{}", trees.last().unwrap());
+    assert_eq!(actions(&calls), [("run".to_owned(), json!(["app.settings", {"section": "modes"}]))]);
+    assert!(calls.borrow().writes.is_empty());
+}
+
+#[gpui::test]
+fn settings_0x_modes_drop_down_lists_every_model_and_a_downloaded_one_is_chosen_at_once(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let models = json!([voice_model("one", "ready"), voice_model("two", "ready"), voice_model("far", "none")]);
+    let page = || Page::modes_voice(models.clone())
+        .setting("voice", json!({"enabled": true, "shortcut": "alt-f8", "model": "one"}))
+        .settings_file(Some(r#"{"zoom":2,"voice":{"enabled":true,"shortcut":"alt-f8","model":"one","later":1}}"#));
+    let (trees, calls) = page().press(cx, &staged, &["st-voice-pick"]);
+    let tree = trees.last().unwrap();
+    for shown in ["st-voice-pick-one", "st-voice-pick-two", "st-voice-pick-far", "English \u{b7} 29 MB \u{b7} Downloaded", "English \u{b7} 29 MB \u{b7} Not downloaded"] {
+        assert!(tree.contains(shown), "{shown}: {tree}");
+    }
+    assert_eq!(tree.matches("settings/check.svg").count(), 1, "only the chosen one is marked: {tree}");
+    assert!(calls.borrow().writes.is_empty() && actions(&calls).is_empty());
+    let (trees, calls) = page().press(cx, &staged, &["st-voice-pick", "st-voice-pick-two"]);
+    assert_eq!(last_written(&calls), json!({"zoom": 2, "voice": {"enabled": true, "shortcut": "alt-f8", "model": "two", "later": 1}}));
+    assert!(actions(&calls).is_empty() && !trees.last().unwrap().contains("st-voice-list"), "{}", trees.last().unwrap());
+    // The trigger closes the list it opened.
+    let (trees, _) = page().press(cx, &staged, &["st-voice-pick", "st-voice-pick"]);
+    assert!(!trees.last().unwrap().contains("st-voice-list"), "{}", trees.last().unwrap());
+}
+
+#[gpui::test]
+fn settings_0x_modes_choosing_a_model_that_is_not_downloaded_only_offers_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let models = json!([voice_model("one", "ready"), voice_model("far", "none")]);
+    let page = || Page::modes_voice(models.clone()).setting("voice", json!({"enabled": true, "model": "one"}));
+    let (trees, calls) = page().press(cx, &staged, &["st-voice-pick", "st-voice-pick-far"]);
+    assert!(trees.last().unwrap().contains("far is not downloaded (29 MB).") && trees.last().unwrap().contains("\"st-voice-download-far\""), "{}", trees.last().unwrap());
+    assert!(calls.borrow().writes.is_empty() && actions(&calls).is_empty(), "nothing is downloaded or saved by itself");
+    let (_, calls) = page().press(cx, &staged, &["st-voice-pick", "st-voice-pick-far", "st-voice-download-far"]);
+    assert_eq!(actions(&calls), [("run".to_owned(), json!(["voice.download", {"model": "far", "choose": true}]))]);
+    assert!(calls.borrow().writes.is_empty());
+}
+
+#[gpui::test]
+fn settings_0x_modes_offers_the_recommended_model_when_none_is_downloaded_and_shows_each_state(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (state, shown, button, command) in [
+        ("none", "best is recommended (29 MB).", "download", "voice.download"),
+        ("downloading", "best. Downloading: 3% \u{b7} 1 of 29 MB", "cancel", "voice.cancel-download"),
+        ("failed", "best: No space left.", "retry", "voice.download"),
+    ] {
+        let mut best = voice_model("best", state);
+        best["recommended"] = json!(true);
+        let id = format!("st-voice-{button}-best");
+        let (trees, calls) = Page::modes_voice(json!([voice_model("other", "none"), best])).press(cx, &staged, &[&id]);
+        let tree = &trees[0];
+        assert!(tree.contains("No speech model is downloaded.") && tree.contains(shown), "{state}: {tree}");
+        let args = if command == "voice.download" { json!({"model": "best", "choose": true}) } else { json!({"model": "best"}) };
+        assert_eq!(actions(&calls), [("run".to_owned(), json!([command, args]))], "{state}");
+        assert!(calls.borrow().writes.is_empty(), "{state}");
+    }
 }
 
 // Nav ------------------------------------------------------------------

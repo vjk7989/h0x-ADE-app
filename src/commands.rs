@@ -111,7 +111,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("window.maximize", &[], "Maximize the window, or back."),
     // Voice typing.
     cmd("voice.toggle", &[], "Start or stop voice typing. Its key is `voice.shortcut` in settings.json, bound while `voice.enabled` is true."),
-    cmd("voice.download", &[req("model")], "Download a voice typing model (its id from `voice()`) in the background."),
+    cmd("voice.download", &[req("model"), opt("choose")], "Download a voice typing model (its id from `voice()`) in the background. `choose` true: use it once it has arrived, unless another is chosen first."),
     cmd("voice.cancel-download", &[req("model")], "Stop a voice model's download; what arrived is kept for the next try."),
     cmd("voice.delete-model", &[req("model")], "Delete a voice model; if it was the chosen one, none is."),
 ];

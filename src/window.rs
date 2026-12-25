@@ -508,6 +508,8 @@ pub struct AppWindow {
     update_status_key: Option<crate::update::StatusKey>,
     /// The voice models' states as mods last saw them.
     voice_states: Vec<crate::voice::download::State>,
+    /// A model downloading to be used (`voice.download` with `choose`), and the one chosen then.
+    voice_pick: Option<(&'static crate::voice::models::Model, Option<String>)>,
     /// Voice typing's shortcut, strip and timer.
     talk: voice_strip::Talk,
     focus: FocusHandle,
@@ -618,6 +620,7 @@ impl AppWindow {
             update_status: String::new(),
             update_status_key: None,
             voice_states: crate::voice::states(),
+            voice_pick: None,
             talk: voice_strip::Talk::new(window, cx),
             focus: cx.focus_handle(),
             _tasks: Vec::new(),
@@ -3872,6 +3875,11 @@ impl AppWindow {
             "voice.download" | "voice.cancel-download" | "voice.delete-model" => {
                 let id = Self::arg(a, "model").unwrap_or_default();
                 let Some(model) = crate::voice::model(id) else { return self.fail(format!("no voice model {id:?}")) };
+                // Each download says anew whether its model is to be chosen; cancelling one says no.
+                let choose = name == "voice.download" && a.get("choose").and_then(Value::as_bool) == Some(true);
+                if choose || self.voice_pick.as_ref().is_some_and(|(m, _)| m.id == model.id) {
+                    self.voice_pick = choose.then(|| (model, self.person.voice.model.clone()));
+                }
                 match name {
                     "voice.download" => crate::voice::start_download(model, cx),
                     "voice.cancel-download" => crate::voice::download::cancel(model),
@@ -4396,6 +4404,19 @@ impl AppWindow {
             && crate::voice::download::state(model) == crate::voice::download::State::Ready
         {
             self.write_person(|p| p.voice.model = Some(model.id.into()), window, cx);
+            // Chosen by itself, not by the person: the picked one still wins.
+            if let Some(pick) = &mut self.voice_pick {
+                pick.1 = Some(model.id.into());
+            }
+        }
+        if let Some((model, instead_of)) = &self.voice_pick {
+            let model = *model;
+            if self.person.voice.model != *instead_of {
+                self.voice_pick = None; // the person chose another meanwhile
+            } else if crate::voice::download::state(model) == crate::voice::download::State::Ready {
+                self.voice_pick = None;
+                self.write_person(|p| p.voice.model = Some(model.id.into()), window, cx);
+            }
         }
         // The settings screen shows downloads: redraw mods when they move.
         let voice_states = crate::voice::states();
