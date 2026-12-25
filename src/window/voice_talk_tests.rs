@@ -2158,3 +2158,47 @@ fn voice_dots(cx: &mut gpui::TestAppContext) {
     let zoom = crate::settings::get().zoom;
     assert!(talk_boxes(cx).iter().all(|b| (f32::from(b.size.width) / zoom - 3.0).abs() > 0.5 || (f32::from(b.size.height) / zoom - 3.0).abs() > 0.5));
 }
+
+#[test]
+fn an_enter_whose_key_up_never_comes_does_not_swallow_the_next_one() {
+    in_own_process_with_a_silent_voice("voice_enter_lost_up");
+}
+
+#[gpui::test]
+fn voice_enter_lost_up(cx: &mut gpui::TestAppContext) {
+    use crate::voice::Update;
+    if !running_alone("voice_enter_lost_up") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let sent = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, cx| this.terms["a"].view.read(cx).sent.borrow().len());
+    let cmd = gpui::Modifiers { platform: true, shift: true, ..Default::default() };
+    let deliver = |cx: &mut gpui::VisualTestContext| {
+        talk_feed(&view, Update::Text("hello".into()), cx);
+        cx.executor().advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+    };
+
+    // Enter is let go while Cmd is down: macOS says nothing of it.
+    talk_start(&view, "a", cx);
+    cx.simulate_keystrokes("enter");
+    cx.simulate_modifiers_change(cmd);
+    cx.simulate_keystrokes("enter");
+    deliver(cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(sent(cx), 2, "its repeats are still voice's");
+    cx.simulate_modifiers_change(gpui::Modifiers::default());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(sent(cx), 3, "a new one is the terminal's");
+
+    // Cmd pressed only after Enter went down, and the next recording's first Enter.
+    talk_start(&view, "a", cx);
+    cx.simulate_keystrokes("enter");
+    cx.simulate_modifiers_change(cmd);
+    cx.simulate_modifiers_change(gpui::Modifiers::default());
+    crate::voice::cancel();
+    talk_tick(cx);
+    talk_start(&view, "a", cx);
+    cx.simulate_keystrokes("enter");
+    deliver(cx);
+    assert_eq!(sent(cx), 5, "pasted and sent");
+    crate::voice::cancel();
+}

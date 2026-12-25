@@ -1133,7 +1133,14 @@ mod tests {
         }
         // A model it cannot load: told at once, and the helper is gone.
         recorder.start("no such model.gguf".into()).unwrap();
-        let Update::Failed { reason, text } = next(&mut recorder) else { panic!("not failed") };
+        let (reason, text) = loop {
+            match next(&mut recorder) {
+                // The sound goes on while a model loads.
+                Update::Level(_) => {}
+                Update::Failed { reason, text } => break (reason, text),
+                other => panic!("not failed: {other:?}"),
+            }
+        };
         assert!(reason.contains("no such model.gguf") && text.is_empty(), "{reason}: {text}");
         assert!(recorder.helper.is_none());
     }

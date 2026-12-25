@@ -37,9 +37,10 @@ pub(super) struct Talk {
     pub(super) strip: Option<Strip>,
     /// The system's microphone question is up: the recording waits for the answer.
     pub(super) asking: bool,
-    /// Enter was pressed: the words are sent once typed. And it is still down.
+    /// Enter was pressed: the words are sent once typed.
     submit: bool,
-    enter_down: bool,
+    /// That Enter is still down; true once Cmd was down with it.
+    enter_down: Option<bool>,
     /// Whether the terminal the words are for has the keyboard, as of the last frame of the wave.
     aimed: bool,
     /// Since the recording began: when, whether sound has come and the model is
@@ -84,7 +85,7 @@ impl Held {
 }
 
 /// What is typed for `text`: one line with no control characters and a space
-/// after it, so Enter is never sent and two recordings do not run together.
+/// after it, so nothing said presses Enter and two recordings do not run together.
 pub(super) fn clean(text: &str) -> String {
     let line = one_line(text);
     match line.trim() {
@@ -164,13 +165,13 @@ impl Talk {
         // It never listens while another program has the keyboard.
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                (this.talk.held, this.talk.enter_down) = (None, false);
+                (this.talk.held, this.talk.enter_down) = (None, None);
                 // The system's question takes the keyboard: hear of it before stopping.
                 this.voice_poll(window, cx);
                 this.voice_stop(cx);
             }
         });
-        Talk { shown: None, leaving: None, fade: None, held: None, strip: None, asking: false, submit: false, enter_down: false, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
+        Talk { shown: None, leaving: None, fade: None, held: None, strip: None, asking: false, submit: false, enter_down: None, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
     }
 }
 
@@ -197,7 +198,7 @@ impl AppWindow {
     /// Enter while talking stops and sends, if the terminal that will get the words has the keyboard.
     fn voice_takes_enter(&mut self, modifiers: Modifiers, window: &Window, cx: &mut Context<Self>) -> bool {
         // The one already taken, repeating.
-        if self.talk.enter_down {
+        if self.talk.enter_down.is_some() {
             return true;
         }
         // With the shortcut still down, its modifiers come along.
@@ -209,7 +210,7 @@ impl AppWindow {
         if !self.voice_aimed(window).is_some_and(|view| !view.read(cx).composing()) {
             return false;
         }
-        (self.talk.submit, self.talk.enter_down) = (true, true);
+        (self.talk.submit, self.talk.enter_down) = (true, Some(modifiers.platform));
         self.voice_stop(cx);
         cx.notify();
         true
@@ -224,7 +225,11 @@ impl AppWindow {
     /// A key came up, or the modifiers changed to `down`.
     pub(super) fn voice_let_go(&mut self, key_up: Option<&str>, down: Modifiers, cx: &mut Context<Self>) {
         if key_up == Some("enter") {
-            self.talk.enter_down = false;
+            self.talk.enter_down = None;
+        } else if key_up.is_none() && let Some(with_cmd) = self.talk.enter_down {
+            // macOS keeps back the key-up of a key let go while Cmd is down, so
+            // once Cmd is up again that Enter counts as let go.
+            self.talk.enter_down = (down.platform || !with_cmd).then_some(down.platform || with_cmd);
         }
         let Some(ends) = self.talk.held.as_ref().and_then(|held| held.let_go(key_up, down, Instant::now())) else { return };
         self.talk.held = None;
@@ -384,7 +389,7 @@ impl AppWindow {
             }
             Update::Ready => self.talk.ready = true,
             Update::Partial { committed: now, tentative: next } => {
-                // An older helper says no `ready`: words show the model is loaded.
+                // Words show that the model is loaded, too.
                 self.talk.ready = true;
                 if (&*committed, &*tentative) != (&now, &next) {
                     self.talk.unworded = None;
@@ -429,7 +434,6 @@ impl AppWindow {
                 let held = self.talk.held.is_some();
                 let hint = match (asking, finishing) {
                     (true, _) => "Esc cancels",
-                    // With the shortcut down, Esc would come as Ctrl+Shift+Esc: Windows' Task Manager.
                     _ if self.talk.submit && held => "Sending...",
                     _ if self.talk.submit => "Sending... · Esc cancels",
                     (false, false) if held && !self.talk.aimed => "Let go to finish",
