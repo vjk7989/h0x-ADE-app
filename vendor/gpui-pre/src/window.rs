@@ -1213,6 +1213,8 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
+    /// HyperOx: whether the key press being dispatched is a repeat of a held key.
+    key_held: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
@@ -2109,6 +2111,7 @@ impl Window {
             focus_lost_listeners: SubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
+            key_held: false,
             mouse_position,
             mouse_hit_test: HitTest::default(),
             modifiers,
@@ -5999,7 +6002,14 @@ impl Window {
         }
     }
 
+    /// HyperOx: whether the key press being dispatched is a repeat of a held key.
+    /// Keystroke interceptors are not told otherwise.
+    pub fn key_is_held(&self) -> bool {
+        self.key_held
+    }
+
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+        self.key_held = event.downcast_ref::<KeyDownEvent>().is_some_and(|e| e.is_held);
         if self.invalidator.is_dirty() {
             self.draw(cx).clear(cx);
         }

@@ -674,8 +674,9 @@ The main ones:
   `app.start_at_login {on}` (open the HyperOx window at login; off by default; a failure leaves the setting as it was),
   `app.update` (restart into a downloaded update).
 - Voice: `voice.toggle` (the voice shortcut: hold it and let go, or tap to start and again to stop;
-  records for the terminal that has the keyboard and pastes the words there; Enter pressed while
-  talking sends them, else no Enter is pressed; Esc cancels), `voice.download {model}`, `voice.cancel-download {model}`
+  records for the terminal that has the keyboard and pastes each phrase there as the person pauses, the
+  rest when it stops (all of it then, if the person types there meanwhile); Enter pressed while
+  talking sends them, else no Enter is pressed; Esc drops what is not typed yet), `voice.download {model, choose}` (`choose` true: use it once it has arrived, unless another is chosen first), `voice.cancel-download {model}`
   (what arrived is kept for the next try), `voice.delete-model {model}` (deleting the chosen model
   leaves none chosen). Model ids and their state come from `voice()`.
   Add machine lists all named ssh-config hosts in a scrollable list. Machines

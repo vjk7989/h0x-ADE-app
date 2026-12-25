@@ -551,6 +551,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phrases::PAUSE;
 
     fn partial(committed: &str, tentative: &str) -> Option<Event> {
         Some(Event::Partial {
@@ -597,7 +598,7 @@ mod tests {
         let mut s = Session::new();
         s.push(&tone(30));
         assert_eq!(hears(&mut s, " one two"), partial("", "one"));
-        s.push(&silence(6));
+        s.push(&silence(PAUSE));
         assert_eq!(hears(&mut s, "One two."), partial("One two.", ""));
         s.push(&tone(5));
         s.stop();
@@ -696,7 +697,7 @@ mod tests {
             if stop {
                 s.stop();
             } else {
-                s.push(&silence(6));
+                s.push(&silence(PAUSE));
             }
             assert!(s.cancels());
             // Thrown away, though it finished.
@@ -733,7 +734,7 @@ mod tests {
                 s.advance();
                 assert_eq!(s.event(), final_text("One two."));
             } else {
-                s.push(&silence(1));
+                s.push(&silence(PAUSE - 5));
                 s.advance();
                 assert_eq!(s.event(), partial("One two.", ""));
             }
@@ -750,7 +751,7 @@ mod tests {
             if stop {
                 s.stop();
             } else {
-                s.push(&silence(3));
+                s.push(&silence(PAUSE - 3));
             }
             assert!(!s.cancels());
             s.advance();
@@ -815,7 +816,7 @@ mod tests {
         let mut s = Session::new();
         for _ in 0..3 {
             s.push(&tone(30));
-            s.push(&silence(6));
+            s.push(&silence(PAUSE));
         }
         assert_eq!(s.pending.len(), 3);
         s
@@ -898,7 +899,7 @@ mod tests {
             if stop {
                 s.stop();
             } else {
-                s.push(&silence(6));
+                s.push(&silence(PAUSE));
             }
             assert!(s.cancels());
             s.done(Ok("late".into())).unwrap();

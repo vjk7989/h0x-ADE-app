@@ -44,10 +44,14 @@ pub(super) struct Talk {
     pub(super) strip: Option<Strip>,
     /// The system's microphone question is up: the recording waits for the answer.
     pub(super) asking: bool,
-    /// Enter was pressed: the words are sent once typed.
-    submit: bool,
-    /// That Enter is still down; true once Cmd was down with it.
-    enter_down: Option<bool>,
+    /// When Enter was pressed: the words are sent once typed.
+    submit: Option<Instant>,
+    /// What was put in by hand before this is not this recording's.
+    hand_since: Instant,
+    /// When a phrase or the rest was last typed.
+    spoke_at: Option<Instant>,
+    /// That Enter is still down.
+    enter_down: bool,
     /// Whether the terminal the words are for has the keyboard, as of the last frame of the wave.
     aimed: bool,
     /// Since the recording began: when, whether sound has come and the model is
@@ -66,7 +70,8 @@ pub(super) struct Talk {
 
 pub(super) enum Strip {
     /// A recording for the terminal at `address`; `level` is the last one heard.
-    Live { address: String, level: f32, committed: String, tentative: String },
+    /// `typed` is the stretch of `committed` typed last: it ends where typing got to.
+    Live { address: String, level: f32, committed: String, tentative: String, typed: (usize, usize) },
     /// Text whose terminal is gone.
     Kept(String),
 }
@@ -154,15 +159,22 @@ pub(super) fn contrast(a: Hsla, b: Hsla) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The alpha of the bar's fill (VADR-28): the lowest, never under 0.80, at which
+/// The alpha of the bar's fill (VADR-28): the lowest, never under 0.90, at which
 /// `ink` on `surface` keeps 4.5 : 1 with each of `behind` showing through.
 pub(super) fn bar_alpha(surface: Hsla, ink: Hsla, behind: [Hsla; 2]) -> f32 {
-    (80..100u8).map(|a| f32::from(a) / 100.0).find(|&a| behind.iter().all(|under| contrast(ink, under.blend(surface.opacity(a))) >= 4.5)).unwrap_or(1.0)
+    (90..100u8).map(|a| f32::from(a) / 100.0).find(|&a| behind.iter().all(|under| contrast(ink, under.blend(surface.opacity(a))) >= 4.5)).unwrap_or(1.0)
 }
 
 /// Where `at` lies in the free room, 0 to 1; with no room, what it `was`.
 fn share(at: Pixels, free: Pixels, was: f32) -> f32 {
     if free > Pixels::ZERO { (at / free).clamp(0.0, 1.0) } else { was }
+}
+
+/// Whether a press of a key that is down already is its repeat. macOS keeps back the
+/// key-up of a key let go while Cmd is down, so there a press that is no repeat is a new
+/// one. X11 does not tell them apart, but lets every key-up through.
+fn repeats(window: &Window) -> bool {
+    window.key_is_held() || cfg!(any(target_os = "linux", target_os = "freebsd"))
 }
 
 fn runs_voice(action: &dyn Action) -> bool {
@@ -194,13 +206,13 @@ impl Talk {
         // It never listens while another program has the keyboard.
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                (this.talk.held, this.talk.enter_down) = (None, None);
+                (this.talk.held, this.talk.enter_down) = (None, false);
                 // The system's question takes the keyboard: hear of it before stopping.
                 this.voice_poll(window, cx);
                 this.voice_stop(cx);
             }
         });
-        Talk { shown: None, leaving: None, fade: None, place: None, held: None, strip: None, asking: false, submit: false, enter_down: None, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
+        Talk { shown: None, leaving: None, fade: None, place: None, held: None, strip: None, asking: false, submit: None, hand_since: Instant::now(), spoke_at: None, enter_down: false, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
     }
 }
 
@@ -208,8 +220,13 @@ impl AppWindow {
     /// Whether voice typing uses this key up, so nothing else may get it.
     fn voice_takes_key(&mut self, key: &Keystroke, window: &Window, cx: &mut Context<Self>) -> bool {
         // The held shortcut repeating.
-        if self.talk.held.as_ref().is_some_and(|held| held.key.eq_ignore_ascii_case(&key.key)) {
-            return true;
+        if let Some(held) = &self.talk.held
+            && held.key.eq_ignore_ascii_case(&key.key)
+        {
+            if !held.modifiers.platform || repeats(window) {
+                return true;
+            }
+            self.talk.held = None;
         }
         if key.key == "enter" {
             return self.voice_takes_enter(key.modifiers, window, cx);
@@ -227,9 +244,10 @@ impl AppWindow {
     /// Enter while talking stops and sends, if the terminal that will get the words has the keyboard.
     fn voice_takes_enter(&mut self, modifiers: Modifiers, window: &Window, cx: &mut Context<Self>) -> bool {
         // The one already taken, repeating.
-        if self.talk.enter_down.is_some() {
+        if self.talk.enter_down && repeats(window) {
             return true;
         }
+        self.talk.enter_down = false;
         // With the shortcut still down, its modifiers come along.
         let meant = !modifiers.modified() || self.talk.held.as_ref().is_some_and(|held| held.modifiers == modifiers);
         if !meant || self.talk.asking || voice::phase() == Phase::Idle {
@@ -239,7 +257,7 @@ impl AppWindow {
         if !self.voice_aimed(window).is_some_and(|view| !view.read(cx).composing()) {
             return false;
         }
-        (self.talk.submit, self.talk.enter_down) = (true, Some(modifiers.platform));
+        (self.talk.submit, self.talk.enter_down) = (Some(Instant::now()), true);
         self.voice_stop(cx);
         cx.notify();
         true
@@ -254,11 +272,7 @@ impl AppWindow {
     /// A key came up, or the modifiers changed to `down`.
     pub(super) fn voice_let_go(&mut self, key_up: Option<&str>, down: Modifiers, cx: &mut Context<Self>) {
         if key_up == Some("enter") {
-            self.talk.enter_down = None;
-        } else if key_up.is_none() && let Some(with_cmd) = self.talk.enter_down {
-            // macOS keeps back the key-up of a key let go while Cmd is down, so
-            // once Cmd is up again that Enter counts as let go.
-            self.talk.enter_down = (down.platform || !with_cmd).then_some(down.platform || with_cmd);
+            self.talk.enter_down = false;
         }
         let Some(ends) = self.talk.held.as_ref().and_then(|held| held.let_go(key_up, down, Instant::now())) else { return };
         self.talk.held = None;
@@ -287,7 +301,7 @@ impl AppWindow {
             Phase::Idle => {
                 let settings = settings::get();
                 if !settings.voice.enabled {
-                    return Err("Voice typing is off: turn it on in Settings > Voice.".into());
+                    return Err("Voice typing is off: turn it on in Settings > 0x Modes.".into());
                 }
                 let address = window
                     .is_window_active()
@@ -298,8 +312,9 @@ impl AppWindow {
                     .ok_or("Click into a terminal first, then start voice typing.")?;
                 voice::start(settings.voice.model.as_deref())?;
                 self.talk.place = voice_place();
-                self.talk.strip = Some(Strip::Live { address, level: 0.0, committed: String::new(), tentative: String::new() });
-                (self.talk.wave, self.talk.frames, self.talk.asking, self.talk.submit, self.talk.aimed) = ([BAR_LOW; BARS], 0, false, false, true);
+                (self.talk.hand_since, self.talk.spoke_at) = (Instant::now(), None);
+                self.talk.strip = Some(Strip::Live { address, level: 0.0, committed: String::new(), tentative: String::new(), typed: (0, 0) });
+                (self.talk.wave, self.talk.frames, self.talk.asking, self.talk.submit, self.talk.aimed) = ([BAR_LOW; BARS], 0, false, None, true);
                 (self.talk.started, self.talk.levelled, self.talk.ready, self.talk.preparing, self.talk.unworded) = (cx.background_executor().now(), false, false, None, None);
                 // It draws the wave too, about 30 times a second, and ends with the recording.
                 self.talk.timer = Some(cx.spawn_in(window, async move |this, cx| {
@@ -322,6 +337,12 @@ impl AppWindow {
             self.voice_update(update, window, cx);
         }
         if voice::phase() != Phase::Idle {
+            // Its terminal is closed, not merely hidden: nothing more is to be heard for it.
+            if let Some(Strip::Live { address, .. }) = &self.talk.strip
+                && !self.terms.values().any(|t| t.address == *address)
+            {
+                self.voice_stop(cx);
+            }
             // The hint offers Enter only where it would be taken.
             let aimed = self.voice_aimed(window).is_some();
             if aimed != self.talk.aimed {
@@ -426,29 +447,95 @@ impl AppWindow {
                 }
                 (*committed, *tentative) = (now, next);
                 cx.notify();
+                self.voice_type_phrase(cx);
             }
             Update::Text(text) => self.voice_deliver(&text, self.talk.submit, cx),
             Update::Failed { reason, text } => {
-                self.voice_deliver(&text, false, cx);
+                self.voice_deliver(&text, None, cx);
                 self.error_toast("Voice typing", &reason, window, cx);
             }
         }
     }
 
-    /// Ends the strip: the text goes to the terminal the recording began in, or stays to be copied.
-    fn voice_deliver(&mut self, text: &str, submit: bool, cx: &mut Context<Self>) {
-        let Some(Strip::Live { address, .. }) = self.talk.strip.take() else { return };
-        cx.notify();
-        let text = clean(text);
-        if !text.is_empty() && !self.terms.values().filter(|t| t.address == address).any(|t| t.view.update(cx, |v, cx| v.type_text(&text, submit, cx))) {
-            self.talk.strip = Some(Strip::Kept(text.trim_end().to_owned()));
+    /// What the person last put by hand into the terminal at `address`, in any pane that
+    /// shows it: when, and whether it ended in a space.
+    fn voice_by_hand(&self, address: &str, cx: &App) -> Option<(Instant, bool)> {
+        self.terms.values().filter(|t| t.address == address).filter_map(|t| t.view.read(cx).by_hand.get()).max_by_key(|hand| hand.0)
+    }
+
+    /// Pastes `text` into the terminal at `address`; false if none takes it.
+    fn voice_paste(&mut self, address: &str, text: &str, cx: &mut Context<Self>) -> bool {
+        let typed = self.terms.values().filter(|t| t.address == address).any(|t| t.view.update(cx, |v, _| v.type_text(text)));
+        if typed {
+            self.talk.spoke_at = Some(cx.background_executor().now());
         }
+        typed
+    }
+
+    /// Types the phrases a pause has finished, unless the person has typed there by hand (VADR-29).
+    fn voice_type_phrase(&mut self, cx: &mut Context<Self>) {
+        let Some(Strip::Live { address, committed, typed, .. }) = &self.talk.strip else { return };
+        let text = clean(committed.get(typed.1..).unwrap_or_default());
+        if text.is_empty() {
+            return;
+        }
+        let (address, next) = (address.clone(), (typed.1, committed.len()));
+        // Its program has ended, or it is gone: the recording ends, and its end keeps the rest on the bar.
+        if !self.terms.values().any(|t| t.address == address && t.view.read(cx).takes_input()) {
+            return self.voice_stop(cx);
+        }
+        if self.voice_by_hand(&address, cx).is_some_and(|(at, _)| at > self.talk.hand_since) {
+            return;
+        }
+        if self.voice_paste(&address, &text, cx)
+            && let Some(Strip::Live { typed, .. }) = &mut self.talk.strip
+        {
+            *typed = next;
+        }
+    }
+
+    /// Ends the strip: what of the text is not typed yet goes to the terminal the
+    /// recording began in, or stays to be copied.
+    fn voice_deliver(&mut self, text: &str, submit: Option<Instant>, cx: &mut Context<Self>) {
+        let Some(Strip::Live { address, typed: (_, typed), .. }) = self.talk.strip.take() else { return };
+        cx.notify();
+        let rest = clean(text.get(typed..).unwrap_or_default());
+        // Enter also when the pauses took all of it.
+        let submit = submit.filter(|_| typed > 0 || !rest.is_empty());
+        if !rest.is_empty() {
+            // Apart from what was written by hand meanwhile.
+            let apart = self.voice_by_hand(&address, cx).is_some_and(|(at, spaced)| at > self.talk.hand_since && !spaced);
+            let line = if apart { format!(" {rest}") } else { rest.clone() };
+            if !self.voice_paste(&address, &line, cx) {
+                self.talk.strip = Some(Strip::Kept(rest.trim_end().to_owned()));
+                return;
+            }
+        }
+        if let Some(entered) = submit {
+            self.voice_enter(address, entered, cx);
+        }
+    }
+
+    /// Voice's Enter (VADR-24): 200 ms after its last words, apart from them, or a
+    /// program takes it as part of the paste (the core's own gap for agents); and
+    /// not at all if anything was put in by hand since Enter was pressed.
+    fn voice_enter(&self, address: String, entered: Instant, cx: &mut Context<Self>) {
+        let since = self.talk.spoke_at.map_or(Duration::ZERO, |at| cx.background_executor().now().saturating_duration_since(at));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(200).saturating_sub(since)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.voice_by_hand(&address, cx).is_none_or(|(at, _)| at <= entered) {
+                    this.terms.values().filter(|t| t.address == address).any(|t| t.view.update(cx, |v, _| v.press_enter()));
+                }
+            });
+        })
+        .detach();
     }
 
     /// What the strip says now; none without a strip.
     fn voice_face(&self) -> Option<Face> {
         Some(match self.talk.strip.as_ref()? {
-            Strip::Live { address, committed, tentative, .. } => {
+            Strip::Live { address, committed, tentative, typed, .. } => {
                 let finishing = voice::phase() == Phase::Finishing;
                 let asking = self.talk.asking;
                 let status = match (asking, finishing) {
@@ -459,13 +546,19 @@ impl AppWindow {
                     (false, false) => "Listening",
                 };
                 // Only the end is shown, so only the end is laid out.
-                let (said, dim_from) = shown_words(committed, tentative);
+                // What is not typed yet; right after a phrase was typed, that one, dimmed, until new words come.
+                let rest = committed.get(typed.1..).unwrap_or_default();
+                let (said, dim_from) = if rest.trim().is_empty() && tentative.trim().is_empty() {
+                    shown_words("", committed.get(typed.0..typed.1).unwrap_or_default())
+                } else {
+                    shown_words(rest, tentative)
+                };
                 // With the shortcut down, Esc comes with its modifiers: Ctrl+Shift+Esc is Windows' Task Manager.
                 let held = self.talk.held.is_some();
                 let hint = match (asking, finishing) {
                     (true, _) => "Esc cancels",
-                    _ if self.talk.submit && held => "Sending...",
-                    _ if self.talk.submit => "Sending... · Esc cancels",
+                    _ if self.talk.submit.is_some() && held => "Sending...",
+                    _ if self.talk.submit.is_some() => "Sending... · Esc cancels",
                     (false, false) if held && !self.talk.aimed => "Let go to finish",
                     (false, false) if held => "Let go to finish · Enter sends",
                     (false, true) if held && !said.is_empty() => "Finishing... · Let go to finish",
@@ -621,10 +714,7 @@ impl AppWindow {
                     // The question is read in full.
                     words
                 } else {
-                    // One line, held to the right once it is full: older words leave at the left.
-                    // Where they are cut off, they fade into the pill instead of ending inside a letter.
-                    let start = Rc::new(std::cell::Cell::new(Pixels::ZERO));
-                    let measured = start.clone();
+                    // One line, held to the right once it is full: older words are cut off at the left.
                     // One after the other, softly; their room stays while they are away.
                     let pulse = |dot: usize| if reduced { 1.0 } else { 0.65 + 0.35 * (self.talk.frames as f32 * 0.2 - dot as f32 * 1.4).sin() };
                     let waiting = div()
@@ -640,26 +730,10 @@ impl AppWindow {
                         .flex()
                         .child(words.flex_none())
                         .child(if *dots { waiting } else { waiting.invisible() })
-                        .relative()
                         .flex_none()
                         .min_w_full()
-                        .whitespace_nowrap()
-                        .child(canvas(move |b, _, _| measured.set(b.left()), |_, _, _, _| {}).absolute().size_full());
-                    let fade = canvas(
-                        |_, _, _| {},
-                        move |b, _, window, _| {
-                            if start.get() < b.left() - px(0.5) {
-                                window.paint_quad(fill(b, linear_gradient(90.0, linear_color_stop(surface, 0.0), linear_color_stop(surface.opacity(0.0), 1.0))));
-                            }
-                        },
-                    );
-                    div()
-                        .relative()
-                        .flex()
-                        .justify_end()
-                        .overflow_hidden()
-                        .child(words)
-                        .child(fade.absolute().top_0().w(settings::z(24.0)).h_full().left_0())
+                        .whitespace_nowrap();
+                    div().flex().justify_end().overflow_hidden().child(words)
                 };
                 let pill = pill
                     .px(settings::z(20.0))
@@ -777,7 +851,7 @@ fn quiet_pill(label: &'static str) -> Div {
         .px(settings::z(10.0))
         .py(settings::z(3.0))
         .rounded_full()
-        .bg(bar_surface().blend(if c("popover").l > 0.5 { c("raised") } else { c("foreground").opacity(0.1) }))
+        .bg(bar_surface().blend(c("foreground").opacity(0.1)))
         .text_size(settings::z(11.0))
         .text_color(c("foreground").opacity(0.65))
         .child(label)
@@ -787,7 +861,7 @@ fn strip_button(id: &'static str, label: &'static str) -> Stateful<Div> {
     quiet_pill(label)
         .id(id)
         .cursor_pointer()
-        .hover(|s| s.bg(bar_surface().blend(if c("popover").l > 0.5 { c("hover") } else { c("foreground").opacity(0.18) })).text_color(c("foreground")))
+        .hover(|s| s.bg(bar_surface().blend(c("foreground").opacity(0.18))).text_color(c("foreground")))
         // The keyboard stays where it is.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();

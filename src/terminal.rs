@@ -159,6 +159,9 @@ pub struct TerminalView {
     shown_in: Cell<u64>,
     /// When the person last typed here: output right after is shown at once.
     typed_at: Cell<Option<Instant>>,
+    /// What the person last put in by hand (keys, an input method, a paste,
+    /// dropped files): when, and whether it ended in a space or a line end.
+    pub(crate) by_hand: Cell<Option<(Instant, bool)>>,
     /// What went to the program, one entry a send.
     #[cfg(test)]
     pub(crate) sent: RefCell<Vec<Vec<u8>>>,
@@ -340,6 +343,7 @@ impl TerminalView {
             was_focused: false,
             shown_in: Cell::new(0),
             typed_at: Cell::new(None),
+            by_hand: Cell::new(None),
             #[cfg(test)]
             sent: Default::default(),
             scrolled: point(0.0, 0.0),
@@ -690,39 +694,37 @@ impl TerminalView {
         }
     }
 
-    /// Pastes dictated text, and with `submit` presses Enter after it; false when no running program is there to take it.
-    pub(crate) fn type_text(&self, text: &str, submit: bool, cx: &mut Context<Self>) -> bool {
+    /// `send` for what the person puts in; `text` is what it says.
+    fn send_by_hand(&self, bytes: &[u8], text: &str) {
+        self.by_hand.set(Some((Instant::now(), text.ends_with([' ', '\r', '\n']))));
+        self.send(bytes);
+    }
+
+    /// Pastes dictated text; false when no running program is there to take it.
+    pub(crate) fn type_text(&self, text: &str) -> bool {
         if !self.takes_input() {
             return false;
         }
         let bytes = self.grid.borrow().vt.paste_bytes(text);
         self.send(&bytes);
-        if submit {
-            let pasted = self.typed_at.get();
-            cx.spawn(async move |this, cx| {
-                // Apart from the paste, or a program takes it as part of it: the core's own gap for agents.
-                cx.background_executor().timer(Duration::from_millis(200)).await;
-                let _ = this.update(cx, |this, _| this.press_enter(pasted));
-            })
-            .detach();
-        }
         true
     }
 
-    fn takes_input(&self) -> bool {
+    pub(crate) fn takes_input(&self) -> bool {
         self.ended.is_none() && !self.lost && self.grid.borrow().channel.is_some()
     }
 
-    /// Enter as a typed one, unless anything was typed since `pasted`.
-    fn press_enter(&self, pasted: Option<Instant>) {
-        if self.typed_at.get() != pasted || !self.takes_input() {
-            return;
+    /// Enter as a typed one; false when no running program is there to take it.
+    pub(crate) fn press_enter(&self) -> bool {
+        if !self.takes_input() {
+            return false;
         }
-        let Ok(keystroke) = Keystroke::parse("enter") else { return };
+        let Ok(keystroke) = Keystroke::parse("enter") else { return false };
         let bytes = key_bytes(&mut self.grid.borrow_mut().vt, &KeyDownEvent { keystroke, is_held: false, prefer_character_input: false });
         if let Some(bytes) = bytes {
             self.send(&bytes);
         }
+        true
     }
 
     /// Whether an input method is composing here.
@@ -753,7 +755,7 @@ impl TerminalView {
                 return;
             }
             let bytes = self.grid.borrow().vt.paste_bytes(&text);
-            return self.send(&bytes);
+            return self.send_by_hand(&bytes, &text);
         }
         self.put_there(paths, false, cx);
     }
@@ -761,6 +763,8 @@ impl TerminalView {
     /// Copies files to this terminal's machine (`h0x-core put`) and pastes their
     /// paths there; `copies`: the local files were only for sending.
     fn put_there(&self, paths: Vec<std::path::PathBuf>, copies: bool, cx: &mut Context<Self>) {
+        // By hand from now: the paths follow once copied, each with a space after it.
+        self.by_hand.set(Some((Instant::now(), true)));
         let addr = self.address.clone();
         let shell = self.quoting;
         static SENDS: AtomicU64 = AtomicU64::new(0);
@@ -831,7 +835,7 @@ impl TerminalView {
             self.dropped(paths, cx);
         } else if let Some(text) = item.text() {
             let bytes = self.grid.borrow().vt.paste_bytes(&text);
-            self.send(&bytes);
+            self.send_by_hand(&bytes, &text);
         } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
             self.paste_image(cx);
         }
@@ -856,7 +860,7 @@ impl TerminalView {
         let text = item.and_then(|c| c.text());
         let bytes = paste_image_fallback(&mut self.grid.borrow_mut().vt, text.as_deref());
         if let Some(bytes) = bytes {
-            self.send(&bytes);
+            self.send_by_hand(&bytes, text.as_deref().unwrap_or_default());
         }
     }
 
@@ -1045,7 +1049,12 @@ impl TerminalView {
         }
         let bytes = key_bytes(&mut self.grid.borrow_mut().vt, ev);
         if let Some(bytes) = bytes {
-            self.send(&bytes);
+            let text = match k.key.as_str() {
+                "space" => " ",
+                "enter" => "\r",
+                _ => "",
+            };
+            self.send_by_hand(&bytes, text);
             cx.stop_propagation();
         }
     }
@@ -2753,8 +2762,8 @@ impl EntityInputHandler for TerminalView {
         // While the find field holds the keys, the input-method path must not
         // be a way around that (see `key_down`); with the terminal focused,
         // input methods type into the program as usual.
-        if !self.find_field_focused(window, cx) {
-            self.send(text.as_bytes());
+        if !self.find_field_focused(window, cx) && !text.is_empty() {
+            self.send_by_hand(text.as_bytes(), text);
         }
         cx.notify();
     }
@@ -2860,7 +2869,7 @@ impl Render for TerminalView {
                 // `send:<text>` bindings from keys.json type into this terminal.
                 match a.id().strip_prefix("send:") {
                     Some(_) if this.find_field_focused(window, cx) => cx.stop_propagation(),
-                    Some(text) => this.send(text.as_bytes()),
+                    Some(text) => this.send_by_hand(text.as_bytes(), text),
                     None => cx.propagate(),
                 }
             }))
@@ -2953,7 +2962,7 @@ impl Render for TerminalView {
                     #[cfg(target_os = "linux")]
                     if let Some(text) = _cx.read_from_primary().and_then(|item| item.text()).filter(|text| !text.is_empty()) {
                         let bytes = this.grid.borrow().vt.paste_bytes(&text);
-                        this.send(&bytes);
+                        this.send_by_hand(&bytes, &text);
                     }
                     #[cfg(target_os = "windows")]
                     this.paste(_cx);
@@ -3923,12 +3932,7 @@ mod tests {
         let terminal = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "t1".into(), (40, 5), cx));
         cx.run_until_parked();
         let sent = |cx: &mut VisualTestContext| terminal.read_with(cx, |t, _| t.sent.take()).into_iter().map(|b| String::from_utf8(b).unwrap()).collect::<Vec<_>>();
-        let wait = |ms: u64, cx: &mut VisualTestContext| {
-            cx.executor().advance_clock(std::time::Duration::from_millis(ms));
-            cx.run_until_parked();
-        };
-        assert!(!terminal.update(cx, |t, cx| t.type_text("no program", true, cx)));
-        wait(500, cx);
+        assert!(!terminal.update(cx, |t, _| t.type_text("no program") || t.press_enter()));
         assert!(sent(cx).is_empty());
         terminal.update(cx, |t, _| t.plug_in());
         let long = "word ".repeat(4000);
@@ -3950,29 +3954,63 @@ mod tests {
                 let pressed = terminal.update(cx, |t, _| super::key_bytes(&mut t.grid.borrow_mut().vt, &KeyDownEvent { keystroke: Keystroke::parse("enter").unwrap(), is_held: false, prefer_character_input: false }));
                 assert_eq!(pressed.as_deref(), Some(enter.as_bytes()), "{mode:?}");
                 for text in ["said ", long.as_str()] {
-                    for submit in [true, false] {
-                        assert!(terminal.update(cx, |t, cx| t.type_text(text, submit, cx)));
-                        assert_eq!(sent(cx), [format!("{open}{text}{close}")], "{mode:?} {paste:?}");
-                        wait(500, cx);
-                        assert_eq!(sent(cx), if submit { vec![enter] } else { vec![] }, "{mode:?} {paste:?}");
-                    }
+                    assert!(terminal.update(cx, |t, _| t.type_text(text)));
+                    assert_eq!(sent(cx), [format!("{open}{text}{close}")], "{mode:?} {paste:?}");
+                    assert!(terminal.update(cx, |t, _| t.press_enter()));
+                    assert_eq!(sent(cx), [enter], "{mode:?} {paste:?}");
                 }
             }
         }
         // The program changed how it wants its keys while it took the paste.
-        terminal.update(cx, |t, cx| {
+        terminal.update(cx, |t, _| {
             t.grid.borrow_mut().vt.write(b"\x1bc\x1b[?9001l");
-            assert!(t.type_text("said ", true, cx));
+            assert!(t.type_text("said "));
             t.grid.borrow_mut().vt.write(b"\x1b[>8u");
+            assert!(t.press_enter());
         });
-        wait(500, cx);
         assert_eq!(sent(cx), ["said ", "\x1b[13u"]);
-        // It was closed within the wait.
-        let gone = terminal.downgrade();
-        assert!(terminal.update(cx, |t, cx| t.type_text("said ", true, cx)));
-        drop(terminal);
-        wait(500, cx);
-        assert!(gone.upgrade().is_none());
+    }
+
+    // Voice typing waits where the person types by hand (VADR-29).
+    #[gpui::test]
+    fn what_is_put_in_by_hand_is_told_apart_from_voice_and_from_the_pointer(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let cx = cx.add_empty_window();
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "t1".into(), (40, 5), cx));
+        cx.run_until_parked();
+        terminal.update(cx, |t, _| {
+            t.plug_in();
+            // A program that hears the mouse and the focus.
+            t.grid.borrow_mut().vt.write(b"\x1b[?1000h\x1b[?1004h\x1b[?1006h");
+        });
+        let hand = |cx: &mut VisualTestContext| terminal.read_with(cx, |t, _| t.by_hand.take().map(|(_, spaced)| spaced));
+        let ime = |text: &str, cx: &mut VisualTestContext| cx.update(|window, cx| terminal.update(cx, |t, cx| EntityInputHandler::replace_text_in_range(t, None, text, window, cx)));
+        let key = |keys: &str, cx: &mut VisualTestContext| cx.update(|window, cx| terminal.update(cx, |t, cx| t.key_down(&KeyDownEvent { keystroke: Keystroke::parse(keys).unwrap(), is_held: false, prefer_character_input: false }, window, cx)));
+
+        terminal.update(cx, |t, _| {
+            assert!(t.type_text("said ") && t.press_enter());
+            t.mouse(super::GHOSTTY_MOUSE_ACTION_PRESS, Some(MouseButton::Left), Point::default(), Modifiers::default());
+        });
+        assert_eq!(hand(cx), None, "voice's own typing and Enter, and the pointer");
+        ime("", cx);
+        assert_eq!(hand(cx), None, "nothing came of the input method");
+
+        for (keys, spaced) in [("backspace", false), ("left", false), ("ctrl-c", false), ("space", true), ("enter", true), ("shift-enter", true)] {
+            key(keys, cx);
+            assert_eq!(hand(cx), Some(spaced), "{keys}");
+        }
+        for (text, spaced) in [("に", false), ("a ", true)] {
+            ime(text, cx);
+            assert_eq!(hand(cx), Some(spaced), "{text:?}");
+            terminal.update(cx, |t, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+                t.paste(cx);
+            });
+            assert_eq!(hand(cx), Some(spaced), "pasted {text:?}");
+        }
+        // Each path has a space after it.
+        terminal.update(cx, |t, cx| t.dropped(vec!["/tmp/a".into()], cx));
+        assert_eq!(hand(cx), Some(true), "a dropped file");
     }
 
     // `find-close`, the last control of the bar: it closes the bar and gives the keys back to the
