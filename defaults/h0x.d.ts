@@ -387,7 +387,8 @@ export function settings(): Record<string, unknown>;
 /** Every key binding: { section, keys, action }. */
 export function keys(): { section: string; keys: string; action: string }[];
 
-/** Voice typing for Settings. `settings().voice` is what is set: `{ enabled, shortcut, model? }`.
+/** Voice typing for Settings. `settings().voice` is what is set: `{ enabled, shortcut, mode, model? }`;
+ *  `mode`: "toggle" (press to start and again to stop), "hold" (while held) or "auto" (hold, or tap twice).
  *  `models`: every model offered, `size` in bytes; `done` and `total` (bytes) while
  *  "downloading", `reason` when "failed". `run("voice.download" | "voice.cancel-download" |
  *  "voice.delete-model", { model: id })` changes them, and mods redraw as they move.

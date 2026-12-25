@@ -639,7 +639,7 @@ fn voice_page_keyboard(cx: &mut gpui::TestAppContext) {
     crate::mods::set_shared("test.voice".into(), json!({"models": models, "shortcut": "Alt+F8", "problem": null}));
     crate::mods::set_shared("test.hold".into(), json!(true));
     voice_page_settles(cx);
-    let expected = ["st-voice-modes", "st-voice-reset", "st-voice-edit", "st-voice-download-new", "st-voice-cancel-busy", "st-voice-use-there", "st-voice-delete-there", "st-voice-delete-used", "st-voice-retry-broken"];
+    let expected = ["st-voice-modes", "st-voice-reset", "st-voice-edit", "st-voice-mode-toggle", "st-voice-mode-hold", "st-voice-mode-auto", "st-voice-download-new", "st-voice-cancel-busy", "st-voice-use-there", "st-voice-delete-there", "st-voice-delete-used", "st-voice-retry-broken"];
     for id in expected {
         assert!(voice_page_has("ids", id), "{id}: {}", voice_page());
     }
@@ -928,4 +928,65 @@ fn voice_page_small_window(cx: &mut gpui::TestAppContext) {
     // Found by the pointer, so it is on screen; and its whole width is in the window.
     let edit = voice_control_at("st-voice-edit", cx);
     assert!(edit.x < gpui::px(620.0 - 20.0) && edit.y < gpui::px(460.0), "{edit:?}");
+}
+
+#[test]
+fn choosing_a_voice_mode_writes_that_key_only_and_a_bad_one_is_toggle() {
+    in_own_process("voice_page_mode");
+}
+
+#[gpui::test]
+fn voice_page_mode(cx: &mut gpui::TestAppContext) {
+    use crate::voice::shortcut::Mode;
+    use serde_json::json;
+    if !running_alone("voice_page_mode") { return; }
+    let (_view, cx) = open_voice_settings(cx, "voice", |p| {
+        p.zoom = 1.25;
+        p.voice.enabled = true;
+        p.voice.shortcut = "alt-f8".into();
+        p.voice.model = Some("whisper-base".into());
+    });
+    let read = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(crate::settings::path()).unwrap()).unwrap();
+    let mode = |mode: serde_json::Value| {
+        let mut all = read();
+        all["voice"]["mode"] = mode;
+        all
+    };
+    // Written by hand: unusable, and nothing else is lost by it, nor is the file touched for it.
+    for bad in [json!("HOLD"), json!("Auto"), json!(" hold"), json!("hold\n"), json!("push to talk"), json!(1.5), json!(true), json!({"hold": true}), json!([]), json!(null)] {
+        let all = mode(bad.clone());
+        std::fs::write(crate::settings::path(), all.to_string()).unwrap();
+        let voice = crate::settings::load_person().unwrap().voice;
+        assert_eq!((voice.mode, voice.enabled, voice.shortcut.as_str(), voice.model.as_deref()), (Mode::Toggle, true, "alt-f8", Some("whisper-base")), "{bad}");
+        assert_eq!(read(), all, "{bad}");
+    }
+    // From an unusable one, and with a key that this version does not know.
+    let mut all = mode(json!("HOLD"));
+    all["voice"]["later"] = json!({"kept": [1, null]});
+    // The page writes 1.0 as 1.
+    all["minimum_contrast"] = json!(1);
+    std::fs::write(crate::settings::path(), all.to_string()).unwrap();
+    voice_page_settles(cx);
+    // Unpicked, a choice has no box to be found by: the pointer goes up and down the list.
+    let middle = voice_control_at("st-voice-mode-hold", cx);
+    let at = |id: &str, cx: &mut gpui::VisualTestContext| {
+        (-20..=20)
+            .map(|step| gpui::point(middle.x, middle.y + gpui::px(step as f32 * 4.0)))
+            .find(|at| {
+                crate::mods::set_shared("test.at".into(), json!(null));
+                cx.simulate_mouse_move(gpui::point(gpui::px(1.0), gpui::px(1.0)), None, gpui::Modifiers::default());
+                cx.simulate_mouse_move(*at, None, gpui::Modifiers::default());
+                crate::mods::shared("test.at") == Some(id.into())
+            })
+            .unwrap_or_else(|| panic!("{id} is not on screen"))
+    };
+    for (id, now) in [("hold", Mode::Hold), ("auto", Mode::Auto), ("auto", Mode::Auto), ("toggle", Mode::Toggle)] {
+        let expected = mode(json!(id));
+        let at = at(&format!("st-voice-mode-{id}"), cx);
+        cx.simulate_click(at, gpui::Modifiers::default());
+        voice_page_settles(cx);
+        assert_eq!(read(), expected, "{id}");
+        assert_eq!(crate::settings::load_person().unwrap().voice.mode, now);
+        cx.update(|_, _| assert_eq!(crate::settings::get().voice.mode, now, "{id} counts at once"));
+    }
 }

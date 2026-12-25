@@ -3866,7 +3866,7 @@ impl AppWindow {
             "voice.toggle" => {
                 match self.voice_toggle(window, cx) {
                     // The toast a failed recording gets; a script gets the error, as from any command.
-                    Err(error) if person => self.error_toast("Voice typing", &error, window, cx),
+                    Err(error) if person => self.voice_failed(&error, window, cx),
                     Err(error) => self.fail(error),
                     Ok(()) => {}
                 }

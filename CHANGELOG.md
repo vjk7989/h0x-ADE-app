@@ -9,7 +9,7 @@ Voice typing: talk, and your words are typed into the terminal. Also a faster Sp
 ### Added
 
 - Voice typing, off by default. Turn it on in Settings → 0x Modes and choose a speech model; it is downloaded only when you press Download. Speech is turned into text on your computer and never leaves it. On Linux it needs the `libasound2` package.
-- Press `Ctrl+Shift+M` (`Cmd+Shift+M` on a Mac) to start and again to stop, or hold it while you talk. You can change the shortcut in Settings → Voice.
+- Press `Ctrl+Shift+M` (`Cmd+Shift+M` on a Mac) to start and again to stop; in Settings → Voice you can choose hold to talk or automatic instead, and change the shortcut.
 - Your words show on a small bar while you speak, and each phrase is typed when you pause. `Enter` stops and sends; `Esc` drops what is not typed yet. If you type there yourself meanwhile, the rest waits until you stop.
 - Drag the bar anywhere in the window and it stays there. Double-click it to put it back.
 - The welcome screen now introduces agent security: Safe agents, skill checks and masking a session before you share it. It says that Safe agents is off until you turn it on.

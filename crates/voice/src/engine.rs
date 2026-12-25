@@ -451,6 +451,7 @@ impl Session {
                 self.events.push_back(Event::Error {
                     reason,
                     ended: false,
+                    fault: None,
                 });
                 return Ok(());
             }

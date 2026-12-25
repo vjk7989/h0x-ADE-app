@@ -1,21 +1,4 @@
 #[test]
-fn a_shortcut_held_long_enough_ends_the_recording_and_a_tap_does_not() {
-    use super::voice_strip::Held;
-    use gpui::Modifiers;
-    let since = std::time::Instant::now();
-    let held = Held { key: "m".into(), modifiers: Modifiers { control: true, shift: true, ..Default::default() }, since };
-    let down = held.modifiers;
-    let (soon, late) = (since + std::time::Duration::from_millis(399), since + std::time::Duration::from_millis(400));
-    // Still down: nothing, also when another key or one more modifier joins.
-    assert_eq!(held.let_go(None, down, late), None);
-    assert_eq!(held.let_go(Some("a"), Modifiers { alt: true, ..down }, late), None);
-    for (key_up, modifiers) in [(Some("M"), down), (None, Modifiers { shift: false, ..down }), (None, Modifiers::default())] {
-        assert_eq!(held.let_go(key_up, modifiers, soon), Some(false));
-        assert_eq!(held.let_go(key_up, modifiers, late), Some(true));
-    }
-}
-
-#[test]
 fn what_was_said_is_typed_as_one_line_with_a_space_after_it() {
     use super::voice_strip::clean;
     for nothing in ["", "  ", "\r\n\t", "\u{1b}\u{2028}"] {
@@ -96,30 +79,24 @@ fn voice_delivery(cx: &mut gpui::TestAppContext) {
 fn a_voice_shortcut_is_let_go_by_its_key_or_any_one_of_its_modifiers_and_nothing_else() {
     use super::voice_strip::Held;
     use gpui::Modifiers;
-    let ms = std::time::Duration::from_millis;
-    let since = std::time::Instant::now();
     let all = Modifiers { control: true, alt: true, shift: true, platform: true, function: false };
-    let held = Held { key: "M".into(), modifiers: all, since };
-    for (after, ends) in [(0, false), (399, false), (400, true), (3_600_000, true)] {
-        let now = since + ms(after);
-        for down in [Modifiers { control: false, ..all }, Modifiers { alt: false, ..all }, Modifiers { shift: false, ..all }, Modifiers { platform: false, ..all }] {
-            assert_eq!(held.let_go(None, down, now), Some(ends), "{after} ms, {down:?} still down");
-        }
-        assert_eq!(held.let_go(Some("m"), all, now), Some(ends));
-        for other in ["", "n", "mm", "f13", "escape", "shift"] {
-            assert_eq!(held.let_go(Some(other), all, now), None, "{other:?} came up");
-        }
-        // A function key has no modifiers to lose: others coming and going mean nothing.
-        let held = Held { key: "f8".into(), modifiers: Modifiers::default(), since };
-        for down in [Modifiers::default(), all] {
-            assert_eq!(held.let_go(None, down, now), None);
-            assert_eq!(held.let_go(Some("f9"), down, now), None);
-            assert_eq!(held.let_go(Some("F8"), down, now), Some(ends));
-        }
+    let held = Held { key: "M".into(), modifiers: all };
+    // Still down: nothing, also when another key or one more modifier joins.
+    assert_eq!(held.let_go(None, all), None);
+    for down in [Modifiers { control: false, ..all }, Modifiers { alt: false, ..all }, Modifiers { shift: false, ..all }, Modifiers { platform: false, ..all }] {
+        assert_eq!(held.let_go(None, down), Some(false), "{down:?} still down");
     }
-    // A clock that reads earlier than the press is a tap, not a panic.
-    let later = Held { key: "m".into(), modifiers: all, since: since + ms(1000) };
-    assert_eq!(later.let_go(Some("m"), all, since), Some(false));
+    assert_eq!(held.let_go(Some("m"), all), Some(true));
+    for other in ["", "n", "mm", "f13", "escape", "shift"] {
+        assert_eq!(held.let_go(Some(other), all), None, "{other:?} came up");
+    }
+    // A function key has no modifiers to lose: others coming and going mean nothing.
+    let held = Held { key: "f8".into(), modifiers: Modifiers::default() };
+    for down in [Modifiers::default(), all] {
+        assert_eq!(held.let_go(None, down), None);
+        assert_eq!(held.let_go(Some("f9"), down), None);
+        assert_eq!(held.let_go(Some("F8"), down), Some(true));
+    }
 }
 
 #[test]
@@ -192,7 +169,7 @@ fn voice_is_set_up(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualT
     std::fs::create_dir_all(crate::voice::download::dir()).unwrap();
     std::fs::File::create(crate::voice::download::dir().join(model.file())).unwrap().set_len(model.size).unwrap();
     cx.update(|window, cx| view.update(cx, |this, cx| {
-        this.write_person(|p| (p.voice.enabled, p.voice.model) = (true, Some(model.id.into())), window, cx);
+        this.write_person(|p| (p.voice.enabled, p.voice.model, p.voice.mode) = (true, Some(model.id.into()), crate::voice::shortcut::Mode::Auto), window, cx);
     }));
     cx.run_until_parked();
 }
@@ -280,13 +257,20 @@ fn talk_held(view: &gpui::Entity<super::AppWindow>, long: bool, cx: &mut gpui::V
     let now = std::time::Instant::now();
     // In the future: a tap, however slow this machine is.
     let since = if long { now.checked_sub(std::time::Duration::from_millis(400)).unwrap() } else { now + std::time::Duration::from_secs(3600) };
-    view.update(cx, |this, _| this.talk.held.as_mut().expect("the shortcut is held").since = since);
+    view.update(cx, |this, _| {
+        assert!(this.talk.held.is_some(), "the shortcut is held");
+        this.talk.keys.down_since(since);
+    });
 }
 
 fn talk_key_up(key: &str, cx: &mut gpui::VisualTestContext) {
     let mut keystroke = gpui::Keystroke::parse(crate::voice::DEFAULT_SHORTCUT).unwrap();
     keystroke.key = key.into();
     cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    // On X11 a release counts once no press has followed it.
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        talk_later(crate::voice::shortcut::BOUNCE.as_millis() as u64, cx);
+    }
 }
 
 /// The held shortcut repeating, as the system tells it.
@@ -2086,6 +2070,154 @@ fn voice_cmd_again(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
+fn each_voice_mode_ends_a_recording_its_own_way_from_the_real_keys() {
+    for mode in ["toggle", "hold", "auto"] {
+        in_own_process_with_a_silent_voice(&format!("voice_mode_{mode}"));
+    }
+}
+
+#[gpui::test]
+fn voice_mode_toggle(cx: &mut gpui::TestAppContext) {
+    if running_alone("voice_mode_toggle") {
+        voice_mode_keys(crate::voice::shortcut::Mode::Toggle, cx);
+    }
+}
+
+#[gpui::test]
+fn voice_mode_hold(cx: &mut gpui::TestAppContext) {
+    if running_alone("voice_mode_hold") {
+        voice_mode_keys(crate::voice::shortcut::Mode::Hold, cx);
+    }
+}
+
+#[gpui::test]
+fn voice_mode_auto(cx: &mut gpui::TestAppContext) {
+    if running_alone("voice_mode_auto") {
+        voice_mode_keys(crate::voice::shortcut::Mode::Auto, cx);
+    }
+}
+
+fn voice_mode_keys(mode: crate::voice::shortcut::Mode, cx: &mut gpui::TestAppContext) {
+    use crate::voice::shortcut::Mode;
+    use crate::voice::{DEFAULT_SHORTCUT, Phase, phase};
+    let (view, cx) = open_talk_terminals(cx);
+    let set = |mode: Mode, cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.voice.mode = mode, window, cx)));
+        cx.run_until_parked();
+    };
+    let hint = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| this.voice_hint()).unwrap();
+    for long in [false, true] {
+        // Let go by the key, or first by a modifier.
+        for by_key in [true, false] {
+            let why = format!("long: {long}, by the key: {by_key}");
+            set(mode, cx);
+            talk_focus(&view, "a", cx);
+            cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+            assert_eq!(phase(), Phase::Listening, "{why}: it starts on the press");
+            assert_eq!(hint(cx).contains("Let go"), mode != Mode::Toggle, "{why}: {}", hint(cx));
+            // Changed meanwhile: it ends as it began.
+            set(if mode == Mode::Hold { Mode::Toggle } else { Mode::Hold }, cx);
+            talk_held(&view, long, cx);
+            if by_key {
+                talk_key_up("m", cx);
+            } else {
+                cx.simulate_modifiers_change(gpui::Modifiers { shift: true, ..Default::default() });
+                talk_key_up("m", cx);
+            }
+            let ended = mode == Mode::Hold || (mode == Mode::Auto && long);
+            assert_eq!(phase(), if ended { Phase::Finishing } else { Phase::Listening }, "{why}");
+            assert!(view.read_with(cx, |this, _| this.talk.held.is_none()), "{why}");
+            crate::voice::cancel();
+            talk_tick(cx);
+        }
+    }
+    // Asked for while finishing: hold wants it only while the key stays down.
+    set(mode, cx);
+    talk_start(&view, "a", cx);
+    talk_run(&view, "voice.toggle", false, cx);
+    cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+    assert!(hint(cx).starts_with("Then listening again"), "{}", hint(cx));
+    talk_key_up("m", cx);
+    assert_eq!(hint(cx).starts_with("Then listening again"), mode != Mode::Hold, "{}", hint(cx));
+    crate::voice::cancel();
+}
+
+#[test]
+fn a_press_while_finishing_starts_the_next_recording_after_the_words() {
+    in_own_process_with_a_silent_voice("voice_again");
+}
+
+#[gpui::test]
+fn voice_again(cx: &mut gpui::TestAppContext) {
+    use crate::voice::{Phase, Update, phase};
+    if !running_alone("voice_again") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    // Stopped, with `b` having the keyboard at the press that asks for the next.
+    let asked = |cx: &mut gpui::VisualTestContext| {
+        talk_start(&view, "a", cx);
+        talk_run(&view, "voice.toggle", false, cx);
+        talk_focus(&view, "b", cx);
+        assert!(talk_run(&view, "voice.toggle", false, cx).get("error").is_none());
+        assert_eq!(phase(), Phase::Finishing);
+        talk_sent(&view, "a", cx);
+        talk_toasts(&view, cx);
+    };
+    // The last words, as the recorder gives them: it is idle by then.
+    let words_come = |cx: &mut gpui::VisualTestContext| {
+        crate::voice::cancel();
+        talk_feed(&view, Update::Text("last words".into()), cx);
+    };
+
+    asked(cx);
+    words_come(cx);
+    assert_eq!(talk_sent(&view, "a", cx), ["last words "]);
+    assert_eq!((phase(), talk_strip(&view, cx).as_deref()), (Phase::Listening, Some("there/b")));
+    assert_eq!(talk_toasts(&view, cx), 0);
+
+    // Once more, or Esc, takes it back: the last words still come.
+    for back in ["again", "escape"] {
+        asked(cx);
+        if back == "again" {
+            talk_run(&view, "voice.toggle", false, cx);
+        } else {
+            cx.simulate_keystrokes("escape");
+        }
+        assert_eq!((phase(), talk_strip(&view, cx).as_deref()), (Phase::Finishing, Some("there/a")), "{back}");
+        words_come(cx);
+        assert_eq!((phase(), talk_strip(&view, cx), talk_sent(&view, "a", cx)), (Phase::Idle, None, vec!["last words ".to_owned()]), "{back}");
+    }
+
+    // The window left meanwhile: nothing starts, and nothing is said of it.
+    asked(cx);
+    cx.deactivate_window();
+    words_come(cx);
+    assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 0));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+
+    // The next one's terminal gone: the reason once.
+    asked(cx);
+    view.update(cx, |this, cx| this.terms["b"].view.update(cx, |t, _| t.ended = Some("exited".into())));
+    words_come(cx);
+    assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 1));
+    view.update(cx, |this, cx| this.terms["b"].view.update(cx, |t, _| t.ended = None));
+
+    // Words that could not be typed are not written over.
+    asked(cx);
+    view.update(cx, |this, cx| this.terms["a"].view.update(cx, |t, _| t.lost = true));
+    words_come(cx);
+    assert_eq!((phase(), talk_strip(&view, cx).as_deref(), talk_toasts(&view, cx)), (Phase::Idle, Some("kept:last words"), 1));
+
+    // Without a terminal to be for, the press says why.
+    talk_start(&view, "a", cx);
+    talk_run(&view, "voice.toggle", false, cx);
+    cx.update(|window, cx| view.update(cx, |this, cx| this.focus.focus(window, cx)));
+    let reply = talk_run(&view, "voice.toggle", false, cx);
+    assert!(reply["error"].as_str().is_some_and(|why| why.contains("Click into a terminal")), "{reply}");
+    crate::voice::cancel();
+}
+
+#[test]
 fn the_voice_pills_hint_says_what_the_keys_do_now() {
     in_own_process_with_a_silent_voice("voice_hints");
 }
@@ -2192,8 +2324,10 @@ fn voice_waiting(cx: &mut gpui::TestAppContext) {
         cx.run_until_parked();
     };
     talk_start(&view, "a", cx);
-    later(600, cx);
-    assert_eq!(shows(cx), ("Listening", false), "no sound yet");
+    later(400, cx);
+    assert_eq!(shows(cx), ("Listening", false), "not yet remarked on");
+    later(200, cx);
+    assert_eq!(shows(cx), ("Starting the microphone", false), "no sound yet");
     talk_feed(&view, Update::Level(0.5), cx);
     later(100, cx);
     assert_eq!(shows(cx), ("Getting ready, keep talking", true));
@@ -2256,7 +2390,7 @@ fn voice_afresh(cx: &mut gpui::TestAppContext) {
         talk_start(&view, "a", cx);
         assert_eq!(shows(cx), ("Listening", false));
         talk_later(700, cx);
-        assert_eq!(shows(cx), ("Listening", false), "no level yet");
+        assert_eq!(shows(cx), ("Starting the microphone", false), "no level yet");
         talk_feed(&view, Update::Level(0.01), cx);
         talk_later(40, cx);
         assert_eq!(shows(cx), (getting_ready, false), "a quiet level will do");
@@ -3296,4 +3430,463 @@ fn voice_bar_odd_drags(cx: &mut gpui::TestAppContext) {
     let moved = view.read_with(cx, |this, _| this.overlays.iter().find(|o| o.id == "w1").and_then(|o| o.place)).unwrap();
     assert!((f32::from(moved.x) - 100.0).abs() <= 1.0 && (f32::from(moved.y) - 90.0).abs() <= 1.0, "{moved:?}");
     assert_eq!((voice_place(), dragged(cx)), (None, None));
+}
+
+fn talk_mode(view: &gpui::Entity<super::AppWindow>, mode: crate::voice::shortcut::Mode, cx: &mut gpui::VisualTestContext) {
+    cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.voice.mode = mode, window, cx)));
+    cx.run_until_parked();
+}
+
+/// The shortcut pressed and let go, quickly.
+fn talk_tap(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) {
+    cx.simulate_keystrokes(crate::voice::DEFAULT_SHORTCUT);
+    talk_held(view, false, cx);
+    talk_key_up("m", cx);
+}
+
+/// Whether the bar says that another recording follows.
+fn talk_again(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) -> bool {
+    view.read_with(cx, |this, _| this.voice_hint()).is_some_and(|hint| hint.starts_with("Then listening again"))
+}
+
+/// `key` pressed and let go with the shortcut's modifiers, as it comes while they are still down.
+fn talk_with_modifiers(key: &str, cx: &mut gpui::VisualTestContext) {
+    let mut keystroke = gpui::Keystroke::parse(crate::voice::DEFAULT_SHORTCUT).unwrap();
+    keystroke.key = key.into();
+    cx.simulate_event(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+}
+
+#[test]
+fn voice_starts_and_stops_twenty_times_however_soon_the_next_press_comes() {
+    in_own_process_with_a_silent_voice("voice_twenty_times");
+}
+
+#[gpui::test]
+fn voice_twenty_times(cx: &mut gpui::TestAppContext) {
+    use crate::voice::{Phase, Update, phase};
+    if !running_alone("voice_twenty_times") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    talk_mode(&view, crate::voice::shortcut::Mode::Toggle, cx);
+    // None: the next is asked for before the words are in.
+    for wait in [None, Some(0), Some(1000), Some(5000)] {
+        for round in 0..20 {
+            let why = format!("wait {wait:?}, round {round}");
+            if wait.is_some() || round == 0 {
+                talk_tap(&view, cx);
+            }
+            assert_eq!((phase(), talk_strip(&view, cx).as_deref()), (Phase::Listening, Some("there/a")), "{why}");
+            talk_feed(&view, Update::Level(0.5), cx);
+            talk_tap(&view, cx);
+            assert_eq!(phase(), Phase::Finishing, "{why}");
+            if wait.is_none() {
+                talk_tap(&view, cx);
+                assert!(phase() == Phase::Finishing && talk_again(&view, cx), "{why}");
+            }
+            // The recorder is idle as it gives the text.
+            crate::voice::cancel();
+            talk_feed(&view, Update::Text(format!("words {round}")), cx);
+            assert_eq!((talk_sent(&view, "a", cx), talk_toasts(&view, cx)), (vec![format!("words {round} ")], 0), "{why}");
+            if let Some(ms) = wait {
+                assert_eq!((phase(), talk_strip(&view, cx)), (Phase::Idle, None), "{why}");
+                if ms > 0 {
+                    talk_later(ms, cx);
+                }
+                assert_eq!((phase(), talk_strip(&view, cx)), (Phase::Idle, None), "{why}: it starts by itself");
+            }
+        }
+        crate::voice::cancel();
+        talk_tick(cx);
+    }
+}
+
+#[test]
+fn a_microphone_that_fails_tells_each_press_once_and_the_next_one_works() {
+    in_own_process_with_a_silent_voice("voice_mic_fails");
+}
+
+#[gpui::test]
+fn voice_mic_fails(cx: &mut gpui::TestAppContext) {
+    use crate::voice::shortcut::Mode;
+    use crate::voice::{DEFAULT_SHORTCUT, Phase, Update, phase};
+    if !running_alone("voice_mic_fails") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let fails = |cx: &mut gpui::VisualTestContext| {
+        crate::voice::cancel();
+        talk_feed(&view, Update::Failed { reason: "The microphone couldn't start. Try again.".into(), text: String::new() }, cx);
+    };
+    for mode in [Mode::Toggle, Mode::Hold, Mode::Auto] {
+        talk_mode(&view, mode, cx);
+        // The first works, eight fail with the keys down, and the one after them works.
+        for press in 0..10 {
+            let why = format!("{mode:?}, press {press}");
+            cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+            assert_eq!((phase(), talk_toasts(&view, cx)), (Phase::Listening, 0), "{why}");
+            if (1..9).contains(&press) {
+                fails(cx);
+                assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 1), "{why}");
+                // Still down for long: its repeats and its end are nothing.
+                talk_repeat(cx);
+                talk_repeat(cx);
+                talk_held(&view, true, cx);
+                talk_key_up("m", cx);
+                talk_later(5000, cx);
+                assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 0), "{why}, let go");
+            } else {
+                talk_key_up("m", cx);
+                crate::voice::cancel();
+                talk_tick(cx);
+            }
+        }
+    }
+    crate::voice::cancel();
+}
+
+#[test]
+fn a_recording_asked_for_begins_after_a_failure_too_and_not_without_its_terminal_or_voice() {
+    in_own_process_with_a_silent_voice("voice_again_odd");
+}
+
+#[gpui::test]
+fn voice_again_odd(cx: &mut gpui::TestAppContext) {
+    use crate::voice::{Phase, Update, phase};
+    if !running_alone("voice_again_odd") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    talk_mode(&view, crate::voice::shortcut::Mode::Toggle, cx);
+    let asked = |next: &str, cx: &mut gpui::VisualTestContext| {
+        talk_start(&view, "a", cx);
+        talk_run(&view, "voice.toggle", false, cx);
+        talk_focus(&view, next, cx);
+        talk_run(&view, "voice.toggle", false, cx);
+        assert!(phase() == Phase::Finishing && talk_again(&view, cx));
+        talk_sent(&view, "a", cx);
+        talk_toasts(&view, cx);
+    };
+    // The last words fail: told once, what there is of them is typed, and the next begins.
+    for text in ["", "some of it"] {
+        asked("b", cx);
+        crate::voice::cancel();
+        talk_feed(&view, Update::Failed { reason: "Voice typing stopped".into(), text: text.into() }, cx);
+        assert_eq!((phase(), talk_strip(&view, cx).as_deref(), talk_toasts(&view, cx)), (Phase::Listening, Some("there/b"), 1), "{text:?}");
+        assert_eq!(talk_sent(&view, "a", cx).concat(), if text.is_empty() { "" } else { "some of it " });
+        assert!(!talk_again(&view, cx));
+    }
+
+    // Enter sends the last words all the same, once, and is not the next recording's.
+    asked("a", cx);
+    cx.simulate_keystrokes("enter");
+    talk_enter_up(cx);
+    crate::voice::cancel();
+    talk_feed(&view, Update::Text("send this".into()), cx);
+    assert_eq!((phase(), talk_strip(&view, cx).as_deref()), (Phase::Listening, Some("there/a")));
+    talk_later(300, cx);
+    assert_eq!(talk_sent(&view, "a", cx), ["send this ", "\r"]);
+    crate::voice::cancel();
+    talk_feed(&view, Update::Text("not this".into()), cx);
+    talk_later(300, cx);
+    assert_eq!(talk_sent(&view, "a", cx), ["not this "]);
+
+    // Voice turned off meanwhile, and on again: nothing is left of it.
+    asked("b", cx);
+    let on = |on: bool, cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.voice.enabled = on, window, cx)));
+        cx.run_until_parked();
+    };
+    on(false, cx);
+    talk_tick(cx);
+    on(true, cx);
+    talk_later(5000, cx);
+    assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 0));
+
+    // Its terminal closed: the last words still come, then the reason, once.
+    asked("b", cx);
+    view.update(cx, |this, _| drop(this.terms.remove("b")));
+    crate::voice::cancel();
+    talk_feed(&view, Update::Text("last words".into()), cx);
+    talk_later(5000, cx);
+    assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 1));
+    assert_eq!(talk_sent(&view, "a", cx), ["last words "]);
+    talk_start(&view, "a", cx);
+    assert!(!talk_again(&view, cx));
+    crate::voice::cancel();
+}
+
+#[test]
+fn a_recording_ended_from_outside_takes_the_one_asked_for_with_it_at_once() {
+    in_own_process_with_a_silent_voice("voice_again_cancelled");
+}
+
+#[gpui::test]
+fn voice_again_cancelled(cx: &mut gpui::TestAppContext) {
+    use crate::voice::{Phase, phase};
+    if !running_alone("voice_again_cancelled") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    talk_mode(&view, crate::voice::shortcut::Mode::Toggle, cx);
+    talk_start(&view, "a", cx);
+    talk_tap(&view, cx);
+    talk_tap(&view, cx);
+    assert!(phase() == Phase::Finishing && talk_again(&view, cx));
+    // As by `app.update` or a model deleted, and a press before the bar's next look.
+    crate::voice::cancel();
+    talk_tap(&view, cx);
+    let said = (phase(), talk_again(&view, cx));
+    crate::voice::cancel();
+    assert_eq!(said, (Phase::Listening, false), "it says that another follows, and none was asked for");
+}
+
+#[test]
+fn a_window_left_with_the_voice_shortcut_down_forgets_the_hold() {
+    in_own_process_with_a_silent_voice("voice_left_holding");
+}
+
+#[gpui::test]
+fn voice_left_holding(cx: &mut gpui::TestAppContext) {
+    use crate::voice::shortcut::Mode;
+    use crate::voice::{DEFAULT_SHORTCUT, Phase, phase};
+    if !running_alone("voice_left_holding") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    for mode in [Mode::Toggle, Mode::Hold, Mode::Auto] {
+        talk_mode(&view, mode, cx);
+        cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+        talk_held(&view, true, cx);
+        cx.deactivate_window();
+        assert_eq!(phase(), Phase::Finishing, "{mode:?}");
+        // Let go elsewhere, or heard of only after coming back.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        talk_key_up("m", cx);
+        cx.simulate_modifiers_change(gpui::Modifiers::default());
+        assert!(phase() == Phase::Finishing && !talk_again(&view, cx), "{mode:?}");
+        crate::voice::cancel();
+        talk_later(1000, cx);
+        assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 0), "{mode:?}");
+        // The next press is an ordinary one.
+        cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+        assert_eq!(phase(), Phase::Listening, "{mode:?}");
+        talk_held(&view, true, cx);
+        talk_key_up("m", cx);
+        assert_eq!(phase(), if mode == Mode::Toggle { Phase::Listening } else { Phase::Finishing }, "{mode:?}");
+        crate::voice::cancel();
+        talk_tick(cx);
+    }
+}
+
+#[test]
+fn the_voice_shortcuts_repeats_after_coming_back_to_the_window_start_nothing() {
+    in_own_process_with_a_silent_voice("voice_back_holding");
+}
+
+#[gpui::test]
+fn voice_back_holding(cx: &mut gpui::TestAppContext) {
+    use crate::voice::{DEFAULT_SHORTCUT, Phase, phase};
+    if !running_alone("voice_back_holding") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    talk_mode(&view, crate::voice::shortcut::Mode::Toggle, cx);
+    let mut odd = Vec::new();
+    for words_in in [false, true] {
+        cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+        // Another program takes the keyboard for a moment; the keys stay down.
+        cx.deactivate_window();
+        if words_in {
+            crate::voice::cancel();
+            talk_tick(cx);
+        }
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let before = phase();
+        assert_eq!(before, if words_in { Phase::Idle } else { Phase::Finishing });
+        talk_repeat(cx);
+        odd.push((before, phase(), talk_again(&view, cx)));
+        talk_key_up("m", cx);
+        crate::voice::cancel();
+        talk_tick(cx);
+    }
+    assert_eq!(odd, [(Phase::Finishing, Phase::Finishing, false), (Phase::Idle, Phase::Idle, false)], "before, after one repeat, another asked for");
+}
+
+#[test]
+fn escape_and_enter_with_the_voice_shortcut_down_leave_nothing_for_its_release() {
+    in_own_process_with_a_silent_voice("voice_keys_while_down");
+}
+
+#[gpui::test]
+fn voice_keys_while_down(cx: &mut gpui::TestAppContext) {
+    use crate::voice::shortcut::Mode;
+    use crate::voice::{DEFAULT_SHORTCUT, Phase, Update, phase};
+    if !running_alone("voice_keys_while_down") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let let_go = |cx: &mut gpui::VisualTestContext| {
+        talk_held(&view, true, cx);
+        talk_key_up("m", cx);
+        cx.simulate_modifiers_change(gpui::Modifiers::default());
+    };
+    for mode in [Mode::Toggle, Mode::Hold, Mode::Auto] {
+        talk_mode(&view, mode, cx);
+        for stage in ["listening", "asking", "finishing", "asked for"] {
+            let why = format!("{mode:?}, {stage}");
+            talk_focus(&view, "a", cx);
+            talk_sent(&view, "a", cx);
+            cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+            match stage {
+                "asking" => talk_feed(&view, Update::Asking, cx),
+                "finishing" | "asked for" => {
+                    talk_run(&view, "voice.toggle", false, cx);
+                    if stage == "asked for" {
+                        talk_run(&view, "voice.toggle", false, cx);
+                    }
+                }
+                _ => {}
+            }
+            talk_with_modifiers("escape", cx);
+            if stage == "asked for" {
+                assert!(phase() == Phase::Finishing && !talk_again(&view, cx), "{why}: only the next is taken back");
+                talk_with_modifiers("escape", cx);
+            }
+            assert_eq!((phase(), talk_strip(&view, cx)), (Phase::Idle, None), "{why}");
+            let_go(cx);
+            talk_later(1000, cx);
+            assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 0), "{why}, let go");
+            assert!(talk_sent(&view, "a", cx).is_empty(), "{why}: nothing is the terminal's");
+
+            // Enter: stops and sends once; under the system's question it is not voice's.
+            if stage == "asking" || stage == "asked for" {
+                continue;
+            }
+            cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+            if stage == "finishing" {
+                talk_run(&view, "voice.toggle", false, cx);
+            }
+            talk_with_modifiers("enter", cx);
+            assert_eq!(phase(), Phase::Finishing, "{why}, Enter");
+            let_go(cx);
+            assert!(phase() == Phase::Finishing && !talk_again(&view, cx), "{why}, Enter, let go");
+            crate::voice::cancel();
+            talk_feed(&view, Update::Text("words".into()), cx);
+            talk_later(300, cx);
+            assert_eq!((talk_sent(&view, "a", cx), phase()), (vec!["words ".to_owned(), "\r".to_owned()], Phase::Idle), "{why}");
+        }
+        // Letting go leaves the system's question be; a press takes it back.
+        cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+        talk_feed(&view, Update::Asking, cx);
+        let_go(cx);
+        assert_eq!((phase(), talk_strip(&view, cx).as_deref()), (Phase::Listening, Some("there/a")), "{mode:?}, asking");
+        cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+        assert_eq!((phase(), talk_strip(&view, cx)), (Phase::Idle, None), "{mode:?}, asking");
+        let_go(cx);
+        assert_eq!(phase(), Phase::Idle, "{mode:?}, asking");
+        // Turned off with the keys down.
+        cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.voice.enabled = false, window, cx)));
+        talk_tick(cx);
+        let_go(cx);
+        assert_eq!((phase(), talk_strip(&view, cx), talk_toasts(&view, cx)), (Phase::Idle, None, 0), "{mode:?}, off");
+        voice_is_set_up(&view, cx);
+        talk_mode(&view, mode, cx);
+    }
+}
+
+#[test]
+fn whatever_keys_and_news_come_in_a_row_the_voice_bar_tells_what_is_so() {
+    in_own_process_with_a_silent_voice("voice_random_walk");
+}
+
+#[gpui::test]
+fn voice_random_walk(cx: &mut gpui::TestAppContext) {
+    use crate::voice::shortcut::Mode;
+    use crate::voice::{DEFAULT_SHORTCUT, Phase, Update, phase};
+    if !running_alone("voice_random_walk") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    let mut random = 0x9E37_79B9_7F4A_7C15u64;
+    let mut pick = |n: u64| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random % n
+    };
+    for mode in [Mode::Toggle, Mode::Hold, Mode::Auto] {
+        talk_mode(&view, mode, cx);
+        talk_focus(&view, "a", cx);
+        let (mut down, mut active, mut starts) = (false, true, 0);
+        let mut trail = Vec::new();
+        for _ in 0..600 {
+            let (before, again) = (phase(), talk_again(&view, cx));
+            let what = ["press", "press", "press", "let go", "let go", "modifier first", "escape", "enter", "words", "words", "fails", "leave", "come back", "a", "b", "wait"][pick(16) as usize];
+            match what {
+                "press" if !down && active => {
+                    cx.simulate_keystrokes(DEFAULT_SHORTCUT);
+                    talk_held(&view, pick(2) == 0, cx);
+                    down = true;
+                }
+                "let go" if down => {
+                    talk_key_up("m", cx);
+                    cx.simulate_modifiers_change(gpui::Modifiers::default());
+                    down = false;
+                }
+                "modifier first" if down => {
+                    cx.simulate_modifiers_change(gpui::Modifiers { shift: true, ..Default::default() });
+                    talk_key_up("m", cx);
+                    down = false;
+                }
+                "escape" | "enter" if active => {
+                    if down {
+                        talk_with_modifiers(what, cx);
+                    } else {
+                        cx.simulate_keystrokes(what);
+                        talk_enter_up(cx);
+                    }
+                }
+                "words" if before == Phase::Finishing => {
+                    crate::voice::cancel();
+                    talk_feed(&view, Update::Text("words".into()), cx);
+                }
+                "fails" if before != Phase::Idle => {
+                    crate::voice::cancel();
+                    talk_feed(&view, Update::Failed { reason: "It failed".into(), text: String::new() }, cx);
+                }
+                "leave" if active && pick(3) == 0 => {
+                    cx.deactivate_window();
+                    active = false;
+                }
+                "come back" if !active => {
+                    cx.update(|window, _| window.activate_window());
+                    cx.run_until_parked();
+                    active = true;
+                }
+                "a" | "b" => talk_focus(&view, what, cx),
+                "wait" => talk_later(pick(1000), cx),
+                _ => continue,
+            }
+            trail.push(what);
+            let why = format!("{mode:?}: {:?}", &trail[trail.len().saturating_sub(12)..]);
+            let now = phase();
+            if before != Phase::Listening && now == Phase::Listening {
+                starts += 1;
+                assert!((what == "press" && before == Phase::Idle) || (again && matches!(what, "words" | "fails")), "{why}: it starts by itself");
+            }
+            let toasts = talk_toasts(&view, cx);
+            // Where voice does not take it, Enter with the modifiers is pane.zoom on macOS, which has its own toast.
+            if !(cfg!(target_os = "macos") && what == "enter" && down) {
+                assert_eq!(toasts, usize::from(what == "fails"), "{why}: toasts");
+            }
+            assert_eq!(view.read_with(cx, |this, _| this.talk.keys.remembers()), talk_again(&view, cx), "{why}: what the bar says of the next");
+            assert!(!talk_again(&view, cx) || now == Phase::Finishing, "{why}: {now:?}");
+            assert_eq!(talk_strip(&view, cx).is_some(), now != Phase::Idle, "{why}: {now:?}, the bar");
+            assert!(active || now != Phase::Listening, "{why}: listens without the window");
+            if !down {
+                assert!(view.read_with(cx, |this, _| this.talk.held.is_none() && this.talk.keys.held_in().is_none()), "{why}: still held");
+                assert!(mode != Mode::Hold || (now != Phase::Listening && !talk_again(&view, cx)), "{why}: records with the keys up");
+            }
+            if mode == Mode::Toggle && matches!(what, "let go" | "modifier first") {
+                assert_eq!((now, talk_again(&view, cx)), (before, again), "{why}: a release changed something");
+            }
+        }
+        assert!(starts > 20, "{mode:?}: only {starts} recordings");
+        // Clean for the next mode.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        talk_key_up("m", cx);
+        crate::voice::cancel();
+        talk_tick(cx);
+        talk_toasts(&view, cx);
+    }
 }

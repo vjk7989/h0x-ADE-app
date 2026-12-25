@@ -1,20 +1,19 @@
-//! Voice typing in the window: the shortcut's hold and tap, the strip that shows
+//! Voice typing in the window: the shortcut, the strip that shows
 //! a recording, and where its text goes (VADR-12, 14, 15, 16).
 //! Nothing said here is logged or saved.
 
 use super::*;
 use super::movable::{VOICE_BAR, remember_voice, voice_place};
+use crate::voice::shortcut::{BOUNCE, Do, Input, Mode, Shortcut};
 use crate::voice::{self, Phase, Update};
 
-/// A shortcut held this long ends the recording when let go; sooner, it was a tap.
-const HOLD: Duration = Duration::from_millis(400);
 /// The wave's bars (VADR-20), and their smallest and largest height.
 const BARS: usize = 5;
 const BAR_LOW: f32 = 5.0;
 const BAR_HIGH: f32 = 28.0;
 /// A level clearly above a quiet room's: something is being said.
 const HEARD: f32 = 0.08;
-/// How long the model may load unremarked, and the least time the remark then stays.
+/// How long the microphone may take, and the model load, unremarked; the least time the latter's remark then stays.
 const LOADING: Duration = Duration::from_millis(500);
 /// Sound that brings no words for this long was not speech: a cough, a knock.
 const WORDLESS: Duration = Duration::from_secs(3);
@@ -39,8 +38,14 @@ pub(super) struct Talk {
     fade: Option<Task<()>>,
     /// Where the bar was dragged to, as shares of the free room; read from windows.json as a recording begins.
     pub(super) place: Option<Point<f32>>,
-    /// The shortcut, while it is still down.
+    /// The shortcut as last pressed, until its key comes up: its repeats are told by it,
+    /// and Enter and Esc with its modifiers still down are voice's too.
     pub(super) held: Option<Held>,
+    /// What presses and releases of it do (VADR-34), and when the last key press arrived.
+    pub(super) keys: Shortcut,
+    struck: Instant,
+    /// Asked for while the last words were coming: the terminal the next recording is for.
+    next: Option<String>,
     pub(super) strip: Option<Strip>,
     /// The system's microphone question is up: the recording waits for the answer.
     pub(super) asking: bool,
@@ -58,6 +63,8 @@ pub(super) struct Talk {
     /// loaded, since when that is remarked on, and when sound not yet in the words was last heard.
     started: Instant,
     levelled: bool,
+    /// The microphone has been remarked on: no sound has come for a while.
+    silent: bool,
     ready: bool,
     preparing: Option<Instant>,
     unworded: Option<Instant>,
@@ -79,20 +86,15 @@ pub(super) enum Strip {
 pub(super) struct Held {
     pub(super) key: String,
     pub(super) modifiers: Modifiers,
-    pub(super) since: Instant,
 }
 
 impl Held {
-    /// `None`: still down. Else it was let go (its key up, or one of its
-    /// modifiers gone), and whether it was held long enough to end the recording.
-    pub(super) fn let_go(&self, key_up: Option<&str>, down: Modifiers, now: Instant) -> Option<bool> {
+    /// `None`: still down. Else it was let go: by its key (true), or first by one of its modifiers.
+    pub(super) fn let_go(&self, key_up: Option<&str>, down: Modifiers) -> Option<bool> {
         let had = self.modifiers;
-        let let_go = key_up.is_some_and(|key| key.eq_ignore_ascii_case(&self.key))
-            || (had.control && !down.control)
-            || (had.alt && !down.alt)
-            || (had.shift && !down.shift)
-            || (had.platform && !down.platform);
-        let_go.then(|| now.duration_since(self.since) >= HOLD)
+        let by_key = key_up.is_some_and(|key| key.eq_ignore_ascii_case(&self.key));
+        let lifted = (had.control && !down.control) || (had.alt && !down.alt) || (had.shift && !down.shift) || (had.platform && !down.platform);
+        (by_key || lifted).then_some(by_key)
     }
 }
 
@@ -170,11 +172,14 @@ fn share(at: Pixels, free: Pixels, was: f32) -> f32 {
     if free > Pixels::ZERO { (at / free).clamp(0.0, 1.0) } else { was }
 }
 
+/// X11 repeats a held key as release and press.
+const BOUNCES: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+
 /// Whether a press of a key that is down already is its repeat. macOS keeps back the
 /// key-up of a key let go while Cmd is down, so there a press that is no repeat is a new
-/// one. X11 does not tell them apart, but lets every key-up through.
+/// one. X11 does not tell them apart, but lets every key-up through; Wayland marks them.
 fn repeats(window: &Window) -> bool {
-    window.key_is_held() || cfg!(any(target_os = "linux", target_os = "freebsd"))
+    window.key_is_held() || BOUNCES
 }
 
 fn runs_voice(action: &dyn Action) -> bool {
@@ -199,34 +204,45 @@ impl Talk {
         let observe = after.observe_keystrokes(move |ev, window, cx| {
             if window.window_handle() == here && ev.action.as_deref().is_some_and(runs_voice) {
                 let _ = me.update(cx, |this, _| {
-                    this.talk.held.get_or_insert_with(|| Held { key: ev.keystroke.key.clone(), modifiers: ev.keystroke.modifiers, since: Instant::now() });
+                    this.talk.held = Some(Held { key: ev.keystroke.key.clone(), modifiers: ev.keystroke.modifiers });
                 });
             }
         });
         // It never listens while another program has the keyboard.
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                (this.talk.held, this.talk.enter_down) = (None, false);
+                this.voice_feed(Input::Unfocused, Instant::now());
+                (this.talk.held, this.talk.enter_down, this.talk.next) = (None, false, None);
                 // The system's question takes the keyboard: hear of it before stopping.
                 this.voice_poll(window, cx);
                 this.voice_stop(cx);
             }
         });
-        Talk { shown: None, leaving: None, fade: None, place: None, held: None, strip: None, asking: false, submit: None, hand_since: Instant::now(), spoke_at: None, enter_down: false, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
+        Talk { shown: None, leaving: None, fade: None, place: None, held: None, keys: Shortcut::new(BOUNCES), struck: Instant::now(), next: None, silent: false, strip: None, asking: false, submit: None, hand_since: Instant::now(), spoke_at: None, enter_down: false, aimed: false, started: Instant::now(), levelled: false, ready: false, preparing: None, unworded: None, wave: [BAR_LOW; BARS], frames: 0, timer: None, _keys: [intercept, observe, activation] }
     }
 }
 
 impl AppWindow {
     /// Whether voice typing uses this key up, so nothing else may get it.
     fn voice_takes_key(&mut self, key: &Keystroke, window: &Window, cx: &mut Context<Self>) -> bool {
+        // Before anything else: how long a key was down goes by when it arrived.
+        self.talk.struck = Instant::now();
+        // A repeat the system marks as one is never a press.
+        let marked = window.key_is_held();
         // The held shortcut repeating.
         if let Some(held) = &self.talk.held
             && held.key.eq_ignore_ascii_case(&key.key)
         {
-            if !held.modifiers.platform || repeats(window) {
+            // X11 marks none: there the press comes through, to say whether it was let go.
+            if marked || (!BOUNCES && !held.modifiers.platform) {
+                self.voice_feed(Input::Repeat, self.talk.struck);
                 return true;
             }
             self.talk.held = None;
+        }
+        // Nor after the hold was forgotten, as when the window was left.
+        if marked && cx.key_bindings().borrow().bindings_for_input(std::slice::from_ref(key), &window.context_stack()).0.first().is_some_and(|b| runs_voice(b.action())) {
+            return true;
         }
         if key.key == "enter" {
             return self.voice_takes_enter(key.modifiers, window, cx);
@@ -235,8 +251,13 @@ impl AppWindow {
         if key.key != "escape" || (key.modifiers.modified() && self.talk.held.is_none()) || voice::phase() == Phase::Idle {
             return false;
         }
-        voice::cancel();
-        self.talk.strip = None;
+        // First the recording asked for next, not the one still finishing.
+        if self.voice_feed(Input::Escape, self.talk.struck) == Do::Forget {
+            self.talk.next = None;
+        } else {
+            voice::cancel();
+            self.talk.strip = None;
+        }
         cx.notify();
         true
     }
@@ -258,7 +279,9 @@ impl AppWindow {
             return false;
         }
         (self.talk.submit, self.talk.enter_down) = (Some(Instant::now()), true);
-        self.voice_stop(cx);
+        if self.voice_feed(Input::Enter, self.talk.struck) == Do::Stop {
+            self.voice_stop(cx);
+        }
         cx.notify();
         true
     }
@@ -269,16 +292,44 @@ impl AppWindow {
         self.terms.values().find(|t| t.address == *address && t.focus.is_focused(window)).map(|t| &t.view)
     }
 
+    /// The shortcut's machine, told how the recording stands and then `input`.
+    fn voice_feed(&mut self, input: Input, at: Instant) -> Do {
+        self.talk.keys.feed(Input::Phase(voice::phase()), at);
+        self.talk.keys.feed(input, at)
+    }
+
     /// A key came up, or the modifiers changed to `down`.
     pub(super) fn voice_let_go(&mut self, key_up: Option<&str>, down: Modifiers, cx: &mut Context<Self>) {
+        let at = Instant::now();
         if key_up == Some("enter") {
             self.talk.enter_down = false;
         }
-        let Some(ends) = self.talk.held.as_ref().and_then(|held| held.let_go(key_up, down, Instant::now())) else { return };
+        let Some(by_key) = self.talk.held.as_ref().and_then(|held| held.let_go(key_up, down)) else { return };
         self.talk.held = None;
         cx.notify();
-        if ends {
-            self.voice_stop(cx);
+        let done = self.voice_feed(if by_key { Input::Release } else { Input::ModifierUp }, at);
+        self.voice_released(done, cx);
+        if by_key && BOUNCES {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BOUNCE).await;
+                let _ = this.update(cx, |this, cx| {
+                    let done = this.voice_feed(Input::Tick, at + BOUNCE);
+                    this.voice_released(done, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Does what letting go of the shortcut came to.
+    fn voice_released(&mut self, done: Do, cx: &mut Context<Self>) {
+        match done {
+            Do::Stop => self.voice_stop(cx),
+            Do::Forget => {
+                self.talk.next = None;
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -289,46 +340,98 @@ impl AppWindow {
         }
     }
 
+    /// The shortcut was pressed, or its command ran.
     pub(super) fn voice_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
-        match voice::phase() {
-            Phase::Listening if self.talk.asking => {
+        let at = self.talk.struck;
+        // The machine first: a press that is only X11's repeat looks for no terminal.
+        match self.voice_feed(Input::Press(settings::get().voice.mode), at) {
+            Do::Start => {
+                let address = self.voice_target(window)?;
+                self.voice_begin(address, window, cx)?;
+            }
+            // The system's question is up: the press takes the recording back.
+            Do::Stop if self.talk.asking => {
                 voice::cancel();
                 self.talk.strip = None;
-                cx.notify();
             }
-            Phase::Listening => self.voice_stop(cx),
-            Phase::Finishing => {}
-            Phase::Idle => {
-                let settings = settings::get();
-                if !settings.voice.enabled {
-                    return Err("Voice typing is off: turn it on in Settings > 0x Modes.".into());
+            Do::Stop => self.voice_stop(cx),
+            Do::Remember => match self.voice_target(window) {
+                Ok(address) => self.talk.next = Some(address),
+                // Without a terminal nothing is asked for.
+                Err(why) => {
+                    self.voice_feed(Input::Escape, at);
+                    return Err(why);
                 }
-                let address = window
-                    .is_window_active()
-                    // Not its find field: what is said there is not for the shell.
-                    .then(|| self.terms.values().find(|t| t.focus.is_focused(window)))
-                    .flatten()
-                    .map(|t| t.address.clone())
-                    .ok_or("Click into a terminal first, then start voice typing.")?;
-                voice::start(settings.voice.model.as_deref())?;
-                self.talk.place = voice_place();
-                (self.talk.hand_since, self.talk.spoke_at) = (Instant::now(), None);
-                self.talk.strip = Some(Strip::Live { address, level: 0.0, committed: String::new(), tentative: String::new(), typed: (0, 0) });
-                (self.talk.wave, self.talk.frames, self.talk.asking, self.talk.submit, self.talk.aimed) = ([BAR_LOW; BARS], 0, false, None, true);
-                (self.talk.started, self.talk.levelled, self.talk.ready, self.talk.preparing, self.talk.unworded) = (cx.background_executor().now(), false, false, None, None);
-                // It draws the wave too, about 30 times a second, and ends with the recording.
-                self.talk.timer = Some(cx.spawn_in(window, async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(Duration::from_millis(33)).await;
-                        if !this.update_in(cx, |this, window, cx| this.voice_poll(window, cx)).unwrap_or(false) {
-                            break;
-                        }
-                    }
-                }));
-                cx.notify();
-            }
+            },
+            Do::Forget => self.talk.next = None,
+            Do::Nothing => {}
         }
+        cx.notify();
         Ok(())
+    }
+
+    /// Says why, in place of a failure still showing: quick presses do not stack them.
+    pub(super) fn voice_failed(&mut self, why: &str, window: &mut Window, cx: &mut Context<Self>) {
+        const ID: &str = "voice-failed";
+        self.remove_overlay(ID, window, cx);
+        let spec = serde_json::json!({"kind": "toast", "notification": {"title": "Voice typing", "body": why, "level": "error"}});
+        self.open_overlay(ID.into(), spec, window, cx);
+    }
+
+    /// The terminal a recording started now would be for, or why none can.
+    fn voice_target(&self, window: &Window) -> Result<String, String> {
+        if !settings::get().voice.enabled {
+            return Err("Voice typing is off: turn it on in Settings > 0x Modes.".into());
+        }
+        window
+            .is_window_active()
+            // Not its find field: what is said there is not for the shell.
+            .then(|| self.terms.values().find(|t| t.focus.is_focused(window)))
+            .flatten()
+            .map(|t| t.address.clone())
+            .ok_or_else(|| "Click into a terminal first, then start voice typing.".into())
+    }
+
+    /// Starts listening for the terminal at `address`.
+    fn voice_begin(&mut self, address: String, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        voice::start(settings::get().voice.model.as_deref())?;
+        // One asked for is this one, or was cancelled with the recording before.
+        self.talk.next = None;
+        self.talk.place = voice_place();
+        (self.talk.hand_since, self.talk.spoke_at) = (Instant::now(), None);
+        self.talk.strip = Some(Strip::Live { address, level: 0.0, committed: String::new(), tentative: String::new(), typed: (0, 0) });
+        (self.talk.wave, self.talk.frames, self.talk.asking, self.talk.submit, self.talk.aimed) = ([BAR_LOW; BARS], 0, false, None, true);
+        (self.talk.started, self.talk.levelled, self.talk.silent, self.talk.ready, self.talk.preparing, self.talk.unworded) = (cx.background_executor().now(), false, false, false, None, None);
+        // It draws the wave too, about 30 times a second, and ends with the recording.
+        self.talk.timer = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                if !this.update_in(cx, |this, window, cx| this.voice_poll(window, cx)).unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+        Ok(())
+    }
+
+    /// Begins the recording asked for while the last one was finishing, or says why not.
+    fn voice_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.talk.keys.feed(Input::Phase(voice::phase()), Instant::now()) != Do::Start {
+            return;
+        }
+        let Some(address) = self.talk.next.take() else { return };
+        let begun = if !self.terms.values().any(|t| t.address == address && t.view.read(cx).takes_input()) {
+            Err("Voice typing did not start again: that terminal is gone.".into())
+        } else if self.talk.strip.is_some() {
+            // Words that still wait to be copied are not written over.
+            Err("Voice typing did not start again: copy the words that were not typed first.".into())
+        } else {
+            self.voice_begin(address, window, cx)
+        };
+        if let Err(why) = begun {
+            self.voice_failed(&why, window, cx);
+        }
     }
 
     /// Takes what the recording has to tell; whether there is more to come.
@@ -350,6 +453,10 @@ impl AppWindow {
                 cx.notify();
             }
             let now = cx.background_executor().now();
+            if !self.talk.levelled && !self.talk.silent && now.duration_since(self.talk.started) >= LOADING {
+                self.talk.silent = true;
+                cx.notify();
+            }
             let preparing = match self.talk.preparing {
                 Some(shown) => (!self.talk.ready || now.duration_since(shown) < LOADING).then_some(shown),
                 None => (!self.talk.ready && self.talk.levelled && now.duration_since(self.talk.started) >= LOADING).then_some(now),
@@ -366,6 +473,8 @@ impl AppWindow {
             return true;
         }
         // Cancelled from elsewhere (model deleted, voice turned off).
+        self.talk.keys.feed(Input::Escape, Instant::now());
+        self.talk.next = None;
         if matches!(self.talk.strip, Some(Strip::Live { .. })) {
             self.talk.strip = None;
             cx.notify();
@@ -429,7 +538,12 @@ impl AppWindow {
                 cx.notify();
                 let keys = settings::get().voice.shortcut.clone();
                 let shortcut = voice::shortcut(&keys).map_or(keys, |stroke| voice::label(&stroke));
-                self.layout_notice("Voice typing", &format!("The microphone is ready. Hold or tap {shortcut} and talk."), window, cx);
+                let how = match settings::get().voice.mode {
+                    Mode::Toggle => format!("Press {shortcut} to start and again to stop."),
+                    Mode::Hold => format!("Hold {shortcut} while you talk."),
+                    Mode::Auto => format!("Hold or tap {shortcut} and talk."),
+                };
+                self.layout_notice("Voice typing", &format!("The microphone is ready. {how}"), window, cx);
             }
             // The wave's next frame shows it.
             Update::Level(heard) => {
@@ -449,10 +563,14 @@ impl AppWindow {
                 cx.notify();
                 self.voice_type_phrase(cx);
             }
-            Update::Text(text) => self.voice_deliver(&text, self.talk.submit, cx),
+            Update::Text(text) => {
+                self.voice_deliver(&text, self.talk.submit, cx);
+                self.voice_next(window, cx);
+            }
             Update::Failed { reason, text } => {
                 self.voice_deliver(&text, None, cx);
-                self.error_toast("Voice typing", &reason, window, cx);
+                self.voice_failed(&reason, window, cx);
+                self.voice_next(window, cx);
             }
         }
     }
@@ -542,6 +660,7 @@ impl AppWindow {
                     (true, _) => "Your Mac is asking to use the microphone. Choose Allow.",
                     // The dots stand for "...".
                     (false, true) => "Finishing",
+                    (false, false) if self.talk.silent && !self.talk.levelled => "Starting the microphone",
                     (false, false) if self.talk.preparing.is_some() => "Getting ready, keep talking",
                     (false, false) => "Listening",
                 };
@@ -555,14 +674,16 @@ impl AppWindow {
                 };
                 // With the shortcut down, Esc comes with its modifiers: Ctrl+Shift+Esc is Windows' Task Manager.
                 let held = self.talk.held.is_some();
+                let lets_go = held && self.talk.keys.held_in().is_some_and(|mode| mode != Mode::Toggle);
                 let hint = match (asking, finishing) {
                     (true, _) => "Esc cancels",
+                    _ if self.talk.next.is_some() => "Then listening again · Esc takes that back",
                     _ if self.talk.submit.is_some() && held => "Sending...",
                     _ if self.talk.submit.is_some() => "Sending... · Esc cancels",
-                    (false, false) if held && !self.talk.aimed => "Let go to finish",
-                    (false, false) if held => "Let go to finish · Enter sends",
-                    (false, true) if held && !said.is_empty() => "Finishing... · Let go to finish",
-                    (false, true) if held => "Let go to finish",
+                    (false, false) if lets_go && !self.talk.aimed => "Let go to finish",
+                    (false, false) if lets_go => "Let go to finish · Enter sends",
+                    (false, true) if lets_go && !said.is_empty() => "Finishing... · Let go to finish",
+                    (false, true) if lets_go => "Let go to finish",
                     (false, true) if !said.is_empty() && !self.talk.aimed => "Finishing... · Esc cancels",
                     (false, true) if !said.is_empty() => "Finishing... · Enter sends · Esc cancels",
                     _ if !self.talk.aimed => "Esc cancels",

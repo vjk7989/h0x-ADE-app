@@ -394,7 +394,7 @@ mod tests {
     }
 
     fn set_voice(enabled: bool, shortcut: &str) {
-        let voice = crate::settings::Voice { enabled, shortcut: shortcut.into(), model: None };
+        let voice = crate::settings::Voice { enabled, shortcut: shortcut.into(), mode: Default::default(), model: None };
         crate::settings::set(crate::settings::Settings { voice, ..Default::default() });
     }
 

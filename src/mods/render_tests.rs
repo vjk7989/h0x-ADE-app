@@ -14320,10 +14320,12 @@ fn settings_voice_off_draws_the_shortcut_and_models_and_no_switch(cx: &mut TestA
     let ids = |tree: &str| tree.lines().filter_map(|l| l.split(":id[Str(\"").nth(1)?.split('"').next().map(str::to_owned)).collect::<Vec<_>>();
     let tree = describe_voice_with(cx, &staged, set.clone(), json!({"models": models, "shortcut": "Alt+F8", "problem": "Alt+F8 is already used."}), "");
     assert_eq!(ids(&tree), ["st-voice-page", "st-voice-modes", "st-voice-shortcut", "st-voice-reset", "st-voice-edit",
+        "st-voice-mode", "st-voice-mode-toggle", "st-voice-mode-hold", "st-voice-mode-auto",
         "st-voice-model-none", "st-voice-download-none", "st-voice-model-downloading", "st-voice-cancel-downloading",
         "st-voice-model-ready", "st-voice-used-ready", "st-voice-delete-ready", "st-voice-model-failed", "st-voice-retry-failed"], "{tree}");
     let tree = describe_voice_with(cx, &staged, set, json!({"models": [], "shortcut": "Alt+F8", "problem": null}), "");
-    assert_eq!(ids(&tree), ["st-voice-page", "st-voice-modes", "st-voice-shortcut", "st-voice-reset", "st-voice-edit"], "{tree}");
+    assert_eq!(ids(&tree), ["st-voice-page", "st-voice-modes", "st-voice-shortcut", "st-voice-reset", "st-voice-edit",
+        "st-voice-mode", "st-voice-mode-toggle", "st-voice-mode-hold", "st-voice-mode-auto"], "{tree}");
     assert!(!tree.contains("MODELS"), "no heading over nothing: {tree}");
 }
 

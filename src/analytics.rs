@@ -171,7 +171,7 @@ fn now_ms() -> u64 {
 }
 
 /// `2026-11-13T09:30:00.123Z` for Unix milliseconds.
-fn iso8601(ms: u64) -> String {
+pub(crate) fn iso8601(ms: u64) -> String {
     let (secs, milli) = (ms / 1000, ms % 1000);
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).

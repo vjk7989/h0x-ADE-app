@@ -19,6 +19,12 @@ const saveVoice = (page, edit, cx) => page.change((p) => {
   edit(p.voice);
 }, cx);
 
+const MODES = [
+  ["toggle", "Toggle: press to start, press again to stop."],
+  ["hold", "Hold to talk: talk while you hold it, let go to stop."],
+  ["auto", "Automatic: hold and let go, or tap to start and tap to stop."],
+];
+
 const tabButton = (page, t, id, label, onClick, kind) =>
   page.button(t, id, label, onClick, null, kind).tab_index(0).focus((s) => s.border_color(t.accent));
 
@@ -101,7 +107,8 @@ function modelDropDown(page, t, models, chosen, label) {
       page.picking = open ? null : "voice"; // the focus stays: Tab goes on into the list
       cx.notify();
     })
-    .child(div().flex_1().min_w(0).truncate().tooltip(label).text_size(13.5).text_color(t.foreground).child(label))
+    // No tooltip over the open list.
+    .child(div().flex_1().min_w(0).truncate().when(!open, (el) => el.tooltip(label)).text_size(13.5).text_color(t.foreground).child(label))
     .child(svg("frame/settings/chevrons-up-down.svg").size(14).flex_none().text_color(t.muted));
   const status = { none: "Not downloaded", downloading: "Downloading", ready: "Downloaded", failed: "Download failed" };
   const item = (m) =>
@@ -193,7 +200,7 @@ export class VoicePage extends View {
     const note = (text) => div().text_color(t.blocked).child(text);
     const about = v_flex().gap(3)
       .child(div().child(editing ? "Press the new keys, or Esc to cancel." : info.shortcut))
-      .child(div().child("Press it to start and again to stop, or hold it while you talk. Words are typed into the terminal you started in each time you pause; press Enter to stop and send them."))
+      .child(div().child("Words are typed into the terminal you started in each time you pause; press Enter to stop and send them."))
       .when(Boolean(this.refusal), (el) => el.child(note(this.refusal)))
       .when(Boolean(info.problem), (el) => el.child(note(info.problem)));
     const controls = h_flex().gap(8)
@@ -223,6 +230,17 @@ export class VoicePage extends View {
           this.stop(cx);
           this.save((v) => (v.shortcut = e.keystroke), cx);
         }));
+  }
+
+  modeRow(t, set) {
+    const now = set.mode ?? "toggle";
+    const choices = v_flex().gap(2).children(MODES.map(([value, label]) =>
+      h_flex().id(`st-voice-mode-${value}`).gap(8).py(4).px(6).items_center().rounded(6).border_1().cursor_pointer()
+        .tab_index(0).focus((s) => s.border_color(t.accent))
+        .on_click((_e, cx) => this.save((v) => (v.mode = value), cx))
+        .child(div().flex_none().text_color(now === value ? t.accent : t.muted).child(now === value ? "\u25c9" : "\u25cb"))
+        .child(div().text_size(13.5).text_color(t.foreground).child(label))));
+    return this.page().row(t, "Shortcut mode", choices, h_flex()).id("st-voice-mode");
   }
 
   modelRow(t, m, chosen) {
@@ -287,6 +305,7 @@ export class VoicePage extends View {
         this.button(t, "st-voice-modes", "Open 0x Modes", () => run("app.settings", { section: "modes" })),
       ))
       .child(this.shortcutRow(t, set, info))
+      .child(this.modeRow(t, set))
       .when(on && !info.models.some((m) => m.state === "ready"), (el) => el.child(div().pt(12).text_size(12.5).text_color(t.foreground).child("Download a model first: voice typing needs one.")))
       .when(info.models.length > 0, (el) => el.child(div().pt(12).child(page.heading(t, "Models"))))
       .children(info.models.map((m) => this.modelRow(t, m, set.model === m.id)));
