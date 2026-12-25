@@ -3277,7 +3277,13 @@ fn voice_own_shortcut(cx: &mut gpui::TestAppContext) {
         talk_sent(&view, "a", cx);
         let stroke = gpui::Keystroke::parse(keys).unwrap();
         let down = |is_held: bool, cx: &mut gpui::VisualTestContext| cx.simulate_event(gpui::KeyDownEvent { keystroke: stroke.clone(), is_held, prefer_character_input: false });
-        let up = |cx: &mut gpui::VisualTestContext| cx.simulate_event(gpui::KeyUpEvent { keystroke: stroke.clone() });
+        let up = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(gpui::KeyUpEvent { keystroke: stroke.clone() });
+            // On X11 a press at once after it is a repeat.
+            if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+                talk_later(crate::voice::shortcut::BOUNCE.as_millis() as u64, cx);
+            }
+        };
         // Press, press, with no time between them and the modifiers down all along: one starts, one stops.
         for now in [Phase::Listening, Phase::Finishing] {
             down(false, cx);

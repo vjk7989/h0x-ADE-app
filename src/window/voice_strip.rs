@@ -172,7 +172,7 @@ fn share(at: Pixels, free: Pixels, was: f32) -> f32 {
     if free > Pixels::ZERO { (at / free).clamp(0.0, 1.0) } else { was }
 }
 
-/// X11 repeats a held key as release and press.
+/// X11 repeats a held key as presses alone, or as release and press.
 const BOUNCES: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
 
 /// Whether a press of a key that is down already is its repeat. macOS keeps back the
@@ -233,8 +233,8 @@ impl AppWindow {
         if let Some(held) = &self.talk.held
             && held.key.eq_ignore_ascii_case(&key.key)
         {
-            // X11 marks none: there the press comes through, to say whether it was let go.
-            if marked || (!BOUNCES && !held.modifiers.platform) {
+            // X11 marks none, but no key-up is lost there: still down, it is a repeat.
+            if marked || BOUNCES || !held.modifiers.platform {
                 self.voice_feed(Input::Repeat, self.talk.struck);
                 return true;
             }
