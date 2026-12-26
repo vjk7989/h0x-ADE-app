@@ -58,6 +58,14 @@ Name: "{userprograms}\HyperOx"; Filename: "{app}\h0x-ade.exe"; WorkingDir: "{%US
 [Run]
 Filename: "{app}\h0x-ade.exe"; Description: "Launch HyperOx"; Flags: nowait postinstall skipifsilent
 
+; What the app's own updates keep beside the install folder.
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}.previous"
+Type: filesandordirs; Name: "{app}.new"
+Type: filesandordirs; Name: "{app}.download"
+Type: filesandordirs; Name: "{app}.failed-*"
+Type: files; Name: "{app}.new.json"
+
 [Code]
 const
   EnvKey = 'Environment';

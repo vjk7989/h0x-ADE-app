@@ -463,6 +463,18 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     assert_eq!(spaces(&world).len(), count, "{world:#}");
     assert!(active(&world).is_some_and(|s| names(s["folder"].as_str().unwrap(), &a)), "{world:#}");
 
+    // Started by the update's relaunch helper, whose hidden console looks like a shell: raised only, no line.
+    let mut relaunched = in_shell(&env, &c);
+    relaunched.env("H0X_ADE_RELAUNCHED", "1");
+    let mut relaunched = Launch::start(relaunched);
+    let status = relaunched.wait(90).expect("the relaunched app did not exit");
+    assert!(status.success(), "{status:?}: {}", relaunched.output());
+    assert!(terminal_lines(&relaunched.output()).is_empty(), "nothing is printed: {:?}", relaunched.output());
+    std::thread::sleep(Duration::from_secs(3));
+    let world = env.ls().expect("the window answers ls");
+    assert!(local_spaces_in(&world, &c).is_empty(), "{world:#}");
+    assert_eq!(spaces(&world).len(), count, "{world:#}");
+
     // For a person to look at, not an assertion: the To-do panel opened by its key's command
     // (Ctrl/Cmd+Shift+J), saved where CI uploads it with the Info page below.
     let todo_shot = std::env::var_os("RUNNER_TEMP").map(PathBuf::from).unwrap_or_else(|| root.clone()).join("todo-panel.png");

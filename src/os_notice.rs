@@ -80,7 +80,8 @@ mod shortcut {
         Retarget,
     }
 
-    /// A run with its own home (dev, tests) must not touch the person's real Start menu.
+    /// A run with its own home (dev, tests) must not touch the person's real Start menu
+    /// or the toast's registry key.
     pub fn isolated(home: Option<&std::ffi::OsStr>) -> bool {
         home.is_some_and(|h| !h.is_empty())
     }
@@ -613,7 +614,10 @@ mod platform {
     pub fn show(title: &str, body: &str) -> io::Result<()> {
         // Never uninitialized: the windows crate caches activation factories across calls.
         winrt(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() })?;
-        register_display_name()?;
+        // The window's own notifications still create the key, with no path in it.
+        if !super::shortcut::isolated(std::env::var_os("H0X_ADE_HOME").as_deref()) {
+            register_display_name()?;
+        }
         let xml = notification_xml(title, body)?;
         let notification = winrt(ToastNotification::CreateToastNotification(&xml))?;
         let notifier = winrt(ToastNotificationManager::CreateToastNotifierWithId(
@@ -670,6 +674,16 @@ mod tests {
     use super::{args_for_notify_send, args_for_osascript};
 
     const ODD: &str = "/tmp/it's \"quoted\" & <x> $(rm -rf ~) `id` \u{65e5}";
+
+    /// Showing a toast or writing the key would touch the person's desktop, so the guard is read
+    /// here; `an_isolated_home_leaves_the_start_menu_alone` checks what counts as set.
+    #[test]
+    fn a_toast_from_an_isolated_home_does_not_write_the_registry_key() {
+        let source = include_str!("os_notice.rs").split_whitespace().collect::<Vec<_>>().join(" ");
+        let windows = &source[..source.find("#[cfg(target_os = \"macos\")] mod platform {").unwrap()];
+        assert!(windows.contains("if !super::shortcut::isolated(std::env::var_os(\"H0X_ADE_HOME\").as_deref()) { register_display_name()?; }"));
+        assert_eq!(windows.matches("register_display_name()").count(), 2, "its definition and the guarded call only");
+    }
 
     #[test]
     fn osascript_gets_the_title_and_body_as_arguments_never_in_its_script() {
