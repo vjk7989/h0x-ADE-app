@@ -202,7 +202,7 @@ jobs:
           # checked by the downloaded h0x-core itself (trust on first use, as
           # a first install.ps1 run does).
           core=$(tr -d '[:space:]' < distribution/core-version)
-          base="https://github.com/vjk7989/h0x-ADE-core/releases/download/v$core"
+          base="https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v$core"
           mkdir -p dist/core-dl dist/h0x-core
           curl -fsSL --proto '=https' "$base/manifest.json" -o dist/core-dl/manifest.json
           read -r url sha < <(python -c "import json;t=json.load(open('dist/core-dl/manifest.json'))['targets']['windows-x86_64'];print(t['url'],t['sha256'])" | tr -d '\r')
@@ -358,7 +358,7 @@ jobs:
           merge-multiple: true
       - name: Manifest
         env:
-          H0X_ADE_RELEASES_URL: https://github.com/vjk7989/h0x-ADE-app/releases
+          H0X_ADE_RELEASES_URL: https://github.com/hyper-0x/h0x-ADE-Releases/releases
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           core=$(tr -d '[:space:]' < distribution/core-version)

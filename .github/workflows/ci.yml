@@ -246,7 +246,7 @@ jobs:
           version=$(tr -d '[:space:]' < distribution/core-version)
           dir="$RUNNER_TEMP/h0x-core-release"
           mkdir -p "$dir"
-          base="https://github.com/vjk7989/h0x-ADE-core/releases/download/v$version/${{ matrix.core }}"
+          base="https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v$version/${{ matrix.core }}"
           curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$dir/${{ matrix.core }}" "$base"
           curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$dir/${{ matrix.core }}.minisig" "$base.minisig"
           echo "H0X_E2E_CORE_ARCHIVE=$dir/${{ matrix.core }}" >> "$GITHUB_ENV"

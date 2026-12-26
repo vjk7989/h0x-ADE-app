@@ -1036,7 +1036,7 @@ export default class Settings extends View {
 
   // The Android app: a QR (dark modules on a white card, so it scans in every theme) and the same link as a button.
   mobileApp(t) {
-    const apk = "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk";
+    const apk = "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk";
     const open = () => {
       const why = openLink(apk);
       if (why) notify({ title: "Can't open the link", body: why, level: "error" });

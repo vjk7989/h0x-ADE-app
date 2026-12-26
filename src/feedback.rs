@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub const MAX_IMAGES: usize = 3;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
-const ISSUES_URL: &str = "https://github.com/vjk7989/h0x-ADE-app/issues/new";
+const ISSUES_URL: &str = "https://github.com/hyper-0x/h0x-ADE-Releases/issues/new";
 /// GitHub rejects a longer new-issue link.
 const MAX_URL: usize = 8000;
 const TRUNCATED: &str = "\n\n(truncated — paste the rest into the issue)";
@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn the_issue_link_targets_the_repo_and_carries_the_draft() {
         let url = issue_url(&draft("Tabs vanish\nafter a resize & reload", "me@x.y", 1, "person", "main"));
-        assert!(url.starts_with("https://github.com/vjk7989/h0x-ADE-app/issues/new?title=Tabs%20vanish&body="), "{url}");
+        assert!(url.starts_with("https://github.com/hyper-0x/h0x-ADE-Releases/issues/new?title=Tabs%20vanish&body="), "{url}");
         assert_eq!(url.matches('&').count(), 1, "everything else is encoded: {url}");
         assert!(url.contains("resize%20%26%20reload"), "{url}");
         assert!(url.contains("email%3A%20me%40x.y"), "{url}");
@@ -249,7 +249,7 @@ mod tests {
         let title = |url: &str| url.split_once("?title=").unwrap().1.split_once("&body=").unwrap().0.to_owned();
         // An empty draft still makes a well-formed link, with an empty title.
         let empty = issue_url(&draft("", "", 0, "person", "main"));
-        assert!(empty.starts_with("https://github.com/vjk7989/h0x-ADE-app/issues/new?title=&body="), "{empty}");
+        assert!(empty.starts_with("https://github.com/hyper-0x/h0x-ADE-Releases/issues/new?title=&body="), "{empty}");
         // 80 is kept whole; 200 is cut to 80 in the title but whole in the body.
         assert_eq!(title(&issue_url(&draft(&"a".repeat(80), "", 0, "person", "main"))), "a".repeat(80));
         let long = issue_url(&draft(&format!("{}\nsecond line", "b".repeat(200)), "", 0, "person", "main"));

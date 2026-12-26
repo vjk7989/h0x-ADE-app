@@ -18,9 +18,9 @@ use std::sync::Arc;
 
 const ICON: &[u8] = include_bytes!("../assets/icons/h0x-ade-icon.png");
 #[cfg(not(windows))]
-const APP_INSTALL: &str = "curl -fsSL https://github.com/vjk7989/h0x-ADE-app/releases/latest/download/install.sh | sh";
+const APP_INSTALL: &str = "curl -fsSL https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.sh | sh";
 #[cfg(windows)]
-const APP_INSTALL: &str = "powershell -c \"irm https://github.com/vjk7989/h0x-ADE-app/releases/latest/download/install.ps1 | iex\"";
+const APP_INSTALL: &str = "powershell -c \"irm https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.ps1 | iex\"";
 const CORE_PLACE: &str = if cfg!(windows) { r"%LOCALAPPDATA%\Programs\h0x-core" } else { "~/.local/bin" };
 
 /// What's missing before the main window can open.

@@ -13,7 +13,7 @@
 //! HyperOx.app too, so the install's shape alone can't tell.
 //!
 //! Each part reads its own signed `latest.json` (app, core and runtime each have a releases
-//! repo; the older repo is the fallback when that one fails to fetch or verify). The core is
+//! repo). The core is
 //! checked on the same clock: a newer core of the same generation is applied once no agent has
 //! worked for two minutes (also after an app update), unless a package manager owns it. Within
 //! a generation a newer core only adds. A runtime (`h0x` on PATH, not nix) updates itself the
@@ -253,22 +253,22 @@ fn verify(bytes: &[u8], sig: Option<&[u8]>, key: &str, name: &str) -> Result<(),
     }
 }
 
-/// Where a part's signed `latest.json` is read, in order: its own releases repo, then the older
-/// one. A test site (`env`) is the only source.
-fn sources(env: Option<String>, own: &str, older: &str) -> Vec<String> {
-    env.map_or_else(|| vec![own.to_owned(), older.to_owned()], |url| vec![url])
+/// Where a part's signed `latest.json` is read: its public releases repo, or a test site
+/// (`env`) instead.
+fn sources(env: Option<String>, public: &str) -> Vec<String> {
+    vec![env.unwrap_or_else(|| public.to_owned())]
 }
 
 fn releases() -> Vec<String> {
-    sources(env_url("H0X_ADE_RELEASES_URL"), "https://github.com/buckleson/h0x-ADE-Releases/releases", "https://github.com/vjk7989/h0x-ADE-app/releases")
+    sources(env_url("H0X_ADE_RELEASES_URL"), "https://github.com/hyper-0x/h0x-ADE-Releases/releases")
 }
 
 fn core_sources() -> Vec<String> {
-    sources(env_url("H0X_CORE_RELEASES_URL"), "https://github.com/buckleson/h0x-ADE-Core-Releases/releases", "https://github.com/vjk7989/h0x-ADE-core/releases")
+    sources(env_url("H0X_CORE_RELEASES_URL"), "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases")
 }
 
 fn runtime_sources() -> Vec<String> {
-    sources(env_url("H0X_RUNTIME_RELEASES_URL"), "https://github.com/buckleson/h0x-ADE-Runtime-Releases/releases", "https://github.com/vjk7989/h0x-ADE-Runtime/releases")
+    sources(env_url("H0X_RUNTIME_RELEASES_URL"), "https://github.com/hyper-0x/h0x-ADE-Runtime-Releases/releases")
 }
 
 /// `f` on each source until one works (a fetch or signature failure moves on); the first
@@ -288,7 +288,7 @@ fn first_ok<T>(sources: &[String], mut f: impl FnMut(&str) -> Result<T, String>)
 }
 
 pub(crate) fn core_releases() -> String {
-    env_url("H0X_CORE_RELEASES_URL").unwrap_or_else(|| "https://github.com/vjk7989/h0x-ADE-core/releases".into())
+    core_sources().remove(0)
 }
 
 /// What the 2-minute idle gate waits on: when an agent last worked (unix seconds; 0 = never).
@@ -3417,17 +3417,17 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             (
                 "H0X_ADE_RELEASES_URL",
                 releases as fn() -> Vec<String>,
-                vec!["https://github.com/buckleson/h0x-ADE-Releases/releases".to_owned(), "https://github.com/vjk7989/h0x-ADE-app/releases".to_owned()],
+                vec!["https://github.com/hyper-0x/h0x-ADE-Releases/releases".to_owned()],
             ),
             (
                 "H0X_RUNTIME_RELEASES_URL",
                 runtime_sources as fn() -> Vec<String>,
-                vec!["https://github.com/buckleson/h0x-ADE-Runtime-Releases/releases".to_owned(), "https://github.com/vjk7989/h0x-ADE-Runtime/releases".to_owned()],
+                vec!["https://github.com/hyper-0x/h0x-ADE-Runtime-Releases/releases".to_owned()],
             ),
             (
                 "H0X_CORE_RELEASES_URL",
                 core_sources as fn() -> Vec<String>,
-                vec!["https://github.com/buckleson/h0x-ADE-Core-Releases/releases".to_owned(), "https://github.com/vjk7989/h0x-ADE-core/releases".to_owned()],
+                vec!["https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases".to_owned()],
             ),
         ] {
             unsafe { std::env::set_var(key, "https://mirror.example/releases/") };
@@ -3437,9 +3437,9 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
                 assert_eq!(read(), default, "{key}={empty:?} counts as unset");
             }
             unsafe { std::env::remove_var(key) };
-            assert_eq!(read(), default, "the part's own repo first, then the older one");
+            assert_eq!(read(), default, "the part's public repo");
         }
-        assert_eq!(core_releases(), "https://github.com/vjk7989/h0x-ADE-core/releases", "the installer still reads the older repo");
+        assert_eq!(core_releases(), "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases", "the installer reads the public repo");
         if option_env!("H0X_ADE_RELEASE").is_none() {
             unsafe { std::env::set_var("H0X_ADE_RELEASES_URL", " ") };
             assert!(!checks_core(), "an empty test server URL does not turn checks on");
@@ -3644,10 +3644,10 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
     }
 
     #[test]
-    fn a_part_reads_its_own_repo_first_then_the_older_one() {
-        assert_eq!(sources(None, "own", "older"), strings(&["own", "older"]));
-        assert_eq!(sources(Some("site".into()), "own", "older"), strings(&["site"]), "a test site stands alone");
-        assert_eq!(runtime_sources(), strings(&["https://github.com/buckleson/h0x-ADE-Runtime-Releases/releases", "https://github.com/vjk7989/h0x-ADE-Runtime/releases"]));
+    fn a_part_reads_its_public_repo_or_only_the_test_site() {
+        assert_eq!(sources(None, "own"), strings(&["own"]));
+        assert_eq!(sources(Some("site".into()), "own"), strings(&["site"]), "a test site stands alone");
+        assert_eq!(runtime_sources(), strings(&["https://github.com/hyper-0x/h0x-ADE-Runtime-Releases/releases"]));
     }
 
     #[test]

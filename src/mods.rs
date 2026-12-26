@@ -994,7 +994,7 @@ fn strings(v: Option<&HostValue>) -> Vec<String> {
 }
 
 /// The Android app the Machines page links to (the release routine attaches the newest APK to every release).
-const ANDROID_APK_URL: &str = "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk";
+const ANDROID_APK_URL: &str = "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk";
 
 /// The only web pages a mod may open: the ones the Info page links to, and the Android app.
 fn allowed_link(url: &str) -> bool {
@@ -2547,10 +2547,10 @@ mod tests {
             r"\\server\share\evil.html",
             "javascript:alert(1)",
             "mailto:team@pavii.tech",
-            "https://github.com/vjk7989/h0x-ADE-app",
-            "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk?x=1",
-            "http://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-            "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/latest.json",
+            "https://github.com/hyper-0x/h0x-ADE-Releases",
+            "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk?x=1",
+            "http://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+            "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/latest.json",
         ] {
             assert!(!allowed_link(url), "{url:?} must be refused");
         }
@@ -2558,7 +2558,7 @@ mod tests {
 
     #[test]
     fn allowed_link_refuses_every_near_miss_of_the_android_apk_address() {
-        assert_eq!(ANDROID_APK_URL, "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk");
+        assert_eq!(ANDROID_APK_URL, "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk");
         assert!(allowed_link(ANDROID_APK_URL));
         let apk = ANDROID_APK_URL;
         let tail = apk.strip_prefix("https://").unwrap();
@@ -2589,37 +2589,37 @@ mod tests {
         ];
         near.extend(
             [
-                "https://GITHUB.COM/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://GitHub.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/Buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/buckleson/h0x-ade-releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/hyperox-android.apk",
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.APK",
+                "https://GITHUB.COM/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://GitHub.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com/Hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com/hyper-0x/h0x-ade-releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/hyperox-android.apk",
+                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.APK",
                 // URL-encoded spellings of the same address.
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx%2Dandroid.apk",
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest%2Fdownload/HyperOx-android.apk",
-                "https://github.com/%62uckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https%3A%2F%2Fgithub.com%2Fbuckleson%2Fh0x-ADE-Releases%2Freleases%2Flatest%2Fdownload%2FHyperOx-android.apk",
+                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx%2Dandroid.apk",
+                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest%2Fdownload/HyperOx-android.apk",
+                "https://github.com/%68yper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https%3A%2F%2Fgithub.com%2Fhyper-0x%2Fh0x-ADE-Releases%2Freleases%2Flatest%2Fdownload%2FHyperOx-android.apk",
                 // Another host, port, owner, release or path shape.
-                "https://www.github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com:443/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com.evil.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com@evil.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://evil.com@github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/vjk7989/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/buckleson/h0x-ADE-app/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/download/v0.1.0/HyperOx-android.apk",
-                "https://github.com//buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/../download/HyperOx-android.apk",
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/./HyperOx-android.apk",
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-andr\u{43e}id.apk",
+                "https://www.github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com:443/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com.evil.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com@evil.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://evil.com@github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com/hyper-0x/h0x-ADE-app/releases/latest/download/HyperOx-android.apk",
+                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v0.1.0/HyperOx-android.apk",
+                "https://github.com//hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
+                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/../download/HyperOx-android.apk",
+                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/./HyperOx-android.apk",
+                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-andr\u{43e}id.apk",
                 // Local files and Windows paths.
                 "file:///C:/Users/me/Downloads/HyperOx-android.apk",
                 "file:///home/me/Downloads/HyperOx-android.apk",
                 r"C:\Users\me\Downloads\HyperOx-android.apk",
-                r"\\github.com\buckleson\h0x-ADE-Releases\releases\latest\download\HyperOx-android.apk",
-                r"https:\\github.com\buckleson\h0x-ADE-Releases\releases\latest\download\HyperOx-android.apk",
-                r"https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download\HyperOx-android.apk",
+                r"\\github.com\hyper-0x\h0x-ADE-Releases\releases\latest\download\HyperOx-android.apk",
+                r"https:\\github.com\hyper-0x\h0x-ADE-Releases\releases\latest\download\HyperOx-android.apk",
+                r"https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download\HyperOx-android.apk",
                 "HyperOx-android.apk",
             ]
             .map(String::from),

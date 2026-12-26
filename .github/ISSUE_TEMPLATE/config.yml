@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/topics/h0x-layout
     about: Publish a layout with the GitHub topic h0x-layout.
   - name: Report a vulnerability privately
-    url: https://github.com/vjk7989/h0x-ADE-app/security/advisories/new
+    url: https://github.com/hyper-0x/h0x-ADE-Releases/security/advisories/new
     about: Don't post security details in a public issue.
