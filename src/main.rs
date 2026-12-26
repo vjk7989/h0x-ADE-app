@@ -256,7 +256,10 @@ fn main() {
                 }
                 mods::finish_shared();
                 activity::finish();
-                analytics::event("app_closed", serde_json::json!({ "session_seconds": analytics::session_seconds() }));
+                // Its length would tell of any time it was not shared.
+                if analytics::shared_all_session() {
+                    analytics::event("app_closed", serde_json::json!({ "session_seconds": analytics::session_seconds() }));
+                }
                 analytics::flush();
                 update::clean_exit();
                 // Before the update: a running helper is a program in the folder it replaces.

@@ -4,8 +4,9 @@
 //! other build is a no-op. Events wait in the app home (`analytics/queue.jsonl` for usage,
 //! `reports/*.json` for failures, one file each) and go out every minute and when the app quits.
 //! Usage events are kept only while `share_analytics` is on and the current terms are agreed
-//! (what is queued is still sent when the switch goes off); failure reports always go. Every
-//! event is scrubbed of paths and long text first.
+//! (what is queued is still sent when the switch goes off), and nothing that happened while they
+//! were not is made into an event later (`analytics/sharing.json` keeps since when they have been);
+//! failure reports always go. Every event is scrubbed of paths and long text first.
 
 use serde_json::{Value, json};
 mod crash;
@@ -38,6 +39,33 @@ struct Analytics {
     id: String,
     /// `account:<uid>` while someone is signed in (never the email).
     account: Mutex<Option<String>>,
+    share: Mutex<Share>,
+}
+
+/// `analytics/sharing.json`: whether usage is shared, since when (Unix ms it last came on), and
+/// when the Token Saver was last booked.
+#[derive(Default)]
+struct Share {
+    on: bool,
+    since: u64,
+    booked: u64,
+    /// The file does not say this yet.
+    unsaved: bool,
+}
+
+impl Share {
+    /// A missing or damaged file reads as off, so sharing that is on counts from now.
+    fn load(dir: &Path) -> Self {
+        let v: Value = std::fs::read_to_string(share_file(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        match (v["on"].as_bool(), v["since"].as_u64()) {
+            (Some(on), Some(since)) => Share { on, since, booked: v["booked"].as_u64().unwrap_or(0), unsaved: false },
+            _ => Share::default(),
+        }
+    }
+}
+
+fn share_file(dir: &Path) -> PathBuf {
+    dir.join("analytics").join("sharing.json")
 }
 
 static GLOBAL: OnceLock<Analytics> = OnceLock::new();
@@ -46,6 +74,10 @@ static SHARING: AtomicBool = AtomicBool::new(false);
 /// The current terms are agreed (`Person::consent_current`).
 static CONSENT: AtomicBool = AtomicBool::new(false);
 static STARTED: OnceLock<Instant> = OnceLock::new();
+/// Usage has been shared all the time since `start`.
+static WHOLE_SESSION: AtomicBool = AtomicBool::new(false);
+/// One change of `SHARING` and `CONSENT` at a time, so both are judged together.
+static SWITCH: Mutex<()> = Mutex::new(());
 /// Serializes the queue file and the reports folder inside this process.
 static FILES: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +99,7 @@ pub fn start(share: bool, consent: bool) {
         .to_string();
     if GLOBAL
         .set(Analytics {
+            share: Mutex::new(Share::load(&dir)),
             dir,
             token: Some(token.to_string()),
             host,
@@ -77,16 +110,19 @@ pub fn start(share: bool, consent: bool) {
     {
         return;
     }
-    set_sharing(share);
-    set_consent(consent);
+    set_state(share, consent);
+    WHOLE_SESSION.store(on(), Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name("analytics".into())
         .spawn(|| {
             loop {
                 std::thread::sleep(TICK);
-                if let Ok(person) = crate::settings::load_person() {
-                    set_sharing(person.share_analytics);
-                    set_consent(person.consent_current());
+                {
+                    // Read under the lock, so a switch made meanwhile is not undone.
+                    let _one = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(person) = crate::settings::load_person() {
+                        apply_state(Some(person.share_analytics), Some(person.consent_current()));
+                    }
                 }
                 flush();
             }
@@ -98,12 +134,38 @@ pub fn start(share: bool, consent: bool) {
 
 /// Whether usage events are kept from now on. Failure reports are not governed by this.
 pub fn set_sharing(on: bool) {
-    SHARING.store(on, Ordering::Relaxed);
+    switch(Some(on), None);
 }
 
 /// The person has agreed (or not) to the current terms; usage is kept only while they have.
 pub fn set_consent(on: bool) {
-    CONSENT.store(on, Ordering::Relaxed);
+    switch(None, Some(on));
+}
+
+/// Both at once: one after the other could look like sharing going off or on when it did not.
+fn set_state(share: bool, consent: bool) {
+    switch(Some(share), Some(consent));
+}
+
+fn switch(share: Option<bool>, consent: Option<bool>) {
+    let _one = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    apply_state(share, consent);
+}
+
+/// `SWITCH` is held.
+fn apply_state(share: Option<bool>, consent: Option<bool>) {
+    if let Some(v) = share {
+        SHARING.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = consent {
+        CONSENT.store(v, Ordering::Relaxed);
+    }
+    if !on() {
+        WHOLE_SESSION.store(false, Ordering::Relaxed);
+    }
+    if let Some(a) = GLOBAL.get() {
+        a.note_sharing(on(), now_ms());
+    }
 }
 
 fn on() -> bool {
@@ -118,6 +180,22 @@ pub fn session_seconds() -> u64 {
 /// Whether usage events are being kept (the Settings switch and the agreed terms).
 pub fn sharing() -> bool {
     on()
+}
+
+/// Since when (Unix ms) usage has been shared without a break; `None` while it is not (and in
+/// builds that send nothing). Nothing older may go into an event.
+pub fn shared_since() -> Option<u64> {
+    GLOBAL.get().filter(|_| sharing()).and_then(Analytics::since)
+}
+
+/// Whether usage has been shared for all of this run of the app.
+pub fn shared_all_session() -> bool {
+    WHOLE_SESSION.load(Ordering::Relaxed)
+}
+
+/// Notes a Token Saver booking: true when usage was shared all the time since the one before.
+pub fn booked_while_sharing() -> bool {
+    GLOBAL.get().is_some_and(|a| a.book(now_ms()))
 }
 
 /// A usage event, dropped when sharing is off. `props` must hold no free text from a terminal (the redacted typed prompt in `$ai_input` apart).
@@ -293,6 +371,53 @@ impl Analytics {
         }
     }
 
+    /// Notes whether usage is shared at `now`; a change is written at once.
+    fn note_sharing(&self, on: bool, now: u64) {
+        let mut s = self.share.lock().unwrap_or_else(|e| e.into_inner());
+        if s.on != on {
+            s.on = on;
+            if on {
+                s.since = now;
+            }
+            s.unsaved = true;
+        }
+        self.save_share(&mut s);
+    }
+
+    fn since(&self) -> Option<u64> {
+        let s = self.share.lock().unwrap_or_else(|e| e.into_inner());
+        s.on.then_some(s.since)
+    }
+
+    fn book(&self, now: u64) -> bool {
+        let mut s = self.share.lock().unwrap_or_else(|e| e.into_inner());
+        let clean = s.on && s.booked >= s.since;
+        s.booked = now;
+        s.unsaved = true;
+        self.save_share(&mut s);
+        clean
+    }
+
+    /// Writes what the file does not say yet; a failed write is tried again by the next flush.
+    fn save_share(&self, s: &mut Share) {
+        if !s.unsaved || self.token.is_none() {
+            return;
+        }
+        let file = share_file(&self.dir);
+        let body = json!({ "on": s.on, "since": s.since, "booked": s.booked }).to_string();
+        match std::fs::create_dir_all(self.dir.join("analytics")).and_then(|()| crate::persist::write_atomic(&file, body)) {
+            Ok(()) => s.unsaved = false,
+            Err(e) => {
+                // An old "on" must not outlive the app: without the file, or with an empty one
+                // (a read-only folder keeps it), a start counts from then.
+                if std::fs::remove_file(&file).is_err() {
+                    let _ = std::fs::write(&file, "");
+                }
+                tracing::warn!("analytics sharing state not kept: {e}");
+            }
+        }
+    }
+
     fn queue(&self) -> PathBuf {
         self.dir.join("analytics").join("queue.jsonl")
     }
@@ -378,6 +503,7 @@ impl Analytics {
     /// for the next time.
     fn flush(&self, send: &dyn Fn(&str, &str) -> Result<(), String>) {
         let Some(token) = &self.token else { return };
+        self.save_share(&mut self.share.lock().unwrap_or_else(|e| e.into_inner()));
         let url = format!("{}/batch/", self.host);
         let body = |events: &[Value]| json!({ "api_key": token, "batch": events }).to_string();
 
@@ -498,6 +624,60 @@ fn post(url: &str, body: &str) -> Result<(), String> {
     }
 }
 
+/// The analytics of one app home, for tests of the whole path in other modules (`events`).
+#[cfg(test)]
+pub(crate) struct TestApp(Analytics);
+
+#[cfg(test)]
+impl TestApp {
+    /// What `start` makes of the files in `dir`, with a token and `account` signed in.
+    pub(crate) fn open(dir: &Path, account: Option<String>) -> Self {
+        TestApp(Analytics {
+            dir: dir.to_path_buf(),
+            token: Some("t".into()),
+            host: "https://example.test".into(),
+            id: "ab".repeat(16),
+            account: Mutex::new(account),
+            share: Mutex::new(Share::load(dir)),
+        })
+    }
+
+    pub(crate) fn account(&self) -> Option<String> {
+        self.0.account.lock().unwrap().clone()
+    }
+
+    pub(crate) fn note_sharing(&self, on: bool, now: u64) {
+        self.0.note_sharing(on, now);
+    }
+
+    pub(crate) fn since(&self) -> Option<u64> {
+        self.0.since()
+    }
+
+    /// `identify` as the module does it: linked only while sharing is on.
+    pub(crate) fn identify(&self, who: Option<(&str, &str)>) {
+        self.0.identify(who, self.since().is_some());
+    }
+
+    /// `event_at` as the module does it: dropped while sharing is off.
+    pub(crate) fn event_at(&self, name: &str, props: Value, at: u64) {
+        if self.since().is_some() {
+            self.0.record_at(false, name, props, Some(at));
+        }
+    }
+
+    /// The bytes of the queue file and of what a flush then sends (which empties the queue).
+    pub(crate) fn out(&self) -> (String, String) {
+        let kept = std::fs::read_to_string(self.0.queue()).unwrap_or_default();
+        let body = std::cell::RefCell::new(String::new());
+        self.0.flush(&|_, b| {
+            body.borrow_mut().push_str(b);
+            Ok(())
+        });
+        (kept, body.into_inner())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +697,7 @@ mod tests {
             host: "https://example.test".into(),
             id: "ab".repeat(16),
             account: Mutex::new(None),
+            share: Mutex::new(Share::load(dir)),
         }
     }
 
@@ -935,10 +1116,10 @@ mod tests {
         let source = include_str!("analytics.rs").split("#[cfg(test)]").next().unwrap();
         let reread = source.split("std::thread::sleep(TICK);").nth(1).unwrap();
         let reread = &reread[..reread.find("flush();").unwrap()];
-        assert!(reread.contains("set_sharing(person.share_analytics);") && reread.contains("set_consent(person.consent_current());"), "{reread}");
+        assert!(reread.contains("apply_state(Some(person.share_analytics), Some(person.consent_current()));"), "{reread}");
         let begin = &source[source.find("pub fn start(share: bool, consent: bool)").unwrap()..];
         let begin = &begin[..begin.find(".spawn(").unwrap()];
-        assert!(begin.contains("set_sharing(share);") && begin.contains("set_consent(consent);"), "{begin}");
+        assert!(begin.contains("set_state(share, consent);"), "{begin}");
         let main = include_str!("main.rs");
         assert!(main.contains("person.as_ref().is_ok_and(|p| p.consent_current())"), "a missing or unreadable person file means no consent");
         // `sharing()` and every usage path read the combined gate, never the bare switch.
@@ -1233,5 +1414,196 @@ mod tests {
             let s = iso8601(ms);
             assert!(s.ends_with('Z') && s.contains('T'), "{s}");
         }
+    }
+
+    fn share_text(dir: &Path) -> String {
+        std::fs::read_to_string(share_file(dir)).unwrap_or_default()
+    }
+
+    #[test]
+    fn since_moves_only_when_sharing_comes_on_and_not_at_a_start_or_a_reread() {
+        let dir = home_dir("since");
+        let a = make(&dir, Some("t"));
+        assert_eq!(a.since(), None, "a first start knows nothing yet");
+        a.note_sharing(true, 100);
+        let first = share_text(&dir);
+        for now in [160, 220, 280] {
+            a.note_sharing(true, now);
+        }
+        assert_eq!((a.since(), share_text(&dir)), (Some(100), first.clone()));
+        // The next start, with both still on.
+        let a = make(&dir, Some("t"));
+        a.note_sharing(true, 1000);
+        assert_eq!((a.since(), share_text(&dir)), (Some(100), first));
+        // Off, off again, a start while off, and on.
+        a.note_sharing(false, 2000);
+        a.note_sharing(false, 2060);
+        assert_eq!(a.since(), None);
+        let a = make(&dir, Some("t"));
+        a.note_sharing(false, 3000);
+        assert_eq!(a.since(), None);
+        a.note_sharing(true, 4000);
+        assert_eq!(make(&dir, Some("t")).since(), Some(4000), "written at once");
+    }
+
+    #[test]
+    fn a_missing_or_damaged_sharing_file_counts_from_this_start() {
+        let bad = [
+            "", " ", "{", "null", "[]", "5", "\"on\"", "{}", r#"{"on":true}"#, r#"{"since":5}"#, r#"{"on":"true","since":5}"#,
+            r#"{"on":1,"since":5}"#, r#"{"on":null,"since":5}"#, r#"{"on":true,"since":"5"}"#, r#"{"on":true,"since":-5}"#,
+            r#"{"on":true,"since":1.5}"#, r#"{"on":true,"since":null}"#, r#"{"on":true,"since":5"#,
+        ];
+        for text in std::iter::once(None).chain(bad.into_iter().map(Some)) {
+            let dir = home_dir("share-bad");
+            if let Some(text) = text {
+                std::fs::create_dir_all(dir.join("analytics")).unwrap();
+                std::fs::write(share_file(&dir), text).unwrap();
+            }
+            let a = make(&dir, Some("t"));
+            assert_eq!(a.since(), None, "{text:?}");
+            a.note_sharing(true, 1000);
+            assert_eq!((a.since(), make(&dir, Some("t")).since()), (Some(1000), Some(1000)), "{text:?}");
+        }
+        // Not text at all, and a folder in its place: no panic, and sharing counts from now.
+        let dir = home_dir("share-bytes");
+        std::fs::create_dir_all(dir.join("analytics")).unwrap();
+        std::fs::write(share_file(&dir), [0xff, 0xfe, 0]).unwrap();
+        let a = make(&dir, Some("t"));
+        a.note_sharing(true, 1000);
+        assert_eq!(a.since(), Some(1000));
+        std::fs::remove_file(share_file(&dir)).unwrap();
+        std::fs::create_dir_all(share_file(&dir)).unwrap();
+        let a = make(&dir, Some("t"));
+        a.note_sharing(true, 2000);
+        assert_eq!(a.since(), Some(2000));
+        // A bad booking time spoils only the booking.
+        let dir = home_dir("share-booked");
+        std::fs::create_dir_all(dir.join("analytics")).unwrap();
+        std::fs::write(share_file(&dir), r#"{"on":true,"since":100,"booked":"x"}"#).unwrap();
+        let a = make(&dir, Some("t"));
+        assert_eq!((a.since(), a.book(200)), (Some(100), false));
+    }
+
+    #[test]
+    fn a_sharing_state_that_could_not_be_written_is_written_by_a_later_flush() {
+        let dir = home_dir("share-retry");
+        // A file where the folder goes: nothing can be written.
+        std::fs::write(dir.join("analytics"), "").unwrap();
+        let a = make(&dir, Some("t"));
+        a.note_sharing(true, 100);
+        assert_eq!((a.since(), share_text(&dir)), (Some(100), String::new()));
+        std::fs::remove_file(dir.join("analytics")).unwrap();
+        assert!(sent_batches(&a, true).is_empty());
+        assert_eq!(make(&dir, Some("t")).since(), Some(100));
+    }
+
+    #[test]
+    fn a_read_only_sharing_file_does_not_bring_an_old_on_back() {
+        let dir = home_dir("share-readonly");
+        make(&dir, Some("t")).note_sharing(true, 100);
+        let mut mode = std::fs::metadata(share_file(&dir)).unwrap().permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(share_file(&dir), mode).unwrap();
+        make(&dir, Some("t")).note_sharing(false, 200);
+        // Switched on while the app was closed.
+        let a = make(&dir, Some("t"));
+        a.note_sharing(true, 300);
+        assert_eq!(a.since(), Some(300), "typed at 250 must not count as shared: {}", share_text(&dir));
+    }
+
+    /// Neither a new file nor removing the old one works in a read-only folder, though the file
+    /// in it can still be written.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_analytics_folder_does_not_bring_an_old_on_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = home_dir("share-readonly-dir");
+        let folder = dir.join("analytics");
+        make(&dir, Some("t")).note_sharing(true, 100);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root may write anywhere: nothing to test then.
+        let root = std::fs::write(folder.join("probe"), "").is_ok();
+        make(&dir, Some("t")).note_sharing(false, 200);
+        let a = make(&dir, Some("t"));
+        a.note_sharing(true, 300);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(root || a.since() == Some(300), "typed at 250 must not count as shared: {:?}", a.since());
+    }
+
+    #[test]
+    fn without_a_token_no_sharing_file_is_written() {
+        let dir = home_dir("share-notoken");
+        let a = make(&dir, None);
+        a.note_sharing(true, 100);
+        a.note_sharing(false, 200);
+        assert!(!a.book(300));
+        assert!(sent_batches(&a, true).is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_saver_booking_counts_only_when_sharing_was_on_since_the_one_before() {
+        let dir = home_dir("book");
+        let a = make(&dir, Some("t"));
+        assert!(!a.book(50), "off");
+        a.note_sharing(true, 100);
+        assert!(!a.book(200), "the first one covers the time before sharing came on");
+        assert!(a.book(300));
+        a.note_sharing(false, 400);
+        assert!(!a.book(500), "off");
+        a.note_sharing(true, 600);
+        assert!(!a.book(700), "part of this change is from while it was off");
+        assert!(a.book(800));
+        // Off and on again between two bookings.
+        a.note_sharing(false, 850);
+        a.note_sharing(true, 900);
+        assert!(!a.book(1000));
+        // A restart keeps the time of the last booking; one at the moment sharing came on is clean.
+        let a = make(&dir, Some("t"));
+        a.note_sharing(true, 1050);
+        assert!(a.book(1100));
+        a.note_sharing(false, 1200);
+        assert!(!a.book(1300));
+        a.note_sharing(true, 1300);
+        assert!(a.book(1400));
+    }
+
+    #[test]
+    fn withdrawing_the_terms_and_agreeing_again_moves_since_and_ends_the_whole_session() {
+        let _gate = Gate::hold();
+        global();
+        let pause = || std::thread::sleep(Duration::from_millis(20));
+        set_state(true, true);
+        WHOLE_SESSION.store(true, Ordering::Relaxed); // as `start` does
+        let first = shared_since().expect("both on");
+        pause();
+        // The minute re-read, the switch in Settings and signing in, all with the same values.
+        set_state(true, true);
+        set_sharing(true);
+        set_consent(true);
+        assert_eq!((shared_since(), shared_all_session()), (Some(first), true));
+        // The terms, then the switch.
+        for change in [set_consent as fn(bool), set_sharing] {
+            let before = shared_since().unwrap();
+            change(false);
+            assert_eq!((shared_since(), shared_all_session()), (None, false));
+            pause();
+            change(true);
+            assert!(shared_since().is_some_and(|s| s > before));
+            assert!(!shared_all_session(), "on again does not make the session whole");
+            pause();
+        }
+        // The one asks for the other: with only one of them on nothing is shared.
+        set_state(true, false);
+        assert_eq!(shared_since(), None);
+        set_state(false, true);
+        assert_eq!(shared_since(), None);
+    }
+
+    #[test]
+    fn the_length_of_a_session_is_sent_only_when_all_of_it_was_shared() {
+        let main = include_str!("main.rs").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(main.matches("\"app_closed\"").count(), 1);
+        assert!(main.contains("if analytics::shared_all_session() { analytics::event(\"app_closed\","), "app_closed is guarded");
     }
 }

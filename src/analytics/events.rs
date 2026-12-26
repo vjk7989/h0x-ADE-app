@@ -235,12 +235,13 @@ pub fn parse_gate_stats(reply: &anyhow::Result<Value>) -> Option<crate::activity
     Some(crate::activity::Saved { tokens: v.get("tokens_saved")?.as_u64()?, outputs: v.get("outputs")?.as_u64()? })
 }
 
-/// The `token_saver_daily` event: what changed since yesterday, and the totals as person properties.
-pub fn token_saver_daily_props(delta: crate::activity::Saved, total: crate::activity::Saved, on: bool) -> Value {
+/// The `token_saver_daily` event: what changed since yesterday, and whether the saver is on as a
+/// person property. No lifetime total: it would count savings from while sharing was off.
+pub fn token_saver_daily_props(delta: crate::activity::Saved, on: bool) -> Value {
     json!({
         "tokens_saved_delta": delta.tokens,
         "outputs_delta": delta.outputs,
-        "$set": { "tokens_saved_total": total.tokens, "token_saver_on": on },
+        "$set": { "token_saver_on": on },
     })
 }
 
@@ -249,7 +250,10 @@ pub fn token_saver_daily_props(delta: crate::activity::Saved, total: crate::acti
 pub fn token_saver_daily(reply: &anyhow::Result<Value>, on: bool) {
     let Some(total) = parse_gate_stats(reply) else { return };
     let Some(delta) = crate::activity::book_saved(total) else { return };
-    event("token_saver_daily", token_saver_daily_props(delta, total, on));
+    // The change covers the time since the last booking: sent only if all of it was shared.
+    if crate::analytics::booked_while_sharing() {
+        event("token_saver_daily", token_saver_daily_props(delta, on));
+    }
 }
 
 /// How the workspace looks, counted by the window.
@@ -397,7 +401,7 @@ pub fn agents(now: &[Seen], first: bool, core: &Arc<crate::core_link::Core>) {
             .iter()
             .any(|s| &s.address == addr && agent_kind(&s.app) == run.kind);
         if !alive {
-            ended.push((addr.clone(), run.kind, run.since, run.job(addr)));
+            ended.push((addr.clone(), run.kind, run.since, unix_ms(run.started), run.job(addr)));
         }
         alive
     });
@@ -458,7 +462,7 @@ pub fn agents(now: &[Seen], first: bool, core: &Arc<crate::core_link::Core>) {
     }
     let concurrent = before + ended.len();
     drop(map);
-    let token_saver = (!due.is_empty() || !orphans.is_empty() || ended.iter().any(|e| e.3.is_some()))
+    let token_saver = (!due.is_empty() || !orphans.is_empty() || ended.iter().any(|e| e.4.is_some()))
         .then(|| crate::settings::get().token_saver)
         .unwrap_or_default();
     for job in due {
@@ -467,9 +471,10 @@ pub fn agents(now: &[Seen], first: bool, core: &Arc<crate::core_link::Core>) {
     for job in orphans {
         read_in_background(core, job, true, token_saver);
     }
-    for (addr, kind, since, job) in ended {
+    for (addr, kind, since, started, job) in ended {
         let seconds = since.elapsed().as_secs();
-        if seconds >= 5 {
+        // As for `$ai_trace`: a run that began before sharing came on would tell of that time.
+        if seconds >= 5 && crate::analytics::shared_since().is_some_and(|s| started >= s) {
             event(
                 "agent_ended",
                 json!({ "agent": kind, "seconds": seconds, "concurrent": concurrent, "remote": addr.contains('/') }),
@@ -566,7 +571,8 @@ fn read_in_background(core: &Arc<crate::core_link::Core>, job: Job, finish: bool
         let redact = |text: &str| parse_redacted(&core.call_timeout("text.redact", json!({ "text": text }), Duration::from_secs(3)));
         let ctx = Ctx {
             dir: &usage_dir(),
-            sharing: crate::analytics::sharing(),
+            since: &crate::analytics::shared_since,
+            now: &|| unix_ms(SystemTime::now()),
             token_saver,
             redact: &redact,
             emit: &|name, props, at| crate::analytics::event_at(name, props, at),
@@ -582,51 +588,68 @@ fn read_in_background(core: &Arc<crate::core_link::Core>, job: Job, finish: bool
 /// What one read needs from outside, so tests can swap it.
 struct Ctx<'a> {
     dir: &'a Path,
-    sharing: bool,
+    /// Since when usage has been shared (`shared_since`), asked again for each event: the switch
+    /// may move during a read.
+    since: &'a dyn Fn() -> Option<u64>,
+    /// Unix milliseconds.
+    now: &'a dyn Fn() -> u64,
     token_saver: bool,
     redact: &'a dyn Fn(&str) -> Option<String>,
     emit: &'a dyn Fn(&str, Value, u64),
     usage: &'a dyn Fn(&str, u64, f64),
 }
 
-/// The turns since the stored cursor: each is booked locally and, with sharing on, queued as
-/// `$ai_generation`. The cursor is stored only after the events are queued, and a turn read once is
-/// never read again. Returns how many turns were read.
+/// The turns since the stored cursor: each is booked locally and, when typed while sharing was
+/// on, queued as `$ai_generation`. The cursor is stored only after the events are queued, and a
+/// turn read once is never read again. Returns how many turns were read.
 fn read_run(ctx: &Ctx, job: &Job, finish: bool) -> usize {
     read_with(ctx, job, finish, |cursor| {
         crate::agent_usage::turns(job.usage_kind, &job.session, job.started, SystemTime::now(), cursor, finish)
     })
 }
 
-/// When a turn is stamped: its prompt time, or the read time when that is missing (0), negative, or
-/// more than a day ahead of the read.
-fn turn_time(ms: i64, read_ms: u64) -> u64 {
-    u64::try_from(ms).ok().filter(|m| *m > 0 && *m <= read_ms.saturating_add(86_400_000)).unwrap_or(read_ms)
+/// A prompt time this far ahead of the clock is still taken as it is.
+const SKEW_MS: u64 = 60_000;
+
+impl Ctx<'_> {
+    /// A turn's prompt time, when it may be sent: all of its prompt typed since sharing last came
+    /// on. A missing (0), negative or future time does not say when, so that turn is not sent.
+    fn sent_at(&self, t: &Turn) -> Option<u64> {
+        let since = (self.since)()?;
+        let latest = (self.now)().saturating_add(SKEW_MS);
+        let typed = u64::try_from(t.typed_ms).ok().filter(|m| *m > 0 && *m >= since)?;
+        u64::try_from(t.timestamp_ms).ok().filter(|m| *m >= typed && *m <= latest)
+    }
 }
 
 fn read_with(ctx: &Ctx, job: &Job, finish: bool, read: impl FnOnce(&mut TurnCursor) -> Vec<Turn>) -> usize {
     let mut store = Cursors::load(ctx.dir);
     let mut cursor = store.runs.remove(&job.address).map(|r| r.cursor).unwrap_or_default();
     let turns = read(&mut cursor);
-    let read_at = unix_secs() * 1000;
+    let mut sent = 0;
     for t in &turns {
         (ctx.usage)(job.kind, t.input.saturating_add(t.output), t.cost_usd.unwrap_or(0.0));
-        if ctx.sharing {
-            let input = t
-                .prompt
-                .as_deref()
-                .filter(|p| !p.trim().is_empty())
-                .and_then(|p| (ctx.redact)(p))
-                .filter(|p| !p.trim().is_empty());
-            (ctx.emit)("$ai_generation", generation_props(&job.trace, job.kind, t, input.as_deref(), ctx.token_saver), turn_time(t.timestamp_ms, read_at));
+        if ctx.sent_at(t).is_none() {
+            continue;
+        }
+        let input = t
+            .prompt
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .and_then(|p| (ctx.redact)(p))
+            .filter(|p| !p.trim().is_empty());
+        // Asked again: redacting takes a moment.
+        if let Some(at) = ctx.sent_at(t) {
+            (ctx.emit)("$ai_generation", generation_props(&job.trace, job.kind, t, input.as_deref(), ctx.token_saver), at);
+            sent += 1;
         }
     }
-    let total = job.turns.fetch_add(turns.len() as u64, Ordering::Relaxed) + turns.len() as u64;
+    let total = job.turns.fetch_add(sent, Ordering::Relaxed) + sent;
     if !finish {
         let run = RunCursor {
             at: unix_secs(),
             trace: job.trace.clone(),
-            started_ms: job.started.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+            started_ms: unix_ms(job.started),
             agent: job.kind.to_owned(),
             folder: job.folder.to_string_lossy().into_owned(),
             session: job.session.clone(),
@@ -640,9 +663,10 @@ fn read_with(ctx: &Ctx, job: &Job, finish: bool, read: impl FnOnce(&mut TurnCurs
 }
 
 impl Ctx<'_> {
-    /// The run is over: `$ai_trace` with the run's length and how many turns were sent.
+    /// The run is over: `$ai_trace` with the run's length and how many turns were sent; not for a
+    /// run that began before sharing last came on.
     fn trace_ended(&self, job: &Job) {
-        if self.sharing {
+        if (self.since)().is_some_and(|since| unix_ms(job.started) >= since) {
             (self.emit)("$ai_trace", trace_props(&job.trace, job.kind, job.seconds, job.turns.load(Ordering::Relaxed)), unix_secs() * 1000);
         }
     }
@@ -682,6 +706,10 @@ fn generation_props(trace: &str, agent: &str, t: &Turn, input: Option<&str>, tok
 /// PostHog's `$ai_trace` for a finished run.
 fn trace_props(trace: &str, agent: &str, seconds: u64, turns: u64) -> Value {
     json!({ "$ai_trace_id": trace, "$ai_span_name": agent, "$ai_latency": seconds, "turns": turns, "remote": false })
+}
+
+fn unix_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn unix_secs() -> u64 {
@@ -769,6 +797,7 @@ impl Cursors {
 mod tests {
     use super::*;
     use crate::activity::Saved;
+    use crate::analytics::{TestApp, iso8601};
 
     #[test]
     fn gate_stats_reads_two_whole_numbers_and_nothing_else() {
@@ -783,10 +812,10 @@ mod tests {
     }
 
     #[test]
-    fn the_daily_saver_event_has_the_change_and_sets_the_totals() {
-        let props = token_saver_daily_props(Saved { tokens: 500, outputs: 2 }, Saved { tokens: 1500, outputs: 12 }, true);
-        assert_eq!(props, json!({"tokens_saved_delta": 500, "outputs_delta": 2, "$set": {"tokens_saved_total": 1500, "token_saver_on": true}}));
-        let reset = token_saver_daily_props(Saved::default(), Saved { tokens: 40, outputs: 1 }, false);
+    fn the_daily_saver_event_has_the_change_and_no_lifetime_total() {
+        let props = token_saver_daily_props(Saved { tokens: 500, outputs: 2 }, true);
+        assert_eq!(props, json!({"tokens_saved_delta": 500, "outputs_delta": 2, "$set": {"token_saver_on": true}}));
+        let reset = token_saver_daily_props(Saved::default(), false);
         assert_eq!((&reset["tokens_saved_delta"], &reset["$set"]["token_saver_on"]), (&json!(0), &json!(false)));
     }
 
@@ -838,6 +867,7 @@ mod tests {
     fn turn(prompt: Option<&str>) -> Turn {
         Turn {
             timestamp_ms: 1,
+            typed_ms: 1,
             model: Some("claude-sonnet".into()),
             provider: "anthropic",
             input: 10,
@@ -874,6 +904,10 @@ mod tests {
         d
     }
 
+    fn now() -> u64 {
+        unix_ms(SystemTime::now())
+    }
+
     type Sent = std::cell::RefCell<Vec<(String, Value)>>;
     type Booked = std::cell::RefCell<Vec<(String, u64, f64)>>;
 
@@ -882,7 +916,8 @@ mod tests {
     fn run(d: &Path, sharing: bool, redact: &dyn Fn(&str) -> Option<String>, sent: &Sent, booked: &Booked, trace: &str, finish: bool, turns: Vec<Turn>) -> usize {
         let emit = |n: &str, p: Value, _at: u64| sent.borrow_mut().push((n.into(), p));
         let usage = |a: &str, t: u64, c: f64| booked.borrow_mut().push((a.into(), t, c));
-        let ctx = Ctx { dir: d, sharing, token_saver: true, redact, emit: &emit, usage: &usage };
+        let since = move || sharing.then_some(0);
+        let ctx = Ctx { dir: d, since: &since, now: &now, token_saver: true, redact, emit: &emit, usage: &usage };
         read_with(&ctx, &job(trace), finish, |_| turns)
     }
 
@@ -967,7 +1002,7 @@ mod tests {
         let seen_before = std::cell::Cell::new(None);
         let emit = |_: &str, _: Value, _: u64| seen_before.set(Some(Cursors::load(&d).runs.contains_key("t1")));
         let usage = |_: &str, _: u64, _: f64| ();
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
         read_with(&ctx, &job("t1"), false, |c| {
             *c = cursor_at(99);
             vec![turn(None)]
@@ -993,7 +1028,7 @@ mod tests {
         let all = [turn(Some("one")), turn(Some("two")), turn(Some("three"))];
         let emit = |n: &str, p: Value, _at: u64| sent.borrow_mut().push((n.into(), p));
         let usage = |a: &str, t: u64, c: f64| booked.borrow_mut().push((a.into(), t, c));
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|t| Some(t.into()), emit: &emit, usage: &usage };
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|t| Some(t.into()), emit: &emit, usage: &usage };
         // The cursor offset stands in for the transcript position: how many turns were read.
         let step = |finish: bool, upto: u64| {
             read_with(&ctx, &job("t9"), finish, |c| {
@@ -1033,19 +1068,18 @@ mod tests {
         let got = std::cell::RefCell::new(Vec::new());
         let emit = |n: &str, p: Value, at: u64| got.borrow_mut().push((n.to_string(), p, at));
         let usage = |a: &str, t: u64, c: f64| booked.borrow_mut().push((a.into(), t, c));
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|t| Some(t.into()), emit: &emit, usage: &usage };
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|t| Some(t.into()), emit: &emit, usage: &usage };
         let (mut early, mut odd) = (turn(Some("p")), turn(None));
         (early.timestamp_ms, odd.timestamp_ms) = (1_700_000_000_123, -5);
-        let start = unix_secs() * 1000;
-        read_with(&ctx, &job("tw"), false, |_| vec![early, odd]);
+        assert_eq!(read_with(&ctx, &job("tw"), false, |_| vec![early, odd]), 2);
         let mut j = job("tw");
         j.seconds = 9;
         let before = unix_secs() * 1000;
         ctx.trace_ended(&j);
         let got = got.into_inner();
         assert_eq!(got[0].2, 1_700_000_000_123);
-        assert!(got[1].2 >= start && got[1].2 <= before, "a bad time is the read time, never a panic");
-        assert!(got[2].2 >= before && got[2].0 == "$ai_trace");
+        assert_eq!(got.len(), 2, "a turn with a bad time is not sent");
+        assert!(got[1].2 >= before && got[1].0 == "$ai_trace");
         for (_, p, _) in &got {
             assert!(p.get("$set").is_none() && p.get("$set_once").is_none());
         }
@@ -1102,89 +1136,40 @@ mod tests {
     }
 
     #[test]
-    fn turn_times_in_the_future_at_zero_or_negative_reach_the_queue_without_a_panic() {
+    fn turn_times_in_the_future_at_zero_or_negative_are_booked_but_not_sent() {
         let d = dir("skew");
-        let got = std::cell::RefCell::new(Vec::new());
-        let emit = |_: &str, _: Value, at: u64| got.borrow_mut().push(at);
+        let got = std::cell::Cell::new(0);
+        let emit = |_: &str, _: Value, _: u64| got.set(got.get() + 1);
         let usage = |_: &str, _: u64, _: f64| ();
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        let redact = |_: &str| -> Option<String> { panic!("a dropped turn is not redacted") };
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &redact, emit: &emit, usage: &usage };
         let times = [i64::MAX, 0, -1, i64::MIN];
         let turns: Vec<Turn> = times
             .iter()
             .map(|&ms| {
-                let mut t = turn(None);
-                t.timestamp_ms = ms;
+                let mut t = turn(Some("when?"));
+                (t.timestamp_ms, t.typed_ms) = (ms, ms);
                 t
             })
             .collect();
-        let before = unix_secs() * 1000;
         assert_eq!(read_with(&ctx, &job("ts"), false, |_| turns), 4);
-        // A bad, zero, negative or far-future time is stamped with the read time.
-        let after = unix_secs() * 1000;
-        assert!(got.into_inner().iter().all(|at| (before..=after).contains(at)));
+        assert_eq!(got.get(), 0);
     }
 
     #[test]
-    fn turn_time_keeps_a_good_time_and_replaces_one_more_than_a_day_ahead() {
+    fn a_turn_time_is_sent_from_when_sharing_came_on_up_to_a_small_skew() {
         let read: u64 = 1_700_000_000_000;
-        let day: u64 = 86_400_000;
-        assert_eq!(turn_time((read - 5_000) as i64, read), read - 5_000);
-        assert_eq!(turn_time((read + day) as i64, read), read + day, "exactly a day ahead is kept");
-        assert_eq!(turn_time((read + day + 1) as i64, read), read);
-        assert_eq!((turn_time(0, read), turn_time(-1, read), turn_time(i64::MIN, read), turn_time(i64::MAX, read)), (read, read, read, read));
-    }
-
-    #[test]
-    fn a_stored_run_resumes_under_its_trace_and_a_gone_terminal_can_be_finished() {
-        let d = dir("resume");
-        let emit = |_: &str, _: Value, _: u64| ();
-        let usage = |_: &str, _: u64, _: f64| ();
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
-        // Keyed by terminal id, with the trace id and what is needed to end the run inside.
-        let mut j = job("term-7");
-        j.trace = "h0x-run-1".into();
-        read_with(&ctx, &j, false, |c| {
-            *c = cursor_at(42);
-            vec![turn(None), turn(None)]
-        });
-        let saved = Cursors::load(&d).runs.remove("term-7").unwrap();
-        assert_eq!((saved.trace.as_str(), saved.agent.as_str(), saved.turns), ("h0x-run-1", "claude", 2));
-        assert_eq!(saved.cursor, cursor_at(42));
-        // After a restart the same terminal gets the same trace and the stored count.
-        let again = saved.job("term-7").unwrap();
-        assert_eq!((again.trace.as_str(), again.kind, again.turns.load(Ordering::Relaxed)), ("h0x-run-1", "claude", 2));
-        assert_eq!(again.folder, PathBuf::from("/x/y"));
-        // The final read starts from the stored cursor, sends `$ai_trace` with the whole count, and clears the entry.
-        let got = std::cell::RefCell::new(Vec::new());
-        let emit = |n: &str, p: Value, _: u64| got.borrow_mut().push((n.to_string(), p));
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
-        read_with(&ctx, &again, true, |c| {
-            assert_eq!(*c, cursor_at(42));
-            vec![turn(None)]
-        });
-        ctx.trace_ended(&again);
-        let got = got.into_inner();
-        assert_eq!(got[1].0, "$ai_trace");
-        assert_eq!((got[0].1["$ai_trace_id"].clone(), got[1].1["turns"].clone()), (json!("h0x-run-1"), json!(3)));
-        assert!(Cursors::load(&d).runs.is_empty());
-        // An entry that cannot say what ran where is not finished.
-        let bare = RunCursor { at: 1, trace: String::new(), started_ms: 0, agent: String::new(), folder: String::new(), session: String::new(), turns: 0, cursor: TurnCursor::default() };
-        assert!(bare.job("t").is_none());
-    }
-
-    #[test]
-    fn one_bad_entry_in_the_cursor_file_drops_only_that_entry() {
-        let d = dir("one-bad");
-        std::fs::create_dir_all(&d).unwrap();
-        let now = unix_secs();
-        let good = json!({ "at": now, "cursor": { "offsets": { "f.jsonl": 3 } } });
-        let file = json!({ "runs": { "a": good, "b": { "at": "x", "cursor": 1 }, "c": 5, "d": { "at": now, "cursor": {} }, "e": null } });
-        std::fs::write(d.join("cursors.json"), file.to_string()).unwrap();
-        let store = Cursors::load(&d);
-        let mut keys: Vec<&String> = store.runs.keys().collect();
-        keys.sort();
-        assert_eq!(keys, ["a", "d"]);
-        assert_eq!(store.runs["a"].cursor, cursor_at(3));
+        let since = read - 10_000;
+        let ctx = Ctx { dir: Path::new(""), since: &|| Some(since), now: &|| read, token_saver: false, redact: &|_| None, emit: &|_, _, _| (), usage: &|_, _, _| () };
+        let sent = |typed: i64, ms: i64| ctx.sent_at(&Turn { typed_ms: typed, timestamp_ms: ms, ..Turn::default() });
+        let at = |ms: u64| sent(ms as i64, ms as i64);
+        assert_eq!(sent(since as i64 - 1, read as i64), None, "queued before sharing came on");
+        assert_eq!(sent(since as i64, read as i64), Some(read), "the event keeps the delivery time");
+        assert_eq!((at(since - 1), at(since), at(read - 5_000)), (None, Some(since), Some(read - 5_000)));
+        assert_eq!((at(read + SKEW_MS), at(read + SKEW_MS + 1)), (Some(read + SKEW_MS), None));
+        for bad in [0, -1, i64::MIN, i64::MAX] {
+            assert_eq!((sent(bad, bad), sent(bad, read as i64), sent(read as i64, bad)), (None, None, None), "{bad}");
+        }
     }
 
     #[test]
@@ -1194,7 +1179,7 @@ mod tests {
         let got = std::cell::RefCell::new(Vec::new());
         let emit = |n: &str, p: Value, _: u64| got.borrow_mut().push((n.to_string(), p));
         let usage = |_: &str, _: u64, _: f64| ();
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
         let mut j = job("quick");
         j.seconds = 1;
         read_with(&ctx, &j, true, |_| vec![turn(None)]);
@@ -1218,7 +1203,7 @@ mod tests {
             }
         };
         let usage = |_: &str, _: u64, _: f64| ();
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
         let read = |ctx: &Ctx| {
             read_with(ctx, &job("tc"), false, |c| {
                 let fresh = *c == TurnCursor::default();
@@ -1268,7 +1253,7 @@ mod tests {
         let d = dir("two-runs");
         let emit = |_: &str, _: Value, _: u64| ();
         let usage = |_: &str, _: u64, _: f64| ();
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
         read_with(&ctx, &job("a"), false, |c| {
             *c = cursor_at(5);
             vec![turn(None)]
@@ -1304,7 +1289,7 @@ mod tests {
         std::fs::write(d.join("cursors.json"), json!({ "runs": runs }).to_string()).unwrap();
         let emit = |_: &str, _: Value, _: u64| ();
         let usage = |_: &str, _: u64, _: f64| ();
-        let ctx = Ctx { dir: &d, sharing: false, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        let ctx = Ctx { dir: &d, since: &|| None, now: &|| 0, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
         read_with(&ctx, &job("new"), false, |_| Vec::new());
         let store = Cursors::load(&d);
         for gone in ["old", "zero"] {
@@ -1361,7 +1346,7 @@ mod tests {
         let d = dir("session-restart");
         let emit = |_: &str, _: Value, _: u64| ();
         let usage = |_: &str, _: u64, _: f64| ();
-        let ctx = Ctx { dir: &d, sharing: true, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
         let id = "0b0c3f5e-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
         let mut j = job("term-s");
         j.session = id.into();
@@ -1422,5 +1407,463 @@ mod tests {
         ] {
             assert!(running(kind, folder, remote).job("a").is_none(), "{kind} {folder:?} {remote}");
         }
+    }
+
+    #[test]
+    fn a_stored_run_resumes_under_its_trace_and_a_gone_terminal_can_be_finished() {
+        let d = dir("resume");
+        let emit = |_: &str, _: Value, _: u64| ();
+        let usage = |_: &str, _: u64, _: f64| ();
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        // Keyed by terminal id, with the trace id and what is needed to end the run inside.
+        let mut j = job("term-7");
+        j.trace = "h0x-run-1".into();
+        read_with(&ctx, &j, false, |c| {
+            *c = cursor_at(42);
+            vec![turn(None), turn(None)]
+        });
+        let saved = Cursors::load(&d).runs.remove("term-7").unwrap();
+        assert_eq!((saved.trace.as_str(), saved.agent.as_str(), saved.turns), ("h0x-run-1", "claude", 2));
+        assert_eq!(saved.cursor, cursor_at(42));
+        // After a restart the same terminal gets the same trace and the stored count.
+        let again = saved.job("term-7").unwrap();
+        assert_eq!((again.trace.as_str(), again.kind, again.turns.load(Ordering::Relaxed)), ("h0x-run-1", "claude", 2));
+        assert_eq!(again.folder, PathBuf::from("/x/y"));
+        // The final read starts from the stored cursor, sends `$ai_trace` with the whole count, and clears the entry.
+        let got = std::cell::RefCell::new(Vec::new());
+        let emit = |n: &str, p: Value, _: u64| got.borrow_mut().push((n.to_string(), p));
+        let ctx = Ctx { dir: &d, since: &|| Some(0), now: &now, token_saver: false, redact: &|_| None, emit: &emit, usage: &usage };
+        read_with(&ctx, &again, true, |c| {
+            assert_eq!(*c, cursor_at(42));
+            vec![turn(None)]
+        });
+        ctx.trace_ended(&again);
+        let got = got.into_inner();
+        assert_eq!(got[1].0, "$ai_trace");
+        assert_eq!((got[0].1["$ai_trace_id"].clone(), got[1].1["turns"].clone()), (json!("h0x-run-1"), json!(3)));
+        assert!(Cursors::load(&d).runs.is_empty());
+        // An entry that cannot say what ran where is not finished.
+        let bare = RunCursor { at: 1, trace: String::new(), started_ms: 0, agent: String::new(), folder: String::new(), session: String::new(), turns: 0, cursor: TurnCursor::default() };
+        assert!(bare.job("t").is_none());
+    }
+
+    #[test]
+    fn one_bad_entry_in_the_cursor_file_drops_only_that_entry() {
+        let d = dir("one-bad");
+        std::fs::create_dir_all(&d).unwrap();
+        let now = unix_secs();
+        let good = json!({ "at": now, "cursor": { "offsets": { "f.jsonl": 3 } } });
+        let file = json!({ "runs": { "a": good, "b": { "at": "x", "cursor": 1 }, "c": 5, "d": { "at": now, "cursor": {} }, "e": null } });
+        std::fs::write(d.join("cursors.json"), file.to_string()).unwrap();
+        let store = Cursors::load(&d);
+        let mut keys: Vec<&String> = store.runs.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["a", "d"]);
+        assert_eq!(store.runs["a"].cursor, cursor_at(3));
+    }
+
+    const SID: &str = "0b0c3f5e-1a2b-4c3d-8e4f-5a6b7c8d9e0f";
+
+    /// Unix milliseconds, `s` seconds after 2026-01-01T00:00:00Z.
+    fn at(s: u64) -> u64 {
+        1_767_225_600_000 + s * 1000
+    }
+
+    /// One home with a real Claude transcript: what is typed goes through the reader, the sharing
+    /// rule and the queue file, at the times the test names.
+    struct World {
+        home: PathBuf,
+        log: PathBuf,
+        app: TestApp,
+        /// The run in terminal `term`, started at `at(0)`.
+        job: Job,
+        lines: std::cell::Cell<u64>,
+        redacted: std::cell::RefCell<Vec<String>>,
+        booked: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl World {
+        fn new(name: &str) -> World {
+            let home = dir(name);
+            let project = home.join(".claude").join("projects").join("p");
+            std::fs::create_dir_all(&project).unwrap();
+            let mut j = job("term");
+            (j.session, j.started) = (SID.into(), UNIX_EPOCH + Duration::from_millis(at(0)));
+            World {
+                log: project.join(format!("{SID}.jsonl")),
+                app: TestApp::open(&home.join("app"), None),
+                home,
+                job: j,
+                lines: Default::default(),
+                redacted: Default::default(),
+                booked: Default::default(),
+            }
+        }
+
+        /// The app quits and starts again at `now`: all it knows comes from its files.
+        fn restart(&mut self, share: bool, now: u64) {
+            self.app = TestApp::open(&self.home.join("app"), self.app.account());
+            self.app.note_sharing(share, now);
+            if let Some(run) = Cursors::load(&self.home.join("usage")).runs.remove("term") {
+                self.job = run.job("term").unwrap();
+            }
+        }
+
+        fn line(&self, v: Value) {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.log).unwrap();
+            writeln!(f, "{v}").unwrap();
+        }
+
+        fn queue_line(&self, operation: &str, ms: u64) {
+            self.line(json!({ "type": "queue-operation", "operation": operation, "timestamp": iso8601(ms), "sessionId": SID }));
+        }
+
+        /// A prompt line whose `timestamp` is `time`, and the agent's reply to it at `ms`.
+        fn say_with(&self, time: Value, ms: u64, text: &str) {
+            let n = self.lines.get() + 1;
+            self.lines.set(n);
+            self.line(json!({ "type": "user", "timestamp": time, "uuid": format!("p{n}"), "message": { "role": "user", "content": text } }));
+            let usage = json!({ "input_tokens": 1, "output_tokens": 9 });
+            self.line(json!({ "type": "assistant", "timestamp": iso8601(ms), "message": { "id": format!("r{n}"), "model": "claude-sonnet-4-5", "content": [], "usage": usage } }));
+        }
+
+        fn say(&self, ms: u64, text: &str) {
+            self.say_with(json!(iso8601(ms)), ms, text);
+        }
+
+        /// The read at `now`; `during` runs while a prompt is being redacted.
+        fn read_while(&self, now: u64, finish: bool, during: &dyn Fn(&TestApp)) -> usize {
+            let redact = |text: &str| {
+                self.redacted.borrow_mut().push(text.to_owned());
+                during(&self.app);
+                Some(text.to_owned())
+            };
+            let emit = |name: &str, props: Value, at: u64| self.app.event_at(name, props, at);
+            let usage = |_: &str, tokens: u64, _: f64| self.booked.borrow_mut().push(tokens);
+            let ctx = Ctx { dir: &self.home.join("usage"), since: &|| self.app.since(), now: &|| now, token_saver: false, redact: &redact, emit: &emit, usage: &usage };
+            let window = (self.job.started, UNIX_EPOCH + Duration::from_millis(now));
+            let n = read_with(&ctx, &self.job, finish, |c| crate::agent_usage::turns_under(&self.home, SID, window, c, finish));
+            if finish {
+                ctx.trace_ended(&self.job);
+            }
+            n
+        }
+
+        fn read(&self, now: u64, finish: bool) -> usize {
+            self.read_while(now, finish, &|_| ())
+        }
+
+        /// `sent` is in the queue file and in the sent body, `held` in neither, and all is from `sender`.
+        #[track_caller]
+        fn check(&self, sent: &[&str], held: &[&str], sender: &str, case: &str) {
+            let (kept, body) = self.app.out();
+            for (place, bytes) in [("queue", &kept), ("body", &body)] {
+                for text in sent {
+                    assert!(bytes.contains(text), "{case}: {text} missing in the {place}: {bytes}");
+                }
+                for text in held {
+                    assert!(!bytes.contains(text), "{case}: {text} in the {place}: {bytes}");
+                }
+            }
+            for line in kept.lines() {
+                assert_eq!(serde_json::from_str::<Value>(line).unwrap()["distinct_id"], sender, "{case}: {line}");
+            }
+        }
+    }
+
+    /// The sender while signed out (the install id) and signed in.
+    fn senders() -> [(Option<(&'static str, &'static str)>, String); 2] {
+        [(None, "ab".repeat(16)), (Some(("u_1", "github")), "account:u_1".into())]
+    }
+
+    #[test]
+    fn a_prompt_typed_while_sharing_was_off_is_not_sent_and_one_typed_after_goes_in_the_same_read() {
+        for (who, sender) in senders() {
+            // With `held`, a read while off leaves the prompt as the open turn the next read closes.
+            for held in [false, true] {
+                let case = format!("{sender}, held {held}");
+                let w = World::new("off-type-on");
+                w.app.note_sharing(true, at(0));
+                w.app.note_sharing(false, at(10));
+                w.app.identify(who);
+                w.say(at(20), "bravooff");
+                if held {
+                    assert_eq!(w.read(at(25), false), 0, "{case}: still open");
+                }
+                w.app.note_sharing(true, at(30));
+                w.say(at(40), "charlieon");
+                assert_eq!(w.read(at(50), true), 2, "{case}: both are read");
+                assert_eq!(*w.redacted.borrow(), ["charlieon"], "{case}: the core is not asked about a dropped prompt");
+                w.check(&["charlieon"], &["bravooff"], &sender, &case);
+                assert_eq!(*w.booked.borrow(), [10, 10], "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_typed_while_off_is_not_sent_after_a_restart_either() {
+        for (who, sender) in senders() {
+            // Switched on again after the restart, or already on when the app starts.
+            for on_at_start in [false, true] {
+                let case = format!("{sender}, on at start {on_at_start}");
+                let mut w = World::new("off-restart");
+                w.app.note_sharing(true, at(0));
+                w.app.note_sharing(false, at(10));
+                w.app.identify(who);
+                w.say(at(20), "bravooff");
+                w.restart(on_at_start, at(30));
+                w.app.note_sharing(true, at(35));
+                w.say(at(40), "charlieon");
+                assert_eq!(w.read(at(50), true), 2, "{case}");
+                w.check(&["charlieon"], &["bravooff"], &sender, &case);
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_typed_while_the_app_was_closed_is_sent_when_sharing_stayed_on() {
+        for (who, sender) in senders() {
+            let mut w = World::new("closed-on");
+            w.app.identify(who);
+            w.app.note_sharing(true, at(0));
+            w.say(at(10), "alphaon");
+            w.read(at(15), false);
+            w.say(at(20), "bravoclosed");
+            w.restart(true, at(30));
+            assert_eq!(w.app.since(), Some(at(0)), "a start with both on does not move it");
+            assert_eq!(w.read(at(50), true), 2, "{sender}");
+            w.check(&["alphaon", "bravoclosed"], &[], &sender, &sender);
+        }
+    }
+
+    #[test]
+    fn signing_in_while_off_sends_later_prompts_as_the_account_and_never_the_off_ones() {
+        let w = World::new("sign-in-off");
+        w.app.note_sharing(true, at(0));
+        w.app.note_sharing(false, at(10));
+        w.say(at(12), "bravosignedout");
+        w.app.identify(Some(("u_1", "github")));
+        w.say(at(15), "bravosignedin");
+        w.app.note_sharing(true, at(20));
+        w.say(at(25), "charlieon");
+        w.read(at(30), true);
+        w.check(&["charlieon"], &["bravosignedout", "bravosignedin", "$identify"], "account:u_1", "signed in while off");
+    }
+
+    #[test]
+    fn a_prompt_is_sent_from_the_very_millisecond_sharing_came_on() {
+        let w = World::new("boundary");
+        let since = at(30);
+        w.app.note_sharing(true, since);
+        w.say(since - 1, "onebefore");
+        w.say(since, "exactlyat");
+        w.say(since + 1, "oneafter");
+        assert_eq!(w.read(at(50), true), 3);
+        w.check(&["exactlyat", "oneafter"], &["onebefore"], &"ab".repeat(16), "boundary");
+    }
+
+    #[test]
+    fn a_transcript_prompt_without_a_usable_time_is_not_sent() {
+        let times = [
+            json!(null),
+            json!(""),
+            json!(0),
+            json!("soon"),
+            json!("1970-01-01T00:00:00.000Z"),
+            json!("1969-12-31T23:59:59.000Z"),
+            json!("0000-01-01T00:00:00Z"),
+            json!("9999-12-31T23:59:59.999Z"),
+        ];
+        for time in times {
+            let mut w = World::new("bad-time");
+            // Even a run that began at 0 does not make such a time a good one.
+            w.job.started = UNIX_EPOCH;
+            w.app.note_sharing(true, at(10));
+            w.say_with(time.clone(), at(20), "bravowhen");
+            w.say(at(30), "charlieon");
+            w.read(at(50), true);
+            w.check(&["charlieon"], &["bravowhen"], &"ab".repeat(16), &time.to_string());
+        }
+    }
+
+    #[test]
+    fn sharing_that_goes_off_during_a_read_stops_the_rest_even_when_it_comes_back_on() {
+        for back_on in [false, true] {
+            let w = World::new("during");
+            w.app.note_sharing(true, at(0));
+            w.say(at(10), "alphafirst");
+            w.say(at(20), "alphasecond");
+            let flip = |a: &TestApp| {
+                a.note_sharing(false, at(30));
+                if back_on {
+                    a.note_sharing(true, at(31));
+                }
+            };
+            assert_eq!(w.read_while(at(40), true, &flip), 2);
+            assert_eq!(*w.redacted.borrow(), ["alphafirst"], "back on {back_on}: nothing is redacted after the change");
+            // The run began before sharing came back on: no `$ai_trace` either.
+            assert_eq!(w.app.out(), Default::default(), "back on {back_on}");
+            assert_eq!(*w.booked.borrow(), [10, 10], "booked all the same");
+        }
+    }
+
+    #[test]
+    fn dropped_prompts_are_booked_once_and_no_later_read_or_restart_sends_them() {
+        let mut w = World::new("dropped-once");
+        w.app.note_sharing(true, at(0));
+        w.app.note_sharing(false, at(10));
+        w.say(at(20), "bravoone");
+        w.say(at(21), "bravotwo");
+        assert_eq!(w.read(at(25), false), 1, "the last one is still open");
+        w.app.note_sharing(true, at(30));
+        w.say(at(40), "charlieon");
+        assert_eq!(w.read(at(45), false), 1);
+        w.restart(true, at(50));
+        assert_eq!(w.read(at(55), false), 0);
+        assert_eq!(w.read(at(60), true), 1);
+        assert_eq!(*w.booked.borrow(), [10, 10, 10]);
+        w.check(&["charlieon"], &["bravoone", "bravotwo"], &"ab".repeat(16), "across reads");
+    }
+
+    #[test]
+    fn prompts_queued_while_on_still_go_after_the_switch_is_off() {
+        let w = World::new("queued-then-off");
+        w.app.note_sharing(true, at(0));
+        w.say(at(10), "alphaon");
+        w.say(at(11), "alphaopen");
+        w.read(at(15), false);
+        w.app.note_sharing(false, at(20));
+        w.read(at(25), true);
+        w.check(&["alphaon"], &["alphaopen"], &"ab".repeat(16), "off after queueing");
+    }
+
+    #[test]
+    fn a_message_queued_while_off_and_delivered_while_on_is_not_sent_but_later_prompts_are() {
+        // How the message enters and leaves the queue; the last field: without a readable time.
+        let ways: [(&str, &[&str], bool); 6] = [
+            ("enqueue", &["dequeue"], false),
+            ("enqueue", &["remove"], false),
+            ("enqueue", &["popAll"], false),
+            ("enqueue", &["dequeue"], true),
+            ("hold", &[], false),
+            ("hold", &[], true),
+        ];
+        for (enter, leave, no_time) in ways {
+            // `busy`: an agent turn is open while it is queued. `split`: a read and a restart come between.
+            for (busy, split) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{enter} {leave:?}, no time {no_time}, busy {busy}, split {split}");
+                let mut w = World::new("queued-off");
+                w.app.note_sharing(false, at(0));
+                if busy {
+                    w.say(at(10), "bravofirst");
+                }
+                if no_time {
+                    w.line(json!({ "type": "queue-operation", "operation": enter, "timestamp": "soon", "content": "bravoqueued" }));
+                } else {
+                    w.queue_line(enter, at(20));
+                }
+                w.app.note_sharing(true, at(30));
+                if split {
+                    w.read(at(31), false);
+                    w.restart(true, at(32));
+                }
+                for op in leave {
+                    w.queue_line(op, at(40));
+                }
+                // Lines that are no typed prompt do not use up what is known of the queue.
+                w.line(json!({ "type": "user", "timestamp": iso8601(at(41)), "toolUseResult": {}, "message": { "content": [{ "type": "tool_result", "content": "ok" }] } }));
+                w.line(json!({ "type": "user", "timestamp": iso8601(at(42)), "isMeta": true, "message": { "content": "meta" } }));
+                w.line(json!({ "type": "user", "timestamp": iso8601(at(43)), "message": { "content": "<command-name>/clear</command-name>" } }));
+                w.say(at(44), "bravoqueued");
+                w.say(at(50), "charlieon");
+                w.read(at(60), true);
+                w.check(&["charlieon"], &["bravofirst", "bravoqueued"], &"ab".repeat(16), &case);
+            }
+        }
+    }
+
+    #[test]
+    fn of_several_queued_messages_the_one_typed_while_off_is_never_sent() {
+        // Delivered one by one, or both in one prompt.
+        for together in [false, true] {
+            let w = World::new("several-queued");
+            w.app.note_sharing(false, at(0));
+            w.queue_line("enqueue", at(20));
+            w.app.note_sharing(true, at(30));
+            w.queue_line("enqueue", at(35));
+            w.queue_line("dequeue", at(40));
+            if together {
+                w.queue_line("dequeue", at(40));
+                w.say(at(41), "deltaon\nbravooff");
+            } else {
+                w.say(at(41), "bravooff");
+                w.queue_line("dequeue", at(45));
+                w.say(at(46), "deltaon");
+            }
+            w.say(at(50), "charlieon");
+            w.read(at(60), true);
+            w.check(&["charlieon"], &["bravooff"], &"ab".repeat(16), &format!("together {together}"));
+        }
+    }
+
+    #[test]
+    fn a_message_queued_and_delivered_while_on_is_sent() {
+        let w = World::new("queued-on");
+        w.app.note_sharing(true, at(10));
+        w.queue_line("enqueue", at(20));
+        w.queue_line("dequeue", at(30));
+        w.say(at(31), "alphaqueued");
+        w.read(at(40), true);
+        w.check(&["alphaqueued"], &[], &"ab".repeat(16), "queued while on");
+    }
+
+    #[test]
+    fn a_trace_counts_the_sent_turns_only_and_needs_a_run_begun_since_sharing_came_on() {
+        let traces = |w: &World| -> Vec<Value> {
+            let (kept, _) = w.app.out();
+            let events = kept.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+            events.filter(|e| e["event"] == "$ai_trace").map(|e| e["properties"]["turns"].clone()).collect()
+        };
+        // The run starts at `at(0)`: sharing came on a millisecond after, with, or before it.
+        for (since, want) in [(at(0) + 1, vec![]), (at(0), vec![json!(2)]), (at(0) - 1, vec![json!(2)])] {
+            let mut w = World::new("trace");
+            w.app.note_sharing(true, since);
+            w.say(at(10), "alphaone");
+            // Taken from the queue at an unknown time: read and booked, not sent, not counted.
+            w.queue_line("dequeue", at(20));
+            w.say(at(21), "alphaunknown");
+            w.read(at(25), false);
+            w.restart(true, at(26));
+            w.say(at(30), "alphathree");
+            w.read(at(40), true);
+            assert_eq!(w.booked.borrow().len(), 3);
+            assert_eq!(traces(&w), want, "since {since}");
+        }
+        // A run with an off period in it, and one that ends while off.
+        for back_on in [true, false] {
+            let w = World::new("trace-gap");
+            w.app.note_sharing(true, at(0));
+            w.say(at(10), "alphaone");
+            w.app.note_sharing(false, at(20));
+            if back_on {
+                w.app.note_sharing(true, at(30));
+            }
+            w.read(at(40), true);
+            assert_eq!(traces(&w), Vec::<Value>::new(), "back on {back_on}");
+        }
+    }
+
+    #[test]
+    fn no_event_carries_a_lifetime_total_and_the_booking_is_always_noted() {
+        for source in [include_str!("events.rs"), include_str!("../analytics.rs")] {
+            let code = source.split("#[cfg(test)]").next().unwrap();
+            assert!(!code.contains("saved_total") && !code.contains("outputs_total"), "a lifetime total holds savings from while sharing was off");
+        }
+        // The booking goes through the store and `Analytics::book` first, whatever the switch says.
+        let code = include_str!("events.rs").split("pub fn token_saver_daily(").nth(1).unwrap();
+        let code = &code[..code.find("\n}").unwrap()];
+        let (booked, asked) = (code.find("book_saved(total)").unwrap(), code.find("if crate::analytics::booked_while_sharing()").unwrap());
+        assert!(booked < asked && asked < code.find("event(\"token_saver_daily\"").unwrap(), "{code}");
     }
 }
