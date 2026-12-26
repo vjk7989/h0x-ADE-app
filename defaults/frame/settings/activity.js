@@ -423,7 +423,7 @@ function tokensCard(view, t) {
     .child(h_flex().w_full().justify_end().child(mono(div().id("st-prof-tokens-refresh").h(22).px(8).flex().items_center().rounded(5).cursor_pointer().text_size(11)
       .text_color(t.muted).hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => { view.refresh(); cx.notify(); })).child(view.refreshing ? "Refreshing…" : "Refresh")))
-    .child(mono(div().text_size(10.5).text_color(t.dim)).child("Counted for agents started in HyperOx."));
+    .child(mono(div().text_size(10.5).text_color(t.dim)).child("Counted for agents started in Hyper-0x."));
 }
 
 // The Agent cost card: the switch for core's usage tracking and, once it is on, what agents spent by agent and model.
@@ -445,7 +445,7 @@ function agentCostCard(view, t) {
     .child(div().text_size(13).line_height("18px").font_semibold().text_color(t.foreground).child("Agent cost"))
     .child(h_flex().w_full().items_center().justify_between()
       .child(mono(div().text_size(11).text_color(t.dim)).child("Track agent cost and tokens")).child(toggle))
-    .child(note("st-prof-agentcost-note", "Off by default. Counts only cost and tokens Claude Code reports in HyperOx terminals; stays on this computer; no prompts or account details. Takes effect the next time h0x-core starts."))
+    .child(note("st-prof-agentcost-note", "Off by default. Counts only cost and tokens Claude Code reports in Hyper-0x terminals; stays on this computer; no prompts or account details. Takes effect the next time h0x-core starts."))
     .when(Boolean(cost?.error), (el) => el.child(note("st-prof-agentcost-none", "h0x-core not reachable")))
     .when(Boolean(cost && !cost.error && rows.length === 0), (el) => el.child(note("st-prof-agentcost-none", "No agent usage yet.")))
     .children(rows.slice(0, AGENT_COST_ROWS).map(line));

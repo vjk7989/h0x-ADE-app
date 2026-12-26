@@ -32,7 +32,7 @@ function machineProblem(e) {
   return /unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command/i.test(text) ? "Update h0x-core to manage machines." : text;
 }
 
-const LOOKS = { main: "HyperOx", terminals: "Terminals", win98: "HyperOx 98" };
+const LOOKS = { main: "Hyper-0x", terminals: "Terminals", win98: "Hyper-0x 98" };
 // Relative luminance of a "#rrggbb" colour (null for any other form).
 function luminance(hex) {
   const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(hex ?? "");
@@ -852,8 +852,8 @@ export default class Settings extends View {
       .child(
         this.row(
           t,
-          "Start HyperOx at login",
-          "Opens the HyperOx window when you log in to this computer.",
+          "Start Hyper-0x ADE at login",
+          "Opens the Hyper-0x window when you log in to this computer.",
           this.toggle(t, "st-start-at-login", Boolean(settings().start_at_login), () => run("app.start_at_login", { on: !settings().start_at_login })),
         ),
       );
@@ -1278,7 +1278,7 @@ export default class Settings extends View {
         .child(h_flex().gap(8)
           .child(!account().current ? this.disabledButton(t, "st-r-newcode", "New code")
             : this.button(t, "st-r-newcode", this.remoteBusy.newcode ? "…" : "New code", (_e, cx) => this.newCode(cx), undefined, expired ? "primary" : undefined)))
-        .when(this.pairOld, (e) => e.child(div().id("st-r-pair-old").text_size(12.5).line_height("18px").text_color(t.ansi3).child("Update HyperOx core for new codes without restarting")))))
+        .when(this.pairOld, (e) => e.child(div().id("st-r-pair-old").text_size(12.5).line_height("18px").text_color(t.ansi3).child("Update Hyper-0x core for new codes without restarting")))))
       .child(h_flex().gap(8).items_center()
         .child(div().text_size(12).text_color(t.dim).child("Or run `h0x --pair` in a terminal"))
         .child(this.button(t, "st-r-pair-cmd-copy", "Copy", copy("h0x --pair"))))
@@ -1531,7 +1531,7 @@ export default class Settings extends View {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
     const desktop = (this.person.notifications ?? {}).desktop !== false;
-    const file = (f) => (f ? f.split(/[\\/]/).pop() : "HyperOx's sound");
+    const file = (f) => (f ? f.split(/[\\/]/).pop() : "Hyper-0x's sound");
     return v_flex()
       .w_full()
       .child(this.heading(t, "Sounds"))
@@ -1547,7 +1547,7 @@ export default class Settings extends View {
         this.row(
           t,
           "Desktop notifications",
-          "Show a system notification when an agent finishes or needs you and HyperOx isn't in front.",
+          "Show a system notification when an agent finishes or needs you and Hyper-0x ADE isn't in front.",
           this.toggle(t, "st-desktop-notice", desktop, (_e, cx) => this.change((p) => (p.notifications = { ...(p.notifications ?? {}), desktop: !desktop }), cx)),
         ),
       )
@@ -1612,7 +1612,7 @@ export default class Settings extends View {
         .child(this.button(t, "st-modes-refresh", this.savedLoading ? "Refreshing…" : "Refresh", (_e, cx) => this.refreshSaved(cx))))
       .when(on && this.saved !== null && typeof this.saved === "object" && !(Number(this.saved.tokens_saved) > 0), (el) =>
         el.child(div().id("st-modes-zero-hint").pb(4).text_size(12.5).line_height("18px").text_color(t.dim)
-          .child("Counts Claude Code started in a HyperOx tab, when a Bash, Read or Grep output is big enough to shrink.")))
+          .child("Counts Claude Code started in a Hyper-0x ADE tab, when a Bash, Read or Grep output is big enough to shrink.")))
       .child(voiceModes(this, t))
       .child(soon("ZK Proofs"))
       .child(soon("Observability"));
@@ -1626,7 +1626,7 @@ export default class Settings extends View {
     return v_flex()
       .w_full()
       .child(this.heading(t, "Mods you were asked about"))
-      .child(div().pb(6).text_size(12.5).line_height("18px").text_color(t.dim).child("Mods that did not ship with HyperOx run only once you allow them. They can run programs, read and write files in your home folder and your spaces, and talk to agents. A mod whose code changes asks again."))
+      .child(div().pb(6).text_size(12.5).line_height("18px").text_color(t.dim).child("Mods that did not ship with Hyper-0x ADE run only once you allow them. They can run programs, read and write files in your home folder and your spaces, and talk to agents. A mod whose code changes asks again."))
       .children(
         list.length === 0
           ? [div().py(12).text_size(13).text_color(t.muted).child("No mod has asked yet.")]
@@ -1702,19 +1702,19 @@ export default class Settings extends View {
         this.row(
           t,
           "Check for updates automatically",
-          "Look for HyperOx and h0x-core updates every hour. Off: they are looked for only when you press Check now.",
+          "Look for Hyper-0x ADE and h0x-core updates every hour. Off: they are looked for only when you press Check now.",
           this.toggle(t, "st-check-updates", autoOn, (_e, cx) => this.change((p) => { p.check_updates = !autoOn; }, cx)),
         ),
       )
       .child(div().h(18))
-      .child(this.heading(t, "HyperOx"))
-      .child(this.row(t, `HyperOx ${u.app.version}`, app[0], h_flex().gap(8).flex_none()
+      .child(this.heading(t, "Hyper-0x"))
+      .child(this.row(t, `Hyper-0x ${u.app.version}`, app[0], h_flex().gap(8).flex_none()
         .child(this.button(t, "st-whats-new", "What's new", () => { closeOverlay(props()?.overlay); run("app.whats_new"); }))
         .when(Boolean(app[1]), (el) => el.child(app[1]))))
       .child(div().h(18))
       .child(this.heading(t, "h0x-core"))
       .child(this.row(t, `h0x-core ${c.version ?? ""}`, coreRow[0], coreRow[1] ?? div()))
-      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("HyperOx looks for both every hour (unless automatic checks are off) and tells you in the corner. h0x-core runs your terminals, so they keep running through its updates."));
+      .child(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Hyper-0x looks for both every hour (unless automatic checks are off) and tells you in the corner. h0x-core runs your terminals, so they keep running through its updates."));
   }
 
   // Runs one account change: the menus close, the controls wait, and a refusal is shown. `flag` is the state it
@@ -1833,7 +1833,7 @@ export default class Settings extends View {
           .child(div().w(44).h(44).flex_none().rounded_full().flex().items_center().justify_center().bg(t.raised).border_1().border_color(t.input)
             .child(svg(I("user-round")).size(20).text_color(t.muted)))
           .child(v_flex().flex_1().min_w(0).gap(2)
-            .child(div().id("st-prof-title").text_size(18).line_height("24px").font_semibold().text_color(t.foreground).child("You're using HyperOx without an account"))
+            .child(div().id("st-prof-title").text_size(18).line_height("24px").font_semibold().text_color(t.foreground).child("You're using Hyper-0x ADE without an account"))
             .child(div().text_size(12.5).line_height("18px").text_color(t.muted).child("Your spaces, terminals and agents work as usual. Sign in to turn on the features below."))
             .child(h_flex().gap(8).pt(12).items_center()
               .children(this.signingIn
@@ -1908,7 +1908,7 @@ export default class Settings extends View {
         .child(div().w(40).h(40).rounded(9).border_1().border_color(t.border).bg(t.raised).flex_none().flex().items_center().justify_center().child(svg("mods/workspace-chrome/hyperox-mark.svg").size(26).text_color(t.foreground)))
         .child(v_flex().flex_1().min_w(0).gap(2)
           .child(h_flex().gap(8).items_center()
-            .child(div().text_size(20).line_height("26px").font_semibold().text_color(t.foreground).child("HyperOx"))
+            .child(div().text_size(20).line_height("26px").font_semibold().text_color(t.foreground).child("Hyper-0x ADE"))
             .child(div().id("st-info-version").font_family(DEFAULT_FONT).text_size(12).text_color(t.dim).child(`v${u.app.version}`)))
           .child(div().text_size(12.5).text_color(t.muted).child("Agentic development environment"))))
       .child(h_flex().w_full().items_stretch()
@@ -1951,9 +1951,9 @@ export default class Settings extends View {
         .child(this.toggle(t, "st-analytics", on, (_e, cx) => this.change((p) => { if (on) p.share_analytics = false; else delete p.share_analytics; }, cx), true)))
       .child(para("Usage, agent and prompt data with secrets removed, plus failure reports. Tap i for details."))
       .when(Boolean(this.analyticsAbout), (el) => el.child(v_flex().w_full().gap(8).p(12).rounded(6).border_1().border_color(t.border).bg(t.background)
-        .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("How HyperOx handles your data (beta)"))
-        .child(para("During the beta, HyperOx sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email."))
-        .child(para("When you're signed in, your usage is linked to your HyperOx account ID (not your email)."))
+        .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("How Hyper-0x handles your data (beta)"))
+        .child(para("During the beta, Hyper-0x sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email."))
+        .child(para("When you're signed in, your usage is linked to your Hyper-0x account ID (not your email)."))
         .child(para("After the beta we plan to move data collection to zero-knowledge proofs."))
         .child(para("You can turn this off any time with the switch above, or by email (see the Privacy Policy). Failure reports stay on so we can fix crashes and update problems."))
         .child(h_flex().child(this.button(t, "st-analytics-more", "Privacy Policy", open("https://pavii.tech/hyperox/privacy"))))));

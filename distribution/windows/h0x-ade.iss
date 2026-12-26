@@ -18,9 +18,9 @@
 
 [Setup]
 AppId=h0x-ade
-AppName=HyperOx
+AppName=Hyper-0x ADE
 AppVersion={#AppVersion}
-AppPublisher=HyperOx
+AppPublisher=Buckleson
 DefaultDirName={localappdata}\Programs\h0x-ade
 DefaultGroupName=HyperOx
 DisableProgramGroupPage=yes
@@ -35,7 +35,7 @@ LicenseFile=..\..\LICENSE
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-; An open HyperOx is detected (Restart Manager) and the person is asked to close it.
+; An open Hyper-0x ADE is detected (Restart Manager) and the person is asked to close it.
 CloseApplications=yes
 RestartApplications=no
 ChangesEnvironment=yes
@@ -56,7 +56,7 @@ Source: "{#CoreDir}\THIRD-PARTY-NOTICES\*"; DestDir: "{localappdata}\Programs\h0
 Name: "{userprograms}\HyperOx"; Filename: "{app}\h0x-ade.exe"; WorkingDir: "{%USERPROFILE}"; AppUserModelID: "HyperOx.Desktop"; Comment: "Terminals and coding agents that keep running"
 
 [Run]
-Filename: "{app}\h0x-ade.exe"; Description: "Launch HyperOx"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\h0x-ade.exe"; Description: "Launch Hyper-0x ADE"; Flags: nowait postinstall skipifsilent
 
 ; What the app's own updates keep beside the install folder.
 [UninstallDelete]

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the HyperOx app, and h0x-core if there's none yet:
+# Installs the Hyper-0x ADE app, and h0x-core if there's none yet:
 #
 #   curl -fsSL https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.sh | sh
 #
@@ -81,7 +81,7 @@ if [ -z "${H0X_ADE_RELEASES_URL:-}" ]; then
   esac
 fi
 
-say "Installing HyperOx ${version:-} for $target..."
+say "Installing Hyper-0x ADE ${version:-} for $target..."
 # Fetched exactly as the list gives it, under the release's own file name:
 # its signature is bound to that name.
 asset=${url%%[?#]*}
@@ -120,7 +120,7 @@ if [ -z "${H0X_ADE_RELEASES_URL:-}" ]; then
   if [ -x "$bin/h0x-core" ]; then core="$bin/h0x-core"; else core=$(command -v h0x-core 2>/dev/null) || core=; fi
   [ -n "$core" ] || fail "h0x-core is there but cannot run ($bin/h0x-core): fix or remove it, then run this again"
   get "$proto" "${url%%[?#]*}.minisig" "$archive.minisig" "" || fail "no signature for $asset: ${url%%[?#]*}.minisig"
-  "$core" update --from "$archive" --check >/dev/null || fail "$asset is not signed by the HyperOx release key, or h0x-core could not check it (see above; h0x-core 0.1.9 or newer is needed)"
+  "$core" update --from "$archive" --check >/dev/null || fail "$asset is not signed by the Hyper-0x release key, or h0x-core could not check it (see above; h0x-core 0.1.9 or newer is needed)"
 fi
 tar -xzf "$archive" -C "$tmp"
 mkdir -p "$bin"
@@ -139,7 +139,7 @@ if [ "$os" = linux ]; then
   cat > "$data/applications/h0x-ade.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=HyperOx
+Name=Hyper-0x ADE
 Comment=Terminals and coding agents that keep running
 Exec=$bin/h0x-ade
 Icon=h0x-ade
@@ -183,9 +183,9 @@ else
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" 2>/dev/null || true
 fi
 
-ensure_core || say "h0x-core didn't install; HyperOx will offer it when it opens."
+ensure_core || say "h0x-core didn't install; Hyper-0x will offer it when it opens."
 
-say "HyperOx is installed. Open it from your apps, or run: h0x-ade"
+say "Hyper-0x is installed. Open it from your apps, or run: h0x-ade"
 case ":$PATH:" in
   *":$bin:"*) ;;
   *) say "Add $bin to your PATH to use h0x-ade and h0x-core from a terminal." ;;

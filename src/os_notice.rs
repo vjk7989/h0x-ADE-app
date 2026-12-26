@@ -383,7 +383,7 @@ fn args_for_osascript(title: &str, body: &str) -> Vec<String> {
 
 #[cfg_attr(any(windows, target_os = "macos", not(unix)), allow(dead_code))]
 fn args_for_notify_send(title: &str, body: &str) -> Vec<String> {
-    let mut args = vec!["--app-name=HyperOx".to_owned(), "--".to_owned(), title.to_owned()];
+    let mut args = vec!["--app-name=Hyper-0x ADE".to_owned(), "--".to_owned(), title.to_owned()];
     if !body.is_empty() {
         args.push(body.to_owned());
     }
@@ -453,7 +453,7 @@ mod platform {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        let written = set_reg_string(key, "DisplayName", "HyperOx").and_then(|()| {
+        let written = set_reg_string(key, "DisplayName", "Hyper-0x ADE").and_then(|()| {
             match std::env::current_exe() {
                 Ok(exe) => set_reg_string(key, "IconUri", &icon_path(&exe, Path::exists).to_string_lossy()),
                 Err(_) => Ok(()),
@@ -585,7 +585,7 @@ mod platform {
         }
 
         fn the_toast_text_is_escaped_and_reads_back_literally() {
-            let title = "HyperOx has been launched";
+            let title = "Hyper-0x ADE has been launched";
             let body = r#"D:\a <b> & "c" 'd' </text><text>x</text>"#;
             let xml = notification_xml(title, body).unwrap();
             let out = xml.GetXml().unwrap().to_string();
@@ -604,7 +604,7 @@ mod platform {
         }
 
         fn an_empty_body_gives_a_title_only_toast() {
-            assert_eq!(texts(&notification_xml("HyperOx has been launched", "").unwrap()), ["HyperOx has been launched"]);
+            assert_eq!(texts(&notification_xml("Hyper-0x ADE has been launched", "").unwrap()), ["Hyper-0x ADE has been launched"]);
             // A unicode or UNC folder is kept as it is.
             let body = "\\\\server\\share\\caf\u{e9} \u{65e5}\u{672c}";
             assert_eq!(texts(&notification_xml("t", body).unwrap()), ["t", body]);
@@ -687,14 +687,14 @@ mod tests {
 
     #[test]
     fn osascript_gets_the_title_and_body_as_arguments_never_in_its_script() {
-        let args = args_for_osascript("HyperOx has been launched", ODD);
+        let args = args_for_osascript("Hyper-0x ADE has been launched", ODD);
         assert_eq!(args.len(), 5);
         assert_eq!(args[0], "-e");
         assert_eq!(args[1], "display notification (item 2 of argv) with title (item 1 of argv)");
         assert_eq!(args[2], "--");
-        assert_eq!(args[3], "HyperOx has been launched");
+        assert_eq!(args[3], "Hyper-0x ADE has been launched");
         assert_eq!(args[4], ODD);
-        assert!(!args[1].contains("HyperOx") && !args[1].contains(ODD));
+        assert!(!args[1].contains("Hyper-0x") && !args[1].contains(ODD));
         // An empty body is still `item 2`, so the script never fails on a missing item.
         let args = args_for_osascript("t", "");
         assert_eq!(args.len(), 5);
@@ -712,11 +712,11 @@ mod tests {
 
     #[test]
     fn notify_send_names_the_app_and_leaves_out_an_empty_body() {
-        assert_eq!(args_for_notify_send("HyperOx has been launched", ""), ["--app-name=HyperOx", "--", "HyperOx has been launched"]);
-        assert_eq!(args_for_notify_send("HyperOx has been launched", ODD), ["--app-name=HyperOx", "--", "HyperOx has been launched", ODD]);
+        assert_eq!(args_for_notify_send("Hyper-0x ADE has been launched", ""), ["--app-name=Hyper-0x ADE", "--", "Hyper-0x ADE has been launched"]);
+        assert_eq!(args_for_notify_send("Hyper-0x ADE has been launched", ODD), ["--app-name=Hyper-0x ADE", "--", "Hyper-0x ADE has been launched", ODD]);
         // A body that looks like an option is still the body, after the title.
         let args = args_for_notify_send("t", "--urgency=critical");
-        assert_eq!(args, ["--app-name=HyperOx", "--", "t", "--urgency=critical"]);
+        assert_eq!(args, ["--app-name=Hyper-0x ADE", "--", "t", "--urgency=critical"]);
     }
 
     // notify-send parses options anywhere on its line (GLib), so an agent, space or tab name

@@ -1,6 +1,6 @@
 # Shared state in labels
 
-HyperOx clients (the desktop app, the phone app, a terminal UI) share two
+Hyper-0x ADE clients (the desktop app, the phone app, a terminal UI) share two
 things through h0x-core terminal labels: which agents a person has seen,
 and which are pinned. Look at an agent on one client and it stops being
 "done" on all of them; pin it on one and it's pinned everywhere.
@@ -75,14 +75,14 @@ prefix. Bigger or app-wide state belongs in documents (`doc.get`,
 
 ## `h0x.session=claude:<uuid>`: the Claude log this terminal owns
 
-Set at launch on a local terminal that HyperOx starts as Claude Code
+Set at launch on a local terminal that Hyper-0x starts as Claude Code
 (`claude --session-id <uuid>`, or the explicit id of the person's own
 `--session-id`/`--resume`). Usage reads only that session's log, never one
 picked by folder or time. No label: nothing is read.
 
 ## Token Saver is an environment flag, not a label
 
-A Claude Code terminal that HyperOx starts (local or on another machine)
+A Claude Code terminal that Hyper-0x starts (local or on another machine)
 gets `H0X_TOKEN_SAVER=1` (Token Saver on) or `H0X_TOKEN_SAVER=0` (off) in its
 environment. The core's `claude` shim reads it and adds the hooks itself
 (`--settings`), unless the person gave their own `--settings`, which always

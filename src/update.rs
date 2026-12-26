@@ -226,7 +226,7 @@ fn signed(url: &str, bytes: &[u8]) -> Result<(), String> {
     if loopback_stub(url) || under_override(url, overrides) || under_override(url, [env_url("H0X_RUNTIME_RELEASES_URL"), None]) {
         return Ok(());
     }
-    verify(bytes, sig().as_deref(), PUBLIC_KEY, name).map_err(|why| format!("{url}: not signed by the HyperOx release key: {why}"))
+    verify(bytes, sig().as_deref(), PUBLIC_KEY, name).map_err(|why| format!("{url}: not signed by the Hyper-0x ADE release key: {why}"))
 }
 
 /// `url` is on one of the overridden releases sites.
@@ -1104,7 +1104,7 @@ pub fn update_core() {
 fn rolled_back_text(part: &str, to: &str, from: &str) -> String {
     let to = if to.is_empty() { String::new() } else { format!(" to {to}") };
     let from = if from.is_empty() { String::new() } else { format!(" to {from}") };
-    format!("{part} update{to} failed, HyperOx went back{from}. A report was sent.")
+    format!("{part} update{to} failed, Hyper-0x ADE went back{from}. A report was sent.")
 }
 
 /// A version for an event: `unknown` when it isn't.
@@ -1163,7 +1163,7 @@ fn download_update(root: &Path, releases: &str, manifest: &serde_json::Value) ->
     let (Some(url), Some(sha)) = (entry["url"].as_str(), entry["sha256"].as_str()) else {
         return Ok(None);
     };
-    tracing::info!("downloading HyperOx {version}");
+    tracing::info!("downloading Hyper-0x ADE {version}");
     let work = beside(root, ".download");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -1236,7 +1236,7 @@ fn space_decision(free: Option<u64>, need: u64, volume: &str, version: &str) -> 
     match free {
         Some(free) if !space_ok(Some(free), need) => {
             let mb = |n: u64| n / (1024 * 1024);
-            Err(format!("not enough space on {volume} to download HyperOx {version}: needs about {} MB, {} MB free", mb(need), mb(free)))
+            Err(format!("not enough space on {volume} to download Hyper-0x ADE {version}: needs about {} MB, {} MB free", mb(need), mb(free)))
         }
         _ => Ok(()),
     }
@@ -1593,7 +1593,7 @@ pub fn begin_start() -> bool {
     let to = last_good().unwrap_or_default();
     if let Err(e) = roll_back(&root) {
         tracing::warn!("update: cannot go back to the previous version: {e}");
-        notify("error", format!("HyperOx couldn't go back to the previous version: {e}"));
+        notify("error", format!("Hyper-0x ADE couldn't go back to the previous version: {e}"));
         // Not tried again on every start.
         state.trying = None;
         state.launching = None;
@@ -2121,11 +2121,11 @@ mod tests {
         assert!(space_decision(Some(SPACE_FLOOR), SPACE_FLOOR, "G:", "0.1.49").is_ok(), "exactly equal is enough");
         assert_eq!(
             space_decision(Some(SPACE_FLOOR - 1), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 599 MB free"
+            "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 599 MB free"
         );
         assert_eq!(
             space_decision(Some(0), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 0 MB free"
+            "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 0 MB free"
         );
         assert!(space_decision(None, SPACE_FLOOR, "G:", "0.1.49").is_ok(), "unknown free space never blocks an update");
     }
@@ -2137,7 +2137,7 @@ mod tests {
         assert_eq!(volume_label(Path::new("/home/me/.local/share/h0x-ade.download")), "/home");
         assert_eq!(volume_label(Path::new("/Applications/HyperOx.app.download")), "/Applications");
         let text = space_decision(Some(12 * MB), 600 * MB, &volume_label(Path::new("/home/me/x")), "0.1.49").unwrap_err();
-        assert_eq!(text, "not enough space on /home to download HyperOx 0.1.49: needs about 600 MB, 12 MB free");
+        assert_eq!(text, "not enough space on /home to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free");
     }
 
     #[test]
@@ -2147,10 +2147,10 @@ mod tests {
 
     #[test]
     fn app_error_is_set_on_failure_masked_to_one_line_and_cleared_on_success() {
-        let long = format!("not enough space on G: to download HyperOx 0.1.49:\n{}", "x".repeat(400));
+        let long = format!("not enough space on G: to download Hyper-0x ADE 0.1.49:\n{}", "x".repeat(400));
         set_app_error(&Err(long));
         let shown = app_error().unwrap();
-        assert!(shown.starts_with("not enough space on G: to download HyperOx 0.1.49: xxx"), "{shown}");
+        assert!(shown.starts_with("not enough space on G: to download Hyper-0x ADE 0.1.49: xxx"), "{shown}");
         assert!(!shown.contains('\n') && shown.chars().count() <= NOTE_MAX, "{shown}");
         set_app_error(&Err("curl: C:\\Users\\me\\h0x-ade.download\\app.tar.gz: boom".into()));
         assert!(!app_error().unwrap().contains("Users"), "paths are masked");
@@ -2206,7 +2206,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("h0x-ade-short-{}", std::process::id()));
         let work = root.join("h0x-ade.download");
         let error = ensure_space_with(Some(1), &work, "0.1.49").unwrap_err();
-        assert!(error.starts_with("not enough space on ") && error.contains("to download HyperOx 0.1.49"), "{error}");
+        assert!(error.starts_with("not enough space on ") && error.contains("to download Hyper-0x ADE 0.1.49"), "{error}");
         assert!(!space_ok(Some(1), SPACE_FLOOR) && space_ok(None, SPACE_FLOOR) && space_ok(Some(SPACE_FLOOR), SPACE_FLOOR));
         assert!(!work.exists() && !root.exists() && !beside(&root, ".new").exists(), "the check only reads");
     }
@@ -2226,18 +2226,18 @@ mod tests {
         assert_eq!(space_decision(Some(u64::MAX), u64::MAX, "G:", "0.1.49"), Ok(()), "exactly enough at the top");
         assert_eq!(
             space_decision(Some(u64::MAX - 1), u64::MAX, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 17592186044415 MB, 17592186044415 MB free"
+            "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 17592186044415 MB, 17592186044415 MB free"
         );
         assert_eq!(
             space_decision(Some(0), u64::MAX, "/home", "0.1.49").unwrap_err(),
-            "not enough space on /home to download HyperOx 0.1.49: needs about 17592186044415 MB, 0 MB free"
+            "not enough space on /home to download Hyper-0x ADE 0.1.49: needs about 17592186044415 MB, 0 MB free"
         );
         assert_eq!(space_decision(Some(0), 0, "G:", "0.1.49"), Ok(()), "nothing needed: nothing is short");
         assert_eq!(space_decision(None, u64::MAX, "G:", "0.1.49"), Ok(()));
         // Under one MB short still blocks, and both sides round down.
         assert_eq!(
             space_decision(Some(SPACE_FLOOR - MB + 1), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 599 MB free"
+            "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 599 MB free"
         );
     }
 
@@ -2265,7 +2265,7 @@ mod tests {
             assert_eq!(cut.chars().count(), NOTE_MAX, "{wide}");
             assert_eq!(cut, format!("a{}", wide.repeat(NOTE_MAX - 1)));
         }
-        let long = shown(&format!("not enough space on G: to download HyperOx 0.1.49:\r\n{}", "🦀 ".repeat(300)));
+        let long = shown(&format!("not enough space on G: to download Hyper-0x ADE 0.1.49:\r\n{}", "🦀 ".repeat(300)));
         assert!(!long.contains(['\r', '\n']) && long.chars().count() <= NOTE_MAX, "{long}");
     }
 
@@ -2288,16 +2288,16 @@ mod tests {
         }
         let before = status_key();
         assert_eq!(before.6, None);
-        let failed: Result<Option<String>, String> = Err("not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free".to_owned());
+        let failed: Result<Option<String>, String> = Err("not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free".to_owned());
         set_app_error(&failed);
         let after = status_key();
         assert!(after != before, "the frame redraws for a new error");
-        assert_eq!(after.6.as_deref(), Some("not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free"));
-        assert_eq!(status()["app"]["error"], "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free");
+        assert_eq!(after.6.as_deref(), Some("not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free"));
+        assert_eq!(status()["app"]["error"], "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free");
         set_app_error(&failed);
         assert!(status_key() == after, "the same error again moves nothing");
         // A raw error that masks to the same line is the same note.
-        set_app_error(&Err("not enough space on G: to download HyperOx 0.1.49:\r\nneeds about 600 MB, 12 MB free".into()));
+        set_app_error(&Err("not enough space on G: to download Hyper-0x ADE 0.1.49:\r\nneeds about 600 MB, 12 MB free".into()));
         assert!(status_key() == after, "the same shown line moves nothing");
         set_app_error(&Err("offline".into()));
         assert!(status_key() != after, "another error is a change");
@@ -2936,7 +2936,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
     fn a_release_file_without_a_signature_is_refused_before_curl_runs() {
         // `<url>.minisig` is not a trusted URL here, so no request is made: the signature is missing.
         let url = "https://example.com/h0x-ade-linux-x86_64.tar.gz";
-        assert_eq!(signed(url, PAYLOAD), Err(format!("{url}: not signed by the HyperOx release key: it has no signature")));
+        assert_eq!(signed(url, PAYLOAD), Err(format!("{url}: not signed by the Hyper-0x ADE release key: it has no signature")));
     }
 
     #[test]
@@ -4010,7 +4010,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
 
     #[test]
     fn the_rollback_notice_names_both_versions() {
-        assert_eq!(rolled_back_text("Core", "0.1.2", "0.1.1"), "Core update to 0.1.2 failed, HyperOx went back to 0.1.1. A report was sent.");
+        assert_eq!(rolled_back_text("Core", "0.1.2", "0.1.1"), "Core update to 0.1.2 failed, Hyper-0x ADE went back to 0.1.1. A report was sent.");
     }
 
     #[test]
@@ -4027,7 +4027,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let got: Vec<_> = take_notices().into_iter().map(|n| (n.level, n.text)).collect();
         assert_eq!(
             got,
-            [("success", "Core updated to 0.1.3".to_owned()), ("error", "Runtime update to 0.9.7 failed, HyperOx went back to 0.9.6. A report was sent.".to_owned())]
+            [("success", "Core updated to 0.1.3".to_owned()), ("error", "Runtime update to 0.9.7 failed, Hyper-0x ADE went back to 0.9.6. A report was sent.".to_owned())]
         );
         assert!(take_notices().is_empty(), "each notice is shown once");
     }
@@ -4297,8 +4297,8 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert_eq!(known(None), "unknown");
         assert_eq!(known(Some("")), "unknown");
         assert_eq!(known(Some("0.1.2")), "0.1.2");
-        assert_eq!(rolled_back_text("Core", "", "0.1.1"), "Core update failed, HyperOx went back to 0.1.1. A report was sent.");
-        assert_eq!(rolled_back_text("Core", "0.1.2", ""), "Core update to 0.1.2 failed, HyperOx went back. A report was sent.");
+        assert_eq!(rolled_back_text("Core", "", "0.1.1"), "Core update failed, Hyper-0x ADE went back to 0.1.1. A report was sent.");
+        assert_eq!(rolled_back_text("Core", "0.1.2", ""), "Core update to 0.1.2 failed, Hyper-0x ADE went back. A report was sent.");
         assert!(!rolled_back_text("Runtime", "", "").contains("the latest"));
     }
 
@@ -4564,7 +4564,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
 
     #[test]
     fn rollback_text_and_report_wording() {
-        assert_eq!(rolled_back_text("App", "0.2.0", "0.1.9"), "App update to 0.2.0 failed, HyperOx went back to 0.1.9. A report was sent.");
+        assert_eq!(rolled_back_text("App", "0.2.0", "0.1.9"), "App update to 0.2.0 failed, Hyper-0x ADE went back to 0.1.9. A report was sent.");
     }
 
     #[test]
@@ -4837,7 +4837,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
 
     #[test]
     fn the_app_notice_says_the_previous_version_when_the_old_one_is_not_known() {
-        assert_eq!(rolled_back_text("App", "0.2.0", "the previous version"), "App update to 0.2.0 failed, HyperOx went back to the previous version. A report was sent.");
+        assert_eq!(rolled_back_text("App", "0.2.0", "the previous version"), "App update to 0.2.0 failed, Hyper-0x ADE went back to the previous version. A report was sent.");
     }
 
     #[test]
@@ -5335,7 +5335,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             &[">&2 echo warning: an old setting was ignored", r#">&2 echo {"rolled_back":true,"error":"smoke test failed"}"#, "exit /b 1"],
         );
         let notices = run_update(rolled_back);
-        assert_eq!(notices, [("error", "Core update to 0.2.0 failed, HyperOx went back to 0.1.0. A report was sent.".to_owned())]);
+        assert_eq!(notices, [("error", "Core update to 0.2.0 failed, Hyper-0x ADE went back to 0.1.0. A report was sent.".to_owned())]);
         let c = core();
         assert_eq!((c.version.as_deref(), c.ready.as_deref(), c.error.as_deref()), (Some("0.1.0"), Some("0.2.0"), Some("smoke test failed")));
         assert!(!core_waiting(&c), "a failed core update is tried again only by hand");

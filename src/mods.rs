@@ -1017,7 +1017,7 @@ fn exec_limit(options: Option<&HostValue>) -> Result<Duration, HostError> {
 
 type Run = (i32, String, String);
 
-const LOW_MEMORY: &str = "Windows is low on memory, so h0x-core could not start. HyperOx will try again.";
+const LOW_MEMORY: &str = "Windows is low on memory, so h0x-core could not start. Hyper-0x ADE will try again.";
 
 /// Runs `attempt`; when the program could not start (the command never ran, so
 /// retrying is safe) tries up to 3 more times, sleeping 500 ms, 1 s, 2 s between.

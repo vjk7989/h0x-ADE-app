@@ -50,4 +50,4 @@ Edit them in any editor. The open panel picks up changes from you or an agent wi
 
 **Settings → Look → To-do list** hides the button and panel. Your files stay where they are and come back when you turn it on again.
 
-[Back to HyperOx](../README.md)
+[Back to Hyper-0x](../README.md)

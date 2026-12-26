@@ -1,9 +1,9 @@
-# Installs the HyperOx app on Windows, and h0x-core if there's none yet:
+# Installs the Hyper-0x ADE app on Windows, and h0x-core if there's none yet:
 #
 #   powershell -c "irm https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.ps1 | iex"
 #
 # The app into %LOCALAPPDATA%\Programs\h0x-ade (added to your PATH for
-# `h0x-ade`), HyperOx in the Start menu. The core, with its own installer,
+# `h0x-ade`), Hyper-0x in the Start menu. The core, with its own installer,
 # only if none is there yet; the app keeps it current after that. Running it
 # again updates the app (an open one keeps running until it quits). No admin
 # needed. The core is the version this release pins (core_min in its manifest),
@@ -70,7 +70,7 @@ try {
     if (-not $t.url -or -not $t.sha256) { Fail "no build for $target yet" }
     Check $t.url
 
-    Write-Host "Installing HyperOx $($m.version) for $target..."
+    Write-Host "Installing Hyper-0x ADE $($m.version) for $target..."
     # Fetched exactly as the list gives it, under the release's own file name:
     # its signature is bound to that name.
     $asset = ($t.url -replace "[?#].*", "") -replace ".*/", ""
@@ -111,7 +111,7 @@ try {
         Check $sigUrl
         if (-not (Get-File $sigUrl "$archive.minisig" $proto ${function:Check})) { Fail "no signature for ${asset}: $sigUrl" }
         & $checker update --from $archive --check | Out-Null
-        if ($LASTEXITCODE) { Fail "$asset is not signed by the HyperOx release key, or h0x-core could not check it (see above; h0x-core 0.1.9 or newer is needed)" }
+        if ($LASTEXITCODE) { Fail "$asset is not signed by the Hyper-0x release key, or h0x-core could not check it (see above; h0x-core 0.1.9 or newer is needed)" }
     }
     & $tar -xzf $archive -C $tmp
     if ($LASTEXITCODE -or -not (Test-Path "$tmp\h0x-ade\h0x-ade.exe")) { Fail "the download holds no complete app" }
@@ -146,9 +146,9 @@ try {
     $key.Close()
     if (($env:Path -split ";") -notcontains $dir) { $env:Path += ";$dir" }
 
-    try { Ensure-Core } catch { Write-Host "h0x-core didn't install; HyperOx will offer it when it opens." }
+    try { Ensure-Core } catch { Write-Host "h0x-core didn't install; Hyper-0x will offer it when it opens." }
 
-    Write-Host "HyperOx is installed. Open it from the Start menu, or run: h0x-ade"
+    Write-Host "Hyper-0x is installed. Open HyperOx from the Start menu, or run: h0x-ade"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

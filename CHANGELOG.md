@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- HyperOx is now called Hyper-0x ADE, by Buckleson. File names, commands, your settings and the entry in the Start menu and Applications still read as before.
+
 ## [0.1.51] - 2026-12-25
 
 Voice typing: talk, and your words are typed into the terminal. Also a faster Spaces list and long names that no longer push buttons out. Bundles h0x-core 0.1.29.

@@ -326,8 +326,8 @@ fn welcome_copy_buttons_copy_their_exact_line_and_then_say_copied(cx: &mut TestA
     let windows_home = "C:\\Users\\me";
     let windows_app = "C:\\Users\\me\\AppData\\Roaming\\h0x-ade";
     for (label, id, setup, home, want) in [
-        ("posix", "w-copy", "this.page = 4;", None, "Read ~/app/AGENTS.md, then tell me what you can change in HyperOx."),
-        ("windows paths", "w-copy", "this.page = 4;", Some((windows_home, windows_app)), "Read ~/AppData/Roaming/h0x-ade/AGENTS.md, then tell me what you can change in HyperOx."),
+        ("posix", "w-copy", "this.page = 4;", None, "Read ~/app/AGENTS.md, then tell me what you can change in Hyper-0x."),
+        ("windows paths", "w-copy", "this.page = 4;", Some((windows_home, windows_app)), "Read ~/AppData/Roaming/h0x-ade/AGENTS.md, then tell me what you can change in Hyper-0x."),
         ("coming from h0x", "w-migrate-copy", "this.fold = true;", None, migrate),
     ] {
         let mut values = values_with(props());
@@ -1009,7 +1009,7 @@ fn pane_menu_split_zoom_right_click_and_close_run_on_that_pane(cx: &mut TestAppC
     let mut values = with_props(pane);
     values.get_mut("terminals").unwrap()[0]["labels"] = json!({"h0x.right-click":"program"});
     let p = press_menu(cx, &staged, "right-clicks go to the program", values, &[], &items("menu"));
-    assert!(p.trees[0].contains("Use HyperOx right-click menu"), "{}", p.trees[0]);
+    assert!(p.trees[0].contains("Use Hyper-0x right-click menu"), "{}", p.trees[0]);
 }
 
 #[gpui::test]

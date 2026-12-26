@@ -219,7 +219,7 @@ pub fn parse(text: &str) -> Result<Vec<KeyBinding>, String> {
                 }
             }
             if keys == ESCAPE_HATCH {
-                problems.push(format!("{ESCAPE_HATCH} is reserved for resetting HyperOx"));
+                problems.push(format!("{ESCAPE_HATCH} is reserved for resetting Hyper-0x ADE"));
                 continue;
             }
             let action: Box<dyn gpui::Action> = if let Binding::Object(value) = action {
@@ -323,7 +323,7 @@ fn clash(keys: &str, bound: &[(String, String, String)], kit: &[KeyBinding]) -> 
         if let [first, rest @ ..] = binding.keystrokes()
             && same(first.modifiers(), first.key())
         {
-            return taken(!rest.is_empty(), "HyperOx's text fields and lists".into());
+            return taken(!rest.is_empty(), "Hyper-0x ADE's text fields and lists".into());
         }
     }
     Ok(())
@@ -478,7 +478,7 @@ mod tests {
             assert_eq!(super::shortcut_problem(crate::voice::DEFAULT_SHORTCUT, cx), Ok(()));
             for keys in if cfg!(target_os = "macos") { ["cmd-z", "cmd-shift-z", "alt-backspace"] } else { ["ctrl-shift-home", "ctrl-delete", "shift-ctrl-LEFT"] } {
                 let why = super::shortcut_problem(keys, cx).expect_err(keys);
-                assert!(why.ends_with(" is already used by HyperOx's text fields and lists."), "{why}");
+                assert!(why.ends_with(" is already used by Hyper-0x ADE's text fields and lists."), "{why}");
             }
             let why = super::shortcut_problem(super::ESCAPE_HATCH, cx).unwrap_err();
             assert!(why.ends_with(" is already used by \"Reset\"."), "{why}");

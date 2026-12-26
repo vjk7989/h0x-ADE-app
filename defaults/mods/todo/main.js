@@ -133,7 +133,7 @@ export default class Todo extends View {
       let entries = parseIndex(text ?? "");
       if (!entries.length && (text ?? "").trim()) {
         // Lines we can't read: the file is never touched until the person clicks "Start a new index".
-        this.badIndex = text; this.error = "lists.md has no lists HyperOx can read.";
+        this.badIndex = text; this.error = "lists.md has no lists Hyper-0x ADE can read.";
         return cx.notify();
       }
       if (!entries.length) {

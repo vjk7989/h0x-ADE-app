@@ -371,7 +371,7 @@ jobs:
               t = f.name.removeprefix("h0x-ade-").removesuffix(".tar.gz")
               targets[t] = {"url": f"{base}/download/v{version}/{f.name}", "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
           # core_min: the oldest core this app works with.
-          doc = {"version": version, "core_min": core, "notes": f"HyperOx {version}", "targets": targets}
+          doc = {"version": version, "core_min": core, "notes": f"Hyper-0x ADE {version}", "targets": targets}
           pathlib.Path("dist/latest.json").write_text(json.dumps(doc, indent=2) + "\n")
           print(json.dumps(doc, indent=2))
           PY

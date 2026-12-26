@@ -1,6 +1,6 @@
-# HyperOx 98
+# Hyper-0x 98
 
-A Windows 98 layout for HyperOx: `layouts/win98.json` + `themes/win98.json` +
+A Windows 98 layout for Hyper-0x: `layouts/win98.json` + `themes/win98.json` +
 this mod. One mod, many roles (`main.js`): taskbar, desktop, window (pane
 title bars), menu (Start menu too), dialog, mines, sol, clippy. `kit.js`
 draws the Win98 bits (bevels, buttons, title bars) in whole device pixels at

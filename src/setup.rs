@@ -281,13 +281,13 @@ pub struct Setup {
 pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
-        titlebar: Some(TitlebarOptions { title: Some("HyperOx".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions { title: Some("Hyper-0x ADE".into()), ..Default::default() }),
         app_id: Some("h0x-ade".into()),
         ..Default::default()
     };
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
     cx.open_window(options, |_, cx| cx.new(|_| Setup { need, state: State::Ready, requests: Some(requests), icon }))
-        .expect("cannot open the HyperOx window");
+        .expect("cannot open the Hyper-0x ADE window");
     cx.activate(true);
 }
 
@@ -372,29 +372,29 @@ impl Setup {
     fn words(&self) -> (String, String, String) {
         match &self.need {
             Need::Install => (
-                "HyperOx needs h0x-core".into(),
-                "h0x-core runs your terminals and agents, and keeps them alive when this window closes. HyperOx couldn't find it on this computer.".into(),
+                "Hyper-0x ADE needs h0x-core".into(),
+                "h0x-core runs your terminals and agents, and keeps them alive when this window closes. Hyper-0x couldn't find it on this computer.".into(),
                 format!("Install it for me puts it in {CORE_PLACE}, like its own installer, after checking the release's signature."),
             ),
             Need::Connect(error) => (
-                "HyperOx can't connect to h0x-core".into(),
+                "Hyper-0x ADE can't connect to h0x-core".into(),
                 error.clone(),
                 "Once you've resolved this, try again.".into(),
             ),
             Need::Fix(Mismatch::TooOld { have, need }) => (
-                "HyperOx needs a newer h0x-core".into(),
-                format!("Yours is {have}; this HyperOx needs {need} or newer. Updating keeps your terminals running."),
+                "Hyper-0x ADE needs a newer h0x-core".into(),
+                format!("Yours is {have}; this Hyper-0x needs {need} or newer. Updating keeps your terminals running."),
                 "Or update it yourself: h0x-core update".into(),
             ),
             Need::Fix(Mismatch::Missing(methods)) => (
-                "HyperOx needs a newer h0x-core".into(),
-                format!("Your h0x-core can't do everything this HyperOx needs ({}). Updating keeps your terminals running.", methods.join(", ")),
+                "Hyper-0x ADE needs a newer h0x-core".into(),
+                format!("Your h0x-core can't do everything this Hyper-0x needs ({}). Updating keeps your terminals running.", methods.join(", ")),
                 "Or update it yourself: h0x-core update".into(),
             ),
             Need::Fix(Mismatch::Newer { generation }) => (
-                "This HyperOx is older than your h0x-core".into(),
-                format!("Your h0x-core speaks a newer protocol (generation {generation}) than this HyperOx understands. Update HyperOx; your terminals keep running."),
-                format!("Update HyperOx: {APP_INSTALL}"),
+                "This Hyper-0x is older than your h0x-core".into(),
+                format!("Your h0x-core speaks a newer protocol (generation {generation}) than this Hyper-0x understands. Update Hyper-0x; your terminals keep running."),
+                format!("Update Hyper-0x: {APP_INSTALL}"),
             ),
         }
     }

@@ -231,12 +231,12 @@ test("the open list shows dirty, ahead/behind and merged per worktree", () => {
   expect(rows.slice(1).every(r => r.includes("Merge"))).toBe(true);
 });
 
-test("the dialog says HyperOx Worktrees in every mode", () => {
+test("the dialog says Hyper-0x Worktrees in every mode", () => {
   const { worktree } = harness();
   Object.assign(worktree, { list: [], repo: { name: "repo", main: "/repo", top: "/repo" } });
-  expect(textOf(worktree.render({}).node)).toContain("HyperOx Worktrees");
+  expect(textOf(worktree.render({}).node)).toContain("Hyper-0x Worktrees");
   worktree.opening = false;
-  expect(textOf(worktree.render({}).node)).toContain("HyperOx Worktrees");
+  expect(textOf(worktree.render({}).node)).toContain("Hyper-0x Worktrees");
 });
 
 test("repoOf reads a listing from any folder in it", () => {
@@ -415,7 +415,7 @@ test("merge asks first, then merges with squash, and closes the space and dialog
   await d.ready();
   expect(d.text()).toContain("Merge topic into main?");
   expect(d.text()).toContain("Squashes its 3 commits into one");
-  expect(d.text()).toContain("HyperOx Worktrees");
+  expect(d.text()).toContain("Hyper-0x Worktrees");
   expect(d.calls).toHaveLength(1);
   await d.press("enter");
   expect(d.calls[1]).toEqual(["worktree", "merge", "--json", "--", "/wt/topic"]);
@@ -864,19 +864,19 @@ test("Enter before the listing arrives sends nothing", async () => {
   }
 });
 
-test("the dialog title is exactly HyperOx Worktrees in new, merge and remove, and leads the open list", async () => {
+test("the dialog title is exactly Hyper-0x Worktrees in new, merge and remove, and leads the open list", async () => {
   for (const action of ["new", "merge", "remove"]) {
     const d = dialog(action, { folder: "/wt/topic", answer: answers(topic()) });
     await d.ready();
     const shown = leaves(d.worktree.render({}).node);
-    expect(shown.filter((s) => s === "HyperOx Worktrees")).toHaveLength(1);
+    expect(shown.filter((s) => s === "Hyper-0x Worktrees")).toHaveLength(1);
     expect(shown.some((s) => /herdr/i.test(s))).toBe(false);
   }
   const o = dialog("open", { folder: "/wt/topic", answer: answers(topic()) });
   await o.ready();
-  expect(leaves(o.worktree.render({}).node)).toContain("HyperOx Worktrees \u00b7 main");
+  expect(leaves(o.worktree.render({}).node)).toContain("Hyper-0x Worktrees \u00b7 main");
   const loading = dialog("open", { folder: "/wt/topic", answer: answers(topic()) });
-  expect(leaves(loading.worktree.render({}).node)).toContain("HyperOx Worktrees");
+  expect(leaves(loading.worktree.render({}).node)).toContain("Hyper-0x Worktrees");
   await loading.ready();
 });
 

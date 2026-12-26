@@ -662,7 +662,7 @@ impl AppWindow {
         w.apply_look(window, cx);
         w.show_layout_notes(window, cx);
         if let (Some(n), false) = (&name, gone.is_empty()) {
-            let note = json!({ "title": format!("{n} needs mods that aren't here"), "body": format!("Showing HyperOx instead. Missing: {}. Your {n} layout file is still there.", gone.join(", ")), "level": "info", "timeout": 12000 });
+            let note = json!({ "title": format!("{n} needs mods that aren't here"), "body": format!("Showing Hyper-0x ADE instead. Missing: {}. Your {n} layout file is still there.", gone.join(", ")), "level": "info", "timeout": 12000 });
             w.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": note }), window, cx);
         }
 
@@ -1217,7 +1217,7 @@ impl AppWindow {
     /// What installing layouts kept of the person's own, as toasts.
     fn show_layout_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for clone in mods::take_sync_notes() {
-            let n = json!({ "title": format!("Your edits are in {clone}"), "body": "HyperOx's own layouts and mods can't be changed: clone one to make it yours.", "level": "info", "timeout": 12000 });
+            let n = json!({ "title": format!("Your edits are in {clone}"), "body": "Hyper-0x ADE's own layouts and mods can't be changed: clone one to make it yours.", "level": "info", "timeout": 12000 });
             self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": n }), window, cx);
         }
     }
@@ -2663,7 +2663,7 @@ impl AppWindow {
             Some(slot) if slot.available => Ok(()),
             Some(slot) => Err(slot.error.clone().unwrap_or_else(|| "This machine's layout is unavailable. Try again when it reconnects.".into())),
             None => Err(match machine {
-                Some(m) => format!("HyperOx has no machine called {m}. See h0x-core machine ls; machines added with --temp stay out of HyperOx."),
+                Some(m) => format!("Hyper-0x ADE has no machine called {m}. See h0x-core machine ls; machines added with --temp stay out of Hyper-0x."),
                 None => "This machine's layout is unavailable. Try again when it reconnects.".into(),
             }),
         }
@@ -3647,7 +3647,7 @@ impl AppWindow {
                     Err(e) => return self.fail(format!("layout: {e}")),
                 };
                 if layout_sync::without_clicks(&self.chrome, &n) != self.chrome {
-                    return self.fail("Only supported click/look fields can change on HyperOx's own layouts: clone one for other changes");
+                    return self.fail("Only supported click/look fields can change on Hyper-0x ADE's own layouts: clone one for other changes");
                 }
                 let mut state = layout_sync::State::between(&self.file_chrome, &n);
                 if n.look.theme == self.chrome.look.theme {
@@ -3697,7 +3697,7 @@ impl AppWindow {
             "layout.reset" => {
                 let name = Self::owned(a, "name").unwrap_or_else(|| self.layout_name.clone());
                 let Some((_, text)) = LAYOUTS.iter().find(|(n, _)| *n == name) else {
-                    return self.fail(format!("{name:?} isn't a layout HyperOx ships"));
+                    return self.fail(format!("{name:?} isn't a layout Hyper-0x ADE ships"));
                 };
                 // Theirs is kept under a name nothing else has (never over an older one).
                 if layout_path(&name).exists() {
@@ -4911,7 +4911,7 @@ impl AppWindow {
                 .text_xs()
                 .text_color(c("blocked"))
                 .overflow_y_scroll()
-                .child(format!("{} did not load:\n\n{}\n\nFix the files; HyperOx retries on save.", inst.name, error.as_deref().unwrap_or("?")))
+                .child(format!("{} did not load:\n\n{}\n\nFix the files; Hyper-0x ADE retries on save.", inst.name, error.as_deref().unwrap_or("?")))
                 .into_any_element(),
             None => div().into_any_element(),
         }
@@ -5254,8 +5254,8 @@ impl AppWindow {
     /// What's waiting, in words: the pill shows it until clicked or dismissed.
     fn update_label(versions: &(Option<String>, Option<String>)) -> Option<String> {
         match versions {
-            (Some(a), Some(c)) => Some(format!("HyperOx {a} and h0x-core {c} are ready")),
-            (Some(a), None) => Some(format!("HyperOx {a} is ready")),
+            (Some(a), Some(c)) => Some(format!("Hyper-0x ADE {a} and h0x-core {c} are ready")),
+            (Some(a), None) => Some(format!("Hyper-0x ADE {a} is ready")),
             (None, Some(c)) => Some(format!("h0x-core {c} is ready")),
             (None, None) => None,
         }
@@ -5638,12 +5638,12 @@ fn outside_install(folder: String) -> String {
 /// What the person sees when replacing HyperOx's files failed, naming the
 /// (tab name, folder) terminals that stand in the way.
 fn update_failure(error: &str, windows: bool, blocking: &[(String, String)]) -> String {
-    let reason = format!("Couldn't replace HyperOx's files: {error}.");
+    let reason = |name: &str| format!("Couldn't replace {name}'s files: {error}.");
     if blocking.is_empty() {
-        return if windows { format!("Close HyperOx's terminals (or restart Windows) and try again. {reason}") } else { reason };
+        return if windows { format!("Close Hyper-0x ADE's terminals (or restart Windows) and try again. {}", reason("Hyper-0x")) } else { reason("Hyper-0x ADE") };
     }
     let tabs = blocking.iter().map(|(name, folder)| format!("\"{name}\" ({folder})")).collect::<Vec<_>>().join(", ");
-    format!("{reason} These tabs are inside HyperOx's folder: {tabs}. Run cd ~ in them or close them, then press Restart again.")
+    format!("{} These tabs are inside Hyper-0x's folder: {tabs}. Run cd ~ in them or close them, then press Restart again.", reason("Hyper-0x ADE"))
 }
 
 fn mod_overlay(dir: &std::path::Path) -> Value {
@@ -6189,7 +6189,7 @@ mod tests {
         let (remote, odd) = ("machine/t3", "machine/t\"4' 日本 <&>");
         let name = format!("Claude & <Co> \"x\" 'y' {}", "n".repeat(2_000));
         cx.update(|_, cx| {
-            cx.set_app_identity(crate::os_notice::APP_ID, "HyperOx");
+            cx.set_app_identity(crate::os_notice::APP_ID, "Hyper-0x ADE");
             let mut quiet = (*crate::settings::get()).clone();
             quiet.sounds.enabled = false;
             crate::settings::set(quiet);
@@ -6268,7 +6268,7 @@ mod tests {
         }
         let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
         cx.update(|_, cx| {
-            cx.set_app_identity(crate::os_notice::APP_ID, "HyperOx");
+            cx.set_app_identity(crate::os_notice::APP_ID, "Hyper-0x ADE");
             let mut s = (*crate::settings::get()).clone();
             s.sounds.enabled = false;
             crate::settings::set(s);
@@ -6368,7 +6368,7 @@ mod tests {
                 crate::settings::set(s);
             });
         };
-        cx.update(|_, cx| cx.set_app_identity(crate::os_notice::APP_ID, "HyperOx"));
+        cx.update(|_, cx| cx.set_app_identity(crate::os_notice::APP_ID, "Hyper-0x ADE"));
         configure(cx, true);
         cx.update(|window, cx| view.update(cx, |this, cx| {
             this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
@@ -6404,10 +6404,10 @@ mod tests {
     fn a_failed_update_names_the_tabs_still_in_the_install_folder() {
         let one = [("2".to_owned(), r"G:\HyperOx\bin".to_owned())];
         let said = super::update_failure("os error 32", true, &one);
-        assert!(said.starts_with("Couldn't replace HyperOx's files: os error 32."), "{said}");
+        assert!(said.starts_with("Couldn't replace Hyper-0x ADE's files: os error 32."), "{said}");
         assert!(said.contains(r#""2" (G:\HyperOx\bin)"#) && said.contains("cd ~"), "{said}");
-        assert_eq!(super::update_failure("e", true, &[]), "Close HyperOx's terminals (or restart Windows) and try again. Couldn't replace HyperOx's files: e.");
-        assert_eq!(super::update_failure("e", false, &[]), "Couldn't replace HyperOx's files: e.");
+        assert_eq!(super::update_failure("e", true, &[]), "Close Hyper-0x ADE's terminals (or restart Windows) and try again. Couldn't replace Hyper-0x's files: e.");
+        assert_eq!(super::update_failure("e", false, &[]), "Couldn't replace Hyper-0x ADE's files: e.");
     }
 
     #[test]
@@ -6427,18 +6427,18 @@ mod tests {
             ("build \"main\" ✓ 日本".to_owned(), r"G:\HyperOx\bin\sub dir".to_owned()),
         ];
         let said = super::update_failure("Access is denied. (os error 5)", true, &two);
-        assert!(said.starts_with("Couldn't replace HyperOx's files: Access is denied. (os error 5)."), "{said}");
+        assert!(said.starts_with("Couldn't replace Hyper-0x ADE's files: Access is denied. (os error 5)."), "{said}");
         assert!(said.contains(r#""2" (G:\HyperOx\bin), "build "main" ✓ 日本" (G:\HyperOx\bin\sub dir)"#), "{said}");
         assert!(said.contains("cd ~") && said.contains("close"), "{said}");
     }
 
     #[test]
     fn a_failed_update_with_an_empty_error_keeps_the_old_text() {
-        assert_eq!(super::update_failure("", true, &[]), "Close HyperOx's terminals (or restart Windows) and try again. Couldn't replace HyperOx's files: .");
-        assert_eq!(super::update_failure("", false, &[]), "Couldn't replace HyperOx's files: .");
+        assert_eq!(super::update_failure("", true, &[]), "Close Hyper-0x ADE's terminals (or restart Windows) and try again. Couldn't replace Hyper-0x's files: .");
+        assert_eq!(super::update_failure("", false, &[]), "Couldn't replace Hyper-0x ADE's files: .");
         let one = [("1".to_owned(), r"G:\HyperOx\bin".to_owned())];
         let said = super::update_failure("", true, &one);
-        assert!(said.starts_with("Couldn't replace HyperOx's files: ."), "{said}");
+        assert!(said.starts_with("Couldn't replace Hyper-0x ADE's files: ."), "{said}");
         assert!(said.contains(r#""1" (G:\HyperOx\bin)"#) && said.contains("cd ~"), "{said}");
     }
 

@@ -30,9 +30,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.0.1</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>NSMicrophoneUsageDescription</key><string>HyperOx uses the microphone for voice typing and lets programs running in its terminals use it too.</string>
-    <key>NSCameraUsageDescription</key><string>Terminal programs running in HyperOx can use the camera.</string>
-    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in HyperOx can use AppleScript to control other apps.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Hyper-0x ADE uses the microphone for voice typing and lets programs running in its terminals use it too.</string>
+    <key>NSCameraUsageDescription</key><string>Terminal programs running in Hyper-0x ADE can use the camera.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Hyper-0x ADE can use AppleScript to control other apps.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>LSEnvironment</key><dict/></dict></plist>
@@ -42,4 +42,4 @@ PLIST
 codesign --force --sign - "$app"
 ln -sfn "$app/Contents/MacOS/HyperOx" "$HOME/.local/bin/h0x-ade"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
-echo "Installed $app. Quit and reopen HyperOx to use the new build."
+echo "Installed $app. Quit and reopen Hyper-0x ADE to use the new build."

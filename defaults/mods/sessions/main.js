@@ -295,9 +295,9 @@ export default class Sessions extends View {
       height: 210,
       props: {
         title: "Delete session?",
-        detail: `“${this.title(x)}”. Remove from HyperOx hides it here; the agent keeps it. Delete completely moves its files to ${bin}.`,
+        detail: `“${this.title(x)}”. Remove from Hyper-0x hides it here; the agent keeps it. Delete completely moves its files to ${bin}.`,
         buttons: [
-          { label: "Remove from HyperOx", command: { name: "sessions.hide" }, primary: true },
+          { label: "Remove from Hyper-0x", command: { name: "sessions.hide" }, primary: true },
           { label: "Delete completely", command: { name: "sessions.trash" } },
         ],
       },
@@ -309,7 +309,7 @@ export default class Sessions extends View {
     cx.spawn(async (cx) => {
       const r = await ask(on, "trash", [x.agent, x.id]);
       if (r.error?.kind === "unsupported")
-        notify({ title: "This session can only be removed from HyperOx", body: `${this.program(x)?.name ?? x.agent} keeps it where HyperOx can't delete it. Use Remove from HyperOx to hide it.`, level: "warning" });
+        notify({ title: "This session can only be removed from Hyper-0x", body: `${this.program(x)?.name ?? x.agent} keeps it where Hyper-0x can't delete it. Use Remove from Hyper-0x to hide it.`, level: "warning" });
       else if (r.error && r.error.kind !== "not_found") this.fail("Couldn't delete the session", r.error.message);
       // Gone: its HyperOx-side state goes too.
       else this.setMark(x, null);

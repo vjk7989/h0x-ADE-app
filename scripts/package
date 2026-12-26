@@ -100,9 +100,9 @@ else
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
-    <key>NSMicrophoneUsageDescription</key><string>HyperOx uses the microphone for voice typing and lets programs running in its terminals use it too.</string>
-    <key>NSCameraUsageDescription</key><string>Terminal programs running in HyperOx can use the camera.</string>
-    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in HyperOx can use AppleScript to control other apps.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Hyper-0x ADE uses the microphone for voice typing and lets programs running in its terminals use it too.</string>
+    <key>NSCameraUsageDescription</key><string>Terminal programs running in Hyper-0x ADE can use the camera.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Hyper-0x ADE can use AppleScript to control other apps.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>LSEnvironment</key><dict/></dict></plist>

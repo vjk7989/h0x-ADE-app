@@ -126,7 +126,7 @@ export default class Mines {
     if (help) return [
       { label: "&Contents", act: { run: ["app.help"] } },
       { sep: true },
-      { label: "&About Mines...", act: { dialog: { kind: "message", title: "About Mines", text: "Mines\nHyperOx 98\n\nFind all the mines without uncovering one.\nRight-click to mark a mine. Double-click a number to clear its neighbors." } } },
+      { label: "&About Mines...", act: { dialog: { kind: "message", title: "About Mines", text: "Mines\nHyper-0x 98\n\nFind all the mines without uncovering one.\nRight-click to mark a mine. Double-click a number to clear its neighbors." } } },
     ];
     const item = (name, cmd, extra = {}) => ({ label: name, ...extra, act: { shared: ["win98.mines.req", { cmd, t: Date.now() }] } });
     return [item("&New", "new", { shortcut: "F2" }), { sep: true },

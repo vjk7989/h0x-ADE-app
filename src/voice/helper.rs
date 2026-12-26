@@ -70,7 +70,7 @@ impl Helper {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| match e.kind() {
-                ErrorKind::NotFound => "Voice typing's program, h0x-voice, is missing: reinstall HyperOx.".to_owned(),
+                ErrorKind::NotFound => "Voice typing's program, h0x-voice, is missing: reinstall Hyper-0x ADE.".to_owned(),
                 _ => format!("Voice typing could not start: {e}"),
             })?;
         let mut stdin = child.stdin.take().unwrap();

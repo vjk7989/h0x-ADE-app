@@ -148,7 +148,7 @@ Take a terminal's pane away and disable core keep; it keeps running (a sub-agent
 
 ## `terminal.right_click`
 
-Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: "program" or "menu" (HyperOx's, the default). Shift+right-click is always the menu.
+Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: "program" or "menu" (Hyper-0x ADE's, the default). Shift+right-click is always the menu.
 
 | Argument | Required |
 |---|---|
@@ -157,7 +157,7 @@ Where right-clicks in a terminal (default: the focused one) go when its program 
 
 ## `terminal.pin`
 
-Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pins are kept with the terminal, so every HyperOx client shows them, and end with it.
+Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pins are kept with the terminal, so every Hyper-0x ADE client shows them, and end with it.
 
 | Argument | Required |
 |---|---|
@@ -313,7 +313,7 @@ No arguments.
 
 ## `terminal.scroll`
 
-Scroll a terminal's view of its history (default: the focused one). Give exactly one of: lines (a whole number; negative goes up, toward history), pages (a number, fractions allowed; one page is the terminal's rows), to: "top" (oldest history) or "bottom" (the live screen). This scrolls HyperOx's view, not the program.
+Scroll a terminal's view of its history (default: the focused one). Give exactly one of: lines (a whole number; negative goes up, toward history), pages (a number, fractions allowed; one page is the terminal's rows), to: "top" (oldest history) or "bottom" (the live screen). This scrolls Hyper-0x ADE's view, not the program.
 
 | Argument | Required |
 |---|---|
@@ -512,7 +512,7 @@ Open the settings (section: profile, look, agents, alerts, updates).
 
 ## `app.check_updates`
 
-Look for a newer HyperOx and h0x-core now.
+Look for a newer Hyper-0x ADE and h0x-core now.
 
 No arguments.
 
@@ -556,7 +556,7 @@ No arguments.
 
 ## `app.start_at_login`
 
-Open the HyperOx window when you log in to the computer (on true) or not (false). Off by default; a failure to set it leaves the setting as it was.
+Open the Hyper-0x ADE window when you log in to the computer (on true) or not (false). Off by default; a failure to set it leaves the setting as it was.
 
 | Argument | Required |
 |---|---|
@@ -564,7 +564,7 @@ Open the HyperOx window when you log in to the computer (on true) or not (false)
 
 ## `app.update`
 
-Restart into the update HyperOx downloaded (your terminals keep running).
+Restart into the update Hyper-0x ADE downloaded (your terminals keep running).
 
 No arguments.
 
@@ -641,4 +641,4 @@ Delete a voice model; if it was the chosen one, none is.
 |---|---|
 | `model` | yes |
 
-[Back to HyperOx](../README.md)
+[Back to Hyper-0x](../README.md)

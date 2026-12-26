@@ -76,7 +76,7 @@ done
 exit 97''')
                 result = self.run_script("distribution/install.sh", "Darwin", "x86_64", H0X_ADE_RELEASES_URL="https://releases.example")
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("Installing HyperOx test for macos-aarch64", result.stdout)
+                self.assertIn("Installing Hyper-0x ADE test for macos-aarch64", result.stdout)
                 self.assertIn("download is damaged", result.stderr)
                 self.assertNotIn("Intel Macs", result.stderr)
 
@@ -243,7 +243,7 @@ esac''')
         url = self.APP_URL + "?x=1"
         result, urls, args, core_env, calls, unpacked, home = self.release_install(url=url, core_status=1)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("not signed by the HyperOx release key", result.stderr)
+        self.assertIn("not signed by the Hyper-0x release key", result.stderr)
         # The pinned core, never "latest", from a downloaded file (not piped).
         self.assertIn("https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v0.1.13/install.sh", urls)
         self.assertFalse([u for u in urls if "/latest/" in u and not u.endswith("/latest/download/latest.json")], urls)

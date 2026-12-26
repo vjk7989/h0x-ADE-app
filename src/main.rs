@@ -53,7 +53,7 @@ mod window;
 use gpui::*;
 
 const HELP: &str = "\
-h0x-ade: the HyperOx desktop app. With no arguments it opens the window.
+h0x-ade: the Hyper-0x ADE desktop app. With no arguments it opens the window.
 
 Usage:
   h0x-ade                        open the window
@@ -230,7 +230,7 @@ fn main() {
         .with_assets(gpui_shell::AppAssets::new(mods::app_dir()).following_links())
         .run(move |cx| {
             // Before any window or notification: the name and id the OS shows for toasts and the taskbar.
-            cx.set_app_identity(os_notice::APP_ID, "HyperOx");
+            cx.set_app_identity(os_notice::APP_ID, "Hyper-0x ADE");
             // A click on a desktop notice (or its Open button) goes to that terminal.
             cx.on_system_notification_response(|response, cx| {
                 if let Some(window) = cx.windows().into_iter().find_map(|w| w.downcast::<window::AppWindow>()) {
@@ -311,7 +311,7 @@ pub fn open_main(core: std::sync::Arc<core_link::Core>, requests: async_channel:
                 // macOS: always see-through, so a layout can draw its own title bar
                 // live; the app drags the window (window/titlebar.rs).
                 titlebar: Some(TitlebarOptions {
-                    title: Some("HyperOx".into()),
+                    title: Some("Hyper-0x ADE".into()),
                     // Windows: hidden for good (it can't change live); the app draws it.
                     appears_transparent: cfg!(any(target_os = "macos", windows)),
                     traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
@@ -326,7 +326,7 @@ pub fn open_main(core: std::sync::Arc<core_link::Core>, requests: async_channel:
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
-                .expect("cannot open the HyperOx window");
+                .expect("cannot open the Hyper-0x ADE window");
             cx.activate(true);
             events::window_shown();
 }

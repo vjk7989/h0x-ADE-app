@@ -47,7 +47,7 @@ export default class WorkspaceChrome extends View {
     }
     return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
       .when(window()?.platform === "macos" && !window()?.fullscreen && !collapsed, el => el.pl(76))
-      .when(!collapsed, el => el.child(h_flex().id("brand").flex_1().gap(8).items_center().cursor_pointer().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(openAccountMenu).child(svg("mods/workspace-chrome/hyperox-mark.svg").size(20).text_color(t.foreground)).child(div().font_semibold().text_color(t.foreground).child("HyperOx"))
+      .when(!collapsed, el => el.child(h_flex().id("brand").flex_1().gap(8).items_center().cursor_pointer().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(openAccountMenu).child(svg("mods/workspace-chrome/hyperox-mark.svg").size(20).text_color(t.foreground)).child(div().font_semibold().text_color(t.foreground).child("Hyper-0x"))
         .child(div().id("brand-beta").flex_none().px(5).rounded(4).border(1).border_color(t.border).text_size(10).font_medium().text_color(t.muted).child("Beta"))))
       .when(!collapsed, el => el.child(this.button("search", svg("mods/workspace-chrome/search.svg").size(15), () => run("mod.open", { name: "picker" }))))
       // On the macOS rail the traffic lights fill the row; the agents list's » unfolds it.

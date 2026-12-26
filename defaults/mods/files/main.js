@@ -279,7 +279,7 @@ export default class Files extends View {
         const list = this.entries.get(c.dir);
         // Windows: the listing must show the new name, or the create did not land where it was asked to.
         if (c.kind === "file" && !this.on && window()?.platform === "windows" && list && !this.limited && !list.some(e => e.name.toLowerCase() === value.toLowerCase())) {
-          const message = `HyperOx could not create ${value} in ${c.dir ? `${this.root}/${c.dir}` : this.root}`;
+          const message = `Hyper-0x ADE could not create ${value} in ${c.dir ? `${this.root}/${c.dir}` : this.root}`;
           if (this.creating === c) c.error = message; else this.error = message;
           return;
         }
@@ -449,7 +449,7 @@ ${doc.path}`, now = Date.now(), edit = this.edits.get(id);
           // A name that sanitises to nothing is left out; if none is left the note says "a file".
           const names = news.map(e => noteName(e.path)).filter(Boolean), more = names.length - LISTED;
           const list = names.length ? names.slice(0, LISTED).join(", ") + (more > 0 ? ` and ${more} more` : "") : "a file";
-          const sent = await core(["send", agent.address, `HyperOx: the user edited ${list} in the editor. Re-read before changing it.`, "--if", "idle"]).catch(() => null);
+          const sent = await core(["send", agent.address, `Hyper-0x ADE: the user edited ${list} in the editor. Re-read before changing it.`, "--if", "idle"]).catch(() => null);
           if (sent?.code === 0) for (const e of news) e.told.add(agent.address);
         }
       } finally { this.flushing = false; }

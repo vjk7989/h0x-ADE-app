@@ -674,7 +674,7 @@ fn redirect(mut stream: TcpStream, result: &str) {
 
 fn respond(mut stream: TcpStream, status: &str, message: &str) {
     let html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>HyperOx</title>\
+        "<!doctype html><meta charset=\"utf-8\"><title>Hyper-0x ADE</title>\
          <body style=\"font-family:sans-serif;text-align:center;margin-top:20vh\"><p>{message}</p>"
     );
     let reply = format!(

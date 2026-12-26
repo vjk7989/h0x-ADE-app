@@ -654,7 +654,7 @@ fn settings_alerts_sound_rows_name_only_the_file_of_a_long_windows_or_posix_path
     assert!(button.contains(".flex_none"), "Play keeps its place beside a long name: {button}");
     // An empty name is HyperOx's own sound.
     let (trees, _) = Page::settings("alerts").settings_file(Some(r#"{"sounds":{"done":""}}"#)).press(cx, &staged, &["st-play-done"]);
-    assert!(trees.last().unwrap().contains(&text("HyperOx's sound")), "{}", trees.last().unwrap());
+    assert!(trees.last().unwrap().contains(&text("Hyper-0x's sound")), "{}", trees.last().unwrap());
 }
 
 // A refused write (a full disk, a read-only file) must not look like a saved change.
