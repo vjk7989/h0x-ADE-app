@@ -10,15 +10,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/h0x-ade-windows-x86_64.tar.gz"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white"></a>
-  <a href="https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/h0x-ade-macos-aarch64.tar.gz"><img alt="Download for macOS" src="https://img.shields.io/badge/Download-macOS%20(Apple%20Silicon)-000000?style=for-the-badge&logo=apple&logoColor=white"></a>
-  <a href="https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/h0x-ade-linux-x86_64.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux%20x86--64-FCC624?style=for-the-badge&logo=linux&logoColor=black"></a>
-  <a href="https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/h0x-ade-linux-aarch64.tar.gz"><img alt="Download for Linux ARM" src="https://img.shields.io/badge/Download-Linux%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black"></a>
+  <a href="https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/h0x-ade-windows-x86_64.tar.gz"><img alt="Download for Windows" src="https://img.shields.io/badge/Download-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white"></a>
+  <a href="https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/h0x-ade-macos-aarch64.tar.gz"><img alt="Download for macOS" src="https://img.shields.io/badge/Download-macOS%20(Apple%20Silicon)-000000?style=for-the-badge&logo=apple&logoColor=white"></a>
+  <a href="https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/h0x-ade-linux-x86_64.tar.gz"><img alt="Download for Linux" src="https://img.shields.io/badge/Download-Linux%20x86--64-FCC624?style=for-the-badge&logo=linux&logoColor=black"></a>
+  <a href="https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/h0x-ade-linux-aarch64.tar.gz"><img alt="Download for Linux ARM" src="https://img.shields.io/badge/Download-Linux%20ARM64-FCC624?style=for-the-badge&logo=linux&logoColor=black"></a>
 </p>
 
 <p align="center">
   <a href="https://pavii.tech/products/dev-tools/docs/"><b>Documentation</b></a> ·
-  <a href="https://github.com/buckleson/h0x-ADE-Releases/releases"><b>Releases</b></a> ·
+  <a href="https://github.com/hyper-0x/h0x-ADE-Releases/releases"><b>Releases</b></a> ·
   <a href="https://pavii.tech"><b>Pavii</b></a> ·
   <a href="https://buckleson.com"><b>Buckleson</b></a> ·
   <a href="#build-from-source"><b>Build from source</b></a>
@@ -115,9 +115,9 @@ Windows and Linux first, macOS second. Every key can be rebound in `keys.json` i
 
 | Platform | Command |
 |---|---|
-| macOS and Linux | `curl -fsSL https://github.com/vjk7989/h0x-ADE-app/releases/latest/download/install.sh \| sh` |
-| Windows (PowerShell) | `powershell -c "irm https://github.com/vjk7989/h0x-ADE-app/releases/latest/download/install.ps1 \| iex"` |
-| Manual | Download the `.tar.gz` for your platform from the buttons above or the [releases page](https://github.com/buckleson/h0x-ADE-Releases/releases), [verify it](#verify-your-download), unpack it and run `h0x-ade`. |
+| macOS and Linux | `curl -fsSL https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.sh \| sh` |
+| Windows (PowerShell) | `powershell -c "irm https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.ps1 \| iex"` |
+| Manual | Download the `.tar.gz` for your platform from the buttons above or the [releases page](https://github.com/hyper-0x/h0x-ADE-Releases/releases), [verify it](#verify-your-download), unpack it and run `h0x-ade`. |
 
 Requirements: Windows 10/11 x64, macOS on Apple Silicon, Linux x86_64 or aarch64.
 
@@ -154,7 +154,7 @@ minisign -Vm h0x-ade-linux-x86_64.tar.gz -P RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXs
 ### Linux and macOS
 
 ```sh
-curl -fsSL https://github.com/vjk7989/h0x-ADE-app/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.sh | sh
 ```
 
 Linux needs a desktop session and a Vulkan-capable GPU driver; `h0x-ade` goes into `~/.local/bin`, so make sure that is on your PATH. macOS builds are for Apple Silicon; the installer puts `HyperOx.app` in `~/Applications`.
@@ -162,7 +162,7 @@ Linux needs a desktop session and a Vulkan-capable GPU driver; `h0x-ade` goes in
 ### Windows
 
 ```powershell
-irm https://github.com/vjk7989/h0x-ADE-app/releases/latest/download/install.ps1 | iex
+irm https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.ps1 | iex
 ```
 
 The app lands in `%LOCALAPPDATA%\Programs\h0x-ade` and is added to your PATH. No admin needed; open a new terminal afterwards.
@@ -171,7 +171,7 @@ On every platform the installer also installs `h0x-core`, the runtime that runs 
 
 ### Manual download
 
-Pick the file for your platform from the [latest release](https://github.com/vjk7989/h0x-ADE-app/releases/latest):
+Pick the file for your platform from the [latest release](https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest):
 
 | Platform | Asset |
 |---|---|

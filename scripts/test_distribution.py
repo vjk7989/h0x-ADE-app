@@ -5,6 +5,7 @@ Run: uv run --no-project python -m unittest discover -s scripts -p test_distribu
 
 import hashlib
 import os
+import re
 import shutil
 import tarfile
 from pathlib import Path
@@ -43,7 +44,7 @@ class DistributionTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 result = self.run_script("distribution/install.sh", "Darwin", arch)
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("Intel Macs aren't supported; build from source", result.stderr)
+                self.assertIn("Intel Macs aren't supported; see https://app.hyper0x.org/docs/", result.stderr)
                 self.assertNotIn("unexpected download", result.stderr)
 
     def test_windows_shells_are_pointed_at_the_powershell_installer(self):
@@ -98,7 +99,7 @@ exit 22''')
                 self.assertIn("refusing to download", result.stderr)
                 self.assertEqual(len(log.read_text().splitlines()), 1, "only the manifest was fetched")
 
-    APP_URL = "https://github.com/vjk7989/h0x-ADE-app/releases/download/v1.0.0/h0x-ade-linux-x86_64.tar.gz"
+    APP_URL = "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v1.0.0/h0x-ade-linux-x86_64.tar.gz"
 
     def release_install(self, url=APP_URL, core_min="0.1.13", core=None, core_status=1, **extra):
         """Runs install.sh on Linux against the real release sites (stubbed curl).
@@ -171,13 +172,31 @@ esac''')
         self.assertFalse((home / ".local/share/h0x-ade").exists(), "the app was unpacked")
         self.assertFalse((home / ".local/bin/h0x-ade").exists(), "the app was linked")
 
+    def test_every_default_address_is_the_public_releases_repo(self):
+        # One stale copy sends that installer, updater or CI job to a repo that gets no releases.
+        app, core, runtime = (f"hyper-0x/h0x-ADE-{part}Releases" for part in ("", "Core-", "Runtime-"))
+        for path, expected in {
+            "distribution/install.sh": {app, core},
+            "distribution/install.ps1": {app, core},
+            ".github/workflows/ci.yml": {core},
+            ".github/workflows/release.yml": {app, core},
+            "src/update.rs": {app, core, runtime},
+            "src/setup.rs": {app},
+            "README.md": {app},
+        }.items():
+            with self.subTest(path=path):
+                # Text mode reads CRLF checkouts too. The Rust tests parse other addresses.
+                text = (ROOT / path).read_text(encoding="utf-8").split("#[cfg(test)]\nmod tests {")[0]
+                repos = re.findall(r"github\.com/([^/\s]+/[^/\s]+)/releases\b", text)
+                self.assertEqual({r for r in repos if "h0x-ade" in r.lower()}, expected)
+
     def test_installer_refuses_look_alike_github_hosts(self):
         for host in ("github.com.evil.com", "evil.com/github.com", "user@github.com@evil.com",
                      "github.com@evil.com", "GITHUB.COM", "xn--github-9ya.com", "gіthub.com",
                      "github.com:8443", "objects.githubusercontent.com.evil.com",
                      "evil-githubusercontent.com"):
             for scheme in ("https://", "http://"):
-                url = f"{scheme}{host}/vjk7989/h0x-ADE-app/releases/download/v1.0.0/h0x-ade-linux-x86_64.tar.gz"
+                url = f"{scheme}{host}/hyper-0x/h0x-ADE-Releases/releases/download/v1.0.0/h0x-ade-linux-x86_64.tar.gz"
                 with self.subTest(url=url):
                     result, urls, _, core_env, _, unpacked, home = self.release_install(url=url)
                     self.assertEqual(result.returncode, 1, result.stderr)
@@ -189,8 +208,8 @@ esac''')
         # Plain http to a real GitHub host is refused too.
         for url in (self.APP_URL.replace("https://", "http://"),
                     "http://objects.githubusercontent.com/x/h0x-ade-linux-x86_64.tar.gz",
-                    "github.com/vjk7989/h0x-ADE-app/releases/download/v1.0.0/h0x-ade-linux-x86_64.tar.gz",
-                    "//github.com/vjk7989/h0x-ADE-app/releases/download/v1.0.0/h0x-ade-linux-x86_64.tar.gz"):
+                    "github.com/hyper-0x/h0x-ADE-Releases/releases/download/v1.0.0/h0x-ade-linux-x86_64.tar.gz",
+                    "//github.com/hyper-0x/h0x-ADE-Releases/releases/download/v1.0.0/h0x-ade-linux-x86_64.tar.gz"):
             with self.subTest(url=url):
                 result, urls, *_ = self.release_install(url=url)
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -204,7 +223,7 @@ esac''')
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("not signed by the HyperOx release key", result.stderr)
         # The pinned core, never "latest", from a downloaded file (not piped).
-        self.assertIn("https://github.com/vjk7989/h0x-ADE-core/releases/download/v0.1.13/install.sh", urls)
+        self.assertIn("https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v0.1.13/install.sh", urls)
         self.assertFalse([u for u in urls if "/latest/" in u and not u.endswith("/latest/download/latest.json")], urls)
         # It runs with the version and the folder, and without a releases site: one set
         # here would switch off the core installer's own signature check.
@@ -230,7 +249,7 @@ esac''')
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("h0x-core", result.stderr, "the failure says why")
                 self.assertIsNone(core_env, "a core that is there is left alone")
-                self.assertFalse([u for u in urls if "h0x-ADE-core" in u], urls)
+                self.assertFalse([u for u in urls if "h0x-ade-core" in u.lower()], urls)
                 self.assertFalse(unpacked)
                 self.assert_nothing_installed(home)
 
@@ -240,7 +259,7 @@ esac''')
                 result, urls, _, core_env, calls, unpacked, home = self.release_install(core_min=pin)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("needs h0x-core", result.stderr)
-                self.assertFalse([u for u in urls if "h0x-ADE-core" in u], f"fetched a core installer: {urls}")
+                self.assertFalse([u for u in urls if "h0x-ade-core" in u.lower()], f"fetched a core installer: {urls}")
                 self.assertIsNone(core_env)
                 self.assertEqual(calls, [])
                 self.assertFalse(unpacked)

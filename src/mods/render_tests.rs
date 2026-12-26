@@ -4220,7 +4220,7 @@ fn settings_analytics_about_is_closed_until_asked_and_privacy_policy_opens_only_
 fn machines_page_offers_the_android_app_by_qr_and_link_with_two_coming_soon_badges(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    const APK: &str = "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk";
+    const APK: &str = "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk";
     let mut p = props();
     p["section"] = json!("machines");
     let values = fixture(true, p, updates("current", "current"));
