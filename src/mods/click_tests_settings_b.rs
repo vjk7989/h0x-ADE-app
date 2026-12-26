@@ -996,15 +996,20 @@ fn win98_assistant_tips_and_agent_balloon_buttons_act(cx: &mut TestAppContext) {
 fn win98_mines_menus_open_and_a_first_click_opens_a_safe_field(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let report = "js:globalThis.__shared('t.mines', { open: this.role.cells.filter((c) => c.open).length, state: this.role.state })";
-    let (_, calls) = win98_click(cx, &staged, win98(json!({"role":"mines"})), &[], &[OPEN, "mines-menu-0", "mines-menu-1", "mine-0", report]);
+    let report = "js:globalThis.__shared('t.mines', { open: this.role.cells.flatMap((c, i) => c.open ? [i] : []), mines: this.role.cells.flatMap((c, i) => c.mine ? [i] : []), state: this.role.state })";
+    // Fixed draws of 0, 0.1 ... 0.9, over and over: the first takes the first cell allowed, which would be the clicked
+    // corner if it were not kept safe, and the spread leaves safe cells the first click cannot reach, so it never wins.
+    let draws = "js:let draw = 0; Math.random = () => (draw++ % 10) / 10";
+    let (_, calls) = win98_click(cx, &staged, win98(json!({"role":"mines"})), &[], &[OPEN, draws, "mines-menu-0", "mines-menu-1", "mine-0", report]);
     let menus = opened(&calls);
     assert_eq!(menus.iter().map(|p| p["owner"].clone()).collect::<Vec<_>>(), [json!("mines-0"), json!("mines-1")]);
     assert_eq!(menus[0]["items"][0]["label"], json!("&New"));
     assert_eq!(menus[1]["items"][0]["label"], json!("&Contents"));
     let state = shared(&calls, "t.mines").unwrap();
     assert_eq!(state["state"], json!("playing"), "{state}");
-    assert!(state["open"].as_u64().unwrap() >= 4, "the first click is never a mine and its corner opens around it: {state}");
+    assert_eq!(state["mines"], json!([2, 12, 21, 29, 37, 45, 52, 60, 67, 74]), "the first draw falls just past the corner: {state}");
+    let open = state["open"].as_array().unwrap();
+    assert!([0, 1, 9, 10].iter().all(|i| open.contains(&json!(i))), "the first click is never a mine and its corner opens around it: {state}");
     // A click on a mine loses, and the face button starts over.
     let rig = "js:this.role.reset(); this.role.state = 'playing'; this.role.cells[40].mine = true";
     let (trees, calls) = win98_click(cx, &staged, win98(json!({"role":"mines"})), &[], &[OPEN, rig, "mine-40", report, "mines-face~btn"]);
