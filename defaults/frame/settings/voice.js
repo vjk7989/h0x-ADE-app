@@ -39,7 +39,7 @@ export function voiceModes(page, t) {
     .child(page.toggle(t, "st-voice", on, (_e, cx) => saveVoice(page, (v) => (v.enabled = !on), cx)).tab_index(0).focus((s) => s.opacity(0.8)));
   return v_flex()
     .w_full()
-    .child(page.row(t, "Voice typing", "Talk instead of typing; your speech stays on this computer.", controls))
+    .child(page.row(t, "Voice typing", "Talk instead of typing; the audio stays on this computer.", controls))
     .when(on, (el) => el.child(speechModel(page, t, set.model)));
 }
 

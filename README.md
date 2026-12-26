@@ -209,7 +209,7 @@ Open **To-do** next to Files and Changes, or press `Ctrl+Shift+J` (`Cmd+Shift+J`
 
 ## Voice typing
 
-Speak instead of typing. It is off by default: turn it on in **Settings → 0x Modes** and choose a speech model there. Then press `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to start and again to stop; in **Settings → Voice** you can choose to talk only while you hold it, or both ways. Each phrase is typed as you pause; what you type yourself meanwhile is left alone, and the rest follows when you stop. Press `Enter` while talking to send what you said too; `Esc` cancels what is not typed yet. You can change the shortcut in **Settings → Voice**. Your speech is turned into text on your computer and never leaves it. On Linux it needs the `libasound2` package; building it from source also needs cmake, a C++ compiler and, on Linux, `libasound2-dev`.
+Speak instead of typing. It is off by default: turn it on in **Settings → 0x Modes** and choose a speech model there. Then press `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to start and again to stop; in **Settings → Voice** you can choose to talk only while you hold it, or both ways. Each phrase is typed as you pause; what you type yourself meanwhile is left alone, and the rest follows when you stop. Press `Enter` while talking to send what you said too; `Esc` cancels what is not typed yet. You can change the shortcut in **Settings → Voice**. Your speech is turned into text on your computer; the audio is not sent anywhere. The words are typed like any others, so a prompt you dictate to an agent is covered by usage data (see below). On Linux it needs the `libasound2` package; building it from source also needs cmake, a C++ compiler and, on Linux, `libasound2-dev`.
 
 ## Work on another machine
 
@@ -227,7 +227,7 @@ Open **Settings → Machines** and pick a host from your SSH config. HyperOx con
 
 Installed releases check GitHub Releases for new versions and tell you in the corner; the app switches on quit, and `h0x-core` updates without stopping your terminals. Source builds do not update themselves.
 
-During the beta, release builds send usage analytics, scrubbed of paths and long text; turn them off in Settings > Info. Failure reports are always sent. Apart from that, HyperOx only goes online for update checks, network requests made by mods you install, and feedback you review before sending. See [security and privacy](docs/security.md).
+During the beta, release builds send usage data. It includes the text of your prompts to agents (today: Claude Code started by HyperOx on this computer), with known secret formats removed, and is linked to your HyperOx account ID while you are signed in. It is on by default once you accept the terms; to turn it off, switch off "Share usage analytics" in Settings > Info. Failure reports are always sent. HyperOx also goes online for update checks, sign-in, downloads you start, your machines and pairing, mods you install, and feedback you send. See [security and privacy](docs/security.md).
 
 ## For agents
 

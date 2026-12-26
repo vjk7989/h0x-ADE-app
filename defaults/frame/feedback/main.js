@@ -100,7 +100,7 @@ export default class Feedback extends View {
           .child(label("Your message (up to 4000 characters). Paste or drop screenshots, up to 3."))
           .child(field(Textarea.new(this.message)).h(130))
           .child(this.shots_row(t))
-          .child(label("Email: only if you want a reply"))
+          .child(label("Email (optional; it will be public in the issue)"))
           .child(field(Input.new(this.email)).h(40))
           .child(label("What goes into the issue: exactly this, as text. Screenshots stay here for you to drag in. No logs or install ID."))
           .child(v_flex().w_full().p(10).rounded(7).border_1().border_color(t.border).bg(t.background)
