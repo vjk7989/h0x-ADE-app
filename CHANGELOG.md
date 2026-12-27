@@ -2,9 +2,27 @@
 
 ## [Unreleased]
 
+## [0.1.52] - 2026-12-27
+
+A new name: HyperOx is now Hyper-0x ADE, by Buckleson. Also a clearer privacy page, a sharing switch that never looks back, and quieter updates. Bundles h0x-core 0.1.30.
+
 ### Changed
 
-- HyperOx is now called Hyper-0x ADE, by Buckleson. File names, commands, your settings and the entry in the Start menu and Applications still read as before.
+- HyperOx is now called Hyper-0x ADE. File names, commands, your settings and the entry in the Start menu and Applications still read as before, so there is nothing to set up again.
+- Updates of the app, h0x-core and h0x come only from the public hyper-0x repositories.
+- The privacy text says plainly what usage analytics contains: it is on by default, includes the text of prompts you type to agents, and is linked to your account when you are signed in. You can turn it off in Settings → Info.
+- The Mac installer window is titled Hyper-0x ADE, and the names under its icons are easy to read.
+
+### Fixed
+
+- Nothing you type while "Share usage analytics" is off is sent later, also not after you turn it on again or restart the app.
+- On Windows, an update no longer removes the uninstaller. If an earlier update already removed it, run the new setup once to get it back.
+- After an update the app no longer says that it "has been launched".
+- Trying the app with a separate home folder no longer changes the icon of your normal app's notifications.
+
+### Removed
+
+- The Android download link, which led to a missing page. Pairing a phone in its browser stays.
 
 ## [0.1.51] - 2026-12-25
 
