@@ -29,8 +29,10 @@ fn terms_version() -> String {
 const EXE: &str = env!("CARGO_BIN_EXE_h0x-ade");
 /// The release key every app and core release file is signed with (src/update.rs).
 const PUBLIC_KEY: &str = "RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXsTlHyrkp9Yq30qBki+tdt";
+#[cfg(windows)]
 const NAME: &str = "a_shell_launch_opens_hyperox_in_its_folder";
 /// Windows: set in the helper process that launches HyperOx with no console and no std handles.
+#[cfg(windows)]
 const DETACHED: &str = "H0X_E2E_DETACHED_LAUNCH";
 
 /// One isolated HyperOx: its own home, core session and core.

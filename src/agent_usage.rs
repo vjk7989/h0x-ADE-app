@@ -251,7 +251,6 @@ struct Open {
     /// because a streamed response repeats its id with growing counters.
     by_id: HashMap<String, [u64; 4]>,
     anonymous: Vec<[u64; 4]>,
-    last_total: Option<serde_json::Value>,
     tools: Vec<String>,
     mcp_servers: Vec<String>,
     skills: Vec<String>,
@@ -271,7 +270,6 @@ impl Open {
             model: None,
             by_id: HashMap::new(),
             anonymous: Vec::new(),
-            last_total: None,
             tools: Vec::new(),
             mcp_servers: Vec::new(),
             skills: Vec::new(),
