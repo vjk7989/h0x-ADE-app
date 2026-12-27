@@ -526,6 +526,96 @@ for (const face of ["ffffff", " #ffffff ", "##ffffff", "+fffff", "", "red"]) {
     assert!(tree.contains("FAILED  END"), "{tree}");
 }
 
+#[gpui::test]
+fn welcome_pixel_line_is_one_piece_and_two_squares_across_at_every_angle_and_turn(cx: &mut TestAppContext) {
+    let tree = welcome_checks(
+        cx,
+        r#"
+const cellsOf = (trail) => [...trail.cells.keys()].map((k) => k.split(",").map(Number));
+const pathOf = (trail) => [...trail.cells].filter(([, c]) => c.t === 1000).map(([k]) => k);
+// Corner contact counts.
+const onePiece = (cells) => {
+  const left = new Set(cells), open = [cells[0]];
+  left.delete(cells[0]);
+  while (open.length) {
+    const [x, y] = open.pop().split(",").map(Number);
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) if (left.delete(`${x + i},${y + j}`)) open.push(`${x + i},${y + j}`);
+  }
+  return left.size === 0;
+};
+// The greatest distance between outer edges on a line square to the direction (ux, uy). It lies at a corner of some square.
+const across = (cells, ux, uy) => {
+  let widest = 0;
+  const centers = cells.map(([x, y]) => [(x * ux + y * uy + (ux + uy) / 2) * CELL, (y * ux - x * uy + (ux - uy) / 2) * CELL]);
+  for (const [at] of centers) for (const s of [at - 2 * ux - 2 * uy, at - 2 * ux + 2 * uy, at + 2 * ux - 2 * uy, at + 2 * ux + 2 * uy]) {
+    let low = Infinity, high = -Infinity;
+    for (const [along, side] of centers) {
+      const d = s - along;
+      if (d > 3 || d < -3) continue;
+      // Where that line meets the square: between both pairs of its edges.
+      let from = -9, to = 9;
+      for (const [p, q] of [[d * ux, -uy], [d * uy, ux]]) {
+        if (Math.abs(q) > 1e-6) { from = Math.max(from, (-2 - p * Math.sign(q)) / Math.abs(q)); to = Math.min(to, (2 - p * Math.sign(q)) / Math.abs(q)); }
+        else if (Math.abs(p) > 2.0001) to = -99;
+      }
+      if (to >= from - 1e-4) { low = Math.min(low, side + from); high = Math.max(high, side + to); }
+    }
+    widest = Math.max(widest, high - low);
+  }
+  return widest;
+};
+// All in one moment, so nothing fades. A straight path at every angle, at most 8 px and the slant of a square across.
+for (const [x, y] of [[300.5, 300.25], [-37, -90.5]]) for (let angle = 0; angle < 360; angle += 5) for (const move of [1, 3, 7, 200]) {
+  const ux = Math.cos((angle * Math.PI) / 180), uy = Math.sin((angle * Math.PI) / 180), trail = fresh();
+  for (let far = 0; far <= Math.max(48, move); far += move) layTrail(trail, x + ux * far, y + uy * far, 1000);
+  const what = `${angle} degrees from ${x},${y} by ${move} px`, wide = across(cellsOf(trail), ux, uy);
+  check(wide <= 8.5, `${what}: ${wide.toFixed(2)} px across`);
+  check(onePiece(pathOf(trail)), `${what}: a gap`);
+}
+const draw = (trail, points, move) => {
+  layTrail(trail, ...points[0], 1000);
+  for (let i = 1; i < points.length; i++) {
+    const [ax, ay] = points[i - 1], [bx, by] = points[i], steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / move));
+    for (let n = 1; n <= steps; n++) layTrail(trail, ax + ((bx - ax) * n) / steps, ay + ((by - ay) * n) / steps, 1000);
+  }
+};
+// Turning back, zigzags and circles: whole, under the cap.
+const circle = (r) => [...Array(145)].map((_, i) => [r * Math.cos((i * Math.PI) / 36), r * Math.sin((i * Math.PI) / 36)]);
+for (const [name, points] of Object.entries({
+  back: [[0, 0], [120, 0], [0, 0]], "slanted back": [[0, 0], [110, 70], [0, 0]], zigzag: [[0, 0], [20, 30], [40, 0], [60, 30], [80, 0], [100, 30]],
+  "sharp zigzag": [[0, 0], [60, 8], [0, 16], [60, 24], [0, 32]], "6 px circle": circle(6), "10 px circle": circle(10),
+})) for (const [right, down] of [[0, 0], [2, 2], [3, 1.5]]) for (const move of [1, 2]) {
+  const trail = fresh();
+  draw(trail, points.map(([x, y]) => [x + right, y + down]), move);
+  check(onePiece(pathOf(trail)) && trail.cells.size <= MOST, `${name} from ${right},${down} by ${move} px: ${trail.cells.size} squares`);
+}
+// Strays: some below a flat path, right of a steep one, and never on a path that is there already.
+for (const flip of [false, true]) {
+  const trail = fresh(), line = (v) => [[2, v], [398, v]].map(([a, b]) => (flip ? [b, a] : [a, b]));
+  draw(trail, line(2), 2);
+  const other = cellsOf(trail).map((c) => c[flip ? 0 : 1]);
+  check(other.includes(1) && other.every((v) => v === 0 || v === 1) && pathOf(trail).length === 100, `strays, flip ${flip}`);
+  const under = fresh();
+  draw(under, line(6).map(([a, b]) => (flip ? [a, b / 2] : [a / 2, b])), 2);
+  const laid = pathOf(under);
+  under.from = null;
+  draw(under, line(2).map(([a, b]) => (flip ? [a, b / 2] : [a / 2, b])), 2);
+  const now = new Set(pathOf(under));
+  check(laid.length > 40 && laid.every((k) => now.has(k)), `a stray on a path square, flip ${flip}`);
+}
+// After leaving, a stroke that starts at the old one's corner takes nothing from it.
+{
+  const trail = fresh();
+  draw(trail, [[2, 2], [6, 2]], 1);
+  trail.from = null;
+  layTrail(trail, 6, 6, 1000);
+  check(["0,0", "1,0", "1,1"].every((k) => trail.cells.has(k)), "the old corner went");
+}
+"#,
+    );
+    assert!(tree.contains("FAILED  END"), "{tree}");
+}
+
 // A counter stops an endless loop, so a wrong script fails here instead of hanging the run.
 #[gpui::test]
 fn welcome_pixel_line_does_not_hang_on_an_endless_or_enormous_jump(cx: &mut TestAppContext) {

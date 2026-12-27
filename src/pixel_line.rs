@@ -19,8 +19,9 @@ pub struct Trail {
     cells: HashMap<(i32, i32), (Instant, f32)>,
     /// Where the pointer was, until it left the window.
     last: Option<(f32, f32)>,
-    /// The newest squares of the path itself, five at most, oldest first.
-    path: Vec<(i32, i32)>,
+    /// The newest squares of the path itself, five at most, oldest first; with each, whether it was new to the path
+    /// (not already there at full strength when this step laid it).
+    path: Vec<((i32, i32), bool)>,
 }
 
 /// One line, shared by the layers that paint it.
@@ -51,31 +52,31 @@ impl Trail {
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
             let cell = (((from.0 + dx * t) / CELL).floor() as i32, ((from.1 + dy * t) / CELL).floor() as i32);
-            self.cells.insert(cell, (now, 1.0));
-            if self.path.last() != Some(&cell) {
-                self.extend(cell, now);
+            let own = self.cells.insert(cell, (now, 1.0)).is_none_or(|(_, strength)| strength < 1.0);
+            if self.path.last().is_none_or(|&(last, _)| last != cell) {
+                self.extend(cell, own, now);
             }
         }
     }
 
     /// A new square of the path. It keeps the line at most two squares across: no corner squares, and a fainter one only
     /// beside a straight stretch.
-    fn extend(&mut self, cell: (i32, i32), now: Instant) {
-        // Squares that touch at a corner need no third one between them.
-        if let Some(&[before, corner]) = self.path.last_chunk()
+    fn extend(&mut self, cell: (i32, i32), own: bool, now: Instant) {
+        // Squares that touch at a corner need no third one between them; one an earlier part of the line needs stays.
+        if let Some(&[(before, _), (corner, true)]) = self.path.last_chunk()
             && before.0.abs_diff(cell.0) == 1
             && before.1.abs_diff(cell.1) == 1
         {
             self.cells.remove(&corner);
             self.path.pop();
         }
-        self.path.push(cell);
+        self.path.push((cell, own));
         if self.path.len() > 5 {
             self.path.remove(0);
         }
-        if let [first, _, middle, _, _] = self.path[..] {
-            let row = self.path.iter().all(|square| square.1 == first.1);
-            let column = self.path.iter().all(|square| square.0 == first.0);
+        if let [(first, _), _, (middle, _), _, _] = self.path[..] {
+            let row = self.path.iter().all(|(square, _)| square.1 == first.1);
+            let column = self.path.iter().all(|(square, _)| square.0 == first.0);
             if (row || column) && noise(middle) > 0.72 {
                 let beside = if row { (middle.0, middle.1.saturating_add(1)) } else { (middle.0.saturating_add(1), middle.1) };
                 self.cells.entry(beside).or_insert((now, 0.5));
@@ -210,6 +211,126 @@ mod tests {
         }
     }
 
+    /// Whether the squares hang together; touching at a corner is enough.
+    fn one_piece(cells: &HashSet<(i32, i32)>) -> bool {
+        let mut left = cells.clone();
+        let mut open: Vec<_> = cells.iter().next().copied().into_iter().collect();
+        while let Some((x, y)) = open.pop() {
+            left.remove(&(x, y));
+            for next in (-1..=1).flat_map(|i| (-1..=1).map(move |j| (x + i, y + j))) {
+                if left.remove(&next) {
+                    open.push(next);
+                }
+            }
+        }
+        left.is_empty()
+    }
+
+    /// The greatest distance between outer edges on a line square to the direction (ux, uy). It lies at a corner of some square.
+    fn across(trail: &Trail, ux: f64, uy: f64) -> f64 {
+        let centers: Vec<(f64, f64)> = trail.cells.keys().map(|c| (f64::from(c.0) * 4.0 + 2.0, f64::from(c.1) * 4.0 + 2.0)).map(|(x, y)| (x * ux + y * uy, y * ux - x * uy)).collect();
+        let mut widest = 0.0_f64;
+        for (at, _) in &centers {
+            for (i, j) in [(-2.0, -2.0), (-2.0, 2.0), (2.0, -2.0), (2.0, 2.0)] {
+                let (mut low, mut high) = (f64::MAX, f64::MIN);
+                for (along, side) in &centers {
+                    // Where that line meets the square: between both pairs of its edges.
+                    let d = at + i * ux + j * uy - along;
+                    let (mut from, mut to) = (-9.0_f64, 9.0_f64);
+                    for (p, q) in [(d * ux, -uy), (d * uy, ux)] {
+                        if q.abs() > 1e-6 {
+                            from = from.max((-2.0 - p * q.signum()) / q.abs());
+                            to = to.min((2.0 - p * q.signum()) / q.abs());
+                        } else if p.abs() > 2.0001 {
+                            to = -99.0;
+                        }
+                    }
+                    if to >= from - 1e-4 {
+                        (low, high) = (low.min(side + from), high.max(side + to));
+                    }
+                }
+                widest = widest.max(high - low);
+            }
+        }
+        widest
+    }
+
+    /// Follows the corners in moves of about `step` px.
+    fn draw(trail: &mut Trail, corners: &[(f32, f32)], step: f32, now: Instant) {
+        trail.lay(corners[0], now);
+        for pair in corners.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let moves = ((b.0 - a.0).hypot(b.1 - a.1) / step).ceil().max(1.0);
+            for n in 1..=moves as usize {
+                let t = n as f32 / moves;
+                trail.lay((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), now);
+            }
+        }
+    }
+
+    // 8 px, and the slant of a square. Before the corner squares went, 15 degrees in moves of 1 px came to 12.4.
+    #[test]
+    fn a_straight_path_is_one_piece_and_two_squares_across_at_every_angle() {
+        let now = Instant::now();
+        for from in [(300.5_f32, 300.25_f32), (0.0, 0.0), (-37.0, -90.5), (101.9, 53.1)] {
+            for angle in (0..360).step_by(5) {
+                let (uy, ux) = f64::from(angle).to_radians().sin_cos();
+                for step in [1.0, 3.0, 7.0, 200.0] {
+                    let mut trail = Trail::default();
+                    draw(&mut trail, &[from, (from.0 + 200.0 * ux as f32, from.1 + 200.0 * uy as f32)], step, now);
+                    let wide = across(&trail, ux, uy);
+                    assert!(wide <= 8.5, "{angle} degrees from {from:?} by {step} px: {wide:.2} px across");
+                    assert!(one_piece(&path(&trail)), "{angle} degrees from {from:?} by {step} px: a gap");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turning_back_zigzags_and_circles_leave_no_gap() {
+        let now = Instant::now();
+        let circle = |r: f32| (0..145).map(|i| (i as f32 * std::f32::consts::PI / 36.0).sin_cos()).map(|(y, x)| (r * x, r * y)).collect::<Vec<_>>();
+        let mut bad = Vec::new();
+        for (name, corners) in [
+            ("back", vec![(0.0, 0.0), (120.0, 0.0), (0.0, 0.0)]),
+            ("slanted back", vec![(0.0, 0.0), (110.0, 70.0), (0.0, 0.0)]),
+            ("zigzag", vec![(0.0, 0.0), (20.0, 30.0), (40.0, 0.0), (60.0, 30.0), (80.0, 0.0), (100.0, 30.0)]),
+            ("sharp zigzag", vec![(0.0, 0.0), (60.0, 8.0), (0.0, 16.0), (60.0, 24.0), (0.0, 32.0)]),
+            ("6 px circle", circle(6.0)),
+            ("10 px circle", circle(10.0)),
+        ] {
+            for offset in [(0.0, 0.0), (2.0, 2.0), (3.0, 1.5)] {
+                for step in [1.0, 2.0] {
+                    let corners: Vec<(f32, f32)> = corners.iter().map(|(x, y)| (x + offset.0, y + offset.1)).collect();
+                    let mut trail = Trail::default();
+                    draw(&mut trail, &corners, step, now);
+                    assert!(trail.path.len() <= 5 && trail.cells.len() <= 2 * MOST, "{name}");
+                    if !one_piece(&path(&trail)) {
+                        bad.push(format!("{name} from {offset:?} by {step} px"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "gaps: {bad:#?}");
+    }
+
+    #[test]
+    fn fainter_squares_lie_beside_a_flat_path_and_never_on_a_path() {
+        let now = Instant::now();
+        for flip in [false, true] {
+            let turn = |(x, y): (f32, f32)| if flip { (y, x) } else { (x, y) };
+            // The lower line first, then one just above it, whose fainter squares would fall on it.
+            let mut trail = Trail::default();
+            draw(&mut trail, &[(2.0, 6.0), (398.0, 6.0)].map(turn), 2.0, now);
+            let lower = path(&trail);
+            let faint = |trail: &Trail| trail.cells.iter().filter(|(_, (_, s))| *s == 0.5).map(|(c, _)| if flip { c.0 } else { c.1 }).collect::<Vec<i32>>();
+            assert!(!faint(&trail).is_empty() && faint(&trail).iter().all(|row| *row == 2), "flip {flip}: {:?}", faint(&trail));
+            trail.leave();
+            draw(&mut trail, &[(2.0, 2.0), (398.0, 2.0)].map(turn), 2.0, now);
+            assert!(lower.len() == 100 && path(&trail).is_superset(&lower), "flip {flip}: a fainter square on the path");
+        }
+    }
+
     #[test]
     fn a_square_only_ever_fades_and_is_gone_at_700_ms() {
         assert_eq!(LIFE, Duration::from_millis(700));
@@ -252,12 +373,19 @@ mod tests {
         assert_eq!(path(&trail), HashSet::from([(0, 0), (100, 100)]), "nothing between");
         trail.lay((410.0, 402.0), later);
         assert_eq!(path(&trail), HashSet::from([(0, 0), (100, 100), (101, 100), (102, 100)]), "a new path from there");
+        // The corner of the old stroke stays when a new one starts beside it.
+        let mut trail = Trail::default();
+        draw(&mut trail, &[(2.0, 2.0), (6.0, 2.0)], 1.0, start);
+        trail.leave();
+        assert!(trail.path.is_empty());
+        trail.lay((6.0, 6.0), later);
+        assert_eq!(path(&trail), HashSet::from([(0, 0), (1, 0), (1, 1)]));
     }
 
     #[test]
     fn a_huge_jump_has_a_cap_and_odd_positions_do_no_harm() {
         let now = Instant::now();
-        // Paths along the last column or row there is, with fainter squares beside it.
+        // Paths along the last column or row there is: nothing beyond it is reached for.
         for (from, to) in [((-2e10, 0.0), (0.0, 1e10)), ((0.0, -2e10), (1e10, 0.0))] {
             let mut trail = Trail::default();
             trail.lay(from, now);
