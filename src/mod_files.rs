@@ -67,7 +67,7 @@ fn write(path: &Path, text: &str, expected: Option<&str>) -> Result<(), String> 
     }
     if read(path)?.as_deref() != expected {
         return Err(
-            "The file changed outside HyperOx. Reload before saving; your draft is still here."
+            "The file changed outside Hyper-0x ADE. Reload before saving; your draft is still here."
                 .into(),
         );
     }

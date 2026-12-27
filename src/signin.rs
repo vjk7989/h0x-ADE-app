@@ -155,7 +155,7 @@ fn window_options(bounds: WindowBounds) -> WindowOptions {
         window_min_size: Some(size(px(620.0), px(460.0))),
         is_resizable: false,
         is_minimizable: true,
-        titlebar: Some(TitlebarOptions { title: Some("HyperOx".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions { title: Some("Hyper-0x ADE".into()), ..Default::default() }),
         app_id: Some("h0x-ade".into()),
         ..Default::default()
     }
@@ -220,7 +220,7 @@ pub fn open(core: Arc<crate::core_link::Core>, requests: async_channel::Receiver
         });
         view
     })
-    .expect("cannot open the HyperOx window");
+    .expect("cannot open the Hyper-0x ADE window");
     cx.activate(true);
 }
 
@@ -1108,7 +1108,7 @@ impl Render for SignIn {
             .when(compact, |d| d.w_full())
             .when(!compact, |d| d.flex_none().w(z(2.0 * COL + GAP, s)).h(z(HERO_H, s)))
             // 650: GPUI has no letter spacing, and a touch more weight keeps the large title as dense as the mock-up's.
-            .child(div().text_size(z(title, s)).line_height(z(title_lh, s)).font_weight(FontWeight(650.0)).text_color(c("foreground")).child("Welcome to HyperOx"))
+            .child(div().text_size(z(title, s)).line_height(z(title_lh, s)).font_weight(FontWeight(650.0)).text_color(c("foreground")).child("Welcome to Hyper-0x ADE"))
             .child(div().mt(z(8.0, s)).max_w(z(470.0, s)).text_size(z(14.5, s)).line_height(z(22.0, s)).text_color(c("muted")).child(TAGLINE))
             .child(
                 div()
@@ -1321,7 +1321,7 @@ mod tests {
         assert!(options.is_minimizable);
         assert_eq!(options.window_min_size, Some(size(px(620.0), px(460.0))));
         assert!(options.window_bounds.is_some());
-        assert_eq!(options.titlebar.and_then(|t| t.title).as_deref(), Some("HyperOx"));
+        assert_eq!(options.titlebar.and_then(|t| t.title).as_deref(), Some("Hyper-0x ADE"));
         let dims = |visible| {
             let s = super::window_size(visible);
             (f32::from(s.width), f32::from(s.height))

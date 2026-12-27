@@ -2,13 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- HyperOx is now called Hyper-0x ADE, by Buckleson. File names, commands, your settings and the entry in the Start menu and Applications still read as before.
+
 ## [0.1.51] - 2026-12-25
 
 Voice typing: talk, and your words are typed into the terminal. Also a faster Spaces list and long names that no longer push buttons out. Bundles h0x-core 0.1.29.
 
 ### Added
 
-- Voice typing, off by default. Turn it on in Settings → 0x Modes and choose a speech model; it is downloaded only when you press Download. Speech is turned into text on your computer and never leaves it. On Linux it needs the `libasound2` package.
+- Voice typing, off by default. Turn it on in Settings → 0x Modes and choose a speech model; it is downloaded only when you press Download. Speech is turned into text on your computer; the audio is not sent anywhere. The words are typed like any others, so a prompt you dictate to an agent is covered by usage analytics like a typed one. On Linux it needs the `libasound2` package.
 - Press `Ctrl+Shift+M` (`Cmd+Shift+M` on a Mac) to start and again to stop; in Settings → Voice you can choose hold to talk or automatic instead, and change the shortcut.
 - Your words show on a small bar while you speak, and each phrase is typed when you pause. `Enter` stops and sends; `Esc` drops what is not typed yet. If you type there yourself meanwhile, the rest waits until you stop.
 - Drag the bar anywhere in the window and it stays there. Double-click it to put it back.

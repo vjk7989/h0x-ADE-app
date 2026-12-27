@@ -101,7 +101,7 @@ case ${1:-} in
   do | status) exec "$bin" "$@" ;;
   shot)
     out=${2:-$root/shot.png}
-    import -display "$DISPLAY" -window HyperOx "$root/full.png"
+    import -display "$DISPLAY" -window "Hyper-0x ADE" "$root/full.png"
     magick "$root/full.png" -resize '1100x>' "$out"
     echo "$out"
     ;;

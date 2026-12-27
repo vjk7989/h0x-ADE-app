@@ -255,13 +255,13 @@ function safeAgents(view, t, page) {
   const on = s.mode !== "off";
   page
     .child(view.row(t, "Safe agents",
-      "Only Claude Code started in HyperOx tabs on this PC is checked. Codex and Gemini are not checked." + (s.mode === "log" ? " Logs risky commands; nothing is blocked." : ""),
+      "Only Claude Code started in Hyper-0x ADE tabs on this PC is checked. Codex and Gemini are not checked." + (s.mode === "log" ? " Logs risky commands; nothing is blocked." : ""),
       view.toggle(t, "st-sec-safe", on, (_e, cx) => setSafeMode(view, on ? "off" : "log", cx))))
     .child(view.row(t, "Block risky commands", on ? null : "Turn on Safe agents to use this.",
       on
         ? view.toggle(t, "st-sec-block", s.mode === "block", (_e, cx) => setSafeMode(view, s.mode === "block" ? "log" : "block", cx))
         : div().id("st-sec-block-disabled").w(36).h(20).rounded(10).p(2).bg(t.hover).child(div().w(16).h(16).rounded(8).bg(t.muted))));
-  if (s.old) return page.child(note("st-sec-old", "Update HyperOx core", t.blocked));
+  if (s.old) return page.child(note("st-sec-old", "Update Hyper-0x core", t.blocked));
   if (s.error) page.child(note("st-sec-error", s.error, t.blocked));
   const st = s.status;
   if (!st) return page.child(s.error ? div() : note("st-sec-reading", "Reading status…"));
@@ -339,14 +339,14 @@ function skillsSection(view, t, page) {
   const s = view.sec, k = s.sk;
   const note = (id, text, color) => noteOf(t, id, text, color);
   page.child(div().pt(18).pb(4).text_size(12).font_semibold().text_color(t.dim).child("SKILLS & MCP CHECK"));
-  page.child(view.row(t, "Check skills when an agent starts", "Looks at skills and MCP servers for risky content. HyperOx's own checks and SkillSpector, offline.",
+  page.child(view.row(t, "Check skills when an agent starts", "Looks at skills and MCP servers for risky content. Hyper-0x's own checks and SkillSpector, offline.",
     view.toggle(t, "st-sec-skillscan", s.skillScan, (_e, cx) => {
       cx.spawn(async (cx) => {
         if (await view.setCoreKey("skill_scan", s.skillScan ? null : "true")) s.skillScan = !s.skillScan;
         cx.notify();
       });
     })));
-  if (k.old) return page.child(note("st-sk-old", "Update HyperOx core", t.blocked));
+  if (k.old) return page.child(note("st-sk-old", "Update Hyper-0x core", t.blocked));
   const r = k.report;
   // The core reports the missing scanner as a finding of each skill (and may also as a note of the report).
   const gone = (f) => f?.id === "scanner-missing";
@@ -362,7 +362,7 @@ function skillsSection(view, t, page) {
     .child(view.button(t, "st-sk-copy", "Copy", () => copyText(path))));
   if (k.error) page.child(note("st-sk-error", k.error, t.blocked));
   if (missing) {
-    page.child(note("st-sk-install-note", "SkillSpector is not installed, so only HyperOx's own checks run. Installing it needs about 80 MB download, 210 MB on disk."));
+    page.child(note("st-sk-install-note", "SkillSpector is not installed, so only Hyper-0x's own checks run. Installing it needs about 80 MB download, 210 MB on disk."));
     if (k.installError) page.child(note("st-sk-install-error", k.installError, t.blocked));
     page.child(div().pt(6).child(k.busy === "install"
       ? note("st-sk-installing", "Installing…", t.working)
@@ -461,7 +461,7 @@ export function profileSecurity(view, t) {
       .child(view.button(t, "st-prof-sec-settings", "Open Security", (_e, cx) => view.openSection("security", cx), "arrow-right")));
     return sessionBlock(view, t, card); // review needs only the tool; a missing one says so on a press
   }
-  if (p.state === "unavailable") return card.child(note("st-prof-sec-old", p.err ? `Couldn't read the log. ${p.err}` : "Update HyperOx core to see this."));
+  if (p.state === "unavailable") return card.child(note("st-prof-sec-old", p.err ? `Couldn't read the log. ${p.err}` : "Update Hyper-0x core to see this."));
   const calls = p.calls;
   const counted = (k) => (p.counts ? Math.max(0, Math.trunc(Number(p.counts[k])) || 0) : calls.filter((c) => c.verdict === k).length);
   card.child(div().id("st-prof-sec-counts").pt(6).text_size(13).text_color(t.foreground)
@@ -485,7 +485,7 @@ export function profileSecurity(view, t) {
   if (p.rows.length > p.shown) card.child(h_flex().pt(6).child(view.button(t, "st-prof-sec-more", "Show more", (_e, cx) => { p.shown += PAGE; cx.notify(); })));
   card.child(div().pt(14).pb(4).text_size(12).font_semibold().text_color(t.dim).child("SKILLS & MCP CHECK"));
   const k = view.sec.sk;
-  if (k.old) return card.child(note("st-prof-sk-old", "Update HyperOx core"));
+  if (k.old) return card.child(note("st-prof-sk-old", "Update Hyper-0x core"));
   if (k.error) return card.child(note("st-prof-sk-error", k.error, t.blocked));
   return k.report ? skillRows(view, t, card, k.report) : card.child(note("st-prof-sk-reading", "Reading skills report\u2026"));
 }
@@ -558,7 +558,7 @@ function sessionBlock(view, t, card) {
       .child(view.button(t, "st-prof-rv-settings", "Open Security", (_e, cx) => view.openSection("security", cx), "arrow-right")));
   } else if (err) {
     const what = err.what === "review" ? "review the session" : "save a scrubbed copy";
-    card.child(note("st-prof-rv-error", err.kind === "old" ? "Update HyperOx core" : `Couldn't ${what}. ${clip(err.message, 160)}`.trim(), t.blocked));
+    card.child(note("st-prof-rv-error", err.kind === "old" ? "Update Hyper-0x core" : `Couldn't ${what}. ${clip(err.message, 160)}`.trim(), t.blocked));
   }
   const rv = rec.review;
   if (rv) {

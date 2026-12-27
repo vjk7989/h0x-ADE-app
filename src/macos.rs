@@ -8,16 +8,16 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Settings, _| crate::mods::request(crate::mods::Request::Run { name: "app.settings".into(), args: serde_json::Value::Null }));
-    cx.set_menus([Menu::new("HyperOx").items([
+    cx.set_menus([Menu::new("Hyper-0x ADE").items([
         MenuItem::action("Settings", Settings),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),
-        MenuItem::action("Hide HyperOx", Hide),
+        MenuItem::action("Hide Hyper-0x", Hide),
         MenuItem::action("Hide Others", HideOthers),
         MenuItem::action("Show All", ShowAll),
         MenuItem::separator(),
-        MenuItem::action("Quit HyperOx", Quit),
+        MenuItem::action("Quit Hyper-0x", Quit),
     ])]);
 }
 
@@ -67,7 +67,7 @@ mod tests {
         cx.update(super::init);
         let menus = cx.update(|cx| cx.get_menus()).expect("the menu bar is set");
         assert_eq!(menus.len(), 1);
-        assert_eq!(menus[0].name.as_ref(), "HyperOx");
+        assert_eq!(menus[0].name.as_ref(), "Hyper-0x ADE");
         let item = |label: &str| -> Box<dyn Action> {
             menus[0]
                 .items
@@ -78,7 +78,7 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("no {label} item"))
         };
-        for (label, command) in [("Settings", "app.settings"), ("Hide HyperOx", "app.hide"), ("Hide Others", "app.hide_others"), ("Show All", "app.show_all"), ("Quit HyperOx", "app.quit")] {
+        for (label, command) in [("Settings", "app.settings"), ("Hide Hyper-0x", "app.hide"), ("Hide Others", "app.hide_others"), ("Show All", "app.show_all"), ("Quit Hyper-0x", "app.quit")] {
             assert!(item(label).partial_eq(super::action(command).unwrap().as_ref()), "{label} runs {command}");
         }
         for unknown in ["", "app.nope", "App.Quit", "app.quit "] {
@@ -93,10 +93,10 @@ mod tests {
             }
             _ => panic!("Settings asked the window for nothing"),
         }
-        cx.update(|cx| cx.dispatch_action(item("Quit HyperOx").as_ref()));
+        cx.update(|cx| cx.dispatch_action(item("Quit Hyper-0x").as_ref()));
         assert!(requests.try_recv().is_err(), "Quit is not a window request");
 
-        for label in ["Hide HyperOx", "Hide Others", "Show All"] {
+        for label in ["Hide Hyper-0x", "Hide Others", "Show All"] {
             let action = item(label);
             let reached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cx.update(|cx| cx.dispatch_action(action.as_ref())))).is_err();
             assert!(reached, "{label} reaches the system");

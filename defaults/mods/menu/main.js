@@ -53,7 +53,7 @@ function items(p, git) {
         ...(term
           ? [
               toProgram
-                ? ["Use HyperOx right-click menu", "terminal.right_click", { terminal: term.address, to: "menu" }]
+                ? ["Use Hyper-0x right-click menu", "terminal.right_click", { terminal: term.address, to: "menu" }]
                 : ["Send right-clicks to pane", "terminal.right_click", { terminal: term.address, to: "program" }],
             ]
           : []),

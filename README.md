@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="assets/icons/h0x-ade-icon.png" alt="HyperOx" width="120">
+  <img src="assets/icons/h0x-ade-icon.png" alt="Hyper-0x ADE" width="120">
 </p>
 
-<h1 align="center">HyperOx</h1>
+<h1 align="center">Hyper-0x ADE</h1>
+
+<p align="center">Hyper-0x by Buckleson</p>
 
 <p align="center">
   <b>The desktop workspace for AI coding agents.</b><br>
@@ -25,14 +27,14 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/main.png" alt="HyperOx main window with split terminals and the Changes panel" width="900">
+  <img src="docs/screenshots/main.png" alt="Hyper-0x ADE main window with split terminals and the Changes panel" width="900">
 </p>
 
 ---
 
 ## About
 
-HyperOx is a desktop app for terminals and coding agents. Terminals keep running when you close the window: they live in the h0x-core runtime, a small background program, and are back where you left them when you open the window again. HyperOx is in Beta: expect rough edges and breaking changes between releases.
+Hyper-0x ADE (formerly HyperOx) is a desktop app for terminals and coding agents. Terminals keep running when you close the window: they live in the h0x-core runtime, a small background program, and are back where you left them when you open the window again. Hyper-0x ADE is in Beta: expect rough edges and breaking changes between releases.
 
 ## Works with
 
@@ -44,7 +46,7 @@ HyperOx is a desktop app for terminals and coding agents. Terminals keep running
   <img alt="Any CLI you add" src="https://img.shields.io/badge/Any%20CLI%20you%20add-444444?style=for-the-badge&logo=windowsterminal&logoColor=white">
 </p>
 
-Each agent runs in a normal terminal, so anything you can start from a shell works. HyperOx also recognizes other agent CLIs (for example Cursor, Copilot, Amp, Kiro and Kimi) and shows their state.
+Each agent runs in a normal terminal, so anything you can start from a shell works. Hyper-0x also recognizes other agent CLIs (for example Cursor, Copilot, Amp, Kiro and Kimi) and shows their state.
 
 ## What you get
 
@@ -64,7 +66,7 @@ Each agent runs in a normal terminal, so anything you can start from a shell wor
 
 ### With an account
 
-Signing in adds features that run through the HyperOx account:
+Signing in adds features that run through the Hyper-0x account:
 
 | Feature | What it does |
 |---|---|
@@ -143,7 +145,7 @@ minisign -Vm h0x-ade-linux-x86_64.tar.gz -P RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXs
 
 ## FAQ
 
-**Is it free?** HyperOx is in early access (beta). The full app is invite-only; see the [documentation](https://pavii.tech/products/dev-tools/docs/).
+**Is it free?** Hyper-0x is in early access (beta). The full app is invite-only; see the [documentation](https://pavii.tech/products/dev-tools/docs/).
 
 **Where is my data?** Your activity graph is computed and kept on your computer. Terminals and files stay on the machines they run on.
 
@@ -199,7 +201,7 @@ Every terminal has a short address, `t7` for one on this machine and `vps/t7` fo
 
 Open a file from the **Files** panel and type: it saves itself a second after you stop, and right away when you switch files, close the panel or press `Ctrl+S` (`Cmd+S` on macOS). A dot before the name means there are unsaved edits. Line endings stay as the file had them.
 
-If an agent changes the file while you have unsaved edits, HyperOx stops saving that file and asks: **Reload** takes the version on disk, **Keep mine** writes yours over it. A file you have not touched just reloads.
+If an agent changes the file while you have unsaved edits, Hyper-0x stops saving that file and asks: **Reload** takes the version on disk, **Keep mine** writes yours over it. A file you have not touched just reloads.
 
 After you save, idle agents in the same space get a one-line note naming the files you edited, so they re-read them before changing anything. Busy agents get it once they are idle. Files on another machine open read-only for now.
 
@@ -209,17 +211,17 @@ Open **To-do** next to Files and Changes, or press `Ctrl+Shift+J` (`Cmd+Shift+J`
 
 ## Voice typing
 
-Speak instead of typing. It is off by default: turn it on in **Settings → 0x Modes** and choose a speech model there. Then press `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to start and again to stop; in **Settings → Voice** you can choose to talk only while you hold it, or both ways. Each phrase is typed as you pause; what you type yourself meanwhile is left alone, and the rest follows when you stop. Press `Enter` while talking to send what you said too; `Esc` cancels what is not typed yet. You can change the shortcut in **Settings → Voice**. Your speech is turned into text on your computer and never leaves it. On Linux it needs the `libasound2` package; building it from source also needs cmake, a C++ compiler and, on Linux, `libasound2-dev`.
+Speak instead of typing. It is off by default: turn it on in **Settings → 0x Modes** and choose a speech model there. Then press `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to start and again to stop; in **Settings → Voice** you can choose to talk only while you hold it, or both ways. Each phrase is typed as you pause; what you type yourself meanwhile is left alone, and the rest follows when you stop. Press `Enter` while talking to send what you said too; `Esc` cancels what is not typed yet. You can change the shortcut in **Settings → Voice**. Your speech is turned into text on your computer; the audio is not sent anywhere. The words are typed like any others, so a prompt you dictate to an agent is covered by usage data (see below). On Linux it needs the `libasound2` package; building it from source also needs cmake, a C++ compiler and, on Linux, `libasound2-dev`.
 
 ## Work on another machine
 
-Open **Settings → Machines** and pick a host from your SSH config. HyperOx connects over SSH, installs `h0x-core` there if it is missing, and lists that machine in the sidebar with its own spaces. Agents on a server keep running while your laptop sleeps.
+Open **Settings → Machines** and pick a host from your SSH config. Hyper-0x connects over SSH, installs `h0x-core` there if it is missing, and lists that machine in the sidebar with its own spaces. Agents on a server keep running while your laptop sleeps.
 
 ## Make it yours
 
 - **Command palette**: `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) lists every command with its arguments.
 - **Settings**: look, sounds, machines, updates, info, and the raw `settings.json` in your app home.
-- **Layouts**: HyperOx (the default), Terminals (just terminals), and HyperOx 98 (a whole desktop in one mod). Clone one and change anything.
+- **Layouts**: Hyper-0x (the default), Terminals (just terminals), and Hyper-0x 98 (a whole desktop in one mod). Clone one and change anything.
 - **Mods** are small JavaScript programs that draw panels, overlays and windows. The shipped ones are examples; your agent can write new ones. `AGENTS.md` in your app home is the guide, written for agents and people alike.
 - **Keys**: `keys.json` in your app home rebinds anything; see [the keys section](defaults/AGENTS.md#keys-keysjson) of the mod guide for the format, including JSON objects for named, typed command arguments.
 
@@ -227,11 +229,11 @@ Open **Settings → Machines** and pick a host from your SSH config. HyperOx con
 
 Installed releases check GitHub Releases for new versions and tell you in the corner; the app switches on quit, and `h0x-core` updates without stopping your terminals. Source builds do not update themselves.
 
-During the beta, release builds send usage analytics, scrubbed of paths and long text; turn them off in Settings > Info. Failure reports are always sent. Apart from that, HyperOx only goes online for update checks, network requests made by mods you install, and feedback you review before sending. See [security and privacy](docs/security.md).
+During the beta, release builds send usage data. It includes the text of your prompts to agents (today: Claude Code started by Hyper-0x on this computer), with known secret formats removed, and is linked to your Hyper-0x account ID while you are signed in. It is on by default once you accept the terms; to turn it off, switch off "Share usage analytics" in Settings > Info. Failure reports are always sent. Hyper-0x also goes online for update checks, sign-in, downloads you start, your machines and pairing, mods you install, and feedback you send. See [security and privacy](docs/security.md).
 
 ## For agents
 
-An agent working inside HyperOx can drive the window from a shell:
+An agent working inside Hyper-0x can drive the window from a shell:
 
 ```sh
 h0x-ade --skill      # the manual: how to inspect and change the window
@@ -260,7 +262,7 @@ cargo test --locked
 
 The app needs a running `h0x-core` of the matching generation; `distribution/core-version` names the release it expects. Mods are plain files under `defaults/`: edit, save, and the running window reloads them.
 
-## Part of HyperOx
+## Part of Hyper-0x
 
 - [h0x-core](https://github.com/vjk7989/h0x-ADE-core): the runtime that runs terminals and agents and keeps them alive.
 - [h0x](https://github.com/vjk7989/h0x-ADE-Runtime): the terminal multiplexer, for the same terminals inside a TUI.

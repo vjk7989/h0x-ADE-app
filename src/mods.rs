@@ -993,12 +993,9 @@ fn strings(v: Option<&HostValue>) -> Vec<String> {
     v.and_then(HostValue::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-/// The Android app the Machines page links to (the release routine attaches the newest APK to every release).
-const ANDROID_APK_URL: &str = "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk";
-
-/// The only web pages a mod may open: the ones the Info page links to, and the Android app.
+/// The only web pages a mod may open: the ones the Info page links to.
 fn allowed_link(url: &str) -> bool {
-    matches!(url, "https://pavii.tech" | "https://www.pavii.tech/products/dev-tools/docs/" | "https://buckleson.com" | "https://pavii.tech/hyperox/privacy" | ANDROID_APK_URL)
+    matches!(url, "https://pavii.tech" | "https://www.pavii.tech/products/dev-tools/docs/" | "https://buckleson.com" | "https://pavii.tech/hyperox/privacy")
 }
 
 fn opt_str(v: Option<&HostValue>, key: &str) -> Option<String> {
@@ -1020,7 +1017,7 @@ fn exec_limit(options: Option<&HostValue>) -> Result<Duration, HostError> {
 
 type Run = (i32, String, String);
 
-const LOW_MEMORY: &str = "Windows is low on memory, so h0x-core could not start. HyperOx will try again.";
+const LOW_MEMORY: &str = "Windows is low on memory, so h0x-core could not start. Hyper-0x ADE will try again.";
 
 /// Runs `attempt`; when the program could not start (the command never ran, so
 /// retrying is safe) tries up to 3 more times, sleeping 500 ms, 1 s, 2 s between.
@@ -2499,8 +2496,8 @@ mod tests {
     }
 
     #[test]
-    fn allowed_link_accepts_only_the_info_page_and_android_app_addresses() {
-        for url in ["https://pavii.tech", "https://www.pavii.tech/products/dev-tools/docs/", "https://buckleson.com", "https://pavii.tech/hyperox/privacy", ANDROID_APK_URL] {
+    fn allowed_link_accepts_only_the_info_page_addresses() {
+        for url in ["https://pavii.tech", "https://www.pavii.tech/products/dev-tools/docs/", "https://buckleson.com", "https://pavii.tech/hyperox/privacy"] {
             assert!(allowed_link(url), "{url}");
         }
         for url in [
@@ -2548,6 +2545,7 @@ mod tests {
             "javascript:alert(1)",
             "mailto:team@pavii.tech",
             "https://github.com/hyper-0x/h0x-ADE-Releases",
+            "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
             "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk?x=1",
             "http://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
             "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/latest.json",
@@ -2557,96 +2555,13 @@ mod tests {
     }
 
     #[test]
-    fn allowed_link_refuses_every_near_miss_of_the_android_apk_address() {
-        assert_eq!(ANDROID_APK_URL, "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk");
-        assert!(allowed_link(ANDROID_APK_URL));
-        let apk = ANDROID_APK_URL;
-        let tail = apk.strip_prefix("https://").unwrap();
-        let mut near = vec![
-            // Anything around the address: whitespace, a slash, a query, a fragment, a longer name.
-            String::new(),
-            format!(" {apk}"),
-            format!("{apk} "),
-            format!("\t{apk}"),
-            format!("{apk}\n"),
-            format!("{apk}\r\n"),
-            format!("{apk}\0"),
-            format!("{apk}/"),
-            format!("{apk}?"),
-            format!("{apk}#"),
-            format!("{apk}#install"),
-            format!("{apk}.exe"),
-            format!("{apk}.sig"),
-            apk[..apk.len() - 1].to_owned(),
-            // Another scheme, or none.
-            format!("http://{tail}"),
-            format!("HTTPS://{tail}"),
-            format!("//{tail}"),
-            tail.to_owned(),
-            format!("file://{tail}"),
-            format!("javascript:location='{apk}'"),
-            format!("javascript://{tail}%0Aalert(1)"),
-        ];
-        near.extend(
-            [
-                "https://GITHUB.COM/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://GitHub.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/Hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/hyper-0x/h0x-ade-releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/hyperox-android.apk",
-                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.APK",
-                // URL-encoded spellings of the same address.
-                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx%2Dandroid.apk",
-                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest%2Fdownload/HyperOx-android.apk",
-                "https://github.com/%68yper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https%3A%2F%2Fgithub.com%2Fhyper-0x%2Fh0x-ADE-Releases%2Freleases%2Flatest%2Fdownload%2FHyperOx-android.apk",
-                // Another host, port, owner, release or path shape.
-                "https://www.github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com:443/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com.evil.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com@evil.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://evil.com@github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/buckleson/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/hyper-0x/h0x-ADE-app/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/download/v0.1.0/HyperOx-android.apk",
-                "https://github.com//hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk",
-                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/../download/HyperOx-android.apk",
-                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/./HyperOx-android.apk",
-                "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-andr\u{43e}id.apk",
-                // Local files and Windows paths.
-                "file:///C:/Users/me/Downloads/HyperOx-android.apk",
-                "file:///home/me/Downloads/HyperOx-android.apk",
-                r"C:\Users\me\Downloads\HyperOx-android.apk",
-                r"\\github.com\hyper-0x\h0x-ADE-Releases\releases\latest\download\HyperOx-android.apk",
-                r"https:\\github.com\hyper-0x\h0x-ADE-Releases\releases\latest\download\HyperOx-android.apk",
-                r"https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download\HyperOx-android.apk",
-                "HyperOx-android.apk",
-            ]
-            .map(String::from),
-        );
-        for url in &near {
-            assert!(!allowed_link(url), "{url:?} must be refused");
+    fn the_settings_page_embeds_no_android_app_qr_or_download_address() {
+        assert!(!FRAME_MODS.iter().any(|(p, _)| *p == "settings/android-qr.svg"), "the APK QR is not shipped");
+        let page = FRAME_MODS.iter().find(|(p, _)| *p == "settings/main.js").map(|(_, b)| *b).expect("settings/main.js is embedded");
+        let page = std::str::from_utf8(page).unwrap().to_ascii_lowercase();
+        for gone in ["android", "apk"] {
+            assert!(!page.contains(gone), "the Settings page still says {gone:?}");
         }
-    }
-
-    #[test]
-    fn the_android_qr_is_an_embedded_settings_icon_and_the_page_links_the_same_apk() {
-        let file = |path: &str| -> &'static [u8] {
-            FRAME_MODS.iter().find(|(p, _)| *p == path).map(|(_, b)| *b).unwrap_or_else(|| panic!("{path} is not embedded"))
-        };
-        let qr = std::str::from_utf8(file("settings/android-qr.svg")).unwrap();
-        assert!(qr.trim_start().starts_with("<svg") && qr.contains("viewBox=\""), "{qr}");
-        assert!(qr.len() < 16 * 1024, "a small QR: {} bytes", qr.len());
-        for other in ["<image", "<style", "<script", "<foreignObject", "href=", "data:", " onload", " onclick"] {
-            assert!(!qr.contains(other), "no {other} in the QR: {qr}");
-        }
-        // The page asks for the icon through the same helper as its other settings icons, and links the one address the host allows.
-        let page = std::str::from_utf8(file("settings/main.js")).unwrap();
-        assert!(page.contains("const I = (name) => `frame/settings/${name}.svg`;"), "settings icons resolve under frame/settings");
-        assert!(page.contains("svg(I(\"android-qr\"))"), "the Machines page shows the embedded QR");
-        assert_eq!(page.matches(&format!("\"{ANDROID_APK_URL}\"")).count(), 1, "the page names the allowed APK address once");
-        assert!(page.contains("openLink(apk)"), "Download APK opens that address");
-        assert_eq!(page.matches("HyperOx-android.apk").count(), 1, "no second, different APK address on the page");
     }
 
     #[test]

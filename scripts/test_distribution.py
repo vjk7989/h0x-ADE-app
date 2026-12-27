@@ -3,6 +3,7 @@
 Run: uv run --no-project python -m unittest discover -s scripts -p test_distribution.py
 """
 
+import fnmatch
 import hashlib
 import os
 import re
@@ -75,7 +76,7 @@ done
 exit 97''')
                 result = self.run_script("distribution/install.sh", "Darwin", "x86_64", H0X_ADE_RELEASES_URL="https://releases.example")
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("Installing HyperOx test for macos-aarch64", result.stdout)
+                self.assertIn("Installing Hyper-0x ADE test for macos-aarch64", result.stdout)
                 self.assertIn("download is damaged", result.stderr)
                 self.assertNotIn("Intel Macs", result.stderr)
 
@@ -190,6 +191,27 @@ esac''')
                 repos = re.findall(r"github\.com/([^/\s]+/[^/\s]+)/releases\b", text)
                 self.assertEqual({r for r in repos if "h0x-ade" in r.lower()}, expected)
 
+    def test_windows_uninstall_removes_everything_an_update_keeps_beside_the_install(self):
+        source = (ROOT / "src/update.rs").read_text(encoding="utf-8").split("#[cfg(test)]\nmod tests {")[0]
+        names = set(re.findall(r'\bbeside\(&?root, "([^"]+)"\)', source))
+        self.assertEqual(len(re.findall(r"(?<!fn )\bbeside\(", source)), len(re.findall(r'\bbeside\(&?root, "', source)),
+                         "a call this test cannot read")
+        self.assertLessEqual({".previous", ".new", ".new.json", ".download"}, names)
+        self.assertIn('name.push(format!(".failed-{n}"))', source)
+        names |= {".failed-1", ".failed-12"}
+        iss = (ROOT / "distribution/windows/h0x-ade.iss").read_text(encoding="utf-8")
+        section = iss.split("[UninstallDelete]\n")[1].split("\n[")[0]
+        entries = re.findall(r'^Type: (\w+); Name: "\{app\}([^"]*)"$', section, re.M)
+        self.assertEqual(len(entries), len([l for l in section.splitlines() if l and not l.startswith(";")]))
+        for name in sorted(names):
+            with self.subTest(name=name):
+                kinds = {kind for kind, pattern in entries if fnmatch.fnmatchcase(name, pattern)}
+                self.assertTrue(kinds & ({"files", "filesandordirs"} if name.endswith(".json") else {"filesandordirs"}))
+        # Nothing of the person's: not a folder that only starts with the same name.
+        for name in ("", "-notes", ".backup", ".old", "-core"):
+            with self.subTest(name=name):
+                self.assertFalse([p for _, p in entries if fnmatch.fnmatchcase(name, p)])
+
     def test_installer_refuses_look_alike_github_hosts(self):
         for host in ("github.com.evil.com", "evil.com/github.com", "user@github.com@evil.com",
                      "github.com@evil.com", "GITHUB.COM", "xn--github-9ya.com", "gіthub.com",
@@ -221,7 +243,7 @@ esac''')
         url = self.APP_URL + "?x=1"
         result, urls, args, core_env, calls, unpacked, home = self.release_install(url=url, core_status=1)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("not signed by the HyperOx release key", result.stderr)
+        self.assertIn("not signed by the Hyper-0x release key", result.stderr)
         # The pinned core, never "latest", from a downloaded file (not piped).
         self.assertIn("https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v0.1.13/install.sh", urls)
         self.assertFalse([u for u in urls if "/latest/" in u and not u.endswith("/latest/download/latest.json")], urls)

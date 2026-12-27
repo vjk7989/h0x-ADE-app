@@ -53,7 +53,7 @@ pub fn desktop_entry(exe: &Path) -> String {
             c => c.to_string(),
         })
         .collect();
-    format!("[Desktop Entry]\nType=Application\nName=HyperOx\nExec=\"{exe}\"\nTerminal=false\n")
+    format!("[Desktop Entry]\nType=Application\nName=Hyper-0x ADE\nExec=\"{exe}\"\nTerminal=false\n")
 }
 
 /// `<App>.app` from the executable inside it (`<App>.app/Contents/MacOS/<bin>`).
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn the_desktop_entry_quotes_exec() {
-        assert_eq!(desktop_entry(Path::new("/opt/Hyper Ox/h0x-ade")), "[Desktop Entry]\nType=Application\nName=HyperOx\nExec=\"/opt/Hyper Ox/h0x-ade\"\nTerminal=false\n");
+        assert_eq!(desktop_entry(Path::new("/opt/Hyper Ox/h0x-ade")), "[Desktop Entry]\nType=Application\nName=Hyper-0x ADE\nExec=\"/opt/Hyper Ox/h0x-ade\"\nTerminal=false\n");
         assert!(desktop_entry(Path::new(r#"/o/a"b"#)).contains(r#"Exec="/o/a\\"b""#));
     }
 

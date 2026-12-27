@@ -19,7 +19,7 @@ root = d.screen().root
 
 
 def find(w):
-    if w.get_wm_name() == "HyperOx":
+    if w.get_wm_name() == "Hyper-0x ADE":
         return w
     for c in w.query_tree().children:
         r = find(c)
@@ -30,7 +30,7 @@ def find(w):
 
 win = find(root)
 if win is None:
-    sys.exit("no HyperOx window on this display")
+    sys.exit("no Hyper-0x ADE window on this display")
 pos = win.translate_coords(root, 0, 0)
 ox, oy = -pos.x, -pos.y
 

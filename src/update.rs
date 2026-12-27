@@ -226,7 +226,7 @@ fn signed(url: &str, bytes: &[u8]) -> Result<(), String> {
     if loopback_stub(url) || under_override(url, overrides) || under_override(url, [env_url("H0X_RUNTIME_RELEASES_URL"), None]) {
         return Ok(());
     }
-    verify(bytes, sig().as_deref(), PUBLIC_KEY, name).map_err(|why| format!("{url}: not signed by the HyperOx release key: {why}"))
+    verify(bytes, sig().as_deref(), PUBLIC_KEY, name).map_err(|why| format!("{url}: not signed by the Hyper-0x ADE release key: {why}"))
 }
 
 /// `url` is on one of the overridden releases sites.
@@ -1104,7 +1104,7 @@ pub fn update_core() {
 fn rolled_back_text(part: &str, to: &str, from: &str) -> String {
     let to = if to.is_empty() { String::new() } else { format!(" to {to}") };
     let from = if from.is_empty() { String::new() } else { format!(" to {from}") };
-    format!("{part} update{to} failed, HyperOx went back{from}. A report was sent.")
+    format!("{part} update{to} failed, Hyper-0x ADE went back{from}. A report was sent.")
 }
 
 /// A version for an event: `unknown` when it isn't.
@@ -1163,7 +1163,7 @@ fn download_update(root: &Path, releases: &str, manifest: &serde_json::Value) ->
     let (Some(url), Some(sha)) = (entry["url"].as_str(), entry["sha256"].as_str()) else {
         return Ok(None);
     };
-    tracing::info!("downloading HyperOx {version}");
+    tracing::info!("downloading Hyper-0x ADE {version}");
     let work = beside(root, ".download");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -1236,7 +1236,7 @@ fn space_decision(free: Option<u64>, need: u64, volume: &str, version: &str) -> 
     match free {
         Some(free) if !space_ok(Some(free), need) => {
             let mb = |n: u64| n / (1024 * 1024);
-            Err(format!("not enough space on {volume} to download HyperOx {version}: needs about {} MB, {} MB free", mb(need), mb(free)))
+            Err(format!("not enough space on {volume} to download Hyper-0x ADE {version}: needs about {} MB, {} MB free", mb(need), mb(free)))
         }
         _ => Ok(()),
     }
@@ -1496,6 +1496,63 @@ pub fn leave_install_folder() {
     }
 }
 
+/// Set on the relaunch helper, so the app it starts does not take the helper's shell for a person's.
+const RELAUNCHED: &str = "H0X_ADE_RELAUNCHED";
+
+/// True when the relaunch helper started this process. Call once, first thing.
+pub fn take_relaunched() -> bool {
+    let relaunched = std::env::var_os(RELAUNCHED).is_some();
+    if relaunched {
+        // SAFETY: startup runs before any app threads. Do not leak the guard
+        // into the core's environment and every terminal it later starts.
+        unsafe { std::env::remove_var(RELAUNCHED) };
+    }
+    relaunched
+}
+
+/// An update swaps the whole install folder, which loses the Windows installer's
+/// uninstaller (`unins*`): copy it back from `<install>.previous`. Before any
+/// swap and before `started_ok`, which both delete that folder.
+pub fn restore_uninstaller() {
+    if cfg!(windows)
+        && let Some(root) = root()
+        && let Err(e) = copy_uninstaller(&beside(&root, ".previous"), &root)
+    {
+        tracing::warn!("update: cannot restore the uninstaller: {e}");
+    }
+}
+
+/// Copies `unins*.{dat,msg,exe}` from `previous` into an `install` with no
+/// `unins*.exe`. The exe goes last, so a copy that stops half way is tried again.
+fn copy_uninstaller(previous: &Path, install: &Path) -> std::io::Result<()> {
+    fn uninstaller(dir: &Path) -> std::io::Result<Vec<String>> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let Ok(name) = entry?.file_name().into_string() else { continue };
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("unins") && [".exe", ".dat", ".msg"].iter().any(|end| lower.ends_with(end)) {
+                found.push(name);
+            }
+        }
+        Ok(found)
+    }
+    let exe = |name: &String| name.to_ascii_lowercase().ends_with(".exe");
+    if !previous.is_dir() || uninstaller(install)?.iter().any(exe) {
+        return Ok(());
+    }
+    let mut names = uninstaller(previous)?;
+    if !names.iter().any(exe) {
+        return Ok(());
+    }
+    names.sort_by_key(exe);
+    for name in names {
+        let temp = install.join(format!("{name}.tmp"));
+        std::fs::copy(previous.join(&name), &temp)?;
+        std::fs::rename(&temp, install.join(&name))?;
+    }
+    Ok(())
+}
+
 /// Recover a staged hotfix even when the previous window never quit cleanly.
 /// The inherited expected version allows only one automatic relaunch.
 pub fn apply_on_startup() -> bool {
@@ -1536,7 +1593,7 @@ pub fn begin_start() -> bool {
     let to = last_good().unwrap_or_default();
     if let Err(e) = roll_back(&root) {
         tracing::warn!("update: cannot go back to the previous version: {e}");
-        notify("error", format!("HyperOx couldn't go back to the previous version: {e}"));
+        notify("error", format!("Hyper-0x ADE couldn't go back to the previous version: {e}"));
         // Not tried again on every start.
         state.trying = None;
         state.launching = None;
@@ -1782,6 +1839,7 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
         None => relaunch_script(std::process::id(), &exe_in(&root)),
     };
     let mut command = crate::spawn::command(PathBuf::from(system_root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
+    command.env(RELAUNCHED, "1");
     if let Some(expected) = expected {
         command.env("H0X_ADE_UPDATE_EXPECTED", expected);
     }
@@ -1804,7 +1862,8 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
 #[cfg(unix)]
 fn relaunch_expected(expected: Option<&str>) -> bool {
     let Some(root) = root() else { return false };
-    // LaunchServices need not preserve the startup guard or an isolated home.
+    // LaunchServices need not preserve the startup guard or an isolated home. An app
+    // `open` starts gets neither `RELAUNCHED` nor a terminal, so it needs no mark.
     let open = if cfg!(target_os = "macos") {
         if expected.is_some() { "exec \"$1/Contents/MacOS/HyperOx\"" } else { "open \"$1\"" }
     } else {
@@ -1820,6 +1879,7 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
     let spawned = {
         use std::os::unix::process::CommandExt;
         let mut command = Command::new("sh");
+        command.env(RELAUNCHED, "1");
         if let Some(expected) = expected {
             command.env("H0X_ADE_UPDATE_EXPECTED", expected);
         }
@@ -2061,11 +2121,11 @@ mod tests {
         assert!(space_decision(Some(SPACE_FLOOR), SPACE_FLOOR, "G:", "0.1.49").is_ok(), "exactly equal is enough");
         assert_eq!(
             space_decision(Some(SPACE_FLOOR - 1), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 599 MB free"
+            "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 599 MB free"
         );
         assert_eq!(
             space_decision(Some(0), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 0 MB free"
+            "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 0 MB free"
         );
         assert!(space_decision(None, SPACE_FLOOR, "G:", "0.1.49").is_ok(), "unknown free space never blocks an update");
     }
@@ -2077,7 +2137,7 @@ mod tests {
         assert_eq!(volume_label(Path::new("/home/me/.local/share/h0x-ade.download")), "/home");
         assert_eq!(volume_label(Path::new("/Applications/HyperOx.app.download")), "/Applications");
         let text = space_decision(Some(12 * MB), 600 * MB, &volume_label(Path::new("/home/me/x")), "0.1.49").unwrap_err();
-        assert_eq!(text, "not enough space on /home to download HyperOx 0.1.49: needs about 600 MB, 12 MB free");
+        assert_eq!(text, "not enough space on /home to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free");
     }
 
     #[test]
@@ -2087,10 +2147,10 @@ mod tests {
 
     #[test]
     fn app_error_is_set_on_failure_masked_to_one_line_and_cleared_on_success() {
-        let long = format!("not enough space on G: to download HyperOx 0.1.49:\n{}", "x".repeat(400));
+        let long = format!("not enough space on G: to download Hyper-0x ADE 0.1.49:\n{}", "x".repeat(400));
         set_app_error(&Err(long));
         let shown = app_error().unwrap();
-        assert!(shown.starts_with("not enough space on G: to download HyperOx 0.1.49: xxx"), "{shown}");
+        assert!(shown.starts_with("not enough space on G: to download Hyper-0x ADE 0.1.49: xxx"), "{shown}");
         assert!(!shown.contains('\n') && shown.chars().count() <= NOTE_MAX, "{shown}");
         set_app_error(&Err("curl: C:\\Users\\me\\h0x-ade.download\\app.tar.gz: boom".into()));
         assert!(!app_error().unwrap().contains("Users"), "paths are masked");
@@ -2146,7 +2206,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("h0x-ade-short-{}", std::process::id()));
         let work = root.join("h0x-ade.download");
         let error = ensure_space_with(Some(1), &work, "0.1.49").unwrap_err();
-        assert!(error.starts_with("not enough space on ") && error.contains("to download HyperOx 0.1.49"), "{error}");
+        assert!(error.starts_with("not enough space on ") && error.contains("to download Hyper-0x ADE 0.1.49"), "{error}");
         assert!(!space_ok(Some(1), SPACE_FLOOR) && space_ok(None, SPACE_FLOOR) && space_ok(Some(SPACE_FLOOR), SPACE_FLOOR));
         assert!(!work.exists() && !root.exists() && !beside(&root, ".new").exists(), "the check only reads");
     }
@@ -2166,18 +2226,18 @@ mod tests {
         assert_eq!(space_decision(Some(u64::MAX), u64::MAX, "G:", "0.1.49"), Ok(()), "exactly enough at the top");
         assert_eq!(
             space_decision(Some(u64::MAX - 1), u64::MAX, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 17592186044415 MB, 17592186044415 MB free"
+            "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 17592186044415 MB, 17592186044415 MB free"
         );
         assert_eq!(
             space_decision(Some(0), u64::MAX, "/home", "0.1.49").unwrap_err(),
-            "not enough space on /home to download HyperOx 0.1.49: needs about 17592186044415 MB, 0 MB free"
+            "not enough space on /home to download Hyper-0x ADE 0.1.49: needs about 17592186044415 MB, 0 MB free"
         );
         assert_eq!(space_decision(Some(0), 0, "G:", "0.1.49"), Ok(()), "nothing needed: nothing is short");
         assert_eq!(space_decision(None, u64::MAX, "G:", "0.1.49"), Ok(()));
         // Under one MB short still blocks, and both sides round down.
         assert_eq!(
             space_decision(Some(SPACE_FLOOR - MB + 1), SPACE_FLOOR, "G:", "0.1.49").unwrap_err(),
-            "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 599 MB free"
+            "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 599 MB free"
         );
     }
 
@@ -2205,7 +2265,7 @@ mod tests {
             assert_eq!(cut.chars().count(), NOTE_MAX, "{wide}");
             assert_eq!(cut, format!("a{}", wide.repeat(NOTE_MAX - 1)));
         }
-        let long = shown(&format!("not enough space on G: to download HyperOx 0.1.49:\r\n{}", "🦀 ".repeat(300)));
+        let long = shown(&format!("not enough space on G: to download Hyper-0x ADE 0.1.49:\r\n{}", "🦀 ".repeat(300)));
         assert!(!long.contains(['\r', '\n']) && long.chars().count() <= NOTE_MAX, "{long}");
     }
 
@@ -2228,16 +2288,16 @@ mod tests {
         }
         let before = status_key();
         assert_eq!(before.6, None);
-        let failed: Result<Option<String>, String> = Err("not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free".to_owned());
+        let failed: Result<Option<String>, String> = Err("not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free".to_owned());
         set_app_error(&failed);
         let after = status_key();
         assert!(after != before, "the frame redraws for a new error");
-        assert_eq!(after.6.as_deref(), Some("not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free"));
-        assert_eq!(status()["app"]["error"], "not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free");
+        assert_eq!(after.6.as_deref(), Some("not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free"));
+        assert_eq!(status()["app"]["error"], "not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free");
         set_app_error(&failed);
         assert!(status_key() == after, "the same error again moves nothing");
         // A raw error that masks to the same line is the same note.
-        set_app_error(&Err("not enough space on G: to download HyperOx 0.1.49:\r\nneeds about 600 MB, 12 MB free".into()));
+        set_app_error(&Err("not enough space on G: to download Hyper-0x ADE 0.1.49:\r\nneeds about 600 MB, 12 MB free".into()));
         assert!(status_key() == after, "the same shown line moves nothing");
         set_app_error(&Err("offline".into()));
         assert!(status_key() != after, "another error is a change");
@@ -2876,7 +2936,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
     fn a_release_file_without_a_signature_is_refused_before_curl_runs() {
         // `<url>.minisig` is not a trusted URL here, so no request is made: the signature is missing.
         let url = "https://example.com/h0x-ade-linux-x86_64.tar.gz";
-        assert_eq!(signed(url, PAYLOAD), Err(format!("{url}: not signed by the HyperOx release key: it has no signature")));
+        assert_eq!(signed(url, PAYLOAD), Err(format!("{url}: not signed by the Hyper-0x ADE release key: it has no signature")));
     }
 
     #[test]
@@ -3035,6 +3095,259 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert!(receipt.is_file());
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "blocker");
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn the_uninstaller_is_copied_back_from_the_previous_folder() {
+        let work = std::env::temp_dir().join(format!("h0x-update-unins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let root = work.join(PACKED);
+        let previous = beside(&root, ".previous");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&previous).unwrap();
+        for name in ["unins000.exe", "unins000.dat", "h0x-ade.exe"] {
+            std::fs::write(previous.join(name), name).unwrap();
+        }
+        copy_uninstaller(&previous, &root).unwrap();
+        for name in ["unins000.exe", "unins000.dat"] {
+            assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), name);
+            assert!(previous.join(name).is_file(), "going back still needs {name}");
+        }
+        assert!(!root.join("h0x-ade.exe").exists());
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// An install and its `.previous` under a path with spaces and non-ASCII letters, holding the
+    /// files named; each file of `previous` contains its own name, each of `install` "own".
+    fn unins_dirs(name: &str, previous: &[&str], install: &[&str]) -> (PathBuf, PathBuf, PathBuf) {
+        let work = std::env::temp_dir().join(format!("h0x-update-unins-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let root = work.join("Zo\u{eb} \u{65e5}\u{672c} my apps").join(PACKED);
+        let old = beside(&root, ".previous");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        for file in previous {
+            std::fs::write(old.join(file), file).unwrap();
+        }
+        for file in install {
+            std::fs::write(root.join(file), "own").unwrap();
+        }
+        (work, old, root)
+    }
+
+    /// The names and contents in `dir`, sorted.
+    fn listing(dir: &Path) -> Vec<(String, String)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().into_string().unwrap(), std::fs::read_to_string(e.path()).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn copy_uninstaller_brings_back_only_a_whole_uninstaller_that_the_install_lacks() {
+        let own = |names: &[&str]| names.iter().map(|n| (n.to_string(), "own".to_owned())).collect::<Vec<_>>();
+        let copied = |names: &[&str]| names.iter().map(|n| (n.to_string(), n.to_string())).collect::<Vec<_>>();
+        for (case, previous, install, want) in [
+            ("own-wins", &["unins000.exe", "unins000.dat"][..], &["unins000.dat", "unins000.exe"][..], own(&["unins000.dat", "unins000.exe"])),
+            ("own-wins-in-upper-case", &["unins000.exe", "unins000.dat"], &["UNINS000.EXE"], own(&["UNINS000.EXE"])),
+            ("empty-previous", &[], &["h0x-ade.exe"], own(&["h0x-ade.exe"])),
+            ("only-dat", &["unins000.dat", "unins000.msg"], &[], vec![]),
+            ("upper-case", &["UNINS000.EXE", "UNINS000.DAT"], &[], copied(&["UNINS000.DAT", "UNINS000.EXE"])),
+            (
+                "several",
+                &["unins000.exe", "unins000.dat", "unins001.exe", "unins001.dat", "unins001.msg"],
+                &[],
+                copied(&["unins000.dat", "unins000.exe", "unins001.dat", "unins001.exe", "unins001.msg"]),
+            ),
+            (
+                "unrelated",
+                &["unins000.exe", "unins000.txt", "unins000.exe.tmp", "my-unins000.exe", "uninstall.log", "h0x-ade.exe", "LICENSE"],
+                &[],
+                copied(&["unins000.exe"]),
+            ),
+        ] {
+            let (work, old, root) = unins_dirs(case, previous, install);
+            let before = listing(&old);
+            copy_uninstaller(&old, &root).unwrap();
+            assert_eq!(listing(&root), want, "{case}");
+            // Every start runs it: a second run changes nothing.
+            copy_uninstaller(&old, &root).unwrap();
+            assert_eq!(listing(&root), want, "{case}: again");
+            assert_eq!(listing(&old), before, "{case}: going back needs the previous folder whole");
+            std::fs::remove_dir_all(work).unwrap();
+        }
+    }
+
+    #[test]
+    fn copy_uninstaller_without_a_previous_folder_or_an_install_folder() {
+        let (work, old, root) = unins_dirs("no-folders", &["unins000.exe"], &["h0x-ade.exe"]);
+        let missing = work.join("missing");
+        assert!(copy_uninstaller(&missing, &root).is_ok(), "a first install has no previous version");
+        assert!(copy_uninstaller(&old.join("unins000.exe"), &root).is_ok(), "a file there is no previous version either");
+        assert_eq!(listing(&root), [("h0x-ade.exe".to_owned(), "own".to_owned())]);
+        assert!(copy_uninstaller(&old, &missing).is_err());
+        assert!(!missing.exists(), "an install is not made up");
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn copy_uninstaller_completes_a_copy_that_stopped_half_way() {
+        let whole = ["unins000.dat", "unins000.exe"].map(|n| (n.to_owned(), n.to_owned()));
+        // Stopped in the .dat, after it, and in the .exe.
+        for (case, half) in [("dat-tmp", &["unins000.dat.tmp"][..]), ("dat", &["unins000.dat"]), ("exe-tmp", &["unins000.dat", "unins000.exe.tmp"])] {
+            let (work, old, root) = unins_dirs(case, &["unins000.exe", "unins000.dat"], half);
+            copy_uninstaller(&old, &root).unwrap();
+            assert_eq!(listing(&root), whole, "{case}: whole, from the previous version, and no .tmp left");
+            std::fs::remove_dir_all(work).unwrap();
+        }
+    }
+
+    #[test]
+    fn copy_uninstaller_that_cannot_write_the_exe_fails_without_a_half_exe_and_works_later() {
+        let (work, old, root) = unins_dirs("blocked", &["unins000.exe", "unins000.dat"], &[]);
+        // A folder in the way of the temporary file stops the copy on every OS.
+        let blocker = root.join("unins000.exe.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(copy_uninstaller(&old, &root).is_err());
+        assert!(!root.join("unins000.exe").exists());
+        std::fs::remove_dir(&blocker).unwrap();
+        copy_uninstaller(&old, &root).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("unins000.exe")).unwrap(), "unins000.exe");
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_uninstaller_with_a_locked_file_fails_without_a_half_exe_and_works_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for (case, in_install, file) in [("locked-source", false, "unins000.exe"), ("locked-target", true, "unins000.dat")] {
+            let (work, old, root) = unins_dirs(case, &["unins000.exe", "unins000.dat"], &["unins000.dat"]);
+            // Shared with nobody, as a virus scanner may hold it.
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(if in_install { &root } else { &old }.join(file)).unwrap();
+            assert!(copy_uninstaller(&old, &root).is_err(), "{case}");
+            assert!(!root.join("unins000.exe").exists(), "{case}");
+            drop(held);
+            copy_uninstaller(&old, &root).unwrap();
+            assert!(root.join("unins000.exe").is_file() && !root.join("unins000.exe.tmp").exists(), "{case}");
+            std::fs::remove_dir_all(work).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_named_like_the_uninstaller_is_never_copied_or_replaced() {
+        let (work, old, root) = unins_dirs("folder", &["unins000.dat"], &[]);
+        std::fs::create_dir(old.join("unins000.exe")).unwrap();
+        std::fs::write(old.join("unins000.exe").join("inside"), "x").unwrap();
+        // Ok or an error, both are fine: nothing named .exe may appear.
+        let _ = copy_uninstaller(&old, &root);
+        assert!(!root.join("unins000.exe").exists());
+        std::fs::remove_dir_all(work).unwrap();
+
+        let (work, old, root) = unins_dirs("folder-in-install", &["unins000.exe"], &[]);
+        std::fs::create_dir(root.join("unins000.exe")).unwrap();
+        std::fs::write(root.join("unins000.exe").join("inside"), "x").unwrap();
+        let _ = copy_uninstaller(&old, &root);
+        assert_eq!(std::fs::read_to_string(root.join("unins000.exe").join("inside")).unwrap(), "x");
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn the_uninstaller_survives_two_updates_and_a_roll_back() {
+        // `swap` writes the updater's state into the app home.
+        if !in_own_home("the_uninstaller_survives_two_updates_and_a_roll_back") {
+            return;
+        }
+        let (work, previous, root) = unins_dirs("cycle", &[], &["unins000.exe", "unins000.dat"]);
+        std::fs::remove_dir(&previous).unwrap();
+        std::fs::write(root.join("which"), "1").unwrap();
+        // A release has no uninstaller in it.
+        let update = |version: &str| {
+            let staged = beside(&root, ".new");
+            std::fs::create_dir_all(&staged).unwrap();
+            std::fs::write(staged.join("which"), version).unwrap();
+            swap(&root, version).unwrap();
+            assert!(!root.join("unins000.exe").exists(), "{version}: the swap loses it");
+        };
+        let check = |version: &str| {
+            assert_eq!(std::fs::read_to_string(root.join("which")).unwrap(), version);
+            for file in ["unins000.exe", "unins000.dat"] {
+                assert_eq!(std::fs::read_to_string(root.join(file)).ok().as_deref(), Some("own"), "{version}: {file}");
+            }
+        };
+        for version in ["2", "3"] {
+            update(version);
+            copy_uninstaller(&previous, &root).unwrap();
+            check(version);
+        }
+        roll_back(&root).unwrap();
+        check("2");
+        // Without a previous folder (a roll back used it up) the next start changes nothing.
+        copy_uninstaller(&previous, &root).unwrap();
+        check("2");
+        // A version that dies before it could copy: going back still brings the uninstaller.
+        update("4");
+        roll_back(&root).unwrap();
+        check("2");
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn the_relaunch_mark_is_read_once_and_gone_from_the_environment() {
+        if !in_own_home("the_relaunch_mark_is_read_once_and_gone_from_the_environment") {
+            return;
+        }
+        // SAFETY: the child process runs this one test only.
+        unsafe { std::env::remove_var(RELAUNCHED) };
+        assert!(!take_relaunched(), "a launch without the helper has no mark");
+        unsafe { std::env::set_var(RELAUNCHED, "1") };
+        assert!(take_relaunched());
+        assert!(std::env::var_os(RELAUNCHED).is_none(), "the core and its terminals must not inherit it");
+        assert!(!take_relaunched());
+    }
+
+    #[test]
+    fn every_relaunch_helper_is_started_with_the_mark() {
+        // `relaunch_expected` starts the installed app, so its wiring is read here.
+        let source = include_str!("update.rs").split("mod tests {").next().unwrap();
+        let helpers: Vec<&str> = source.split("fn relaunch_expected(").skip(1).collect();
+        assert_eq!(helpers.len(), 2, "one for Windows, one for unix");
+        for helper in helpers {
+            let start = &helper[..helper.find(".spawn()").unwrap()];
+            assert_eq!(start.matches("command.env(RELAUNCHED, \"1\");").count(), 1, "{start}");
+        }
+    }
+
+    /// The plain helper (no previous version to watch for): the app it opens gets the mark.
+    #[cfg(windows)]
+    #[test]
+    fn relaunch_script_hands_the_mark_to_the_app() {
+        let parent = std::env::temp_dir().join(format!("h0x-ade-relaunch-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let base = parent.join("it's my apps");
+        std::fs::create_dir_all(&base).unwrap();
+        let exe = base.join("h0x-ade.cmd");
+        std::fs::write(&exe, "@>\"%~dp0mark\" echo [%H0X_ADE_RELAUNCHED%]\r\n").unwrap();
+        let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let status = Command::new(powershell)
+            .current_dir(&parent)
+            .env(RELAUNCHED, "1")
+            .args(["-NoProfile", "-NonInteractive", "-Command", relaunch_script(999_999_999, &exe).as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let began = std::time::Instant::now();
+        let mark = || std::fs::read_to_string(base.join("mark")).unwrap_or_default().trim().to_owned();
+        while mark().is_empty() && began.elapsed() < Duration::from_secs(25) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(mark(), "[1]");
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
@@ -3697,7 +4010,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
 
     #[test]
     fn the_rollback_notice_names_both_versions() {
-        assert_eq!(rolled_back_text("Core", "0.1.2", "0.1.1"), "Core update to 0.1.2 failed, HyperOx went back to 0.1.1. A report was sent.");
+        assert_eq!(rolled_back_text("Core", "0.1.2", "0.1.1"), "Core update to 0.1.2 failed, Hyper-0x ADE went back to 0.1.1. A report was sent.");
     }
 
     #[test]
@@ -3714,7 +4027,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let got: Vec<_> = take_notices().into_iter().map(|n| (n.level, n.text)).collect();
         assert_eq!(
             got,
-            [("success", "Core updated to 0.1.3".to_owned()), ("error", "Runtime update to 0.9.7 failed, HyperOx went back to 0.9.6. A report was sent.".to_owned())]
+            [("success", "Core updated to 0.1.3".to_owned()), ("error", "Runtime update to 0.9.7 failed, Hyper-0x ADE went back to 0.9.6. A report was sent.".to_owned())]
         );
         assert!(take_notices().is_empty(), "each notice is shown once");
     }
@@ -3984,8 +4297,8 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert_eq!(known(None), "unknown");
         assert_eq!(known(Some("")), "unknown");
         assert_eq!(known(Some("0.1.2")), "0.1.2");
-        assert_eq!(rolled_back_text("Core", "", "0.1.1"), "Core update failed, HyperOx went back to 0.1.1. A report was sent.");
-        assert_eq!(rolled_back_text("Core", "0.1.2", ""), "Core update to 0.1.2 failed, HyperOx went back. A report was sent.");
+        assert_eq!(rolled_back_text("Core", "", "0.1.1"), "Core update failed, Hyper-0x ADE went back to 0.1.1. A report was sent.");
+        assert_eq!(rolled_back_text("Core", "0.1.2", ""), "Core update to 0.1.2 failed, Hyper-0x ADE went back. A report was sent.");
         assert!(!rolled_back_text("Runtime", "", "").contains("the latest"));
     }
 
@@ -4251,7 +4564,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
 
     #[test]
     fn rollback_text_and_report_wording() {
-        assert_eq!(rolled_back_text("App", "0.2.0", "0.1.9"), "App update to 0.2.0 failed, HyperOx went back to 0.1.9. A report was sent.");
+        assert_eq!(rolled_back_text("App", "0.2.0", "0.1.9"), "App update to 0.2.0 failed, Hyper-0x ADE went back to 0.1.9. A report was sent.");
     }
 
     #[test]
@@ -4427,6 +4740,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             .arg("0.2.0")
             .arg("0.1.9")
             .arg(marker.with_file_name("quit-0.2.0"))
+            .env(RELAUNCHED, "1")
             .env("H0X_TEST_MARKER", marker)
             .env("H0X_TEST_QUIT", marker.with_file_name("quit-0.2.0"))
             .stdin(Stdio::null())
@@ -4447,8 +4761,9 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let mut previous = root.as_os_str().to_os_string();
         previous.push(".previous");
         let previous = PathBuf::from(previous);
-        fake_exe(&root.join("h0x-ade"), "exit 3");
-        fake_exe(&previous.join("h0x-ade"), "touch \"$(dirname \"$0\")/old-ran\"");
+        let mark = "printf %s \"$H0X_ADE_RELAUNCHED\" > \"$(dirname \"$0\")/mark\"";
+        fake_exe(&root.join("h0x-ade"), &format!("{mark}; exit 3"));
+        fake_exe(&previous.join("h0x-ade"), &format!("{mark}; touch \"$(dirname \"$0\")/old-ran\""));
         // A failure kept from before is not overwritten.
         std::fs::create_dir_all(failed_path(&root, 1)).unwrap();
         let marker = base.join("started-0.2.0");
@@ -4459,6 +4774,9 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert!(root.join("old-ran").exists(), "the old version was started from the install path");
         assert!(!previous.exists());
         assert!(failed_path(&root, 2).join("h0x-ade").exists(), "the new version is kept at the next free .failed-<n>");
+        for (which, dir) in [("new", failed_path(&root, 2)), ("old", root.clone())] {
+            assert_eq!(std::fs::read_to_string(dir.join("mark")).unwrap(), "1", "the {which} version is told that the helper started it");
+        }
         assert!(std::fs::read_dir(failed_path(&root, 1)).unwrap().next().is_none(), "the earlier failure is untouched");
         let note = take_pending(&pending).expect("the helper leaves a note");
         assert_eq!((note.from.as_str(), note.to.as_str(), note.reason.as_str()), ("0.2.0", "0.1.9", "the new version exited before it started OK"));
@@ -4519,7 +4837,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
 
     #[test]
     fn the_app_notice_says_the_previous_version_when_the_old_one_is_not_known() {
-        assert_eq!(rolled_back_text("App", "0.2.0", "the previous version"), "App update to 0.2.0 failed, HyperOx went back to the previous version. A report was sent.");
+        assert_eq!(rolled_back_text("App", "0.2.0", "the previous version"), "App update to 0.2.0 failed, Hyper-0x ADE went back to the previous version. A report was sent.");
     }
 
     #[test]
@@ -5017,7 +5335,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             &[">&2 echo warning: an old setting was ignored", r#">&2 echo {"rolled_back":true,"error":"smoke test failed"}"#, "exit /b 1"],
         );
         let notices = run_update(rolled_back);
-        assert_eq!(notices, [("error", "Core update to 0.2.0 failed, HyperOx went back to 0.1.0. A report was sent.".to_owned())]);
+        assert_eq!(notices, [("error", "Core update to 0.2.0 failed, Hyper-0x ADE went back to 0.1.0. A report was sent.".to_owned())]);
         let c = core();
         assert_eq!((c.version.as_deref(), c.ready.as_deref(), c.error.as_deref()), (Some("0.1.0"), Some("0.2.0"), Some("smoke test failed")));
         assert!(!core_waiting(&c), "a failed core update is tried again only by hand");
@@ -5047,9 +5365,10 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let previous = base.join("h0x-ade.previous");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&previous).unwrap();
-        // The new version exits at once; the old one leaves a mark beside itself.
-        std::fs::write(root.join("h0x-ade.cmd"), "@exit /b 3\r\n").unwrap();
-        std::fs::write(previous.join("h0x-ade.cmd"), "@echo ran> \"%~dp0old-ran\"\r\n").unwrap();
+        // The new version exits at once; the old one leaves a file beside itself. Both note the helper's mark.
+        let mark = "@>\"%~dp0mark\" echo [%H0X_ADE_RELAUNCHED%]\r\n";
+        std::fs::write(root.join("h0x-ade.cmd"), format!("{mark}@exit /b 3\r\n")).unwrap();
+        std::fs::write(previous.join("h0x-ade.cmd"), format!("{mark}@echo ran> \"%~dp0old-ran\"\r\n")).unwrap();
         // A failure kept from before is not overwritten.
         std::fs::create_dir_all(failed_path(&root, 1)).unwrap();
         let w = Watch {
@@ -5068,6 +5387,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let began = std::time::Instant::now();
         let status = Command::new(powershell)
             .current_dir(&parent)
+            .env(RELAUNCHED, "1")
             .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -5082,6 +5402,9 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert!(ran.exists(), "the old version was started from the install path within 25 s, not after the 60 s wait");
         assert!(!previous.exists());
         assert!(failed_path(&root, 2).join("h0x-ade.cmd").exists(), "the new version is kept at the next free .failed-<n>");
+        for (which, dir) in [("new", failed_path(&root, 2)), ("old", root.clone())] {
+            assert_eq!(std::fs::read_to_string(dir.join("mark")).unwrap().trim(), "[1]", "the {which} version is told that the helper started it");
+        }
         assert!(std::fs::read_dir(failed_path(&root, 1)).unwrap().next().is_none(), "the earlier failure is untouched");
         let note = take_pending(&w.pending).expect("the helper leaves a note");
         assert_eq!((note.from.as_str(), note.to.as_str(), note.reason.as_str()), ("0.2.0", "0.1.9", "the new version exited before it started OK"));

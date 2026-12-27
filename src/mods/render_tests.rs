@@ -157,7 +157,7 @@ pub(super) struct Calls {
 
 pub(super) fn updates(app: &str, core: &str) -> Value {
     json!({
-        "app": {"version":"0.1.0", "updates":app != "source", "ready": (app == "ready").then_some("0.1.1"), "error": (app == "error").then_some("not enough space on G: to download HyperOx 0.1.49: needs about 600 MB, 12 MB free")},
+        "app": {"version":"0.1.0", "updates":app != "source", "ready": (app == "ready").then_some("0.1.1"), "error": (app == "error").then_some("not enough space on G: to download Hyper-0x ADE 0.1.49: needs about 600 MB, 12 MB free")},
         "core": {"version":"0.1.5", "ready":(core == "ready").then_some("0.1.6"), "managed":(core == "managed").then_some("homebrew"), "error":(core == "error").then_some("offline"), "updating":core == "updating"},
         "checked":1700000000, "checks":app != "source", "checking":false
     })
@@ -1618,9 +1618,9 @@ fn brand_shows_beta_pill_only_when_expanded(cx: &mut TestAppContext) {
         let tree = describe_with_values(cx, &staged, "mods/workspace-chrome", values, None).unwrap();
         assert_eq!(tree.contains("brand-beta"), shown, "{platform}/{width}: {tree}");
         assert_eq!(tree.contains("Beta"), shown, "{platform}/{width}: {tree}");
-        assert_eq!(tree.contains("HyperOx"), shown, "the pill goes with the brand: {platform}/{width}: {tree}");
+        assert_eq!(tree.contains("Hyper-0x"), shown, "the pill goes with the brand: {platform}/{width}: {tree}");
         if shown {
-            let (brand, pill, search) = (tree.find("HyperOx").unwrap(), tree.find("brand-beta").unwrap(), tree.find("search").unwrap());
+            let (brand, pill, search) = (tree.find("Hyper-0x").unwrap(), tree.find("brand-beta").unwrap(), tree.find("search").unwrap());
             assert!(brand < pill && pill < search, "the pill sits right after the name, before the search button: {tree}");
         }
     }
@@ -1739,7 +1739,7 @@ fn confirm_dialog_with_its_own_buttons_or_none_keeps_the_rounded_corners(cx: &mu
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let two = json!([
-        {"label":"Remove from HyperOx", "command":{"name":"sessions.hide"}, "primary":true},
+        {"label":"Remove from Hyper-0x", "command":{"name":"sessions.hide"}, "primary":true},
         {"label":"Delete completely", "command":{"name":"sessions.trash"}}
     ]);
     for (buttons, choices) in [(two, 2), (json!([]), 0)] {
@@ -2289,7 +2289,7 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         }
         if section == "info" {
             assert!(
-                ["HyperOx", "Agentic development environment", "Built by", "Team Pavii", "Security & blockchain partner", "Buckleson", "Currently closed source"].iter().all(|t| tree.contains(t)),
+                ["Hyper-0x ADE", "Agentic development environment", "Built by", "Team Pavii", "Security & blockchain partner", "Buckleson", "Currently closed source"].iter().all(|t| tree.contains(t)),
                 "the Info page names the product, its makers and partner: {tree}"
             );
         }
@@ -2357,7 +2357,7 @@ fn settings_info_shows_the_product_makers_and_versions_with_no_source_links(cx: 
         let core = format!("{core:?}");
         let tree = describe(cx, &staged, "frame/settings", true, p, u, None).unwrap_or_else(|e| panic!("{core}: {e:#}"));
         for text in [
-            "HyperOx",
+            "Hyper-0x ADE",
             "Agentic development environment",
             "The desktop workspace for AI coding agents.",
             "A secure space to build with AI coding agents.",
@@ -2687,13 +2687,13 @@ fn settings_info_is_layout_c_a_banner_and_four_cards_and_no_account(cx: &mut Tes
     let two = account_value(&[("u1", "google.com", "vijay"), ("u2", "github.com", "sam")], Some("u1"));
     let tree = info_account_tree(cx, &staged, two, None);
     for text in [
-        "HyperOx", "st-info-version", "v0.1.0", "Agentic development environment",
+        "Hyper-0x ADE", "st-info-version", "v0.1.0", "Agentic development environment",
         "About", "Resources", "Partners", "Privacy", "st-analytics", "st-analytics-info",
         "Currently closed source (open source soon)", "v0.1.0 \u{b7} core", "open-source notices",
     ] {
         assert!(tree.contains(text), "{text:?}: {tree}");
     }
-    assert!(tree.find("HyperOx").unwrap() < tree.find("About").unwrap(), "the banner is above the cards: {tree}");
+    assert!(tree.find("Hyper-0x ADE").unwrap() < tree.find("About").unwrap(), "the banner is above the cards: {tree}");
 }
 
 #[gpui::test]
@@ -2762,7 +2762,7 @@ fn settings_profile_without_an_account_says_so_offers_sign_in_and_shows_the_feat
     ] {
         let tree = profile_tree(cx, &staged, account, None);
         for text in [
-            "st-prof-title", "You're using HyperOx without an account", "Your spaces, terminals and agents work as usual. Sign in to turn on the features below.",
+            "st-prof-title", "You're using Hyper-0x ADE without an account", "Your spaces, terminals and agents work as usual. Sign in to turn on the features below.",
             "st-prof-signin", "Sign in with your browser", "Opens pavii.tech. Use Google, GitHub or email.",
             "Turned on when you sign in", "st-prof-tokens", "Token saving", "st-prof-observe", "Observability engine", "st-prof-pii",
             "Blockchain security for PII masking", "coming soon", "st-prof-pairing", "Phone and Telegram pairing", "needs sign-in",
@@ -2891,7 +2891,7 @@ fn settings_info_privacy_text_names_the_account_id_and_keeps_the_rest_word_for_w
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let tree = info_account_tree(cx, &staged, account_value(&[], None), Some("this.analyticsAbout = true;"));
-    for text in [ANALYTICS_ABOUT[0], ANALYTICS_ABOUT[1], ANALYTICS_ABOUT[2], "When you're signed in, your usage is linked to your HyperOx account ID (not your email)."] {
+    for text in [ANALYTICS_ABOUT[0], ANALYTICS_ABOUT[1], ANALYTICS_ABOUT[2], "When you're signed in, your usage is linked to your Hyper-0x account ID (not your email)."] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
 }
@@ -3149,7 +3149,7 @@ fn logo_menu_is_not_drawn_in_the_bar_and_the_brand_is_clickable(cx: &mut TestApp
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let tree = describe(cx, &staged, "mods/workspace-chrome", true, props(), updates("current", "current"), None).unwrap();
-    assert!(tree.contains("\"brand\"") && tree.contains("HyperOx"), "{tree}");
+    assert!(tree.contains("\"brand\"") && tree.contains("Hyper-0x"), "{tree}");
     assert!(!tree.contains("account-menu") && !tree.contains("account-add"), "the menu opens in its own popup: {tree}");
 }
 
@@ -4181,9 +4181,9 @@ fn settings_smart_routing_reads_an_unreadable_settings_file_as_the_default_perso
     }
 }
 
-pub(super) const ANALYTICS_TITLE: &str = "How HyperOx handles your data (beta)";
+pub(super) const ANALYTICS_TITLE: &str = "How Hyper-0x handles your data (beta)";
 pub(super) const ANALYTICS_ABOUT: [&str; 3] = [
-    "During the beta, HyperOx sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email.",
+    "During the beta, Hyper-0x sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email.",
     "After the beta we plan to move data collection to zero-knowledge proofs.",
     "You can turn this off any time with the switch above, or by email (see the Privacy Policy). Failure reports stay on so we can fix crashes and update problems.",
 ];
@@ -4217,95 +4217,34 @@ fn settings_analytics_about_is_closed_until_asked_and_privacy_policy_opens_only_
 }
 
 #[gpui::test]
-fn machines_page_offers_the_android_app_by_qr_and_link_with_two_coming_soon_badges(cx: &mut TestAppContext) {
+fn machines_page_offers_pair_phone_and_no_android_download_when_machines_fail_or_exist(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    const APK: &str = "https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk";
-    let mut p = props();
-    p["section"] = json!("machines");
-    let values = fixture(true, p, updates("current", "current"));
-    let replies = [("machine ls", core_ok(json!({"machines":[]})))];
-    let setup = "const button = this.button.bind(this);         this.button = (t, id, label, onClick, icon, kind, external) => { if (id === 'st-m-apk') this.press = onClick; return button(t, id, label, onClick, icon, kind, external); };";
-    let (trees, calls) = describe_pressing_replying(cx, &staged, "frame/settings", values, None, &[], &replies, setup, 1);
-    for tree in &trees {
-        for text in [
-            "MOBILE APP",
-            "Use HyperOx on your Android phone: check your agents, approve prompts and type into terminals over SSH or Tailscale.",
-            "frame/settings/android-qr.svg",
-            "Scan to download the Android app (APK)",
-            "Download APK",
-        ] {
-            assert!(tree.contains(text), "the Machines page shows {text:?}: {tree}");
-        }
-        assert!(tree.lines().find(|l| l.contains("\"st-m-apk\"")).is_some_and(|l| l.contains(":on_click(fn)")), "{tree}");
-        for (id, label) in [("st-m-play", "Google Play: coming soon"), ("st-m-store", "App Store: coming soon")] {
-            let line = tree.lines().find(|l| l.contains(&format!("\"{id}\""))).unwrap_or_else(|| panic!("{id}: {tree}"));
-            assert!(!line.contains(":on_click(fn)") && !line.contains(".cursor_pointer"), "{id} is not clickable: {line}");
-            assert!(tree.contains(label), "{label}: {tree}");
-        }
-    }
-    let c = calls.borrow();
-    let links: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "openLink").map(|(_, a)| &a[0]).collect();
-    assert_eq!(links, [&json!(APK)], "Download APK opens exactly the latest APK: {:?}", c.effects);
-    assert!(allowed_link(APK));
-    assert!(!c.effects.iter().any(|(n, _)| n == "notify"), "{:?}", c.effects);
-    // The page reads the machine list, and the Mobile app block itself asks the core for nothing.
-    assert!(c.cores.iter().all(|a| a.join(" ").starts_with("machine ls")), "{:?}", c.cores);
-    assert!(c.writes.is_empty() && c.unexpected.is_empty(), "{:?} {:?}", c.writes, c.unexpected);
-}
-
-#[gpui::test]
-fn machines_page_keeps_the_mobile_app_block_on_a_white_card_when_machines_fail_or_exist_in_light_and_dark(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
-    let staged = Staged::new();
+    let none = || core_ok(json!({"machines":[]}));
     let failed = || core_error("unavailable");
     let listed = || core_ok(json!({"machines":[{"name":"remote","state":"online"}]}));
-    for (label, light, reply, failing) in [
-        ("machine ls fails, dark", false, failed(), true),
-        ("machine ls fails, light", true, failed(), true),
-        ("one machine, light", true, listed(), false),
-        ("one machine, dark", false, listed(), false),
-    ] {
+    for (label, reply) in [("no machines", none()), ("machine ls fails", failed()), ("one machine", listed())] {
         let mut p = props();
         p["section"] = json!("machines");
-        let mut values = fixture(true, p, updates("current", "current"));
-        let colors = [("background", "#fafafa", "#111111"), ("foreground", "#1c1c1c", "#ededed"), ("dim", "#6b6b6b", "#8a8a8a"), ("border", "#d9d9d9", "#333333")];
-        for (key, on_light, on_dark) in colors {
-            values.get_mut("theme").unwrap()[key] = json!(if light { on_light } else { on_dark });
-        }
-        let (dim, border) = (values["theme"]["dim"].clone(), values["theme"]["border"].clone());
+        let values = fixture(true, p, updates("current", "current"));
         let replies = [("machine ls", reply)];
         let (trees, calls) = describe_pressing_replying(cx, &staged, "frame/settings", values, None, &[], &replies, "", 1);
-        let tree = trees.last().unwrap();
-        if failing {
-            assert!(tree.contains("fixture unavailable"), "{label}: the error shows: {tree}");
-        } else {
-            assert!(tree.contains("\"st-m-rename-remote\"") && tree.contains("\"st-m-rm-remote\""), "{label}: the machine shows: {tree}");
+        for tree in &trees {
+            assert!(tree.contains("text \"PHONE\"") && tree.contains("\"st-m-pair-phone\""), "{label}: pairing stays: {tree}");
+            for gone in ["MOBILE APP", "Android", "android", "APK", "Google Play", "App Store", "\"st-m-apk\"", "\"st-m-qr\""] {
+                assert!(!tree.contains(gone), "{label}: no app download is offered ({gone:?}): {tree}");
+            }
         }
-        for text in ["text \"MOBILE APP\"", "text \"Scan to download the Android app (APK)\"", "text \"Download APK\"", "text \"Google Play: coming soon\"", "text \"App Store: coming soon\""] {
-            assert!(tree.contains(text), "{label}: {text}: {tree}");
-        }
-        // The QR keeps dark modules on a white card in every theme, so a phone can scan it.
-        let card = tree.lines().find(|l| l.contains("\"st-m-qr\"")).unwrap_or_else(|| panic!("{label}: {tree}"));
-        assert!(card.contains(".bg[Str(\"#ffffff\")]"), "{label}: a white card: {card}");
-        let qr = tree.lines().find(|l| l.contains("frame/settings/android-qr.svg")).unwrap_or_else(|| panic!("{label}: {tree}"));
-        assert!(qr.trim_start().starts_with("svg") && qr.contains(".text_color[Str(\"#000000\")]"), "{label}: black modules: {qr}");
-        // The badges follow the theme and stay inert.
-        for id in ["st-m-play", "st-m-store"] {
-            let badge = tree.lines().find(|l| l.contains(&format!("\"{id}\""))).unwrap_or_else(|| panic!("{label}: {id}: {tree}"));
-            assert!(badge.contains(&format!(".text_color[Str({dim})]")) && badge.contains(&format!(".border_color[Str({border})]")), "{label}: {badge}");
-            assert!(!badge.contains(":on_click(fn)") && !badge.contains(".cursor_pointer"), "{label}: {badge}");
-        }
-        assert!(tree.lines().find(|l| l.contains("\"st-m-apk\"")).is_some_and(|l| l.contains(":on_click(fn)")), "{label}: {tree}");
         let c = calls.borrow();
-        // Showing the block opens nothing, tells nothing, and asks the core only for the machine list.
+        // Showing the page opens nothing, tells nothing, and asks the core only for the machine list.
         assert!(!c.effects.iter().any(|(n, _)| n == "openLink" || n == "notify"), "{label}: {:?}", c.effects);
         assert!(!c.cores.is_empty() && c.cores.iter().all(|a| a.join(" ").starts_with("machine ls")), "{label}: {:?}", c.cores);
         assert!(c.writes.is_empty() && c.unexpected.is_empty(), "{label}: {:?} {:?}", c.writes, c.unexpected);
     }
+    assert!(!allowed_link("https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/HyperOx-android.apk"));
 }
 
-pub(super) const FOUND_VIA_QUESTION: &str = "How did you find HyperOx?";
+pub(super) const FOUND_VIA_QUESTION: &str = "How did you find Hyper-0x?";
 pub(super) const FOUND_VIA: [(&str, &str, &str); 6] = [
     ("w-found-friend", "Friend", "friend"),
     ("w-found-x", "X / Twitter", "x"),
@@ -5631,7 +5570,7 @@ fn pair_with_a_core_that_rejects_link_keeps_the_ready_code_and_says_to_update(cx
         let old = json!({"code":2, "stdout":"", "stderr":stderr});
         let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(old)), &setup, 1);
         assert_eq!(link_calls(&calls), 1, "{label}");
-        assert!(tree.contains("st-r-pair-old") && tree.contains("Update HyperOx core for new codes without restarting"), "{label}: {tree}");
+        assert!(tree.contains("st-r-pair-old") && tree.contains("Update Hyper-0x core for new codes without restarting"), "{label}: {tree}");
         assert!(tree.contains(PAIR_READY) && pair_qr(&tree).1.contains(".w[Number(72.0)]"), "{label}: the ready-line QR stays: {tree}");
         assert!(!tree.contains("--link") && !tree.contains("Update h0x-core to use remote control."), "{label}: the raw refusal is not a problem banner: {tree}");
         assert!(starts(&calls).is_empty() && kills(&calls).is_empty(), "{label}: {:?}", calls.borrow().cores);
@@ -5649,7 +5588,7 @@ fn pair_new_code_when_no_panel_is_running_shows_the_core_error_in_the_banner(cx:
     let (tree, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(true, Some(refusal)), &setup, 1);
     assert_eq!(link_calls(&calls), 1);
     assert!(tree.contains(message), "{tree}");
-    assert!(!tree.contains("st-r-pair-old") && !tree.contains("Update HyperOx core"), "not mistaken for an old core: {tree}");
+    assert!(!tree.contains("st-r-pair-old") && !tree.contains("Update Hyper-0x core"), "not mistaken for an old core: {tree}");
     assert!(tree.contains(PAIR_READY), "{tree}");
     assert!(starts(&calls).is_empty() && kills(&calls).is_empty(), "no silent restart: {:?}", calls.borrow().cores);
 }
@@ -5748,10 +5687,10 @@ fn pair_phone_on_the_machines_page_switches_to_the_remote_pairing_view(cx: &mut 
     let staged = Staged::new();
     let (tree, _) = describe_pair(cx, &staged, "machines", signed_in(), &pair_replies(false, None), "", 0);
     let line = id_line(&tree, "st-m-pair-phone");
-    assert!(line.contains(":on_click(fn)") && line.contains(&solid_bg()), "a live primary button under Mobile app: {line}");
-    assert!(tree.find("st-m-apk").unwrap() < tree.find("st-m-pair-phone").unwrap(), "{tree}");
+    assert!(line.contains(":on_click(fn)") && line.contains(&solid_bg()), "a live primary button under Phone: {line}");
+    assert!(tree.find("text \"PHONE\"").unwrap() < tree.find("st-m-pair-phone").unwrap(), "{tree}");
     let (tree, calls) = describe_pair(cx, &staged, "machines", signed_in(), &pair_replies(false, None), &press_each(&["st-m-pair-phone"], false), 1);
-    assert!(tree.contains("Control your terminals from your phone") && !tree.contains("st-m-apk"), "the Remote section is shown: {tree}");
+    assert!(tree.contains("Control your terminals from your phone") && !tree.contains("st-m-pair-phone"), "the Remote section is shown: {tree}");
     assert!(tree.contains("st-r-pair-back") && tree.contains("st-r-pair-start") && tree.contains("Start and show QR"), "in its pairing view: {tree}");
     assert!(starts(&calls).is_empty() && link_calls(&calls) == 0, "opening starts nothing: {:?}", calls.borrow().cores);
 }
@@ -6671,7 +6610,7 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
             Some(&format!("this.page = {page};")),
         )
         .unwrap();
-        let expected = ["HyperOx runs your terminals in the background", "Add your other machines", "Choose your panels", "Make it yours"][page - 1];
+        let expected = ["Hyper-0x runs your terminals in the background", "Add your other machines", "Choose your panels", "Make it yours"][page - 1];
         assert!(tree.contains(expected), "welcome page {page}: {tree}");
     }
     for setup in ["", "this.sent = true;", "this.error = 'Fixture error';"] {
@@ -7260,7 +7199,7 @@ pub(super) fn files_creates(disk: &Rc<RefCell<FilesDisk>>) -> Vec<(String, Vec<S
 }
 
 pub(super) fn files_note(list: &str) -> String {
-    format!("HyperOx: the user edited {list} in the editor. Re-read before changing it.")
+    format!("Hyper-0x ADE: the user edited {list} in the editor. Re-read before changing it.")
 }
 
 pub(super) fn idle_agent() -> Value {
@@ -7936,7 +7875,7 @@ fn files_panel_reports_a_windows_create_that_the_listing_does_not_show(cx: &mut 
     files_step(&mut visual, &disk, "newfile");
     files_step(&mut visual, &disk, "submit superbase.env");
     let state = files_state(&mut visual, &disk);
-    assert_eq!(state["creating"]["error"], json!("HyperOx could not create superbase.env in C:/proj"), "{state}");
+    assert_eq!(state["creating"]["error"], json!("Hyper-0x ADE could not create superbase.env in C:/proj"), "{state}");
     assert_eq!((state["file"].clone(), state["sel"].clone()), (Value::Null, Value::Null), "{state}");
     assert!(disk.borrow().opens.is_empty());
     disk.borrow_mut().listing.insert("C:/proj".into(), vec![('f', "Superbase.env".into())]);
@@ -8031,7 +7970,7 @@ fn files_panel_windows_create_check_ignores_case_and_checks_the_subfolder(cx: &m
     let creates = files_creates(&disk);
     assert!(creates.last().unwrap().1.last().unwrap().ends_with("'C:/proj/src/x.env'"), "{creates:?}");
     let state = files_state(&mut visual, &disk);
-    assert_eq!(state["creating"]["error"], json!("HyperOx could not create x.env in C:/proj/src"), "{state}");
+    assert_eq!(state["creating"]["error"], json!("Hyper-0x ADE could not create x.env in C:/proj/src"), "{state}");
     assert_eq!(state["creating"]["dir"], json!("src"), "{state}");
     assert_eq!((state["file"].clone(), state["sel"].clone()), (json!("Foo.env"), json!({"path":"src","dir":true})), "x.env is not opened; the last file stays; the folder stays selected: {state}");
     assert!(disk.borrow().opens.is_empty());
@@ -8059,7 +7998,7 @@ fn files_panel_windows_create_check_trusts_only_a_whole_listing(cx: &mut TestApp
     files_step(&mut visual, &disk, "newfile");
     files_step(&mut visual, &disk, "submit new.env");
     let state = files_state(&mut visual, &disk);
-    assert_eq!(state["creating"]["error"], json!("HyperOx could not create new.env in C:/proj"), "500 is not cut: {state}");
+    assert_eq!(state["creating"]["error"], json!("Hyper-0x ADE could not create new.env in C:/proj"), "500 is not cut: {state}");
     assert_eq!(state["file"], Value::Null, "{state}");
     disk.borrow_mut().listing.insert("C:/proj".into(), many(501));
     files_step(&mut visual, &disk, "submit new.env");
@@ -9364,7 +9303,7 @@ fn sessions_panel_delete_asks_three_ways_and_trash_handles_each_answer(cx: &mut 
         assert_eq!(open[0]["mod"], "confirm");
         assert!(open[0]["props"]["detail"].as_str().unwrap().contains(&format!("moves its files to {bin}.")), "{open:?}");
         assert_eq!(open[0]["props"]["buttons"], json!([
-            {"label":"Remove from HyperOx", "command":{"name":"sessions.hide"}, "primary":true},
+            {"label":"Remove from Hyper-0x", "command":{"name":"sessions.hide"}, "primary":true},
             {"label":"Delete completely", "command":{"name":"sessions.trash"}}
         ]));
     }
@@ -9374,7 +9313,7 @@ fn sessions_panel_delete_asks_three_ways_and_trash_handles_each_answer(cx: &mut 
     for (answer, forgotten, toast) in [
         (core_ok(json!({"trashed":["/p/a.jsonl"]})), true, None),
         (core_error("not_found"), true, None),
-        (core_error("unsupported"), false, Some("This session can only be removed from HyperOx")),
+        (core_error("unsupported"), false, Some("This session can only be removed from Hyper-0x")),
         (core_error("invalid_params"), false, Some("Couldn't delete the session")),
     ] {
         let host = sessions_host(&[("list", list.clone()), ("trash", answer.clone())], &[("sessions", marks.clone())]);
@@ -9494,11 +9433,11 @@ fn sessions_menu_dialog_and_space_count_render(cx: &mut TestAppContext) {
 
     let mut p = props();
     p.as_object_mut().unwrap().extend(json!({"title":"Delete session?", "detail":"Fixture detail", "buttons":[
-        {"label":"Remove from HyperOx", "command":{"name":"sessions.hide"}, "primary":true},
+        {"label":"Remove from Hyper-0x", "command":{"name":"sessions.hide"}, "primary":true},
         {"label":"Delete completely", "command":{"name":"sessions.trash"}}
     ]}).as_object().unwrap().clone());
     let tree = describe(cx, &staged, "mods/confirm", true, p, updates("current", "current"), None).unwrap();
-    for label in ["Cancel", "Remove from HyperOx", "Delete completely", "choice-0", "choice-1"] {
+    for label in ["Cancel", "Remove from Hyper-0x", "Delete completely", "choice-0", "choice-1"] {
         assert!(tree.contains(label), "{label}: {tree}");
     }
     assert!(!tree.contains("Confirm"), "{tree}");
@@ -14839,7 +14778,7 @@ pub(super) fn stats_reply(rows: Value) -> Value {
     json!({"ok": true, "result": {"rows": rows}})
 }
 
-pub(super) const AGENT_COST_NOTE: &str = "Off by default. Counts only cost and tokens Claude Code reports in HyperOx terminals; stays on this computer; no prompts or account details. Takes effect the next time h0x-core starts.";
+pub(super) const AGENT_COST_NOTE: &str = "Off by default. Counts only cost and tokens Claude Code reports in Hyper-0x terminals; stays on this computer; no prompts or account details. Takes effect the next time h0x-core starts.";
 
 #[gpui::test]
 fn settings_profile_agent_cost_card_is_off_by_default_and_asks_the_core_nothing(cx: &mut TestAppContext) {
@@ -15786,7 +15725,7 @@ fn settings_profile_tokens_card_sums_each_period_over_forty_days_and_splits_by_a
     ];
     for (period, present, absent) in cases {
         let tree = describe_tokens(cx, &staged, TOKEN_DAYS, period);
-        for text in ["st-prof-tokens", "Tokens", "Today", "7 days", "30 days", "All time", "API-equivalent est.", "Counted for agents started in HyperOx."] {
+        for text in ["st-prof-tokens", "Tokens", "Today", "7 days", "30 days", "All time", "API-equivalent est.", "Counted for agents started in Hyper-0x."] {
             assert!(tree.contains(text), "{period}: {text:?}: {tree}");
         }
         for text in present {
@@ -16241,14 +16180,14 @@ fn security_page_opens_without_the_enterprise_key_and_shows_install_and_activity
     for file in [None, Some(""), Some("enterprise_preview = false\n"), Some("enterprise_preview = true\n"), Some("enterprise_preview = \"true\"\n"), Some("[bridge]\nenterprise_preview = true\n")] {
         let (trees, calls) = security_page(cx, &staged, file, &installed, "", 1);
         let tree = &trees[1];
-        assert!(!tree.contains("part of HyperOx Enterprise"), "{file:?}: {tree}");
+        assert!(!tree.contains("part of Hyper-0x Enterprise"), "{file:?}: {tree}");
         for want in ["st-sec-safe-off", "Safe agents", "ACTIVITY"] {
             assert!(tree.contains(want), "{file:?}: {want}: {tree}");
         }
         assert_eq!(safe_calls(&calls, "status"), 1, "{file:?}: {:?}", calls.borrow().cores);
         assert!(calls.borrow().writes.is_empty() && calls.borrow().unexpected.is_empty(), "{file:?}: opening never writes: {:?}", calls.borrow().writes);
         let (trees, _) = security_page(cx, &staged, file, &missing, "", 1);
-        assert!(trees[1].contains("st-sec-install") && !trees[1].contains("part of HyperOx Enterprise"), "{file:?}: {}", trees[1]);
+        assert!(trees[1].contains("st-sec-install") && !trees[1].contains("part of Hyper-0x Enterprise"), "{file:?}: {}", trees[1]);
     }
 }
 
@@ -16313,7 +16252,7 @@ fn security_block_switch_is_disabled_until_safe_agents_is_on(cx: &mut TestAppCon
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let replies = [("safe status", safe_status(true, Value::Null)), ("safe calls", core_ok(json!({"calls":[]})))];
-    let text = "Only Claude Code started in HyperOx tabs on this PC is checked. Codex and Gemini are not checked.";
+    let text = "Only Claude Code started in Hyper-0x ADE tabs on this PC is checked. Codex and Gemini are not checked.";
     let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
     assert!(trees[1].contains("st-sec-safe-off") && trees[1].contains("st-sec-block-disabled") && trees[1].contains(text), "{}", trees[1]);
     assert!(!trees[1].contains("st-sec-block-on") && !trees[1].contains("st-sec-block-off") && !trees[1].contains("nothing is blocked"), "{}", trees[1]);
@@ -16352,11 +16291,11 @@ fn security_with_an_old_core_says_to_update_it(cx: &mut TestAppContext) {
     for stderr in ["error: unrecognized subcommand 'safe'", "unknown command: safe"] {
         let replies = [("safe status", json!({"code":2, "stdout":"", "stderr":stderr}))];
         let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
-        assert!(trees[1].contains("Update HyperOx core") && !trees[1].contains("st-sec-install"), "{stderr}: {}", trees[1]);
+        assert!(trees[1].contains("Update Hyper-0x core") && !trees[1].contains("st-sec-install"), "{stderr}: {}", trees[1]);
     }
     let replies = [("safe status", json!({"code":1, "stdout":"", "stderr":"disk on fire"}))];
     let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
-    assert!(trees[1].contains("disk on fire") && !trees[1].contains("Update HyperOx core"), "{}", trees[1]);
+    assert!(trees[1].contains("disk on fire") && !trees[1].contains("Update Hyper-0x core"), "{}", trees[1]);
 }
 
 #[gpui::test]
@@ -16474,7 +16413,7 @@ fn profile_security_points_to_settings_when_off_not_installed_or_the_core_is_old
     for (label, mode, replies, line) in [
         ("off", None, vec![("safe status", installed.clone()), ("safe calls", core_ok(json!({"calls":[]})))], "st-prof-sec-settings"),
         ("not installed", Some("log"), vec![("safe status", missing)], "st-prof-sec-settings"),
-        ("old core", Some("log"), vec![("safe status", installed), ("safe calls", no_calls)], "Update HyperOx core to see this."),
+        ("old core", Some("log"), vec![("safe status", installed), ("safe calls", no_calls)], "Update Hyper-0x core to see this."),
     ] {
         let (trees, c) = profile_security(cx, &staged, mode, &replies, &[], 1);
         assert!(trees[1].contains("Agent security") && trees[1].contains(line), "{label}: {}", trees[1]);
@@ -16544,9 +16483,9 @@ fn profile_session_errors_are_one_line_each(cx: &mut TestAppContext) {
     let staged = Staged::new();
     let old = json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'review'"});
     for (reply, want, other) in [
-        (core_error("unavailable"), "Safe agents is not installed", "Update HyperOx core"),
-        (old, "Update HyperOx core", "Safe agents is not installed"),
-        (core_error("not_found"), "Couldn't review the session. fixture not_found", "Update HyperOx core"),
+        (core_error("unavailable"), "Safe agents is not installed", "Update Hyper-0x core"),
+        (old, "Update Hyper-0x core", "Safe agents is not installed"),
+        (core_error("not_found"), "Couldn't review the session. fixture not_found", "Update Hyper-0x core"),
     ] {
         let (trees, _) = session_page(cx, &staged, Some("claude:abc"), &[("safe review", reply)], &skills_buttons(&["st-prof-rv-review"]), 4);
         let t = trees.last().unwrap();
@@ -16818,7 +16757,7 @@ fn profile_session_block_shows_with_the_guard_off_and_hides_on_an_old_core(cx: &
         ("off, installed", None, vec![], "Safe agents is off or not installed.", true),
         ("off, installed (config)", Some("off"), vec![], "Safe agents is off or not installed.", true),
         ("not installed", Some("log"), vec![("safe status", safe_status(false, Value::Null))], "Safe agents is off or not installed.", true),
-        ("old core", Some("log"), vec![("safe calls", old)], "Update HyperOx core to see this.", false),
+        ("old core", Some("log"), vec![("safe calls", old)], "Update Hyper-0x core to see this.", false),
     ] {
         let (trees, c) = session_page_with(cx, &staged, session_values(["claude:abc", "codex:x"], json!("/fixture/project")), mode, &extra, "", 2);
         let t = trees.last().unwrap();
@@ -17248,7 +17187,7 @@ fn security_page_opens_whatever_the_enterprise_key_looks_like(cx: &mut TestAppCo
     ];
     for file in files {
         let (trees, calls) = security_page(cx, &staged, Some(file), &replies, "", 1);
-        assert!(trees[1].contains("st-sec-safe-off") && !trees[1].contains("part of HyperOx Enterprise"), "{file:?}: {}", trees[1]);
+        assert!(trees[1].contains("st-sec-safe-off") && !trees[1].contains("part of Hyper-0x Enterprise"), "{file:?}: {}", trees[1]);
         assert_eq!(safe_calls(&calls, "status"), 1, "{file:?}: {:?}", calls.borrow().cores);
         assert!(calls.borrow().writes.is_empty(), "{file:?}: opening never writes: {:?}", calls.borrow().writes);
     }
@@ -17266,7 +17205,7 @@ fn security_page_opens_when_the_config_cannot_be_read(cx: &mut TestAppContext) {
         c.refusals.insert(format!("readTextFile {CORE_CONFIG}"), vec![Some("access denied".to_string())]);
     }
     let tree = describe_settings_with(cx, &staged, &calls, "security", SECURITY_IDS, "/fixture/app");
-    assert!(tree.contains("st-sec-safe-off") && !tree.contains("part of HyperOx Enterprise"), "{tree}");
+    assert!(tree.contains("st-sec-safe-off") && !tree.contains("part of Hyper-0x Enterprise"), "{tree}");
     assert!(!tree.contains("access denied"), "{tree}");
     let c = calls.borrow();
     assert!(c.writes.is_empty(), "{:?}", c.writes);
@@ -17362,7 +17301,7 @@ fn security_status_tolerates_malformed_and_partial_json(cx: &mut TestAppContext)
     let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
     let tree = &trees[1];
     assert!(tree.contains("st-sec-error") && tree.contains("st-sec-safe-off"), "{tree}");
-    for gone in ["\"st-sec-install\"", "ACTIVITY", "Update HyperOx core", "Reading status"] {
+    for gone in ["\"st-sec-install\"", "ACTIVITY", "Update Hyper-0x core", "Reading status"] {
         assert!(!tree.contains(gone), "{gone}: {tree}");
     }
     assert_eq!(safe_calls(&calls, "calls"), 0);
@@ -17470,7 +17409,7 @@ fn security_old_core_is_told_apart_from_other_failures(cx: &mut TestAppContext) 
         let replies = [("safe status", json!({"code":2, "stdout":stdout, "stderr":stderr}))];
         let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
         let tree = &trees[1];
-        assert!(tree.contains("Update HyperOx core") && !tree.contains("st-sec-error") && !tree.contains("ACTIVITY"), "{stdout:?} {stderr:?}: {tree}");
+        assert!(tree.contains("Update Hyper-0x core") && !tree.contains("st-sec-error") && !tree.contains("ACTIVITY"), "{stdout:?} {stderr:?}: {tree}");
         // The switches stay, so the setting can still be changed.
         assert!(tree.contains("st-sec-safe-off"), "{tree}");
         assert_eq!(safe_calls(&calls, "calls") + safe_calls(&calls, "install"), 0, "{:?}", calls.borrow().cores);
@@ -17498,7 +17437,7 @@ fn security_page_stays_open_when_the_enterprise_key_is_removed(cx: &mut TestAppC
     assert!(trees[3].contains("st-sec-safe-off"), "{}", trees[3]);
     assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "k = 1\n".to_string())]);
     let last = trees.last().unwrap();
-    assert!(last.contains("st-sec-safe-off") && !last.contains("part of HyperOx Enterprise"), "{last}");
+    assert!(last.contains("st-sec-safe-off") && !last.contains("part of Hyper-0x Enterprise"), "{last}");
 }
 
 // Taking the old key out starts no round of its own: one status and one list per round, the same count as for an edit
@@ -17530,7 +17469,7 @@ fn security_old_core_without_the_enterprise_key_still_says_to_update_it(cx: &mut
     for file in [None, Some(""), Some("k = 1\r\n"), Some("\u{feff}safe_agents = \"block\"\n"), Some("[a]\nenterprise_preview = true\n")] {
         let (trees, calls) = security_page(cx, &staged, file, &old, "", 1);
         let tree = &trees[1];
-        assert!(tree.contains("Update HyperOx core") && !tree.contains("st-sec-install") && !tree.contains("part of HyperOx Enterprise"), "{file:?}: {tree}");
+        assert!(tree.contains("Update Hyper-0x core") && !tree.contains("st-sec-install") && !tree.contains("part of Hyper-0x Enterprise"), "{file:?}: {tree}");
         assert_eq!(safe_calls(&calls, "status"), 1, "{file:?}: {:?}", calls.borrow().cores);
         assert_eq!(safe_calls(&calls, "calls"), 0, "{file:?}: no list from a core without safe: {:?}", calls.borrow().cores);
         assert!(calls.borrow().writes.is_empty(), "{file:?}: {:?}", calls.borrow().writes);
@@ -17543,7 +17482,7 @@ fn security_switches_on_an_unreadable_config_write_nothing_and_stay_off(cx: &mut
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let old = json!({"code":2, "stdout":"", "stderr":"unknown command: safe"});
-    for (status, want) in [(safe_status(true, Value::Null), "st-sec-safe-off"), (old, "Update HyperOx core")] {
+    for (status, want) in [(safe_status(true, Value::Null), "st-sec-safe-off"), (old, "Update Hyper-0x core")] {
         let calls = Rc::new(RefCell::new(Calls::default()));
         {
             let mut c = calls.borrow_mut();
@@ -17556,7 +17495,7 @@ fn security_switches_on_an_unreadable_config_write_nothing_and_stay_off(cx: &mut
         }
         let setup = format!("{SECURITY_IDS} this.sec.set('block', cx); cx.spawn(async (cx) => {{ await this.setCoreKey('skill_scan', 'true'); cx.notify(); }});");
         let tree = describe_settings_with(cx, &staged, &calls, "security", &setup, "/fixture/app");
-        assert!(tree.contains(want) && tree.contains("st-sec-skillscan-off") && !tree.contains("part of HyperOx Enterprise"), "{want}: {tree}");
+        assert!(tree.contains(want) && tree.contains("st-sec-skillscan-off") && !tree.contains("part of Hyper-0x Enterprise"), "{want}: {tree}");
         assert!(!tree.contains("st-sec-block-on") && !tree.contains("st-sec-safe-on"), "{want}: {tree}");
         let c = calls.borrow();
         assert!(c.writes.is_empty() && c.attempts.is_empty(), "{want}: {:?}", c.attempts);
@@ -17579,7 +17518,7 @@ fn security_page_reads_and_edits_a_huge_config_without_the_enterprise_key(cx: &m
     for want in ["st-sec-safe-on", "st-sec-block-on", "st-sec-skillscan-on", "ACTIVITY"] {
         assert!(tree.contains(want), "{want}");
     }
-    assert!(!tree.contains("part of HyperOx Enterprise"));
+    assert!(!tree.contains("part of Hyper-0x Enterprise"));
     assert_eq!(safe_calls(&calls, "status"), 1, "{:?}", calls.borrow().cores);
     assert!(calls.borrow().writes.is_empty());
     let (_, calls) = security_page(cx, &staged, Some(&file), &replies, "this.press = (_e, cx) => this.sec.set('log', cx);", 2);
@@ -17616,7 +17555,7 @@ fn security_switches_and_the_skill_check_toggle_without_the_enterprise_key(cx: &
         assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), after.to_string())], "{file:?} {id}");
         let last = trees.last().unwrap();
         let now = format!("{id}-{}", if on { "off" } else { "on" });
-        assert!(last.contains(&now) && !last.contains("part of HyperOx Enterprise"), "{file:?}: {now}: {last}");
+        assert!(last.contains(&now) && !last.contains("part of Hyper-0x Enterprise"), "{file:?}: {now}: {last}");
         assert_eq!(safe_calls(&calls, "install"), 0);
     }
 }
@@ -17638,7 +17577,7 @@ fn security_install_without_a_config_file_installs_once_and_reads_the_status_aga
         assert_eq!(safe_calls(&calls, "status"), 2, "the opening round and one after the install: {:?}", calls.borrow().cores);
         assert!(calls.borrow().writes.is_empty(), "{:?}", calls.borrow().writes);
         let last = trees.last().unwrap();
-        assert!(last.contains("\"st-sec-install\"") && !last.contains("part of HyperOx Enterprise"), "{last}");
+        assert!(last.contains("\"st-sec-install\"") && !last.contains("part of Hyper-0x Enterprise"), "{last}");
         match error {
             // The tree may quote its text, which doubles each backslash.
             Some(line) => assert!((last.contains(line) || last.contains(&line.replace('\\', "\\\\"))) && !last.contains("fetching uv"), "{last}"),
@@ -17662,7 +17601,7 @@ fn security_gate_names_are_gone_from_defaults_and_the_app_source() {
     walk(&root.join("defaults"), &mut files);
     walk(&root.join("src"), &mut files);
     assert!(files.iter().any(|p| p.ends_with("defaults/frame/settings/security.js")), "{files:?}");
-    let gone = [["enterprise", "Available"].concat(), ["st-sec-", "enterprise"].concat(), ["HyperOx ", "Enterprise"].concat(), ["enterprise", "_preview"].concat()];
+    let gone = [["enterprise", "Available"].concat(), ["st-sec-", "enterprise"].concat(), ["Hyper-0x ", "Enterprise"].concat(), ["enterprise", "_preview"].concat()];
     for path in files.iter().filter(|p| !p.ends_with("render_tests.rs")) {
         let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
         for name in &gone {
@@ -17732,7 +17671,7 @@ fn security_install_failure_shows_core_s_json_message_or_the_plain_line_and_old_
     }
     let replies = [("safe status", json!({"code":2, "stdout":"", "stderr":"{\"error\":{\"kind\":\"usage\",\"message\":\"unrecognized subcommand 'safe'\"}}"}))];
     let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, "", 1);
-    assert!(trees[1].contains("Update HyperOx core"), "{}", trees[1]);
+    assert!(trees[1].contains("Update Hyper-0x core"), "{}", trees[1]);
 }
 
 pub(super) fn finding(id: &str, severity: &str, title: &str) -> Value {
@@ -17744,7 +17683,7 @@ fn skills_section_is_present_without_the_enterprise_key(cx: &mut TestAppContext)
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let (trees, calls) = security_page(cx, &staged, None, &[], "", 1);
-    assert!(trees[1].contains("SKILLS & MCP CHECK") && !trees[1].contains("part of HyperOx Enterprise"), "{}", trees[1]);
+    assert!(trees[1].contains("SKILLS & MCP CHECK") && !trees[1].contains("part of Hyper-0x Enterprise"), "{}", trees[1]);
     assert!(calls.borrow().writes.is_empty(), "{:?}", calls.borrow().writes);
 }
 
@@ -17848,7 +17787,7 @@ fn skills_report_that_cannot_be_read_or_a_core_without_skills_says_so(cx: &mut T
     }
     let old = json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'skills'"});
     let (trees, calls) = security_page(cx, &staged, Some(ENTERPRISE), &[("skills report", old)], "", 1);
-    assert!(trees[1].contains("Update HyperOx core") && !trees[1].contains("st-sk-scan"), "{}", trees[1]);
+    assert!(trees[1].contains("Update Hyper-0x core") && !trees[1].contains("st-sk-scan"), "{}", trees[1]);
     assert!(skills_calls(&calls, "scan") == 0);
 }
 
@@ -18162,7 +18101,7 @@ fn skills_scan_failure_shows_why_and_frees_scan_now(cx: &mut TestAppContext) {
         assert_eq!(skills_calls(&calls, "scan"), 2, "{reply:?}: busy is cleared after a failure: {:?}", calls.borrow().cores);
         let tree = &trees[2];
         assert!(tree.contains("\"st-sk-error\"") && tree.contains(&skills_text(want)), "{reply:?}: {tree}");
-        assert!(tree.contains("\"st-sk-scan\"") && !tree.contains("Scanning\u{2026}") && !tree.contains("Update HyperOx core"), "{reply:?}: {tree}");
+        assert!(tree.contains("\"st-sk-scan\"") && !tree.contains("Scanning\u{2026}") && !tree.contains("Update Hyper-0x core"), "{reply:?}: {tree}");
     }
 }
 
@@ -18176,7 +18115,7 @@ fn skills_scan_on_an_old_core_says_update(cx: &mut TestAppContext) {
     ];
     let (trees, _) = security_page(cx, &staged, Some(ENTERPRISE), &replies, &skills_later("this.sec.sk.scan(cx);"), 2);
     let part = skills_part(&trees[2]);
-    assert!(part.contains("Update HyperOx core") && !part.contains("\"st-sk-row-") && !part.contains("\"st-sk-scan\""), "{part}");
+    assert!(part.contains("Update Hyper-0x core") && !part.contains("\"st-sk-row-") && !part.contains("\"st-sk-scan\""), "{part}");
 }
 
 #[gpui::test]
@@ -18188,7 +18127,7 @@ fn skills_removing_the_enterprise_key_during_a_scan_changes_nothing(cx: &mut Tes
     let press = skills_later("this.sec.sk.scan(cx); cx.spawn(async (cx) => { await this.setCoreKey('enterprise_preview', null); this.sec.refresh(cx); });");
     let (trees, calls) = security_page(cx, &staged, Some("enterprise_preview = true\nskill_scan = true\n"), &replies, &press, 3);
     let tree = trees.last().unwrap();
-    assert!(tree.contains("SKILLS & MCP CHECK") && tree.contains("st-sec-skillscan") && !tree.contains("part of HyperOx Enterprise"), "{tree}");
+    assert!(tree.contains("SKILLS & MCP CHECK") && tree.contains("st-sec-skillscan") && !tree.contains("part of Hyper-0x Enterprise"), "{tree}");
     assert_eq!(skills_calls(&calls, "report"), 1, "{:?}", calls.borrow().cores);
     assert_eq!(skills_calls(&calls, "scan"), 1, "{:?}", calls.borrow().cores);
     assert_eq!(calls.borrow().writes, vec![(CORE_CONFIG.to_string(), "skill_scan = true\n".to_string())]);

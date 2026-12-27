@@ -9,7 +9,7 @@ const PAGES = 4;
 // The guide sits in the app's own folder (HYPEROX_HOME may move it): shown with ~ when it is under the home folder.
 function askText() {
   const dir = appHome().replaceAll("\\", "/"), h = home().replaceAll("\\", "/").replace(/\/$/, "");
-  return `Read ${h && dir.startsWith(h + "/") ? "~" + dir.slice(h.length) : dir}/AGENTS.md, then tell me what you can change in HyperOx.`;
+  return `Read ${h && dir.startsWith(h + "/") ? "~" + dir.slice(h.length) : dir}/AGENTS.md, then tell me what you can change in Hyper-0x.`;
 }
 const MIGRATE = "Read `h0x-ade --skill`, then migrate my keybinds and settings from ~/.config/h0x/config.toml";
 const APPEARANCES = [
@@ -372,7 +372,7 @@ export default class Welcome extends View {
             .pb(14)
             .border_b(1)
             .border_color(t.border)
-            .child(this.para(t, "HyperOx doesn't replace h0x or change it. Your h0x sessions and workspaces stay in h0x: nothing is moved or deleted."))
+            .child(this.para(t, "Hyper-0x doesn't replace h0x or change it. Your h0x sessions and workspaces stay in h0x: nothing is moved or deleted."))
             .child(this.para(t, "The ideas are the same: a space holds tabs, and a tab holds terminals."))
             .child(this.para(t, "To bring your h0x keybinds and settings here, give your agent this line:"))
             .child(this.copyLine(t, MIGRATE, "w-migrate-copy")),
@@ -400,8 +400,8 @@ export default class Welcome extends View {
           .child(div().text_size(15).font_semibold().text_color(t.foreground).child("Your agents, kept in check"))
           .child(this.stateTag(t, "info", "free")),
       )
-      .child(this.para(t, "Agents run real commands on your computer. HyperOx watches what they do, so you see the risky parts before they cost you."))
-      .child(point("Risky commands, caught", "Safe agents checks the commands Claude Code runs in HyperOx tabs. Log them, or block the dangerous ones before they run."))
+      .child(this.para(t, "Agents run real commands on your computer. Hyper-0x watches what they do, so you see the risky parts before they cost you."))
+      .child(point("Risky commands, caught", "Safe agents checks the commands Claude Code runs in Hyper-0x tabs. Log them, or block the dangerous ones before they run."))
       .child(point("Skills checked before you trust them", "The skills your agents load are scanned for risky code and hidden instructions."))
       .child(point("Review a session, mask it before you share", "See what an agent did in a session, and mask keys and secrets before its log leaves your computer."))
       .child(
@@ -423,7 +423,7 @@ export default class Welcome extends View {
   pageOne(t) {
     return v_flex()
       .gap(18)
-      .child(this.title(t, "HyperOx runs your terminals in the background", "The terminals and agents you open here don't live in this window. They run in h0x-core, a small background program on your computer. Close HyperOx, update it, or let it crash, and your agents keep working. Open it again and everything is where you left it, as long as the computer is on."))
+      .child(this.title(t, "Hyper-0x runs your terminals in the background", "The terminals and agents you open here don't live in this window. They run in h0x-core, a small background program on your computer. Close Hyper-0x, update it, or let it crash, and your agents keep working. Open it again and everything is where you left it, as long as the computer is on."))
       .child(this.security(t))
       .child(this.feature(t, "bot", "Agents tell you when they need you", "A ring while one works, \u201cNeeds you\u201d when it asks something, a sound when it finishes."))
       .child(this.feature(t, "git-fork", "Agents can start helpers", "They show up under the agent that started them. Click one to watch it."))
@@ -450,7 +450,7 @@ export default class Welcome extends View {
   pageTwo(t) {
     return v_flex()
       .gap(18)
-      .child(this.title(t, "Add your other machines", "Pick a host from your ssh config. HyperOx connects, installs h0x-core there if it's missing, and lists that machine in the sidebar with its own spaces."))
+      .child(this.title(t, "Add your other machines", "Pick a host from your ssh config. Hyper-0x connects, installs h0x-core there if it's missing, and lists that machine in the sidebar with its own spaces."))
       .child(
         v_flex()
           .rounded(6)
@@ -551,7 +551,7 @@ export default class Welcome extends View {
                   .child(div().text_size(13.5).text_color(t.muted).child("(free)"))
                   .child(div().ml(2).font_family(this.mono()).text_size(11).text_color(t.dim).child("opencode")),
               )
-              .child(div().w_full().text_size(12.5).line_height("18px").text_color(t.muted).child("A free coding agent for your terminal: pick one of its free models, or bring your own keys. HyperOx installs it in the background.")),
+              .child(div().w_full().text_size(12.5).line_height("18px").text_color(t.muted).child("A free coding agent for your terminal: pick one of its free models, or bring your own keys. Hyper-0x installs it in the background.")),
           )
           .child(
             v_flex().flex_none().h_full().justify_center().child(
@@ -577,7 +577,7 @@ export default class Welcome extends View {
   pageThree(t) {
     return v_flex()
       .gap(14)
-      .child(this.title(t, "Choose your panels", "HyperOx comes with a couple of panels. Turn one on and it appears beside your terminals. Drag this window aside to see it. Later, the buttons in the tab bar open and close them."))
+      .child(this.title(t, "Choose your panels", "Hyper-0x comes with a couple of panels. Turn one on and it appears beside your terminals. Drag this window aside to see it. Later, the buttons in the tab bar open and close them."))
       .child(
         v_flex()
           .rounded(6)
@@ -604,7 +604,7 @@ export default class Welcome extends View {
             .p(12)
             .rounded(10)
             .bg(t.raised)
-            .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("How did you find HyperOx?"))
+            .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("How did you find Hyper-0x?"))
             .child(
               h_flex()
                 .gap(4)
@@ -658,7 +658,7 @@ export default class Welcome extends View {
           .rounded(10)
           .bg(t.raised)
           .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("More examples in Settings"))
-          .child(this.para(t, "Settings \u203a Look has more layouts to try or start from, HyperOx 98 among them. Your agent can copy any of them and change anything.")),
+          .child(this.para(t, "Settings \u203a Look has more layouts to try or start from, Hyper-0x 98 among them. Your agent can copy any of them and change anything.")),
       )
       .child(this.para(t, "Something off or missing? Settings \u203a Send feedback. We read every one."));
   }
@@ -704,7 +704,7 @@ export default class Welcome extends View {
           .border_b(1)
           .border_color(t.border)
           .child(svg("mods/workspace-chrome/hyperox-mark.svg").size(20).text_color(t.foreground).flex_none())
-          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Welcome to HyperOx"))
+          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Welcome to Hyper-0x"))
           .child(div().px(5).h(18).flex().items_center().rounded(4).border_1().border_color(t.input).text_color(t.muted).font_family(this.mono()).text_size(10.5).child("beta"))
           .child(div().flex_1())
           .child(div().text_size(11).text_color(t.dim).child("Drag to move"))

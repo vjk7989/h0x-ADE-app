@@ -52,15 +52,15 @@ fn pick(from_shell: bool, cwd: std::io::Result<PathBuf>) -> Option<String> {
 
 pub fn started_line(folder: Option<&str>) -> String {
     match folder {
-        Some(folder) => format!("HyperOx started in {folder}."),
-        None => "HyperOx started.".to_string(),
+        Some(folder) => format!("Hyper-0x ADE started in {folder}."),
+        None => "Hyper-0x ADE started.".to_string(),
     }
 }
 
 pub fn running_line(folder: Option<&str>) -> String {
     match folder {
-        Some(folder) => format!("HyperOx is already running. Opened {folder}."),
-        None => "HyperOx is already running.".to_string(),
+        Some(folder) => format!("Hyper-0x ADE is already running. Opened {folder}."),
+        None => "Hyper-0x ADE is already running.".to_string(),
     }
 }
 
@@ -70,7 +70,7 @@ pub fn announce(line: &str, folder: Option<&str>) -> Option<std::thread::JoinHan
     use std::io::Write;
     println!("{line}");
     let _ = std::io::stdout().flush();
-    crate::os_notice::show("HyperOx has been launched", folder.unwrap_or(""))
+    crate::os_notice::show("Hyper-0x ADE has been launched", folder.unwrap_or(""))
 }
 
 /// Waits for the notification of a process that is about to exit, or it is
@@ -175,7 +175,7 @@ mod tests {
             let picked = pick(true, Ok(folder.clone())).unwrap();
             assert_eq!(picked, folder.to_str().unwrap());
             assert!(picked.ends_with(name), "{picked}");
-            assert_eq!(started_line(Some(&picked)), format!("HyperOx started in {picked}."));
+            assert_eq!(started_line(Some(&picked)), format!("Hyper-0x ADE started in {picked}."));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -250,11 +250,11 @@ mod tests {
 
     #[test]
     fn the_terminal_lines_name_the_folder_or_leave_it_out() {
-        assert_eq!(started_line(Some("/home/me/proj")), "HyperOx started in /home/me/proj.");
-        assert_eq!(started_line(Some(r"D:\work\x")), r"HyperOx started in D:\work\x.");
-        assert_eq!(started_line(None), "HyperOx started.");
-        assert_eq!(running_line(Some(r"\\server\share\x")), r"HyperOx is already running. Opened \\server\share\x.");
-        assert_eq!(running_line(Some("/")), "HyperOx is already running. Opened /.");
-        assert_eq!(running_line(None), "HyperOx is already running.");
+        assert_eq!(started_line(Some("/home/me/proj")), "Hyper-0x ADE started in /home/me/proj.");
+        assert_eq!(started_line(Some(r"D:\work\x")), r"Hyper-0x ADE started in D:\work\x.");
+        assert_eq!(started_line(None), "Hyper-0x ADE started.");
+        assert_eq!(running_line(Some(r"\\server\share\x")), r"Hyper-0x ADE is already running. Opened \\server\share\x.");
+        assert_eq!(running_line(Some("/")), "Hyper-0x ADE is already running. Opened /.");
+        assert_eq!(running_line(None), "Hyper-0x ADE is already running.");
     }
 }

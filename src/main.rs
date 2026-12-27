@@ -53,7 +53,7 @@ mod window;
 use gpui::*;
 
 const HELP: &str = "\
-h0x-ade: the HyperOx desktop app. With no arguments it opens the window.
+h0x-ade: the Hyper-0x ADE desktop app. With no arguments it opens the window.
 
 Usage:
   h0x-ade                        open the window
@@ -116,7 +116,9 @@ fn main() {
         // `--launched-in <folder>` is the detached copy a shell launch starts on unix: a bare launch in that folder.
         None | Some("--launched-in") => {
             let detached = args.len() > 1;
-            let from_shell = !detached && launch::from_shell();
+            // After an update the parent is the relaunch helper's shell, not a person's.
+            let relaunched = update::take_relaunched();
+            let from_shell = !detached && !relaunched && launch::from_shell();
             if detached || from_shell {
                 launched_from = "terminal";
             }
@@ -170,6 +172,7 @@ fn main() {
     }
 
     update::leave_install_folder();
+    update::restore_uninstaller();
     if update::apply_on_startup() || update::begin_start() {
         return;
     }
@@ -227,7 +230,7 @@ fn main() {
         .with_assets(gpui_shell::AppAssets::new(mods::app_dir()).following_links())
         .run(move |cx| {
             // Before any window or notification: the name and id the OS shows for toasts and the taskbar.
-            cx.set_app_identity(os_notice::APP_ID, "HyperOx");
+            cx.set_app_identity(os_notice::APP_ID, "Hyper-0x ADE");
             // A click on a desktop notice (or its Open button) goes to that terminal.
             cx.on_system_notification_response(|response, cx| {
                 if let Some(window) = cx.windows().into_iter().find_map(|w| w.downcast::<window::AppWindow>()) {
@@ -308,7 +311,7 @@ pub fn open_main(core: std::sync::Arc<core_link::Core>, requests: async_channel:
                 // macOS: always see-through, so a layout can draw its own title bar
                 // live; the app drags the window (window/titlebar.rs).
                 titlebar: Some(TitlebarOptions {
-                    title: Some("HyperOx".into()),
+                    title: Some("Hyper-0x ADE".into()),
                     // Windows: hidden for good (it can't change live); the app draws it.
                     appears_transparent: cfg!(any(target_os = "macos", windows)),
                     traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
@@ -323,7 +326,7 @@ pub fn open_main(core: std::sync::Arc<core_link::Core>, requests: async_channel:
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
-                .expect("cannot open the HyperOx window");
+                .expect("cannot open the Hyper-0x ADE window");
             cx.activate(true);
             events::window_shown();
 }
@@ -337,5 +340,28 @@ mod tests {
         assert!(!skill.to_ascii_lowercase().contains("herdr"));
         assert!(!skill.contains("HC_"));
         assert!(skill.contains("$H0X_TERMINAL_ID"));
+    }
+
+    /// `main` opens the window, so the order of its start is read here.
+    #[test]
+    fn a_start_reads_the_relaunch_mark_first_and_restores_the_uninstaller_before_any_swap() {
+        let source = include_str!("main.rs");
+        let main = &source[source.find("fn main() {").unwrap()..source.find("mod tests {").unwrap()];
+        let steps = [
+            // On its own line: `!detached && take_relaunched()` would leave the mark for the core.
+            "let relaunched = update::take_relaunched();",
+            "let from_shell = !detached && !relaunched && launch::from_shell();",
+            "update::leave_install_folder();",
+            // Both of the next two may delete `<install>.previous`.
+            "update::restore_uninstaller();",
+            "update::apply_on_startup()",
+            "update::begin_start()",
+            "core_link::Core::connect()",
+        ];
+        let at = steps.map(|step| {
+            assert_eq!(main.matches(step).count(), 1, "{step}");
+            main.find(step).unwrap()
+        });
+        assert!(at.is_sorted(), "{at:?}");
     }
 }

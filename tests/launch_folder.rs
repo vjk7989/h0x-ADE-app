@@ -391,7 +391,7 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     let world = world.unwrap_or_else(|| panic!("no active space in {} after the first launch; output: {}", a.display(), cleanup.launch.as_ref().unwrap().output()));
     assert!(active(&world).is_some_and(|s| names(s["folder"].as_str().unwrap(), &a)), "{world:#}");
     // LF-QUIET AC-Q1: the window is up and logging by now; the terminal has the started line and nothing else.
-    let started = format!("HyperOx started in {}.", seen(&a));
+    let started = format!("Hyper-0x ADE started in {}.", seen(&a));
     let window_out = cleanup.launch.as_ref().unwrap().output();
     assert_eq!(terminal_lines(&window_out), [started.clone()], "expected only {started:?} in {window_out:?}");
 
@@ -429,7 +429,7 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     let status = second.wait(90).expect("the second launch did not exit");
     assert!(status.success(), "{status:?}: {}", second.output());
     // LF-QUIET AC-Q2: that line and nothing else.
-    let running = format!("HyperOx is already running. Opened {}.", seen(&b));
+    let running = format!("Hyper-0x ADE is already running. Opened {}.", seen(&b));
     assert_eq!(terminal_lines(&second.output()), [running.clone()], "expected only {running:?} in {:?}", second.output());
     let world = wait_for(&env, 30, |w| active(w).is_some_and(|s| s["folder"].as_str().is_some_and(|f| names(f, &b))));
     let world = world.expect("the window answers ls");
@@ -445,7 +445,7 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     let status = third.wait(90).expect("the third launch did not exit");
     assert!(status.success(), "{status:?}: {}", third.output());
     let lines = terminal_lines(&third.output());
-    assert!(lines.len() == 1 && lines[0].starts_with("HyperOx is already running. Opened "), "{}", third.output());
+    assert!(lines.len() == 1 && lines[0].starts_with("Hyper-0x ADE is already running. Opened "), "{}", third.output());
     let world = wait_for(&env, 30, |w| active(w).is_some_and(|s| s["folder"].as_str().is_some_and(|f| names(f, &a)))).expect("the window answers ls");
     assert!(active(&world).is_some_and(|s| names(s["folder"].as_str().unwrap(), &a)), "{world:#}");
     assert_eq!(local_spaces_in(&world, &a).len(), 1, "{world:#}");
@@ -462,6 +462,18 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     assert!(local_spaces_in(&world, &c).is_empty(), "{world:#}");
     assert_eq!(spaces(&world).len(), count, "{world:#}");
     assert!(active(&world).is_some_and(|s| names(s["folder"].as_str().unwrap(), &a)), "{world:#}");
+
+    // Started by the update's relaunch helper, whose hidden console looks like a shell: raised only, no line.
+    let mut relaunched = in_shell(&env, &c);
+    relaunched.env("H0X_ADE_RELAUNCHED", "1");
+    let mut relaunched = Launch::start(relaunched);
+    let status = relaunched.wait(90).expect("the relaunched app did not exit");
+    assert!(status.success(), "{status:?}: {}", relaunched.output());
+    assert!(terminal_lines(&relaunched.output()).is_empty(), "nothing is printed: {:?}", relaunched.output());
+    std::thread::sleep(Duration::from_secs(3));
+    let world = env.ls().expect("the window answers ls");
+    assert!(local_spaces_in(&world, &c).is_empty(), "{world:#}");
+    assert_eq!(spaces(&world).len(), count, "{world:#}");
 
     // For a person to look at, not an assertion: the To-do panel opened by its key's command
     // (Ctrl/Cmd+Shift+J), saved where CI uploads it with the Info page below.

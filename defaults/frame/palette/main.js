@@ -58,7 +58,7 @@ const NAMED = [
   ["app.zoom_in", {}, "App", "Zoom in", "bigger font size"],
   ["app.zoom_out", {}, "App", "Zoom out", "smaller font size"],
   ["app.zoom_reset", {}, "App", "Reset zoom", "font size"],
-  ["app.quit", {}, "App", "Quit HyperOx", "exit"],
+  ["app.quit", {}, "App", "Quit Hyper-0x", "exit"],
 ];
 
 // Commands that act on something you point at (ids, terminals): not for a list.
@@ -84,7 +84,7 @@ function entries(agents) {
     .map(([name, args, group, title, words]) => ({ name, args, group, title, words }));
   const shown = layouts();
   for (const l of shown) {
-    const t = { main: "HyperOx", terminals: "Terminals", win98: "HyperOx 98" }[l] ?? l.charAt(0).toUpperCase() + l.slice(1);
+    const t = { main: "Hyper-0x", terminals: "Terminals", win98: "Hyper-0x 98" }[l] ?? l.charAt(0).toUpperCase() + l.slice(1);
     list.push({ name: "layout.switch", args: { name: l }, group: "Layout", title: `Layout: ${t}`, words: `look ${l}` });
   }
   // `app.theme` sets the half of its theme's lightness, so only the themes

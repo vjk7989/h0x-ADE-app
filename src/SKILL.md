@@ -1,6 +1,6 @@
 # h0x-ade: drive the person's window
 
-HyperOx shows spaces, tabs and panes. h0x-core runs their terminals
+Hyper-0x ADE shows spaces, tabs and panes. h0x-core runs their terminals
 and keeps them alive when the window closes. Use `h0x-ade` only to change
 what the person sees. For starting, reading, messaging, waiting on or cleaning
 up agents and programs, read `h0x-core --skill` and use h0x-core.
@@ -92,7 +92,7 @@ with a nonzero code within two seconds, the window shows an error toast with
 the exit code and last output lines.
 
 A terminal started with h0x-core opts into the window with `h0x.space=<id>`.
-`h0x.tab=<id>` chooses its tab; without it, HyperOx creates a tab in that space.
+`h0x.tab=<id>` chooses its tab; without it, Hyper-0x creates a tab in that space.
 Unlabeled workers stay hidden. Do not add labels just to run a background
 worker. Use app commands when the
 user wants to see a new tab or split, h0x-core for orchestration that need not change
@@ -110,7 +110,7 @@ those files or the generated guide. The app rewrites them on start.
   They are trusted JavaScript with command and network access.
   `"focusable": true` in `mod.json` lets `pane.go` move onto a copy; it receives
   `"focus"` from `nextCommand()` and focuses its own keyboard handle.
-- Shipped mods belong to HyperOx: duplicate with `mod.clone` before editing.
+- Shipped mods belong to Hyper-0x: duplicate with `mod.clone` before editing.
   Shipped layouts likewise use `layout.clone` for a personal copy.
   Discover required arguments with `h0x-ade commands`.
 - Save to reload. A broken save keeps the old version running and reports
@@ -155,7 +155,7 @@ open panel reloads live. Never delete a list unless asked.
 
 ## Problems and safety
 
-If HyperOx misbehaves, `h0x-ade feedback "<what happened>"` drafts a report.
+If Hyper-0x misbehaves, `h0x-ade feedback "<what happened>"` drafts a report.
 The person reviews and sends it; it does not silently send feedback.
 
 Never experiment with pointer/key automation on the person's real display.

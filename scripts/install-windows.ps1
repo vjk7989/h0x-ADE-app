@@ -33,7 +33,7 @@ function Install-H0xAdeFiles($Binary, $Icon, $Destination) {
         }
         if ($installed -and (Test-Path -LiteralPath $backup)) {
             try { Remove-Item -LiteralPath $backup -Recurse -Force }
-            catch { Write-Warning "Previous build remains at $backup. Remove it after quitting HyperOx." }
+            catch { Write-Warning "Previous build remains at $backup. Remove it after quitting Hyper-0x ADE." }
         }
     }
 }
@@ -46,9 +46,9 @@ if ($env:OS -ne "Windows_NT") { throw "This installer requires Windows." }
 Push-Location "$PSScriptRoot\.."
 try {
     cargo build --release --locked --target-dir target
-    if ($LASTEXITCODE) { throw "HyperOx build failed (exit $LASTEXITCODE)." }
+    if ($LASTEXITCODE) { throw "Hyper-0x ADE build failed (exit $LASTEXITCODE)." }
     cargo build --release --locked --target-dir target -p h0x-voice
-    if ($LASTEXITCODE) { throw "HyperOx voice helper build failed (exit $LASTEXITCODE)." }
+    if ($LASTEXITCODE) { throw "Hyper-0x ADE voice helper build failed (exit $LASTEXITCODE)." }
     $dir = Join-Path $env:LOCALAPPDATA "Programs\h0x-ade"
     Install-H0xAdeFiles "target\release\h0x-ade.exe" "assets\icons\h0x-ade-icon.svg" $dir
     Copy-Item -LiteralPath "target\release\h0x-voice.exe", "assets\icons\h0x-ade.ico", "assets\icons\h0x-ade-notify.png" -Destination $dir
@@ -78,4 +78,4 @@ try {
     $key.Close()
 }
 if (($env:Path -split ";") -notcontains $dir) { $env:Path += ";$dir" }
-Write-Host "Installed h0x-ade. Quit and reopen HyperOx to use the new build."
+Write-Host "Installed h0x-ade. Quit and reopen Hyper-0x ADE to use the new build."

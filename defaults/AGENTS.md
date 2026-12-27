@@ -1,11 +1,11 @@
-# HyperOx app
+# Hyper-0x ADE app
 
-<!-- Written by the HyperOx app on every start. Edits here are overwritten. -->
+<!-- Written by the Hyper-0x app on every start. Edits here are overwritten. -->
 
-This folder is **the HyperOx app's whole interface, as files**. The HyperOx app
+This folder is **the Hyper-0x app's whole interface, as files**. The Hyper-0x app
 is a desktop app for terminals and coding agents, and it redraws itself from
 these files while it runs: change a layout, a key or a panel here and the
-window follows within a second. Shipped layouts and mods are HyperOx's:
+window follows within a second. Shipped layouts and mods are Hyper-0x's:
 change settings for look, or clone before editing structure/code (see Layouts).
 When someone asks for something ("a sidebar
 of my PRs", "give ctrl+1 back to the shell", "make it warmer", "move the
@@ -20,7 +20,7 @@ from the same parts you have.
 - **`h0x-core`**, which runs every terminal and agent. They keep
   running when the window closes or updates. You can use `h0x-core` yourself:
   start a terminal, read its screen, send it text, wait for an agent
-  (`h0x-core --help`). The HyperOx app is one client of it.
+  (`h0x-core --help`). The Hyper-0x app is one client of it.
 
 `h0x-ade` controls this app; `h0x-core` controls the core.
 
@@ -41,7 +41,7 @@ draws text; read or change other mods' code at run time.
 Mods use **gpui-kit** (its gpui-shell): JavaScript that describes **GPUI**
 elements, a native GPU UI (`div()`, flex, children,
 `.on_click`). There's no DOM: the script describes, Rust draws. Background:
-https://gpui-kit.com. The HyperOx app carries its own copy with additions
+https://gpui-kit.com. The Hyper-0x app carries its own copy with additions
 (`frames`, `loop`), so **the type files here are the truth**:
 `gpui-kit.d.ts` for elements and `h0x.d.ts` for the app's data and
 commands. They're rewritten on every start to match this version.
@@ -67,7 +67,7 @@ and prints its absolute path (default: `h0x-shot.png` in your current
 folder). Use it when debugging mod UIs: inspect spacing, colors, terminal
 images, overlays, popups and floats. It captures the app, not the desktop,
 at the window’s physical pixel size, even when covered or minimized. No
-screen-recording permission is needed. HyperOx must be running; before its
+screen-recording permission is needed. Hyper-0x must be running; before its
 first frame or during GPU recovery it reports an error instead of a PNG.
 `H0X_ADE_HOME` selects which running window to ask, as with `status`.
 
@@ -80,14 +80,14 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 | `settings.json` | the person: zoom, sounds, fonts for every layout | live |
 | `mods/<name>/` | panels: small JavaScript programs | live (hot reload) |
 | `programs.json` | how programs show (name, icon, tile), on top of the built-in table | live |
-| `icons/` | the shipped program icons | written by HyperOx (put your own elsewhere) |
-| `frame/` | the app's own screens (welcome, ...) | rewritten by HyperOx on every start: don't edit, it won't stick |
+| `icons/` | the shipped program icons | written by Hyper-0x (put your own elsewhere) |
+| `frame/` | the app's own screens (welcome, ...) | rewritten by Hyper-0x on every start: don't edit, it won't stick |
 | `todo/` | the person's to-do lists: `lists.md` (index) and one `<slug>.md` per list; see below | live (the open panel reloads) |
-| `view.json` | this screen's selected space/tab/pane, zoom, settled tabs, recent spaces and seen attention | written by HyperOx |
-| `shared.json`, `data/`, `seen.json`, `installed.json`, `window.json`, `windows.json` | mod state, bookkeeping, where the window was (size, maximized), mods' windows (spots, kept ones) | written by HyperOx |
+| `view.json` | this screen's selected space/tab/pane, zoom, settled tabs, recent spaces and seen attention | written by Hyper-0x |
+| `shared.json`, `data/`, `seen.json`, `installed.json`, `window.json`, `windows.json` | mod state, bookkeeping, where the window was (size, maximized), mods' windows (spots, kept ones) | written by Hyper-0x |
 
 Shared state is saved atomically in the background, with the latest change winning.
-If `shared.json` is invalid, HyperOx logs a warning and keeps it as
+If `shared.json` is invalid, Hyper-0x logs a warning and keeps it as
 `shared.json.corrupt-<time>` before starting empty.
 `h0x-ade check` uses empty shared state in memory and leaves this file untouched.
 
@@ -117,9 +117,9 @@ In the expanded Spaces sidebar, drag a space to reorder it within its machine;
 the highlighted line shows where it will land.
 
 - A **space** is a place to work, on one machine: this one, or another
-  from `h0x-core machine ls` (`spaces()[i].machine`). HyperOx leaves out machines
+  from `h0x-core machine ls` (`spaces()[i].machine`). Hyper-0x leaves out machines
   added with `--temp` (an agent's short-lived sandbox): no spaces, not in
-  `machines()`, and mods listing machines skip `temporary`. Names work as in HyperOx:
+  `machines()`, and mods listing machines skip `temporary`. Names work as in Hyper-0x:
   a space nobody named is called after where its first terminal is now
   (its repo, else its folder, `~` at home) and follows it; once named
   (`space.rename`), the name stays; renaming to "" goes back.
@@ -131,7 +131,7 @@ the highlighted line shows where it will land.
   that machine's home. Explicit invalid folders still fail.
 - A **tab** is a piece of work in a space: its terminals and how they're
   split right and down. One nobody named is called by its place (1, 2,
-  ...), as in HyperOx; `tab.rename` names it ("fix login"). A space
+  ...), as in Hyper-0x; `tab.rename` names it ("fix login"). A space
   has one or more; closing the last one closes the space (it stays in
   `recent`).
 - A tab can be **settled** (`tab.settle`): put away on this screen, still running;
@@ -143,13 +143,13 @@ the highlighted line shows where it will land.
   mod pane splits, zooms, closes and gets a header like any pane, keeps
   the keyboard when clicked, and is saved with its tab; its `props` tell
   it what to show (a file, a folder). Closing a terminal pane ends its
-  terminal, and a program exiting closes its pane, even if HyperOx was closed.
+  terminal, and a program exiting closes its pane, even if Hyper-0x was closed.
   Terminal panes are kept by their machine's core (`keep: true`). A lost
   terminal (core crash, reboot, logout) gets a shell in its last folder,
   with the same address; its original command is never run again. Splits
   and mod panes stay. An exited or killed terminal is closed, not restarted.
   Focus, zoom, recent spaces, settled tabs and seen attention stay on this screen.
-- Every terminal is a core terminal. HyperOx labels the ones it starts with
+- Every terminal is a core terminal. Hyper-0x labels the ones it starts with
   `h0x.space=<id>` and `h0x.tab=<id>`. **A terminal with those
   labels shows up there**, even one you start yourself:
   `h0x-core run --keep --label h0x.space=<id> --label h0x.tab=<id> -- claude`.
@@ -159,9 +159,9 @@ the highlighted line shows where it will land.
   When a core change is needed, `terminal.keep` / `terminal.park` acknowledge
   with `pending: true`, then apply after the machine replies; failures show a toast.
   Normal quit waits for pending terminal changes and layout writes; remote waits are bounded.
-  An id HyperOx doesn't know becomes a new space or tab (unnamed: HyperOx's names).
-  Terminals without the labels (another app's) stay out of HyperOx's
-  screens, and so do other machines' terminals, unless HyperOx started them
+  An id Hyper-0x doesn't know becomes a new space or tab (unnamed: Hyper-0x's names).
+  Terminals without the labels (another app's) stay out of Hyper-0x's
+  screens, and so do other machines' terminals, unless Hyper-0x started them
   for a space on that machine.
 - **Agents** are terminals whose program reports a status (OSC 7501):
   `working`, `blocked`, `idle`, or `done` = finished while the user wasn't
@@ -187,7 +187,7 @@ the highlighted line shows where it will land.
 
 Each file is one whole window. `layout.switch` (`ctrl-shift-l`) cycles
 through them, `layout.switch {name}` picks one; `shared("layout")` is the
-shown one's name. HyperOx ships `main` ("HyperOx": spaces by machine and the
+shown one's name. Hyper-0x ships `main` ("Hyper-0x": spaces by machine and the
 agents list on the left, `workspace-chrome`; tabs as pills with a + menu
 that starts a terminal or any installed agent, `new-menu`; panes as cards
 with a header; Files, Changes and Sessions panels on the right, `files`,
@@ -196,7 +196,7 @@ hidden and renamed in shared `"sessions"`), opened from the tab bar and remember
 shared `"workspace.panels"`, set by the welcome); a status bar,
 `workspace-status`), and as examples `terminals` ("Terminals": tabs in
 the title bar, panes as cards, a space picker) and `win98`
-("HyperOx 98": a whole desktop in one mod, `win98`). Add a layout by
+("Hyper-0x 98": a whole desktop in one mod, `win98`). Add a layout by
 writing a new file. The Files panel supports Windows folder paths with spaces,
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load
@@ -220,10 +220,10 @@ is skipped, each agent resumes in its session, and one without a session
 starts again from its command. The saved layouts the Sessions panel used to
 keep per space are imported once; shared `"sessions"` is left as it was.
 
-**HyperOx's own layouts and mods are read-only.** They are replaced whole
+**Hyper-0x's own layouts and mods are read-only.** They are replaced whole
 on every start. Use settings.json for look (fonts, sizes, theme, colors,
-sounds), where the layout leaves them unset. HyperOx (main) has no look of
-its own, so your settings decide it; HyperOx 98 and Terminals bring their own
+sounds), where the layout leaves them unset. Hyper-0x (main) has no look of
+its own, so your settings decide it; Hyper-0x 98 and Terminals bring their own
 look. The theme picker overrides any layout. To change a shipped layout's
 look beyond that, or its structure/code, clone it and edit the clone:
 
@@ -243,7 +243,7 @@ overlay names to the new name.
 
 If you edit a shipped file anyway, the next start moves it to
 `<name>-edited` (a mod folder or layout JSON; a number is added if taken),
-copies its layout clicks, restores HyperOx's version and shows a toast.
+copies its layout clicks, restores Hyper-0x's version and shows a toast.
 No-longer-shipped things go if
 untouched, otherwise they stay.
 
@@ -304,7 +304,7 @@ Properties any node can have:
   an unknown mod logs a warning and falls back to `menu`. Clone a shipped
   layout before changing this field. Other menus are unchanged.
 - Root only: `"toast": "my-toast"` chooses the mod that shows notifications
-  (HyperOx's own and every `notify()`), in place of the shipped `toast`; an
+  (Hyper-0x's own and every `notify()`), in place of the shipped `toast`; an
   unknown mod logs a warning and falls back to `toast`. It gets the same
   `props()`: `{title, body, level, icon, action, timeout, overlay}` (`timeout`
   is optional). A mod that hands them to the system instead
@@ -363,7 +363,7 @@ layout's look and a block can differ:
 - `themes/<name>.json`: `{ "background", "foreground", "selection",
   "cursor"?, "ansi": [16 colors], "colors"?: {...}, "wave"?: [5 colors] }`, all `#rrggbb`; panel
   colors are derived from these, `colors` overrides them. `wave` colors the five
-  bars of the voice typing wave; without it they take the accent color. HyperOx ships
+  bars of the voice typing wave; without it they take the accent color. Hyper-0x ships
   `atom-one-dark`, and the colour themes `amber-minimal`, `candyland`,
   `claymorphism`, `darkmatter` (dark), `soft-pop` and `neo-brutalism` (light). The original unedited Atom One Dark and Win98 theme files
   are upgraded to readable terminal colors; edited theme files are kept.
@@ -372,14 +372,14 @@ layout's look and a block can differ:
 - `font` / `font_size`: the terminals', the Files preview's and the Changes
   diff's (px at zoom 1); `ui_font`: the mods' (their text sizes are their own,
   in px, and follow zoom). Optional: without
-  them a layout uses settings.json's, else HyperOx's (JetBrains Mono 14, Geist).
-  HyperOx (main) leaves these unset; Terminals sets text size 15, and HyperOx 98
+  them a layout uses settings.json's, else Hyper-0x's (JetBrains Mono 14, Geist).
+  Hyper-0x (main) leaves these unset; Terminals sets text size 15, and Hyper-0x 98
   brings its own fonts.
-  JetBrains Mono, Geist Mono and Geist ship with HyperOx; any installed font
+  JetBrains Mono, Geist Mono and Geist ship with Hyper-0x; any installed font
   works (a terminal font the machine lacks falls back to JetBrains Mono).
   A layout brings its own fonts: `.ttf`/`.otf` files in a mod's `fonts/`
   folder (or the home's `fonts/`) load at start and on the next look change,
-  so a layout and its mod folder travel together (HyperOx 98's do: its pixel
+  so a layout and its mod folder travel together (Hyper-0x 98's do: its pixel
   fonts are in `mods/win98/fonts/`).
 - `pane_scrollbars` in settings.json (default `true`): show terminal scrollback
   with a slim thumb and track. Drag the thumb or click the track to jump there.
@@ -426,7 +426,7 @@ The tab block says how each pane of the shown tab is wrapped:
 A floating block sits over its node, `edge` (`top`, `right`, `bottom`,
 `left`) and `align` along it (`start`, `center`, `end`), 12 px in. It sizes
 to its content (render nothing to hide it). People drag it anywhere; on
-release it springs to the nearest edge and third, and HyperOx saves the new
+release it springs to the nearest edge and third, and Hyper-0x saves the new
 spot. Clicks and hovers on it never reach what's underneath.
 
 `peek` (side edges only) makes it a drawer: only that many px next to the
@@ -435,7 +435,7 @@ moment after the pointer leaves. The mod draws one full layout and never
 changes it on hover (that's what keeps it smooth): put what should peek
 (status, icons) on the edge side of each row.
 
-HyperOx draws the frame around a floating mod (theme background, border,
+Hyper-0x draws the frame around a floating mod (theme background, border,
 rounded corners, shadow; accent border while dragged), like a dialog's,
 with 5 px above and below. The mod draws only its content, no panel: on a
 side, rows can run edge to edge. It reads `placement()`:
@@ -483,7 +483,7 @@ folder on GitHub):
    `h0x-core`) or reads files outside its own folder.
 2. Copy the layout file to `layouts/` and each mod folder to `mods/`. Leave
    the recipe and preview out. Never overwrite: if a name is taken (yours
-   or HyperOx's), rename the new one: its file or folder, the `mod` names in
+   or Hyper-0x's), rename the new one: its file or folder, the `mod` names in
    the layout, and the mod's own `mods/<name>/` paths.
 3. Fit it to this setup only where its assumptions don't hold (a missing
    program, a name clash) or the person asks. If the files don't work on
@@ -588,7 +588,7 @@ The main ones:
   The space lives there, its
   terminals start in that machine's home unless folder, and its tabs and
   splits stay there; `spaces()` gives each space's `machine`, null here),
-  `space.close {id?, confirmed?}`, `space.rename {id?, name}` ("": HyperOx's name again),
+  `space.close {id?, confirmed?}`, `space.rename {id?, name}` ("": Hyper-0x's name again),
   `space.move {id, index}`, `space.select {index | id}`, `space.next`, `space.prev`.
   With no `argv`, the target core chooses that machine's default shell (PowerShell 7 when available on Windows).
 - Tabs: `tab.new {name?, space?, folder?, argv?, task?}` (argv: an
@@ -638,13 +638,13 @@ The main ones:
   images are converted to PNG before sending,
   `terminal.right_click {to: "program" | "menu", terminal?}` (where right-clicks go
   when the program takes the mouse; kept as its label `h0x.right-click=program`;
-  Shift+right-click is always HyperOx's menu),
-  `terminal.scroll {lines | pages | to: "top" | "bottom", terminal?}` (moves HyperOx's view of the
+  Shift+right-click is always Hyper-0x's menu),
+  `terminal.scroll {lines | pages | to: "top" | "bottom", terminal?}` (moves Hyper-0x's view of the
   history, not the program: negative lines or pages go up, toward history; pages may be
   fractional, one page is the terminal's rows; on the alternate screen, such as vim or less,
   there is no history, so nothing moves),
   `terminal.pin {terminal, pinned}` (pins an agent to the top of the agent lists;
-  kept on the terminal as `h0x.pinned`, so every HyperOx client shows it, and
+  kept on the terminal as `h0x.pinned`, so every Hyper-0x ADE client shows it, and
   gone when the terminal ends; read it as `agents()` `pinned`),
   `terminal.resume {terminal, on}` (auto-resume of the terminal's agent session; on by default,
   `on: false` sets the label `h0x.resume` to `off`, `on: true` removes it; works on any machine),
@@ -671,7 +671,7 @@ The main ones:
   `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer h0x-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; nothing happens until the person clicks Open issue, which opens a prefilled GitHub issue in the browser), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
-  `app.start_at_login {on}` (open the HyperOx window at login; off by default; a failure leaves the setting as it was),
+  `app.start_at_login {on}` (open the Hyper-0x window at login; off by default; a failure leaves the setting as it was),
   `app.update` (restart into a downloaded update).
 - Voice: `voice.toggle` (the voice shortcut: by `voice.mode`, press to start and again to stop, hold, or either; pressed while the last words are
   coming, the next recording starts after them;
@@ -692,7 +692,7 @@ The main ones:
 - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
 - macOS: `app.quit`, `app.hide`, `app.hide_others`, `app.show_all`.
 
-When the user runs a command without a required name (a key, a click), HyperOx
+When the user runs a command without a required name (a key, a click), Hyper-0x
 asks them. **You never get a dialog**: pass every required argument, or the
 command says what's missing.
 
@@ -721,12 +721,12 @@ What's about the user, never a look:
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
   When an agent needs the person, or finishes while they aren't looking at
-  it, HyperOx plays a sound and (unless they're looking) posts a toast that
+  it, Hyper-0x plays a sound and (unless they're looking) posts a toast that
   goes there when clicked. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/h0x-ade`). Changes apply live,
   including the Play buttons in Settings > Alerts.
 - `notifications`: `{ "desktop": true }`. Show a system notification when an agent
-  finishes or needs you and HyperOx isn't in front (default true).
+  finishes or needs you and Hyper-0x isn't in front (default true).
 - `voice`: voice typing, `{ "enabled": false, "shortcut": "ctrl-shift-m", "mode": "toggle", "model": "<id>" }`
   (macOS: `"cmd-shift-m"`). While `enabled` is true the shortcut runs
   `voice.toggle`, in terminals too; changes apply live. It is one key
@@ -736,11 +736,11 @@ What's about the user, never a look:
   again to stop), `"hold"` (records while held) or `"auto"` (hold and let go, or
   tap to start and again to stop). `model`: the speech model's id;
   the first one downloaded is chosen. A value that can't be used counts as left out.
-- `core`: the h0x-core binary to use, when it isn't where HyperOx looks
+- `core`: the h0x-core binary to use, when it isn't where Hyper-0x looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
 - `font`, `font_size`, `ui_font`: used where the layout doesn't set its
-  own. HyperOx (main) leaves these unset. Bigger panels: `zoom`.
+  own. Hyper-0x (main) leaves these unset. Bigger panels: `zoom`.
 - `font_ligatures`: programming ligatures are off by default; set `true` to
   enable them in terminal fonts such as JetBrains Mono and Fira Code. The cursor
   and background changes (including selections) break ligatures so individual cells stay clear.
@@ -748,7 +748,7 @@ What's about the user, never a look:
   The theme picker overrides any layout and stays on that layout.
 - `colors`: theme color overrides (`{"accent":"#ff8800"}`), with the same
   precedence as fonts.
-- `mods`: the person's answers for mods that did not ship with HyperOx,
+- `mods`: the person's answers for mods that did not ship with Hyper-0x,
   `{"<mod>": {"hash": "<its code>", "allow": true}}`; given in the dialog the
   mod brings up, changed in Settings, Mods. Changed code asks again.
 - `appearance`: `"light"` or `"dark"` always; absent, the system's. A layout
@@ -818,7 +818,7 @@ What's about the user, never a look:
   Check now in Settings → Updates still works.
 - `share_analytics`: `false` turns usage analytics off (default `true`); Settings →
   Info has the switch. `found_via`: the answer to the welcome's one-time "How did
-  you find HyperOx?" (`friend`, `x`, `github`, `search`, `other` or `skip`); once
+  you find Hyper-0x?" (`friend`, `x`, `github`, `search`, `other` or `skip`); once
   set it is not asked again.
 - `token_saver`: `false` turns Token Saver off (default `true`, on), which shrinks
   big tool outputs (long logs, large files, JSON) before an agent reads them;
@@ -887,7 +887,7 @@ has 120 programs (agents, editors, runtimes, tools, databases, infra);
   again after a popup over it closes. Leave with `run("pane.go", {direction})`.
   Without this opt-in, navigation and clicks stay unchanged.
 
-- The first time HyperOx sees a folder, it docks one copy per `mod.json` into
+- The first time Hyper-0x sees a folder, it docks one copy per `mod.json` into
   the shown layout (`"none"`: only where a layout or another mod puts it).
   After that, the layouts decide. Saving any file reloads every copy in place
   (not files the app writes: `jsconfig.json`, `.d.ts`, hidden ones,
@@ -909,7 +909,7 @@ has 120 programs (agents, editors, runtimes, tools, databases, infra);
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts),
-  and `worktree` (HyperOx Worktrees, git worktrees as spaces, done by
+  and `worktree` (Hyper-0x Worktrees, git worktrees as spaces, done by
   `h0x-core worktree <list|create|merge|remove> --json [--on <machine>]`: an
   older core answers "Update h0x-core ... to use Worktrees"; hooks stay off).
   The space menu's and the + menu's New worktree, Open worktree (the repo's
@@ -924,7 +924,7 @@ has 120 programs (agents, editors, runtimes, tools, databases, infra);
   checkouts go; the
   `spaces` sidebar nests worktree spaces under their repo's and shows each
   space's repo, branch, ahead/behind and uncommitted changes). Shipped mods
-  are HyperOx's; duplicate with `mod.clone` before editing.
+  are Hyper-0x's; duplicate with `mod.clone` before editing.
 
 ### Check before you finish
 
@@ -975,7 +975,7 @@ export default class Branches extends View {
 Rules:
 - `main.js` default-exports a class extending `View`. `init(props, cx)` runs
   once; `render(cx)` describes the UI and runs again after `cx.notify()` and
-  whenever HyperOx's live data changes (spaces, agents, terminals, focus,
+  whenever Hyper-0x's live data changes (spaces, agents, terminals, focus,
   theme, shared state). Don't poll those.
 - Module code runs once per source version and is shared by copies, even after all
   copies close. Keep instance state and host calls in constructor/init, not module
@@ -1050,7 +1050,7 @@ All of it is in `h0x.d.ts`. In short:
   `loading`, `ready`, or `unavailable` on this connection; loading ends on
   the first read even if it fails, and offline machines are unavailable),
   `agents()` (status, app, space, tab, pinned, focused; "done" turns "idle"
-  once someone looks at it on any HyperOx client), `terminals()`
+  once someone looks at it on any Hyper-0x client), `terminals()`
   (every core terminal), `focused()`, `layout()`, `theme()` (every color by
   name: background (the terminals', cards), canvas (behind cards), chrome
   (sidebars, bars), surface, popover, raised, hover, selected, border,
@@ -1075,7 +1075,7 @@ All of it is in `h0x.d.ts`. In short:
 - Overlays: `openOverlay({ mod, props, kind: "dialog" | "popup" | "window", width, height, at, frame })`
   returns an id; the mod gets `props().overlay` and closes itself with
   `closeOverlay(id)`; Esc closes the top dialog or popup. `frame: "none"`
-  drops HyperOx's border, corners and shadow so the mod draws its own.
+  drops Hyper-0x's border, corners and shadow so the mod draws its own.
   `notify({ title, body, level, icon, timeout })` posts a notification, drawn
   by the layout-chosen mod (default: `toast`).
 - Windows (`kind: "window"`): stay open until closed, over the layout and
@@ -1110,11 +1110,11 @@ All of it is in `h0x.d.ts`. In short:
   A returned root path means refresh everything (the pending paths are bounded).
   Files also refreshes on its 10-second timer:
   `cx.spawn(async (cx) => { for (;;) { await watchFolder(dir); this.reload(); cx.notify(); } })`.
-  Here, all three reach only the person's home folder, HyperOx's home and the
+  Here, all three reach only the person's home folder, Hyper-0x's home and the
   folders of the spaces open on this computer (after `..` and symlinks; never
   a whole drive): anything else rejects with "<path> is outside your home
   folder and your spaces".
-- A mod HyperOx did not ship (or a shipped one, edited) runs only after the
+- A mod Hyper-0x did not ship (or a shipped one, edited) runs only after the
   person allows it in a dialog; changed code asks again (Settings, Mods).
 - `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
