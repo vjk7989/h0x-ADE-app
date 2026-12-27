@@ -61,7 +61,7 @@ tiffutil -cathidpicheck "$root/distribution/macos/dmg/background.png" \
   "$root/distribution/macos/dmg/background@2x.png" -out "$work/background.tiff"
 # create-dmg handles Finder's layout on macOS CI runners too. Do not use
 # --skip-jenkins: it silently drops the background and icon positions.
-create-dmg --volname HyperOx --volicon "$root/assets/icons/HyperOx.icns" \
+create-dmg --volname "Hyper-0x ADE" --volicon "$root/assets/icons/HyperOx.icns" \
   --window-size 660 400 --background "$work/background.tiff" \
   --icon-size 128 --icon HyperOx.app 165 190 --hide-extension HyperOx.app \
   --app-drop-link 495 190 "$work/HyperOx.dmg" "$work/source"

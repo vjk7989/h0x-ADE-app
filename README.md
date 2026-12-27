@@ -80,7 +80,7 @@ The full app is in beta and invite-only. See the [documentation](https://pavii.t
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/profile.png" alt="Activity graph"><br><sub>Activity graph. Stays on your computer.</sub></td>
+    <td width="50%"><img src="docs/screenshots/profile.png" alt="Activity graph"><br><sub>Activity graph, here with example data. Stays on your computer.</sub></td>
     <td width="50%"><img src="docs/screenshots/themes.png" alt="Themes"><br><sub>Themes and layouts.</sub></td>
   </tr>
   <tr>
