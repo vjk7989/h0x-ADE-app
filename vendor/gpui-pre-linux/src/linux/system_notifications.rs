@@ -431,7 +431,7 @@ mod tests {
             let (sender, receiver) = mpsc::channel();
             thread::spawn(move || {
                 sender.send(zbus::block_on(async {
-                    let connection = zbus::connection::Builder::unix_stream(client)
+                    let connection = zbus::connection::Builder::async_io_unix_stream(client)
                         .build()
                         .await?;
                     notify_and_wait(&connection, &request).await

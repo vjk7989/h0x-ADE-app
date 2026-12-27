@@ -287,16 +287,26 @@ impl Session {
         let (client, bus) = UnixStream::pair().unwrap();
         bus.set_read_timeout(Some(LIMIT)).unwrap();
         bus.set_write_timeout(Some(LIMIT)).unwrap();
-        let mut stream = thread::scope(|scope| {
+        let connection = thread::scope(|scope| {
             scope.spawn(|| welcome(&bus, first));
             within_limit(async move {
-                zbus::connection::Builder::unix_stream(client)
-                    .build_message_stream()
+                zbus::connection::Builder::async_io_unix_stream(client)
+                    .internal_executor(false)
+                    .build()
                     .await
             })
         })
         .unwrap();
-        let connection = Connection::from(&stream);
+        // The connection starts to read only now, so the stream gets every message.
+        let mut stream = MessageStream::from(&connection);
+        let executor = connection.executor().clone();
+        thread::spawn(move || {
+            zbus::block_on(async move {
+                while !executor.is_empty() {
+                    executor.tick().await;
+                }
+            })
+        });
         let (sender, messages) = mpsc::channel();
         thread::spawn(move || {
             zbus::block_on(async move {
