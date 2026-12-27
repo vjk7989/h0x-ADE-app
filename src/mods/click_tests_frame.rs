@@ -5,12 +5,13 @@
 //! their arguments, the overlay closing, the command run. A control that is not in the frame fails the test.
 use super::render_tests::{Calls, Empty, Staged, account_value, advance, agents_fixture, describe_with_values, files_keys, files_wait, fixture, module, props, updates, written};
 use super::{from_host, to_host};
+use crate::pixel_line::measure::{across, one_piece};
 use gpui::TestAppContext;
 use gpui_shell::{Capabilities, HostError, HostModule, HostValue, ShellRuntime, plugin::DescriptionSession, policy::Policy};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -390,7 +391,6 @@ fn welcome_security_card_says_it_is_off_and_opens_the_security_settings(cx: &mut
 
 // The welcome's own functions, run by a script: `checks` calls `check(ok, what)` and the answer lists what failed.
 fn welcome_checks(cx: &mut TestAppContext, checks: &str) -> String {
-    cx.update(gpui_shell::init);
     let staged = Staged::new();
     let script = staged.0.join("frame/welcome/main.js");
     let text = std::fs::read_to_string(&script).unwrap();
@@ -420,48 +420,118 @@ fn welcome_checks(cx: &mut TestAppContext, checks: &str) -> String {
     tree
 }
 
+// A drawing on a fresh trail: lines with the pointer gone in between, each as corners, followed in moves of about so many px.
+type Drawing = (Vec<Vec<(f64, f64)>>, f64);
+
+// What the welcome's `layTrail` leaves of each drawing: its squares as (column, row, age), the first point laid 10 ms before
+// the rest. A square of the path is 0 or 10 ms old, a stray one 250 or more. The script only lays them, one drawing per
+// timer tick: the engine stops any call after 0.5 s, loading included, and an unoptimized build is slow.
+fn welcome_squares(cx: &mut TestAppContext, drawings: &[Drawing]) -> Vec<Vec<(i32, i32, i32)>> {
+    let staged = Staged::new();
+    let script = staged.0.join("frame/welcome/main.js");
+    let text = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, text + "\nexport { layTrail, CELL };\n").unwrap();
+    std::fs::write(
+        staged.0.join("main.js"),
+        r#"
+import { View, div } from 'gpui-kit';
+import { layTrail, CELL } from './frame/welcome/main.js';
+import { drawing, laid } from 'fixture';
+export default class extends View {
+  init(_props, cx) {
+    cx.timer.every(50, () => {
+      const next = drawing();
+      if (!next) return;
+      const [lines, move] = next, trail = { cells: new Map(), from: null };
+      let now = 1000;
+      for (const line of lines) {
+        trail.from = null;
+        let [ax, ay] = line[0];
+        layTrail(trail, ax, ay, now);
+        now = 1010;
+        for (const [bx, by] of line.slice(1)) {
+          const steps = Math.max(1, Math.round(Math.hypot(bx - ax, by - ay) / move));
+          for (let i = 1; i <= steps; i++) layTrail(trail, ax + ((bx - ax) * i) / steps, ay + ((by - ay) * i) / steps, now);
+          [ax, ay] = [bx, by];
+        }
+      }
+      laid([...trail.cells.values()].map((c) => `${c.x / CELL},${c.y / CELL},${1010 - c.t}`).join(" "));
+    });
+  }
+  render() { return div(); }
+}
+"#,
+    )
+    .unwrap();
+    let left = RefCell::new(drawings.iter().map(|d| to_host(&json!(d))).collect::<std::collections::VecDeque<_>>());
+    let squares = Rc::new(RefCell::new(Vec::new()));
+    let kept = squares.clone();
+    let policy = Policy::new()
+        .with_capabilities(Capabilities::new().read_roots([staged.0.clone()]))
+        .with_host_module(module(values_with(props()), Rc::default()))
+        .unwrap()
+        .with_host_module(HostModule::new("fixture").function("drawing", move |_| Ok(left.borrow_mut().pop_front().unwrap_or(HostValue::Null))).function("laid", move |a| {
+            // A square off the grid is no whole number and fails here.
+            let numbers = |square: &str| square.split(',').map(|n| n.parse::<i32>().unwrap_or_else(|e| panic!("{square}: {e}"))).collect::<Vec<_>>();
+            let all = a.string(0)?.split_whitespace().map(numbers).map(|n| (n[0], n[1], n[2])).collect::<Vec<_>>();
+            kept.borrow_mut().push(all);
+            Ok(HostValue::Null)
+        }))
+        .unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let session = window
+        .update(cx, |_, window, cx| DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), staged.0.clone(), policy, window, cx))
+        .unwrap()
+        .unwrap();
+    advance(cx, 50 * (drawings.len() as u64 + 2));
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    drop(session);
+    let squares = squares.take();
+    assert_eq!(squares.len(), drawings.len(), "every drawing was laid");
+    squares
+}
+
+// The squares of the path among `squares`.
+fn on_path(squares: &[(i32, i32, i32)]) -> HashSet<(i32, i32)> {
+    squares.iter().filter(|s| s.2 <= 10).map(|s| (s.0, s.1)).collect()
+}
+
 #[gpui::test]
 fn welcome_pixel_line_has_no_gaps_keeps_its_caps_and_ends_within_700_ms(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let cell = |(x, y): (f64, f64)| ((x / 4.0).floor() as i32, (y / 4.0).floor() as i32);
+    // One fast move each.
+    let mut moves = Vec::new();
+    for (x, y) in [(300.5, 300.25), (0.0, 0.0), (-37.0, -90.5)] {
+        for (dx, dy) in [
+            (400.0, 0.0), (-400.0, 0.0), (0.0, 400.0), (0.0, -400.0), (300.0, 300.0), (-300.0, -300.0), (300.0, -300.0), (-300.0, 300.0),
+            (400.0, 37.0), (-41.0, 400.0), (-333.0, -100.0), (3.0, -1.0),
+        ] {
+            moves.push(((x, y), (x + dx, y + dy)));
+        }
+    }
+    let jumps = [(600.0, 0.0), (5000.0, 5000.0), (-1e6, 3.0), (1e9, -1e9)];
+    let drawings: Vec<Drawing> = moves.iter().copied().chain(jumps.map(|to| ((0.0, 0.0), to))).map(|(from, to)| (vec![vec![from, to]], f64::MAX)).collect();
+    let squares = welcome_squares(cx, &drawings);
+    for ((from, to), squares) in moves.iter().zip(&squares) {
+        let (path, what) = (on_path(squares), format!("{from:?} to {to:?}"));
+        assert!(path.contains(&cell(*from)) && path.contains(&cell(*to)), "{what}: from end to end");
+        assert!(one_piece(&path), "{what}: in one piece");
+        let across = |axis: fn(&(i32, i32, i32)) -> i32| squares.iter().map(axis).collect::<HashSet<_>>().len();
+        assert!(from.1 != to.1 || across(|s| s.1) <= 2, "{what}: over 8 px high");
+        assert!(from.0 != to.0 || across(|s| s.0) <= 2, "{what}: over 8 px wide");
+    }
+    // However far the jump, at most 150 are alive: the end of the path, whole.
+    for (to, squares) in jumps.iter().zip(&squares[moves.len()..]) {
+        let end: HashSet<(i32, i32)> = squares.iter().filter(|s| s.2 == 0).map(|s| (s.0, s.1)).collect();
+        assert!(squares.len() <= 150, "{to:?}: {} alive", squares.len());
+        assert!(end.len() > 75 && end.contains(&cell(*to)) && one_piece(&end), "{to:?}: the end of the path is whole");
+    }
+
     let tree = welcome_checks(
         cx,
         r###"
-// The squares laid on the path at `t` (the stray ones beside it are laid as older), and whether they hang together.
-const onPath = (trail, t) => new Set([...trail.cells].filter(([, c]) => c.t === t).map(([key]) => key));
-const onePiece = (cells, start) => {
-  const seen = new Set([start]), open = [start];
-  while (open.length) {
-    const [x, y] = open.pop().split(",").map(Number);
-    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
-      const next = `${x + i},${y + j}`;
-      if (cells.has(next) && !seen.has(next)) { seen.add(next); open.push(next); }
-    }
-  }
-  return cells.has(start) && seen.size === cells.size;
-};
-const key = (x, y) => `${Math.floor(x / CELL)},${Math.floor(y / CELL)}`;
-const width = (trail, axis) => new Set([...trail.cells.values()].map((c) => c[axis])).size * CELL;
-for (const [x, y] of [[300.5, 300.25], [0, 0], [-37, -90.5]]) {
-  for (const [dx, dy] of [[400, 0], [-400, 0], [0, 400], [0, -400], [300, 300], [-300, -300], [300, -300], [-300, 300], [400, 37], [-41, 400], [-333, -100], [3, -1]]) {
-    const what = `${x},${y} by ${dx},${dy}`, trail = fresh();
-    layTrail(trail, x, y, 1000);
-    layTrail(trail, x + dx, y + dy, 1010);
-    const path = onPath(trail, 1010);
-    check(trail.cells.has(key(x, y)) && path.has(key(x + dx, y + dy)), what + ": from end to end");
-    check(onePiece(new Set([...path, key(x, y)]), key(x, y)), what + ": in one piece");
-    check(dy !== 0 || width(trail, "y") <= 8, what + ": over 8 px high");
-    check(dx !== 0 || width(trail, "x") <= 8, what + ": over 8 px wide");
-    check([...trail.cells.values()].every((c) => c.x % CELL === 0 && c.y % CELL === 0), what + ": off the grid");
-  }
-}
-// However far the jump, at most 150 are alive: the end of the path, whole.
-for (const [x, y] of [[600, 0], [5000, 5000], [-1e6, 3], [1e9, -1e9]]) {
-  const trail = fresh();
-  layTrail(trail, 0, 0, 1000);
-  layTrail(trail, x, y, 1010);
-  const path = onPath(trail, 1010);
-  check(MOST === 150 && trail.cells.size <= 150, `${x},${y}: ${trail.cells.size} alive`);
-  check(path.size > 75 && onePiece(path, key(x, y)), `${x},${y}: the end of the path is whole`);
-}
 // The same point twice is one place, as new; a square never gets older than it was.
 {
   const trail = fresh();
@@ -489,7 +559,7 @@ for (const [x, y] of [[NaN, 5], [5, NaN], [NaN, NaN]]) {
   check(trail.cells.size === size, `${x},${y}: laid something`);
   layTrail(trail, 100, 100, 1020);
   layTrail(trail, 140, 100, 1030);
-  check(onPath(trail, 1030).size === 10, `${x},${y}: the line stopped`);
+  check([...trail.cells.values()].filter((c) => c.t === 1030).length === 10, `${x},${y}: the line stopped`);
 }
 // Gone at LIFE, and the tick after it still comes by 700 ms.
 {
@@ -528,97 +598,77 @@ for (const face of ["ffffff", " #ffffff ", "##ffffff", "+fffff", "", "red"]) {
 
 #[gpui::test]
 fn welcome_pixel_line_is_one_piece_and_two_squares_across_at_every_angle_and_turn(cx: &mut TestAppContext) {
-    let tree = welcome_checks(
-        cx,
-        r#"
-const cellsOf = (trail) => [...trail.cells.keys()].map((k) => k.split(",").map(Number));
-const pathOf = (trail) => [...trail.cells].filter(([, c]) => c.t === 1000).map(([k]) => k);
-// Corner contact counts.
-const onePiece = (cells) => {
-  const left = new Set(cells), open = [cells[0]];
-  left.delete(cells[0]);
-  while (open.length) {
-    const [x, y] = open.pop().split(",").map(Number);
-    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) if (left.delete(`${x + i},${y + j}`)) open.push(`${x + i},${y + j}`);
-  }
-  return left.size === 0;
-};
-// The greatest distance between outer edges on a line square to the direction (ux, uy). It lies at a corner of some square.
-const across = (cells, ux, uy) => {
-  let widest = 0;
-  const centers = cells.map(([x, y]) => [(x * ux + y * uy + (ux + uy) / 2) * CELL, (y * ux - x * uy + (ux - uy) / 2) * CELL]);
-  for (const [at] of centers) for (const s of [at - 2 * ux - 2 * uy, at - 2 * ux + 2 * uy, at + 2 * ux - 2 * uy, at + 2 * ux + 2 * uy]) {
-    let low = Infinity, high = -Infinity;
-    for (const [along, side] of centers) {
-      const d = s - along;
-      if (d > 3 || d < -3) continue;
-      // Where that line meets the square: between both pairs of its edges.
-      let from = -9, to = 9;
-      for (const [p, q] of [[d * ux, -uy], [d * uy, ux]]) {
-        if (Math.abs(q) > 1e-6) { from = Math.max(from, (-2 - p * Math.sign(q)) / Math.abs(q)); to = Math.min(to, (2 - p * Math.sign(q)) / Math.abs(q)); }
-        else if (Math.abs(p) > 2.0001) to = -99;
-      }
-      if (to >= from - 1e-4) { low = Math.min(low, side + from); high = Math.max(high, side + to); }
+    cx.update(gpui_shell::init);
+    // The measuring sees what it must: a step with its corner square and a stray under it (the old line), and a gap.
+    let (sin, cos) = 15_f64.to_radians().sin_cos();
+    let step = [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (5, 1)];
+    assert!(across(&step, cos, sin) <= 8.5 && one_piece(&step.into()));
+    assert!(across(&[&step[..], &[(3, 0), (3, 2)]].concat(), cos, sin) > 12.0);
+    assert!(!one_piece(&[(0, 0), (1, 1), (3, 1)].into()));
+
+    // A straight path at every angle: at most 8 px and the slant of a square across, faint squares included.
+    let (mut angles, mut drawings) = (Vec::new(), Vec::<Drawing>::new());
+    for (x, y) in [(300.5, 300.25), (-37.0, -90.5)] {
+        for angle in (0..360).step_by(5) {
+            let (uy, ux) = f64::from(angle).to_radians().sin_cos();
+            for step in [1.0, 3.0, 7.0, 200.0] {
+                let long = step * (48.0_f64 / step).ceil();
+                angles.push((format!("{angle} degrees from {x},{y} by {step} px"), ux, uy));
+                drawings.push((vec![vec![(x, y), (x + ux * long, y + uy * long)]], step));
+            }
+        }
     }
-    widest = Math.max(widest, high - low);
-  }
-  return widest;
-};
-// All in one moment, so nothing fades. A straight path at every angle, at most 8 px and the slant of a square across.
-for (const [x, y] of [[300.5, 300.25], [-37, -90.5]]) for (let angle = 0; angle < 360; angle += 5) for (const move of [1, 3, 7, 200]) {
-  const ux = Math.cos((angle * Math.PI) / 180), uy = Math.sin((angle * Math.PI) / 180), trail = fresh();
-  for (let far = 0; far <= Math.max(48, move); far += move) layTrail(trail, x + ux * far, y + uy * far, 1000);
-  const what = `${angle} degrees from ${x},${y} by ${move} px`, wide = across(cellsOf(trail), ux, uy);
-  check(wide <= 8.5, `${what}: ${wide.toFixed(2)} px across`);
-  check(onePiece(pathOf(trail)), `${what}: a gap`);
-}
-const draw = (trail, points, move) => {
-  layTrail(trail, ...points[0], 1000);
-  for (let i = 1; i < points.length; i++) {
-    const [ax, ay] = points[i - 1], [bx, by] = points[i], steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / move));
-    for (let n = 1; n <= steps; n++) layTrail(trail, ax + ((bx - ax) * n) / steps, ay + ((by - ay) * n) / steps, 1000);
-  }
-};
-// Turning back, zigzags and circles: whole, under the cap.
-const circle = (r) => [...Array(145)].map((_, i) => [r * Math.cos((i * Math.PI) / 36), r * Math.sin((i * Math.PI) / 36)]);
-for (const [name, points] of Object.entries({
-  back: [[0, 0], [120, 0], [0, 0]], "slanted back": [[0, 0], [110, 70], [0, 0]], zigzag: [[0, 0], [20, 30], [40, 0], [60, 30], [80, 0], [100, 30]],
-  "sharp zigzag": [[0, 0], [60, 8], [0, 16], [60, 24], [0, 32]], "6 px circle": circle(6), "10 px circle": circle(10),
-})) for (const [right, down] of [[0, 0], [2, 2], [3, 1.5]]) for (const move of [1, 2]) {
-  const trail = fresh();
-  draw(trail, points.map(([x, y]) => [x + right, y + down]), move);
-  check(onePiece(pathOf(trail)) && trail.cells.size <= MOST, `${name} from ${right},${down} by ${move} px: ${trail.cells.size} squares`);
-}
-// Strays: some below a flat path, right of a steep one, and never on a path that is there already.
-for (const flip of [false, true]) {
-  const trail = fresh(), line = (v) => [[2, v], [398, v]].map(([a, b]) => (flip ? [b, a] : [a, b]));
-  draw(trail, line(2), 2);
-  const other = cellsOf(trail).map((c) => c[flip ? 0 : 1]);
-  check(other.includes(1) && other.every((v) => v === 0 || v === 1) && pathOf(trail).length === 100, `strays, flip ${flip}`);
-  const under = fresh();
-  draw(under, line(6).map(([a, b]) => (flip ? [a, b / 2] : [a / 2, b])), 2);
-  const laid = pathOf(under);
-  under.from = null;
-  draw(under, line(2).map(([a, b]) => (flip ? [a, b / 2] : [a / 2, b])), 2);
-  const now = new Set(pathOf(under));
-  check(laid.length > 40 && laid.every((k) => now.has(k)), `a stray on a path square, flip ${flip}`);
-}
-// After leaving, a stroke that starts at the old one's corner takes nothing from it.
-{
-  const trail = fresh();
-  draw(trail, [[2, 2], [6, 2]], 1);
-  trail.from = null;
-  layTrail(trail, 6, 6, 1000);
-  check(["0,0", "1,0", "1,1"].every((k) => trail.cells.has(k)), "the old corner went");
-}
-"#,
-    );
-    assert!(tree.contains("FAILED  END"), "{tree}");
+    // Turning back, zigzags and circles.
+    let circle = |r: f64| (0..145).map(|i| (f64::from(i) * std::f64::consts::PI / 36.0).sin_cos()).map(|(y, x)| (r * x, r * y)).collect::<Vec<_>>();
+    let mut turns = Vec::new();
+    for (name, corners) in [
+        ("back", vec![(0.0, 0.0), (120.0, 0.0), (0.0, 0.0)]),
+        ("slanted back", vec![(0.0, 0.0), (110.0, 70.0), (0.0, 0.0)]),
+        ("zigzag", vec![(0.0, 0.0), (20.0, 30.0), (40.0, 0.0), (60.0, 30.0), (80.0, 0.0), (100.0, 30.0)]),
+        ("sharp zigzag", vec![(0.0, 0.0), (60.0, 8.0), (0.0, 16.0), (60.0, 24.0), (0.0, 32.0)]),
+        ("6 px circle", circle(6.0)),
+        ("10 px circle", circle(10.0)),
+    ] {
+        for (right, down) in [(0.0, 0.0), (2.0, 2.0), (3.0, 1.5)] {
+            for step in [1.0, 2.0] {
+                turns.push(format!("{name} from {right},{down} by {step} px"));
+                drawings.push((vec![corners.iter().map(|(x, y)| (x + right, y + down)).collect()], step));
+            }
+        }
+    }
+    // Flat lines, across and down: a long one; a lower one; that one and then one just above, whose strays would fall on it.
+    for flip in [false, true] {
+        let line = |to: f64, side: f64| [(2.0, side), (to, side)].map(|(a, b)| if flip { (b, a) } else { (a, b) }).to_vec();
+        drawings.extend([vec![line(398.0, 2.0)], vec![line(198.0, 6.0)], vec![line(198.0, 6.0), line(198.0, 2.0)]].map(|lines| (lines, 2.0)));
+    }
+    // A stroke, and after leaving another that starts at its corner.
+    drawings.push((vec![vec![(2.0, 2.0), (6.0, 2.0)], vec![(6.0, 6.0)]], 1.0));
+
+    let all = welcome_squares(cx, &drawings);
+    for ((what, ux, uy), squares) in angles.iter().zip(&all) {
+        let wide = across(&squares.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), *ux, *uy);
+        assert!(wide <= 8.5, "{what}: {wide:.2} px across");
+        assert!(one_piece(&on_path(squares)), "{what}: a gap");
+    }
+    let all = &all[angles.len()..];
+    for (what, squares) in turns.iter().zip(all) {
+        assert!(one_piece(&on_path(squares)) && squares.len() <= 150, "{what}: {squares:?}");
+    }
+    let all = &all[turns.len()..];
+    for (flip, lines) in [false, true].into_iter().zip(all.chunks(3)) {
+        let stray: Vec<i32> = lines[0].iter().filter(|s| s.2 > 10).map(|s| if flip { s.0 } else { s.1 }).collect();
+        assert!(!stray.is_empty() && stray.iter().all(|side| *side == 1), "strays, flip {flip}: {stray:?}");
+        assert_eq!(on_path(&lines[0]).len(), 100, "flip {flip}");
+        let lower = on_path(&lines[1]);
+        assert!(lower.len() == 50 && on_path(&lines[2]).is_superset(&lower), "flip {flip}: a stray on a path square");
+    }
+    assert_eq!(on_path(&all[6]), HashSet::from([(0, 0), (1, 0), (1, 1)]), "the old corner stays");
 }
 
 // A counter stops an endless loop, so a wrong script fails here instead of hanging the run.
 #[gpui::test]
 fn welcome_pixel_line_does_not_hang_on_an_endless_or_enormous_jump(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
     let tree = welcome_checks(
         cx,
         r#"

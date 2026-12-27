@@ -158,9 +158,60 @@ pub fn page(trail: Shared, color: Hsla) -> impl IntoElement {
     .bottom(px(0.0))
 }
 
+/// Measures a line by its squares (column and row), for the tests here and those of the welcome's script.
+#[cfg(test)]
+pub mod measure {
+    use std::collections::HashSet;
+
+    /// Whether the squares hang together; touching at a corner is enough.
+    pub fn one_piece(cells: &HashSet<(i32, i32)>) -> bool {
+        let mut left = cells.clone();
+        let mut open: Vec<_> = cells.iter().next().copied().into_iter().collect();
+        while let Some((x, y)) = open.pop() {
+            left.remove(&(x, y));
+            for next in (-1..=1).flat_map(|i| (-1..=1).map(move |j| (x + i, y + j))) {
+                if left.remove(&next) {
+                    open.push(next);
+                }
+            }
+        }
+        left.is_empty()
+    }
+
+    /// The greatest distance between outer edges on a line square to the direction (ux, uy). It lies at a corner of some square.
+    pub fn across(cells: &[(i32, i32)], ux: f64, uy: f64) -> f64 {
+        let centers: Vec<(f64, f64)> = cells.iter().map(|c| (f64::from(c.0) * 4.0 + 2.0, f64::from(c.1) * 4.0 + 2.0)).map(|(x, y)| (x * ux + y * uy, y * ux - x * uy)).collect();
+        let mut widest = 0.0_f64;
+        for (at, _) in &centers {
+            for (i, j) in [(-2.0, -2.0), (-2.0, 2.0), (2.0, -2.0), (2.0, 2.0)] {
+                let (mut low, mut high) = (f64::MAX, f64::MIN);
+                for (along, side) in &centers {
+                    // Where that line meets the square: between both pairs of its edges.
+                    let d = at + i * ux + j * uy - along;
+                    let (mut from, mut to) = (-9.0_f64, 9.0_f64);
+                    for (p, q) in [(d * ux, -uy), (d * uy, ux)] {
+                        if q.abs() > 1e-6 {
+                            from = from.max((-2.0 - p * q.signum()) / q.abs());
+                            to = to.min((2.0 - p * q.signum()) / q.abs());
+                        } else if p.abs() > 2.0001 {
+                            to = -99.0;
+                        }
+                    }
+                    if to >= from - 1e-4 {
+                        (low, high) = (low.min(side + from), high.max(side + to));
+                    }
+                }
+                widest = widest.max(high - low);
+            }
+        }
+        widest
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that brings in `gpui::test`, which `#[test]` would then expand forever.
+    use super::measure::{across, one_piece};
     use super::{CELL, LIFE, MOST, Shared, Trail, layer, page, shows};
     use gpui::{Hsla, ParentElement as _, Styled as _, px};
     use std::collections::HashSet;
@@ -211,50 +262,6 @@ mod tests {
         }
     }
 
-    /// Whether the squares hang together; touching at a corner is enough.
-    fn one_piece(cells: &HashSet<(i32, i32)>) -> bool {
-        let mut left = cells.clone();
-        let mut open: Vec<_> = cells.iter().next().copied().into_iter().collect();
-        while let Some((x, y)) = open.pop() {
-            left.remove(&(x, y));
-            for next in (-1..=1).flat_map(|i| (-1..=1).map(move |j| (x + i, y + j))) {
-                if left.remove(&next) {
-                    open.push(next);
-                }
-            }
-        }
-        left.is_empty()
-    }
-
-    /// The greatest distance between outer edges on a line square to the direction (ux, uy). It lies at a corner of some square.
-    fn across(trail: &Trail, ux: f64, uy: f64) -> f64 {
-        let centers: Vec<(f64, f64)> = trail.cells.keys().map(|c| (f64::from(c.0) * 4.0 + 2.0, f64::from(c.1) * 4.0 + 2.0)).map(|(x, y)| (x * ux + y * uy, y * ux - x * uy)).collect();
-        let mut widest = 0.0_f64;
-        for (at, _) in &centers {
-            for (i, j) in [(-2.0, -2.0), (-2.0, 2.0), (2.0, -2.0), (2.0, 2.0)] {
-                let (mut low, mut high) = (f64::MAX, f64::MIN);
-                for (along, side) in &centers {
-                    // Where that line meets the square: between both pairs of its edges.
-                    let d = at + i * ux + j * uy - along;
-                    let (mut from, mut to) = (-9.0_f64, 9.0_f64);
-                    for (p, q) in [(d * ux, -uy), (d * uy, ux)] {
-                        if q.abs() > 1e-6 {
-                            from = from.max((-2.0 - p * q.signum()) / q.abs());
-                            to = to.min((2.0 - p * q.signum()) / q.abs());
-                        } else if p.abs() > 2.0001 {
-                            to = -99.0;
-                        }
-                    }
-                    if to >= from - 1e-4 {
-                        (low, high) = (low.min(side + from), high.max(side + to));
-                    }
-                }
-                widest = widest.max(high - low);
-            }
-        }
-        widest
-    }
-
     /// Follows the corners in moves of about `step` px.
     fn draw(trail: &mut Trail, corners: &[(f32, f32)], step: f32, now: Instant) {
         trail.lay(corners[0], now);
@@ -278,7 +285,7 @@ mod tests {
                 for step in [1.0, 3.0, 7.0, 200.0] {
                     let mut trail = Trail::default();
                     draw(&mut trail, &[from, (from.0 + 200.0 * ux as f32, from.1 + 200.0 * uy as f32)], step, now);
-                    let wide = across(&trail, ux, uy);
+                    let wide = across(&trail.cells.keys().copied().collect::<Vec<_>>(), ux, uy);
                     assert!(wide <= 8.5, "{angle} degrees from {from:?} by {step} px: {wide:.2} px across");
                     assert!(one_piece(&path(&trail)), "{angle} degrees from {from:?} by {step} px: a gap");
                 }
