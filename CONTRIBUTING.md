@@ -1,13 +1,13 @@
 # Contributing
 
-HyperOx is built to be changed by your agent. If what you want can be done with a mod or a layout, build it, there is no need to wait for us.
+Hyper-0x ADE is built to be changed by your agent. If what you want can be done with a mod or a layout, build it, there is no need to wait for us.
 
 Issues that ask for a custom mod, or for a feature a mod can already do, get closed.
 
-The same goes for pull requests: the layouts and mods HyperOx ships take fixes only. Build the features you want as your own mod.
+The same goes for pull requests: the layouts and mods Hyper-0x ships take fixes only. Build the features you want as your own mod.
 
 Please open an issue for:
-- bugs in HyperOx itself or in the layouts and mods it ships with;
+- bugs in Hyper-0x itself or in the layouts and mods it ships with;
 - things a mod cannot do yet (a missing API, an event, a setting).
 
 Share what you built as a layout ([GitHub topic `h0x-layout`](https://github.com/topics/h0x-layout)).
