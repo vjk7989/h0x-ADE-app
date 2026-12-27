@@ -81,6 +81,9 @@ const MAX_LINE: u64 = 8 * 1024 * 1024;
 pub struct Turn {
     /// Unix milliseconds of the prompt.
     pub timestamp_ms: i64,
+    /// Unix milliseconds the prompt was typed at the earliest: before `timestamp_ms` when a queued
+    /// message may be in it; 0 when that time is unknown.
+    pub typed_ms: i64,
     pub model: Option<String>,
     /// `"anthropic"` or `"openai"`.
     pub provider: &'static str,
@@ -112,6 +115,46 @@ pub struct TurnCursor {
     /// Ids of the most recent turns returned, so a session copied into another
     /// file (resume) is not counted twice.
     seen: VecDeque<String>,
+    /// The queued messages as of each file's offset.
+    queues: HashMap<PathBuf, Queue>,
+}
+
+/// Messages typed while the agent worked (`queue-operation` lines), times only (0: unknown).
+/// Which one a later line takes out is not said, so the oldest time stands for all that wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Queue {
+    waiting: u64,
+    /// The oldest since none was waiting.
+    oldest: Option<i64>,
+    /// The oldest taken out since the last typed prompt.
+    taken: Option<i64>,
+}
+
+impl Queue {
+    fn apply(&mut self, operation: &str, ts: i64) {
+        let older = |a: Option<i64>, b: i64| Some(a.map_or(b, |a| a.min(b)));
+        match operation {
+            "enqueue" => {
+                self.oldest = older(self.oldest, ts);
+                self.waiting = self.waiting.saturating_add(1);
+            }
+            // Taking out what was never seen leaves its time unknown.
+            "dequeue" | "remove" | "popAll" => {
+                self.taken = older(self.taken, self.oldest.unwrap_or(0));
+                self.waiting = if operation == "popAll" { 0 } else { self.waiting.saturating_sub(1) };
+                if self.waiting == 0 {
+                    self.oldest = None;
+                }
+            }
+            _ => self.taken = older(self.taken, ts),
+        }
+    }
+
+    /// The oldest time a message in the next prompt may have been typed.
+    fn earliest(&self) -> Option<i64> {
+        self.oldest.into_iter().chain(self.taken).min()
+    }
 }
 
 /// Recent turn ids a cursor remembers.
@@ -195,6 +238,10 @@ fn turns_in(
 struct Open {
     start_off: u64,
     ts: i64,
+    /// `Turn::typed_ms`.
+    typed: i64,
+    /// The queue before this turn's prompt line, kept with the cursor while it is held there.
+    queue_before: Queue,
     last_ts: i64,
     provider: &'static str,
     prompt: Option<String>,
@@ -215,6 +262,8 @@ impl Open {
         Open {
             start_off: off,
             ts,
+            typed: ts,
+            queue_before: Queue::default(),
             last_ts: ts,
             provider,
             prompt,
@@ -245,6 +294,7 @@ impl Open {
         }
         let mut t = Turn {
             timestamp_ms: self.ts,
+            typed_ms: self.typed,
             provider: self.provider,
             model: self.model,
             latency_ms: u64::try_from(self.last_ts - self.ts).ok().filter(|d| *d > 0),
@@ -286,18 +336,20 @@ fn scan_turns(
     cursor: &mut TurnCursor,
     budget: &mut u64,
     finish: bool,
-    mut handle: impl FnMut(&serde_json::Value, u64, &mut Option<Open>, &mut Vec<Turn>),
+    mut handle: impl FnMut(&serde_json::Value, u64, &mut Option<Open>, &mut Vec<Turn>, &mut Queue),
 ) -> Vec<Turn> {
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut from = cursor.offsets.get(path).copied().unwrap_or(0);
     if from > len {
         from = 0; // file was replaced
     }
+    // Read from the top, the queue is built again from its lines.
+    let mut queue = cursor.queues.get(path).copied().filter(|_| from > 0).unwrap_or_default();
     let mut open: Option<Open> = None;
     let mut done = Vec::new();
     let (end, clean) = lines_from(path, from, budget, |line, off| {
         match serde_json::from_slice::<serde_json::Value>(line) {
-            Ok(v) => handle(&v, off, &mut open, &mut done),
+            Ok(v) => handle(&v, off, &mut open, &mut done, &mut queue),
             // Half-written last line: leave it for the next call.
             Err(_) if !line.ends_with(b"\n") => return false,
             Err(_) => {}
@@ -308,9 +360,9 @@ fn scan_turns(
     if finish && clean {
         done.extend(open.take().and_then(Open::close));
     }
-    cursor
-        .offsets
-        .insert(path.to_path_buf(), open.map_or(end, |o| o.start_off));
+    let (offset, queue) = open.map_or((end, queue), |o| (o.start_off, o.queue_before));
+    cursor.offsets.insert(path.to_path_buf(), offset);
+    cursor.queues.insert(path.to_path_buf(), queue);
     done.retain(|t| match &t.id {
         Some(id) if cursor.seen.contains(id) => false,
         Some(id) => {
@@ -413,7 +465,14 @@ fn claude_line(
     off: u64,
     open: &mut Option<Open>,
     done: &mut Vec<Turn>,
+    queue: &mut Queue,
 ) {
+    // Before the time is required: an unreadable one must still hold back the prompt.
+    if v["type"].as_str() == Some("queue-operation") {
+        let ts = v["timestamp"].as_str().and_then(parse_ts).unwrap_or(0);
+        queue.apply(v["operation"].as_str().unwrap_or_default(), ts);
+        return;
+    }
     let Some(ts) = v["timestamp"].as_str().and_then(parse_ts) else {
         return;
     };
@@ -446,6 +505,12 @@ fn claude_line(
             };
             let mut o = Open::new("anthropic", off, ts, prompt);
             o.id = v["uuid"].as_str().map(|u| format!("u:{u}"));
+            o.typed = queue.earliest().map_or(ts, |q| q.min(ts));
+            o.queue_before = *queue;
+            // Only typed text takes the taken-out times with it: not a command or an interrupt.
+            if o.prompt.is_some() {
+                queue.taken = None;
+            }
             done.extend(open.replace(o).and_then(Open::close));
         }
         Some("assistant") => {
@@ -528,6 +593,12 @@ fn cost(model: &str, u: &Usage) -> Option<f64> {
             + per(u.cache_read, *pcr)
             + per(u.cache_write, *pcw),
     )
+}
+
+/// `turns` with the logs under `home` instead of the user's.
+#[cfg(test)]
+pub(crate) fn turns_under(home: &Path, session: &str, window: (SystemTime, SystemTime), cursor: &mut TurnCursor, finish: bool) -> Vec<Turn> {
+    turns_in(home, AgentKind::Claude, session, window, cursor, finish, MAX_BYTES)
 }
 
 #[cfg(test)]
@@ -1285,5 +1356,84 @@ mod tests {
         assert!(run(&empty, SID, &mut stale, true).is_empty());
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    fn queued(ts: &str, operation: &str) -> String {
+        format!(r#"{{"type":"queue-operation","operation":"{operation}","timestamp":"{ts}","sessionId":"{SID}"}}"#)
+    }
+
+    /// When each prompt was typed at the earliest, in seconds after `T0` (`None`: unknown).
+    fn typed(turns: &[Turn]) -> Vec<Option<i64>> {
+        turns.iter().map(|t| (t.typed_ms != 0).then_some(t.typed_ms / 1000 - T0 as i64)).collect()
+    }
+
+    #[test]
+    fn a_queued_prompt_is_dated_by_the_oldest_message_it_may_hold() {
+        let ts = |s: u32| format!("2026-01-01T00:00:{s:02}Z");
+        let said = |s: u32| [user(&ts(s), r#""typed""#), asst(&ts(s), &format!("m{s}"), 1, "[]")];
+        let q = |s: u32, op: &str| vec![queued(&ts(s), op)];
+        let cases: Vec<(&str, Vec<String>, Vec<Option<i64>>)> = vec![
+            ("never queued", [said(10), said(20)].concat(), vec![Some(10), Some(20)]),
+            ("queued, then typed", [q(5, "enqueue"), q(9, "dequeue"), said(10).into(), said(20).into()].concat(), vec![Some(5), Some(20)]),
+            ("still waiting", [q(5, "enqueue"), said(10).into()].concat(), vec![Some(5)]),
+            ("two waiting, one out", [q(5, "enqueue"), q(6, "enqueue"), q(9, "remove"), said(10).into(), q(15, "remove"), said(20).into(), said(30).into()].concat(), vec![Some(5), Some(5), Some(30)]),
+            ("all out at once", [q(5, "enqueue"), q(6, "enqueue"), q(9, "popAll"), said(10).into(), said(20).into()].concat(), vec![Some(5), Some(20)]),
+            ("out without in", [q(9, "dequeue"), said(10).into(), said(20).into()].concat(), vec![None, Some(20)]),
+            ("no readable time", [vec![queued("soon", "enqueue")], q(9, "dequeue"), said(10).into(), said(20).into()].concat(), vec![None, Some(20)]),
+            ("an unknown operation", [q(5, "later"), said(10).into(), said(20).into()].concat(), vec![Some(5), Some(20)]),
+            ("no operation", [q(5, ""), said(10).into()].concat(), vec![Some(5)]),
+            ("queued at a later time", [q(15, "enqueue"), said(10).into()].concat(), vec![Some(10)]),
+        ];
+        for (case, lines, want) in cases {
+            let (home, _) = claude_home("t-queued", Path::new("/w/q"), &lines);
+            let turns = run(&home, SID, &mut TurnCursor::default(), true);
+            assert_eq!(typed(&turns), want, "{case}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn a_held_turn_read_again_does_not_count_its_queue_twice() {
+        use std::io::Write;
+        let lines = [
+            user("2026-01-01T00:00:01Z", r#""first""#),
+            asst("2026-01-01T00:00:02Z", "m1", 1, "[]"),
+            queued("2026-01-01T00:00:05Z", "enqueue"),
+        ];
+        let (home, file) = claude_home("t-queued-held", Path::new("/w/h"), &lines);
+        let mut cur = TurnCursor::default();
+        for _ in 0..3 {
+            assert!(run(&home, SID, &mut cur, false).is_empty());
+            cur = serde_json::from_str(&serde_json::to_string(&cur).unwrap()).unwrap();
+        }
+        let more = [
+            queued("2026-01-01T00:00:09Z", "dequeue"),
+            user("2026-01-01T00:00:10Z", r#""queued""#),
+            asst("2026-01-01T00:00:11Z", "m2", 1, "[]"),
+            user("2026-01-01T00:00:20Z", r#""later""#),
+            asst("2026-01-01T00:00:21Z", "m3", 1, "[]"),
+        ];
+        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, "{}", more.join("\n")).unwrap();
+        assert_eq!(typed(&run(&home, SID, &mut cur, true)), [Some(1), Some(5), Some(20)]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_cursor_from_before_the_queue_was_kept_dates_a_delivered_message_as_unknown() {
+        use std::io::Write;
+        let (home, file) = claude_home("t-queued-old", Path::new("/w/o"), &[queued("2026-01-01T00:00:05Z", "enqueue")]);
+        let read = std::fs::metadata(&file).unwrap().len();
+        let old = serde_json::json!({ "offsets": { (file.to_str().unwrap()): read }, "seen": [] });
+        let mut cur: TurnCursor = serde_json::from_value(old).unwrap();
+        let more = [
+            queued("2026-01-01T00:00:09Z", "dequeue"),
+            user("2026-01-01T00:00:10Z", r#""queued""#),
+            asst("2026-01-01T00:00:11Z", "m1", 1, "[]"),
+        ];
+        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, "{}", more.join("\n")).unwrap();
+        assert_eq!(typed(&run(&home, SID, &mut cur, true)), [None]);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
