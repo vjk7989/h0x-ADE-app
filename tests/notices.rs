@@ -194,3 +194,26 @@ fn every_font_a_shipped_mod_brings_has_its_licence_in_the_notices() {
     assert!(fonts >= 4, "HyperOx 98's three fonts and the to-do list's");
     assert!(listed.contains(&"defaults/mods/todo/fonts/OFL-PatrickHand.txt"));
 }
+
+#[test]
+fn the_only_zbus_5_is_our_fixed_copy() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |path: &str| {
+        fs::read_to_string(root.join(path))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let lock = read("Cargo.lock");
+    let found: Vec<&str> = lock
+        .split("[[package]]")
+        .filter(|package| package.starts_with("\nname = \"zbus\"\nversion = \"5."))
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    // A package from a registry or a repository has a source line, a local one has none.
+    assert!(!found[0].contains("\nsource = "), "{}", found[0]);
+    // RUSTSEC-2026-0724; tests/dbus_unknown_header.rs shows the behaviour on Linux.
+    assert!(
+        read("vendor/zbus/src/message/field_code.rs").contains("#[serde(other)]\n    Unknown = "),
+        "vendor/zbus has lost the fix for unknown header fields"
+    );
+}

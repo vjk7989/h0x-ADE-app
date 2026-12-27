@@ -13,6 +13,7 @@ mod commands;
 mod control;
 mod core_bin;
 mod files;
+mod git_read;
 mod core_link;
 mod keys;
 mod launch;

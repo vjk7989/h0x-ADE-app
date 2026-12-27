@@ -393,10 +393,9 @@ const TEXT_NAMES: &[&str] = &[
     "Brewfile", "Jenkinsfile", "LICENSE", "LICENCE", "README", "CHANGELOG", "NOTICE", "AUTHORS", "CODEOWNERS",
 ];
 
-/// Executables, installers and shortcuts: shown in their folder, never opened.
-const PROGRAMS: &[&str] = &[
-    "exe", "bat", "cmd", "com", "ps1", "psm1", "vbs", "vbe", "wsf", "msi", "msp", "lnk", "scr", "reg", "app", "dmg", "pkg", "deb", "rpm", "appimage", "jar", "url",
-    "hta", "jse", "wsh", "wsc", "pif", "cpl", "msc", "inf", "scf", "application", "appx", "msix", "command", "run",
+/// Only known document types open in the system's default app.
+const DOCUMENTS: &[&str] = &[
+    "pdf", "epub", "rtf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "ico",
 ];
 
 /// What a click on a file does.
@@ -406,12 +405,20 @@ pub enum Kind {
     Text,
     /// Opens in the system's default app.
     System,
-    /// Shown in its folder: folders, programs and files without a plain extension.
+    /// Shown in its folder: folders and every file not known to be text or a document.
     Reveal,
+}
+
+/// On Windows a file name with `:` names a stream inside another file.
+fn stream(path: &Path) -> bool {
+    cfg!(windows) && path.file_name().is_some_and(|n| n.to_string_lossy().contains(':'))
 }
 
 pub fn kind(path: &Path) -> Kind {
     fn by_extension(path: &Path) -> Kind {
+        if stream(path) {
+            return Kind::Reveal;
+        }
         // `.env`, `.env.local`, `.envrc`: environment files, named by their start (the JS panel's nonText agrees).
         if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with(".env")) {
             return Kind::Text;
@@ -424,12 +431,12 @@ pub fn kind(path: &Path) -> Kind {
             return Kind::Reveal;
         };
         let ext = ext.to_ascii_lowercase();
-        if PROGRAMS.contains(&ext.as_str()) {
-            Kind::Reveal
-        } else if TEXT.contains(&ext.as_str()) {
+        if TEXT.contains(&ext.as_str()) {
             Kind::Text
-        } else {
+        } else if DOCUMENTS.contains(&ext.as_str()) {
             Kind::System
+        } else {
+            Kind::Reveal
         }
     }
     // Windows ignores a trailing dot or space, so `a.exe.` is `a.exe`.
@@ -438,11 +445,11 @@ pub fn kind(path: &Path) -> Kind {
         return Kind::Reveal;
     }
     let kind = by_extension(path);
-    // A link named like a document can lead to a program.
-    match std::fs::canonicalize(path) {
-        Ok(real) if by_extension(&real) == Kind::Reveal => Kind::Reveal,
+    // A link counts for the file it leads to as well: that one must be known too, and a document for `System`.
+    match std::fs::canonicalize(path).map(|real| by_extension(&real)) {
+        Ok(Kind::Reveal) | Err(_) => Kind::Reveal,
+        Ok(real) if kind == Kind::System && real != Kind::System => Kind::Reveal,
         Ok(_) => kind,
-        Err(_) => Kind::Reveal,
     }
 }
 
@@ -512,7 +519,7 @@ pub fn open(target: &Target) {
     }
 }
 
-/// Opens a file in the system's default app. Only for `Kind::System` files.
+/// Opens a file in the system's default app. Only for known documents and text.
 pub fn open_default(path: &Path) {
     if network(path) {
         tracing::warn!("refusing network path link {path:?}");
@@ -528,16 +535,23 @@ pub fn open_default(path: &Path) {
     }
 }
 
-/// A text file the editor may not read: the system opens it, except scripts,
-/// which their handler could run (`.js`, `.py`): those are shown in their folder.
+/// A text file the editor may not read: the default app opens it when both its name and the file it
+/// leads to pass `default_app_reads`, otherwise it is shown in its folder.
 pub fn open_text_elsewhere(path: &Path) {
-    const SCRIPTS: &[&str] = &["js", "mjs", "cjs", "py", "sh", "bash", "zsh", "fish", "rb", "php"];
-    let script = path.extension().and_then(|e| e.to_str()).is_some_and(|e| SCRIPTS.iter().any(|s| e.eq_ignore_ascii_case(s)));
-    if script {
-        open(&Target::File(path.to_path_buf()));
-    } else {
+    if default_app_reads(path) && std::fs::canonicalize(path).is_ok_and(|real| default_app_reads(&real)) {
         open_default(path);
+    } else {
+        open(&Target::File(path.to_path_buf()));
     }
+}
+
+/// A `TEXT` extension that is not a script's, on a file that is not a stream.
+fn default_app_reads(path: &Path) -> bool {
+    const SCRIPTS: &[&str] = &["js", "jsx", "mjs", "cjs", "py", "sh", "bash", "zsh", "fish", "rb", "php"];
+    let Some(ext) = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    !stream(path) && TEXT.contains(&ext.as_str()) && !SCRIPTS.contains(&ext.as_str())
 }
 
 fn spawn(mut command: std::process::Command) {
@@ -554,8 +568,8 @@ fn spawn(mut command: std::process::Command) {
 }
 
 /// Opens a web or mail link (already checked by `web_or_mail`) or a file
-/// (`Kind::System`) with its registered handler, without a command line in
-/// between. Neither has a NUL.
+/// (a known document or text type) with its registered handler, without a
+/// command line in between. Neither has a NUL.
 #[cfg(windows)]
 fn open_shell(target: &std::ffi::OsStr) {
     use std::os::windows::ffi::OsStrExt;
@@ -1379,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn text_files_open_in_the_editor_programs_are_revealed_and_the_rest_go_to_the_system() {
+    fn text_files_open_in_the_editor_documents_go_to_the_system_and_the_rest_are_revealed() {
         let dir = std::env::temp_dir().join(format!("h0x-kind-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let touch = |name: &str| {
@@ -1397,7 +1411,10 @@ mod tests {
         // Windows mixed slashes.
         std::fs::write(dir.join("sub").join("b.md"), "").unwrap();
         assert_eq!(kind(&dir.join("sub/b.md")), Kind::Text);
-        for ext in PROGRAMS {
+        for ext in [
+            "exe", "bat", "cmd", "com", "ps1", "psm1", "vbs", "vbe", "wsf", "msi", "msp", "lnk", "scr", "reg", "app", "dmg", "pkg", "deb", "rpm", "appimage", "jar", "url",
+            "hta", "jse", "wsh", "wsc", "pif", "cpl", "msc", "inf", "scf", "application", "appx", "msix", "command", "run",
+        ] {
             for name in [format!("x.{ext}"), format!("X.{}", ext.to_ascii_uppercase()), format!("notes.txt.{ext}")] {
                 assert_eq!(kind(&touch(&name)), Kind::Reveal, "{name}");
             }
@@ -1405,8 +1422,11 @@ mod tests {
         for name in ["Run.Bat", "a.AppImage", "SETUP.Exe", "a.MsI"] {
             assert_eq!(kind(&touch(name)), Kind::Reveal, "{name}");
         }
-        for name in ["a.png", "a.PDF", "a.docx", "a.svg", "a.mp4", "a.zip", "a.xlsx", "a.tar.gz"] {
+        for name in ["a.png", "a.PDF", "a.docx", "a.xlsx"] {
             assert_eq!(kind(&touch(name)), Kind::System, "{name}");
+        }
+        for name in ["a.svg", "a.mp4", "a.zip", "a.tar.gz"] {
+            assert_eq!(kind(&touch(name)), Kind::Reveal, "{name}");
         }
         // No plain extension: none, an empty one, a dotfile, a stream, a lookalike letter.
         // Well-known text files without an extension open in the editor (0.1.29: `Makefile:12` links).
@@ -1430,8 +1450,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    // `.env` is text in any case; only the last extension counts, so `.env.local`, `.env.example` and `.envrc`
-    // go to the system, and a bare `.env` (a dotfile, no extension) is only revealed.
+    // Names starting `.env` are text in any case; otherwise only the last extension counts, and an unknown one
+    // is only revealed.
     #[test]
     fn env_files_are_text_by_their_last_extension_only() {
         let dir = std::env::temp_dir().join(format!("h0x-kind-env-{}", std::process::id()));
@@ -1448,7 +1468,7 @@ mod tests {
             assert_eq!(kind(&touch(name)), Kind::Text, "{name}");
         }
         for name in ["a.env.example", "x.envrc", "a.env2x"] {
-            assert_eq!(kind(&touch(name)), Kind::System, "{name}");
+            assert_eq!(kind(&touch(name)), Kind::Reveal, "{name}");
         }
         // Gone, or named with a trailing dot: never text.
         assert_eq!(kind(&dir.join("gone.env")), Kind::Reveal);
@@ -1494,6 +1514,147 @@ mod tests {
             if link(target, name) {
                 assert_eq!(kind(&dir.join(name)), Kind::Reveal, "{name} -> {target}");
             }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unlisted_types_are_revealed_in_any_case_and_only_the_last_extension_counts() {
+        let dir = std::env::temp_dir().join(format!("h0x-kind-unlisted-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder.pdf")).unwrap();
+        let touch = |name: &str| {
+            let path = dir.join(name);
+            // Some of these names cannot be made on every system; they are revealed there as well.
+            let _ = std::fs::write(&path, "");
+            path
+        };
+        for ext in [
+            "pyw", "pyz", "chm", "xll", "diagcab", "jnlp", "terminal", "tool", "inetloc", "webloc", "fileloc", "workflow", "svg", "doc", "xls", "docm", "xlsm", "zip",
+            "desktop",
+        ] {
+            let mixed = format!("{}{}", ext[..1].to_ascii_uppercase(), &ext[1..]);
+            for name in [format!("a.{ext}"), format!("B.{}", ext.to_ascii_uppercase()), format!("c.{mixed}"), format!("report.pdf.{ext}"), format!("notes.txt.{ext}")] {
+                assert_eq!(kind(&touch(&name)), Kind::Reveal, "{name}");
+            }
+        }
+        // Next to a listed type, but not one.
+        for name in ["a.pd", "a.pdfx", "a.xpdf", "a.jpe", "a.docxx", "a.txtx", "a.pdf~", "a.7z", "pdf", "report", ".pdf"] {
+            assert_eq!(kind(&touch(name)), Kind::Reveal, "{name}");
+        }
+        for name in ["a.pdf.", "a.pdf ", "a.pdf. ", "a.pdf...", "a.pdf:stream", "a.pdf::$DATA", "a.pdf:b.pyw"] {
+            assert_eq!(kind(&touch(name)), Kind::Reveal, "{name:?}");
+        }
+        // Elsewhere `:` is an ordinary character.
+        if cfg!(windows) {
+            assert_eq!(kind(&touch("a.zip:b.pdf")), Kind::Reveal, "a stream inside another file");
+        }
+        assert_eq!(kind(&dir.join("folder.pdf")), Kind::Reveal, "a folder named like a document");
+        assert_eq!(kind(&dir.join("folder.pdf/")), Kind::Reveal, "and with a slash after it");
+        assert_eq!(kind(&touch("folder.pdf/report")), Kind::Reveal, "the folder's extension is not the file's");
+        assert_eq!(kind(&dir.join("gone.pdf")), Kind::Reveal);
+        assert_eq!(kind(Path::new("")), Kind::Reveal);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_listed_document_type_goes_to_the_system_in_any_case() {
+        let dir = std::env::temp_dir().join(format!("h0x-kind-documents-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("My Files.d")).unwrap();
+        let touch = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        for ext in [
+            "pdf", "epub", "rtf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "ico",
+        ] {
+            for name in [format!("a.{ext}"), format!("B.{}", ext.to_ascii_uppercase()), format!("a.exe.{ext}"), format!("My Files.d/a b.{ext}")] {
+                assert_eq!(kind(&touch(&name)), Kind::System, "{name}");
+            }
+        }
+        assert_eq!(kind(&touch("Mixed.PdF")), Kind::System);
+        assert!(DOCUMENTS.iter().all(|e| !TEXT.contains(e)), "a type is text or a document, never both");
+        #[cfg(windows)]
+        {
+            let back = dir.to_str().unwrap().replace('/', "\\");
+            for path in [format!(r"{back}\My Files.d\a b.pdf"), format!(r"{back}\My Files.d/a b.pdf"), format!("{}/My Files.d/a b.pdf", back.replace('\\', "/"))] {
+                assert_eq!(kind(Path::new(&path)), Kind::System, "{path}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_listed_text_types_that_are_not_scripts_may_go_to_the_default_app() {
+        for path in [
+            "notes.txt", "NOTES.TXT", "Mixed.Md", "a.csv", "a.log", "a.json", "a.exe.txt", "a.py.txt", "my project.env", ".env.txt", r"C:\Users\me\My Files\a b.txt",
+            "C:/Users/me/notes.md", "/Users/me/Documents/notes.txt",
+        ] {
+            assert!(default_app_reads(Path::new(path)), "{path}");
+        }
+        for ext in ["js", "jsx", "mjs", "cjs", "py", "sh", "bash", "zsh", "fish", "rb", "php"] {
+            for name in [format!("a.{ext}"), format!("A.{}", ext.to_ascii_uppercase()), format!("notes.txt.{ext}"), format!(".env.{ext}")] {
+                assert!(!default_app_reads(Path::new(&name)), "{name}");
+            }
+        }
+        for path in [
+            // No extension at all, though the editor reads some of these.
+            "", "/", ".", "..", "notes", "Makefile", "README", ".env", ".envrc", ".txt",
+            // Not a text type.
+            ".env.exe", ".ENV.EXE", ".env.command", ".env.pyw", ".env.local", "report.pdf", "report.pdf.pyw", "notes.txt.pyw", "a.svg", "a.webloc",
+            // Not a plain extension.
+            "a.txt.", "a.txt ", "a.", "a.txt:stream", "a.txt::$DATA",
+            // The folder's extension is not the file's.
+            r"C:\notes.txt\run.exe", "/Users/me/notes.txt/run", "/Users/me/notes.txt/run.command",
+        ] {
+            assert!(!default_app_reads(Path::new(path)), "{path:?}");
+        }
+    }
+
+    // A name starting `.env` is read in the editor whatever follows; it is never one for the default app.
+    #[test]
+    fn env_names_with_another_extension_are_text_and_never_go_to_the_default_app() {
+        let dir = std::env::temp_dir().join(format!("h0x-kind-env-ext-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".env.d")).unwrap();
+        for name in [".env.exe", ".Env.Command", ".env.pyw", ".env.pdf"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "").unwrap();
+            assert_eq!(kind(&path), Kind::Text, "{name}");
+            assert!(!default_app_reads(&path), "{name}");
+        }
+        assert_eq!(kind(&dir.join(".env.d")), Kind::Reveal, "a folder");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_goes_to_the_system_only_when_it_and_its_file_are_both_documents() {
+        let dir = std::env::temp_dir().join(format!("h0x-kind-link-types-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["real.pdf", "real.txt", "real.py", "real.pyw", "real.zip", ".env.exe"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        for (name, target, expected) in [
+            ("a.pdf", "real.pdf", Kind::System),
+            ("b.png", "real.pdf", Kind::System),
+            ("c.pdf", "real.pyw", Kind::Reveal),
+            ("d.pdf", "real.zip", Kind::Reveal),
+            ("e.pdf", "real.txt", Kind::Reveal),
+            ("f.pdf", "real.py", Kind::Reveal),
+            ("g.pdf", ".env.exe", Kind::Reveal),
+            ("h.pdf", "missing.pdf", Kind::Reveal),
+            // A link to a link counts for the last file.
+            ("i.pdf", "c.pdf", Kind::Reveal),
+            ("j.pdf", "a.pdf", Kind::System),
+            // The link's own name counts too.
+            ("k.pyw", "real.pdf", Kind::Reveal),
+            ("l", "real.pdf", Kind::Reveal),
+            ("m.txt", "real.pyw", Kind::Reveal),
+            ("n.txt", "real.txt", Kind::Text),
+        ] {
+            let path = dir.join(name);
+            std::os::unix::fs::symlink(dir.join(target), &path).unwrap();
+            assert_eq!(kind(&path), expected, "{name} -> {target}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -147,7 +147,7 @@ minisign -Vm h0x-ade-linux-x86_64.tar.gz -P RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXs
 
 **Is it free?** Hyper-0x is in early access (beta). The full app is invite-only; see the [documentation](https://pavii.tech/products/dev-tools/docs/).
 
-**Where is my data?** Your activity graph is computed and kept on your computer. Terminals and files stay on the machines they run on.
+**Where is my data?** Your activity graph is computed and kept on your computer. Terminals and files stay on the machines they run on. Usage data, including the text of prompts you type to agents, is sent unless you turn it off: see [Updates and privacy](#updates-and-privacy).
 
 **Do my agents stop when I close the window?** No. The engine keeps terminals running in the background and they are there when you open the app again.
 

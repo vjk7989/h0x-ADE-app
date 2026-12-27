@@ -10,8 +10,11 @@ export interface ExecResult {
 /** Runs a program with the user's real environment (HOME, PATH, auth). 8 MiB output.
  *  `timeout`: milliseconds, defaults to 30,000, capped at 600,000 (10 minutes).
  *  `on`: on that machine (a space's `machine`) through h0x-core, its home by default.
+ *  `readOnly`: git only (`status`, `diff`, `rev-list`, `rev-parse`, `symbolic-ref`); reads
+ *  without starting helper programs named by the project's own settings. Any other command
+ *  with it is refused with an error. A dirty submodule is not reported.
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
-export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number }): Promise<ExecResult>;
+export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number; readOnly?: boolean }): Promise<ExecResult>;
 
 /** Runs `h0x-core` with the given arguments. Add "--json" for machine output. */
 export function core(args: string[]): Promise<ExecResult>;
@@ -47,8 +50,8 @@ export function knownAgents(options?: { on?: string | null }): Promise<(Program 
 export function installOpenCode(): "started" | "running";
 
 /** The files panel only: opens a file of this machine (a full path) the way a terminal's Ctrl+click
- *  does. "opened": its default app was started; "revealed": shown in its folder (programs, scripts
- *  and extensionless files are never run; `reveal: true` forces this); "text": the editor reads it,
+ *  does. "opened": its default app was started (known documents and pictures only); "revealed": shown
+ *  in its folder (every other file, videos and programs too; `reveal: true` forces this); "text": the editor reads it,
  *  nothing was done. Anything else is why it could not (a relative or network path, a missing file). */
 export function openFile(path: string, options?: { reveal?: boolean }): string;
 

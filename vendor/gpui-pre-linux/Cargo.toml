@@ -98,14 +98,13 @@ optional = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.ashpd]
 version = "0.13"
+# HyperOx: without the unused "notification" and "trash" portals.
 features = [
     "async-io",
     "inhibit",
-    "notification",
     "open_uri",
     "file_chooser",
     "settings",
-    "trash",
 ]
 optional = true
 default-features = false
@@ -160,17 +159,7 @@ features = [
     "serde",
 ]
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.notify-rust]
-version = "4"
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.oo7]
-version = "0.6"
-features = [
-    "async-std",
-    "native_crypto",
-]
-default-features = false
-
+# HyperOx: no oo7 (no keyring storage) and no notify-rust (direct D-Bus calls).
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.open]
 version = "5.2.0"
 optional = true

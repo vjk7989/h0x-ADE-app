@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.1.53] - 2026-12-28
+
+Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.31, which asks before a remote answer goes to a program it does not know.
+
+### Changed
+
+- `Ctrl`+click (`Cmd`+click on a Mac) on a file opens documents and pictures of well-known types in their usual app and text files in the editor. Every other file, videos and archives included, is shown in its folder. The Files panel follows the same rule.
+- The Files, Changes and Spaces panels read a project with git without starting helper programs named in the project's own settings. Git LFS works as before. Changes inside a submodule no longer mark it as changed; a submodule on another commit still shows.
+
+### Fixed
+
+- Settings → Info now says correctly what stays on your computer and what is sent. Sharing works as before: it is on by default and you can turn it off there.
+- The app uses 24 fewer third-party libraries, and four withdrawn library versions are replaced. On Linux, a system message with parts the app does not know no longer ends its connection to the desktop.
+
 ## [0.1.52] - 2026-12-27
 
 A new name: HyperOx is now Hyper-0x ADE, by Buckleson. Also a clearer privacy page, a sharing switch that never looks back, and quieter updates. Bundles h0x-core 0.1.30.

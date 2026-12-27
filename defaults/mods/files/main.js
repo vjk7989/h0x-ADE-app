@@ -202,11 +202,11 @@ export default class Files extends View {
           if (!this.current(context)) return;
           await this.loadFolder(path, context);
         }
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, readOnly: true }).catch(() => null);
         const marks = {};
         if (top?.code === 0) {
-          // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
-          const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd, on }).catch(() => null);
+          // readOnly also writes nothing under .git: the folder watch would refresh again.
+          const status = await exec("git", ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd, on, readOnly: true }).catch(() => null);
           if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
             const xy = entry.slice(0, 2);
             marks[`${top.stdout.trim()}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
@@ -351,7 +351,7 @@ export default class Files extends View {
     const context = this.context, root = this.root, on = local ? null : this.on, full = /^(\/|[A-Za-z]:\/)/.test(path) ? path : `${root}/${path}`;
     cx.spawn(async cx => {
       try {
-        // A video or a program is never read as text: the system opens it (or shows it in its folder).
+        // Never read as text: the system opens a known document or picture, and shows any other file (a video, a program) in its folder.
         if (!on && !fresh && nonText(path)) {
           if (restoring) { this.opened = { full, how: "opened" }; cx.notify(); return; }
           const how = openFile(full);

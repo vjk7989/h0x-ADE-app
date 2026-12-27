@@ -2266,29 +2266,24 @@ fn changes_rows_open_and_close_their_diff_and_the_message_box_keeps_its_press(
 ) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    const READ: &str =
-        "git --no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false";
     let deep = format!(
         "{}/name-{}.rs",
         "very-long-folder".repeat(8),
         "x".repeat(60)
     );
     let status = format!(" M a.txt\0 M src/b.txt\0 M {deep}\0");
-    let keys = [
-        format!("{READ} status"),
-        format!("{READ} rev-parse --verify HEAD"),
-        format!("{READ} diff"),
-        format!("{READ} diff HEAD --no-ext-diff --no-textconv --no-color -- src/b.txt"),
-    ];
     let replies = [
         (
             "git rev-parse --show-toplevel",
             git_ok("/fixture/project\n"),
         ),
-        (keys[0].as_str(), git_ok(&status)),
-        (keys[1].as_str(), git_ok("abc\n")),
-        (keys[2].as_str(), git_ok("1\t2\ta.txt\0")),
-        (keys[3].as_str(), git_ok("@@ -1 +1 @@\n-old\n+new\n")),
+        ("git status", git_ok(&status)),
+        ("git rev-parse --verify HEAD", git_ok("abc\n")),
+        ("git diff", git_ok("1\t2\ta.txt\0")),
+        (
+            "git diff HEAD --no-ext-diff --no-textconv --no-color -- src/b.txt",
+            git_ok("@@ -1 +1 @@\n-old\n+new\n"),
+        ),
     ];
     let steps = [
         ("change-src/b.txt", "click"),
@@ -2311,6 +2306,13 @@ fn changes_rows_open_and_close_their_diff_and_the_message_box_keeps_its_press(
         execs.iter().filter(|a| a.ends_with("-- src/b.txt")).count(),
         1,
         "picked once, diffed once: {execs:?}"
+    );
+    // Nothing was committed, so every git call was a background read.
+    let options = calls.borrow().exec_options.clone();
+    assert_eq!(options.len(), execs.len());
+    assert!(
+        options.iter().all(|o| o["readOnly"] == json!(true)),
+        "{execs:?} {options:?}"
     );
     let unpicked = todo_element(&trees[0], "change-src/b.txt")[0].clone();
     assert!(
@@ -2342,6 +2344,135 @@ fn changes_rows_open_and_close_their_diff_and_the_message_box_keeps_its_press(
             && line.contains(".truncate"),
         "{line}"
     );
+}
+
+// The Commit button is the person's own act: plain git, with the project's hooks and filters.
+#[gpui::test]
+fn changes_commit_runs_plain_git_and_only_the_reads_around_it_are_read_only(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    write_probe(
+        &staged,
+        "mods/changes",
+        "export default class Probe extends Real { commit(cx) { this.message = ' fix it '; super.commit(cx); } }",
+    );
+    let replies = [
+        ("git rev-parse --show-toplevel", git_ok("/r\n")),
+        ("git rev-parse --verify HEAD", git_ok("abc\n")),
+        ("git status", git_ok(" M a.txt\0")),
+        ("git diff", git_ok("1\t2\ta.txt\0")),
+        ("git add", git_ok("")),
+        ("git commit", git_ok("")),
+    ];
+    let steps = [("commit", "click")];
+    let (trees, calls) = press(
+        cx,
+        &staged,
+        "probe",
+        fixture(true, props(), updates("current", "current")),
+        &replies,
+        &[],
+        &steps,
+    );
+    pressed(trees.last().unwrap(), &steps);
+    let c = calls.borrow();
+    assert_eq!(c.execs.len(), c.exec_options.len());
+    let (reads, writes): (Vec<_>, Vec<_>) = c
+        .execs
+        .iter()
+        .zip(&c.exec_options)
+        .partition(|(_, options)| options["readOnly"] == json!(true));
+    let writes: Vec<(String, &Value)> = writes
+        .into_iter()
+        .map(|(args, options)| (args.join(" "), &options["cwd"]))
+        .collect();
+    let root = json!("/r");
+    assert_eq!(
+        writes,
+        [
+            ("git add -A".to_owned(), &root),
+            ("git commit -m fix it".to_owned(), &root)
+        ]
+    );
+    assert!(
+        reads.iter().filter(|(args, _)| args[1] == "status").count() >= 2,
+        "read before and after: {reads:?}"
+    );
+}
+
+#[gpui::test]
+fn files_and_spaces_panels_ask_git_only_with_read_only(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [
+        (
+            "git rev-parse --path-format=absolute --show-toplevel",
+            git_ok("/fixture/project\n"),
+        ),
+        (
+            "git rev-parse --path-format=absolute --git-common-dir",
+            git_ok("/fixture/project/.git\n"),
+        ),
+        ("git symbolic-ref", git_ok("refs/heads/main\n")),
+        ("git rev-list", git_ok("1\t2\n")),
+    ];
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert(
+        "spaces".into(),
+        json!([
+            space("s1", "Local", Value::Null, true),
+            space("s2", "Remote", json!("remote"), false)
+        ]),
+    );
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls
+        .borrow_mut()
+        .replies
+        .extend(replies.map(|(k, v)| (k.to_owned(), v)));
+    let policy_spaces = policy(&staged, module(values, calls.clone()));
+    // The list first looks at its spaces' git half a second after it starts.
+    drive(cx, &staged, "mods/spaces", policy_spaces, &[], 600);
+    let c = calls.borrow();
+    assert!(c.unexpected.is_empty(), "{:?}", c.unexpected);
+    assert_eq!(c.execs.len(), c.exec_options.len());
+    for on in [Value::Null, json!("remote")] {
+        for sub in ["rev-parse", "symbolic-ref", "rev-list"] {
+            assert!(
+                c.execs
+                    .iter()
+                    .zip(&c.exec_options)
+                    .any(|(args, options)| args[1] == sub && options["on"] == on),
+                "{sub} on {on}: {:?} {:?}",
+                c.execs,
+                c.exec_options
+            );
+        }
+    }
+    for (args, options) in c.execs.iter().zip(&c.exec_options) {
+        assert_eq!(options["readOnly"], json!(true), "{args:?}");
+    }
+
+    for on in [Value::Null, json!("remote")] {
+        let disk = files_disk(&[]);
+        let mut values = files_values(idle_agent());
+        values.insert("layout".into(), panel_layout(false, "files"));
+        values.get_mut("spaces").unwrap()[0]["machine"] = on.clone();
+        let policy = files_policy(&staged, values, &disk);
+        drive(cx, &staged, "mods/files", policy, &[], 150);
+        let disk = disk.borrow();
+        let git: Vec<_> = disk.execs.iter().filter(|e| e.0 == "git").collect();
+        for sub in ["rev-parse", "status"] {
+            assert!(
+                git.iter().any(|e| e.1[0] == sub && e.2["on"] == on),
+                "{sub} on {on}: {git:?}"
+            );
+        }
+        for call in git {
+            assert_eq!(call.2["readOnly"], json!(true), "{call:?}");
+        }
+    }
 }
 
 // ---- todo ----
