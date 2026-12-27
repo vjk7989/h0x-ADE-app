@@ -1914,7 +1914,7 @@ export default class Settings extends View {
       .child(h_flex().w_full().items_stretch()
         .child(cell("About", false, false,
           div().text_size(13.5).line_height("20px").text_color(t.foreground).child("The desktop workspace for AI coding agents."),
-          div().mt(6).text_size(12.5).line_height("19px").text_color(t.muted).child("A secure space to build with AI coding agents. Your code and your conversations stay on your own machine."),
+          div().mt(6).text_size(12.5).line_height("19px").text_color(t.muted).child("A secure space to build with AI coding agents. Agent replies, terminal output and files are not collected. Usage data, including the text of prompts you type, is sent unless you turn sharing off. Failure reports are always sent."),
           div().mt(8).child(link("st-info-learn", "https://pavii.tech", "Learn more"))))
         .child(cell("Resources", true, false,
           v_flex().w_full()

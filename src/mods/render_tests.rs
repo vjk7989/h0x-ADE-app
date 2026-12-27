@@ -137,6 +137,8 @@ pub(super) struct Calls {
     pub(super) cores: Vec<Vec<String>>,
     /// `exec` calls (program, then its arguments) while replies are scripted; they answer like `core`.
     pub(super) execs: Vec<Vec<String>>,
+    /// The options of each call in `execs`.
+    pub(super) exec_options: Vec<Value>,
     pub(super) writes: Vec<(String, String)>,
     /// Paths passed to `removeAppFile`, and the files a script of writes and removes leaves behind.
     pub(super) removes: Vec<String>,
@@ -284,6 +286,12 @@ pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Call
                 return Ok(std::future::ready(Err(HostError::new(message))));
             }
             let scripted = scripted(&calls, name, &first, a.get(1).map(from_host));
+            {
+                let mut c = calls.borrow_mut();
+                if c.exec_options.len() < c.execs.len() {
+                    c.exec_options.push(a.get(2).map(from_host).unwrap_or(Value::Null));
+                }
+            }
             let reply = match name {
                 _ if scripted.is_some() => scripted,
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/app/programs.json" || first == "/fixture/.ssh/config" || first == "/fixture/.config/h0x-core/config.toml" => Some(Value::Null),
@@ -2361,7 +2369,7 @@ fn settings_info_shows_the_product_makers_and_versions_with_no_source_links(cx: 
             "Agentic development environment",
             "The desktop workspace for AI coding agents.",
             "A secure space to build with AI coding agents.",
-            "conversations stay on your own machine.",
+            "Agent replies, terminal output and files are not collected. Usage data, including the text of prompts you type, is sent unless you turn sharing off. Failure reports are always sent.",
             "Learn more",
             "Installation guide",
             "Documentation",
@@ -2383,6 +2391,29 @@ fn settings_info_shows_the_product_makers_and_versions_with_no_source_links(cx: 
             assert!(tree.contains(id), "{core}: {id} is on the page: {tree}");
         }
         assert!(!tree.to_ascii_lowercase().contains("github"), "{core}: no source-repo links remain: {tree}");
+    }
+}
+
+// The Info page's earlier sentence is in none of the texts that ship (this file is left out: it names what is gone).
+#[test]
+fn the_earlier_info_sentence_is_gone_from_defaults_docs_and_the_app_source() {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { walk(&path, out) } else { out.push(path) }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![root.join("README.md")];
+    for folder in ["defaults", "docs", "src"] {
+        walk(&root.join(folder), &mut files);
+    }
+    assert!(files.iter().any(|p| p.ends_with("defaults/frame/settings/main.js")), "{files:?}");
+    for path in files.iter().filter(|p| !p.ends_with("render_tests.rs")) {
+        let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).to_ascii_lowercase();
+        for gone in ["conversations stay on your", "stay on your own machine"] {
+            assert!(!text.contains(gone), "{}: {gone}", path.display());
+        }
     }
 }
 
@@ -4657,23 +4688,26 @@ fn worktree_remove_sends_one_path_argument_and_shows_a_submodule_refusal(cx: &mu
 fn changes_panel_diffs_never_run_external_diff_textconv_or_fsmonitor(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    const READ: &str = "git --no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false";
     // With a HEAD one numstat diff; on an unborn branch the staged and unstaged ones.
     for (head, numstats) in [(git_ok("abc\n"), 1), (json!({"code":128, "stdout":"", "stderr":"fatal: no HEAD"}), 2)] {
         let (tree, calls) = describe_scripted(cx, &staged, "mods/changes", props(), &[
             ("git rev-parse --show-toplevel", git_ok("/r\n")),
-            (format!("{READ} status").as_str(), git_ok(" M a.txt\0")),
-            (format!("{READ} rev-parse --verify HEAD").as_str(), head.clone()),
-            (format!("{READ} diff").as_str(), git_ok("1\t2\ta.txt\0")),
+            ("git status", git_ok(" M a.txt\0")),
+            ("git rev-parse --verify HEAD", head.clone()),
+            ("git diff", git_ok("1\t2\ta.txt\0")),
         ]);
         let c = calls.borrow();
         assert!(tree.contains("a.txt"), "{tree}");
         let diffs: Vec<&Vec<String>> = c.execs.iter().filter(|a| a.iter().any(|x| x == "diff")).collect();
         assert_eq!(diffs.iter().filter(|a| a.iter().any(|x| x == "--numstat")).count(), numstats, "{head}: {:?}", c.execs);
+        // `readOnly` puts the options before the subcommand (no fsmonitor command, no filters): `git_read`'s tests.
+        assert!(c.execs.len() >= 3 + numstats && c.execs.len() == c.exec_options.len(), "{:?}", c.execs);
+        for (args, options) in c.execs.iter().zip(&c.exec_options) {
+            assert_eq!(options["readOnly"], json!(true), "{args:?}");
+        }
         for args in &diffs {
             let diff = args.iter().position(|x| x == "diff").unwrap();
-            let before = &args[..diff];
-            assert!(before.windows(2).any(|w| w == ["-c", "core.fsmonitor=false"]), "{args:?}");
+            assert_eq!(args[..diff], ["git"], "{args:?}");
             assert!(args[diff..].iter().any(|x| x == "--no-ext-diff") && args[diff..].iter().any(|x| x == "--no-textconv"), "{args:?}");
         }
     }

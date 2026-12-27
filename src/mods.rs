@@ -1004,7 +1004,7 @@ fn opt_str(v: Option<&HostValue>, key: &str) -> Option<String> {
 
 const EXEC_LIMIT: Duration = Duration::from_secs(30);
 const EXEC_MAX: Duration = Duration::from_secs(600);
-const EXEC_OUTPUT: u64 = 8 << 20;
+pub(crate) const EXEC_OUTPUT: u64 = 8 << 20;
 
 fn exec_limit(options: Option<&HostValue>) -> Result<Duration, HostError> {
     match options.and_then(|o| o.get("timeout")) {
@@ -1272,12 +1272,17 @@ fn read_remote_with(path: &str, mut run: impl FnMut(&str, &[String]) -> Result<(
     Ok(Some(String::from_utf8_lossy(&out).into_owned()))
 }
 
-fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Option<String>, limit: Duration) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Option<String>, limit: Duration, read_only: bool) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
     let (tx, rx) = async_channel::bounded(1);
     let run = move || {
-        let r = match on {
-            Some(m) => run_remote_with_limit(&m, &command, &args, cwd, limit).map(|(c, o, e)| (c, String::from_utf8_lossy(&o).into_owned(), String::from_utf8_lossy(&e).into_owned())),
-            None => run_blocking(&command, &args, cwd, limit),
+        let once = |args: &[String]| match &on {
+            Some(m) => run_remote_with_limit(m, &command, args, cwd.clone(), limit).map(|(c, o, e)| (c, String::from_utf8_lossy(&o).into_owned(), String::from_utf8_lossy(&e).into_owned())),
+            None => run_blocking(&command, args, cwd.clone(), limit),
+        };
+        let r = match read_only {
+            false => once(&args),
+            true if command == "git" => crate::git_read::run(&args, once),
+            true => Err(format!("readOnly is for git only, not {command}")),
         };
         let _ = tx.send_blocking(r);
     };
@@ -1406,7 +1411,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .declarations(DECLARATIONS)
         .async_function("exec", |a| {
             let command = a.string(0)?.to_owned();
-            Ok(exec_future(command, strings(a.get(1)), opt_str(a.get(2), "cwd"), opt_str(a.get(2), "on"), exec_limit(a.get(2))?))
+            let read_only = matches!(a.get(2).and_then(|o| o.get("readOnly")), Some(HostValue::Bool(true)));
+            Ok(exec_future(command, strings(a.get(1)), opt_str(a.get(2), "cwd"), opt_str(a.get(2), "on"), exec_limit(a.get(2))?, read_only))
         })
         .async_function("readTextFile", |a| {
             let path = a.string(0)?.to_owned();
@@ -1425,7 +1431,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .async_function("core", |a| {
             let args = strings(a.get(0));
             pairing_gate(&args, crate::auth::signed_in())?;
-            Ok(exec_future("h0x-core".into(), args, None, None, EXEC_LIMIT))
+            Ok(exec_future("h0x-core".into(), args, None, None, EXEC_LIMIT, false))
         })
         .async_function("rpc", |a| {
             let params = a.get(1).map_or(Value::Null, from_host);
@@ -2317,13 +2323,35 @@ mod tests {
     #[cfg(unix)]
     #[gpui::test]
     async fn exec_returns_real_output_and_errors_under_the_test_scheduler(_cx: &mut gpui::TestAppContext) {
-        let result = exec_future("sh".into(), vec!["-c".into(), "printf out; printf err >&2; exit 7".into()], None, None, EXEC_LIMIT).await.unwrap();
+        let result = exec_future("sh".into(), vec!["-c".into(), "printf out; printf err >&2; exit 7".into()], None, None, EXEC_LIMIT, false).await.unwrap();
         assert!(matches!(result.get("code"), Some(HostValue::Number(7.0))));
         assert!(matches!(result.get("stdout"), Some(HostValue::Str(s)) if s == "out"));
         assert!(matches!(result.get("stderr"), Some(HostValue::Str(s)) if s == "err"));
-        assert!(exec_future("herdr_test_missing_command_638".into(), vec![], None, None, EXEC_LIMIT).await.is_err());
-        let error = exec_future("sh".into(), vec!["-c".into(), "sleep 0.15; printf late".into()], None, None, Duration::from_millis(30)).await.unwrap_err();
+        assert!(exec_future("herdr_test_missing_command_638".into(), vec![], None, None, EXEC_LIMIT, false).await.is_err());
+        let error = exec_future("sh".into(), vec!["-c".into(), "sleep 0.15; printf late".into()], None, None, Duration::from_millis(30), false).await.unwrap_err();
         assert!(error.to_string().contains("0.03 s"), "{error}");
+    }
+
+    // Refused before anything starts, here and for another machine.
+    #[gpui::test]
+    async fn read_only_exec_refuses_other_programs_and_other_git_commands(_cx: &mut gpui::TestAppContext) {
+        let refused: [(&str, &[&str]); 8] = [
+            ("sh", &["-c", "exit 0"]),
+            ("", &[]),
+            ("Git", &["status"]),
+            ("git.exe", &["status"]),
+            (r"C:\Program Files\Git\cmd\git.exe", &["status"]),
+            ("git", &[]),
+            ("git", &["commit", "-m", "x"]),
+            ("git", &["-C", "/r", "status"]),
+        ];
+        for (command, args) in refused {
+            for on in [None, Some("no-such-machine".to_owned())] {
+                let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                let error = exec_future(command.into(), args.clone(), None, on.clone(), EXEC_LIMIT, true).await.unwrap_err();
+                assert!(error.to_string().contains("readOnly"), "{command:?} {args:?} {on:?}: {error}");
+            }
+        }
     }
 
     #[test]

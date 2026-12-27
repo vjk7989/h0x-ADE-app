@@ -195,12 +195,18 @@ pub async fn next_change(path: String) -> Result<Vec<String>, String> {
 mod linux {
     use super::*;
 
-    /// Hardened like the panels' git calls: no index lock, and no repo-configured fsmonitor command.
-    pub(super) const LS_FILES_ARGS: [&str; 9] = ["--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
+    const LS_FILES_ARGS: [&str; 6] = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
+
+    /// Run like the panels' background reads.
+    pub(super) fn ls_files(root: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(root).args(crate::git_read::BASE).args(LS_FILES_ARGS);
+        command
+    }
 
     /// Git supplies its own ignore semantics, including global and nested rules.
     fn ignored_directories(root: &Path) -> HashSet<PathBuf> {
-        let Ok(output) = std::process::Command::new("git").arg("-C").arg(root).args(LS_FILES_ARGS).output() else {
+        let Ok(output) = ls_files(root).output() else {
             return HashSet::new();
         };
         if !output.status.success() {
@@ -1086,8 +1092,9 @@ mod tests {
 mod ls_files_tests {
     #[test]
     fn ls_files_runs_hardened() {
-        let args = super::linux::LS_FILES_ARGS;
-        assert_eq!(&args[..3], ["--no-optional-locks", "-c", "core.fsmonitor=false"]);
-        assert!(args[3..].contains(&"ls-files"));
+        let command = super::linux::ls_files(std::path::Path::new("/r"));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(&args[..5], ["-C", "/r", "--no-optional-locks", "-c", "core.fsmonitor=false"]);
+        assert!(args[5..].iter().any(|a| *a == "ls-files"));
     }
 }
