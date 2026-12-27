@@ -34,11 +34,30 @@ function violet(t) {
 // The pixel line at the pointer: 4 px squares along its path. LIFE plus a tick stays under 0.7 s.
 const CELL = 4, LIFE = 660, TICK = 34, MOST = 150;
 
-function laySquare(cells, gx, gy, t) {
+function laySquare(cells, gx, gy, t, path) {
   const key = `${gx},${gy}`, old = cells.get(key);
   cells.delete(key);
-  cells.set(key, { x: gx * CELL, y: gy * CELL, t: old && old.t > t ? old.t : t });
+  cells.set(key, { x: gx * CELL, y: gy * CELL, t: old && old.t > t ? old.t : t, path: path || old?.path });
   if (cells.size > MOST) cells.delete(cells.keys().next().value);
+}
+
+// One more square of the path. `recent` holds the stroke's last five, as [gx, gy, laid by this stroke].
+function layStep(cells, recent, gx, gy, now) {
+  const key = `${gx},${gy}`, own = !cells.get(key)?.path, last = recent.at(-1), before = recent.at(-2);
+  laySquare(cells, gx, gy, now, true);
+  if (last && last[0] === gx && last[1] === gy) return;
+  // No corners, so a slanted path is no wider: when the squares on both sides of one touch, it goes.
+  if (before && last[2] && Math.abs(before[0] - gx) === 1 && Math.abs(before[1] - gy) === 1) {
+    cells.delete(`${last[0]},${last[1]}`);
+    recent.pop();
+  }
+  recent.push([gx, gy, own]);
+  if (recent.length > 5) recent.shift();
+  if (recent.length < 5) return;
+  // A few stray squares, only where the path is straight: below a row or right of a column, so it stays within 8 px.
+  const row = recent.every((s) => s[1] === recent[0][1]), col = recent.every((s) => s[0] === recent[0][0]);
+  const [mx, my] = recent[2], sx = col ? mx + 1 : mx, sy = row ? my + 1 : my;
+  if ((row || col) && (mx * 7 + my * 13) % 9 === 0 && cells.has(`${mx},${my}`) && !cells.get(`${sx},${sy}`)?.path) laySquare(cells, sx, sy, now - 250);
 }
 
 // Lays squares from the last point to (x, y). After a silence it starts afresh: the pointer may have left the window.
@@ -52,15 +71,14 @@ function layTrail(trail, x, y, now) {
   const quiet = trail.from ? now - trail.from.t : -1;
   const from = quiet >= 0 && quiet < 200 ? trail.from : { x, y };
   const steps = Math.max(1, Math.ceil(Math.hypot(x - from.x, y - from.y) / CELL));
-  // A few stray squares sit beside the path, on one side only, so it stays within 8 px.
-  const flat = Math.abs(x - from.x) >= Math.abs(y - from.y);
+  // A jump too long to lay whole leaves a gap: its end is a stroke of its own.
+  const recent = (steps <= MOST && from.recent) || [];
   for (let i = Math.max(1, steps - MOST + 1); i <= steps; i++) {
     const gx = Math.floor((from.x + ((x - from.x) * i) / steps) / CELL);
     const gy = Math.floor((from.y + ((y - from.y) * i) / steps) / CELL);
-    laySquare(trail.cells, gx, gy, now);
-    if ((gx * 7 + gy * 13) % 9 === 0) laySquare(trail.cells, flat ? gx : gx + 1, flat ? gy + 1 : gy, now - 250);
+    layStep(trail.cells, recent, gx, gy, now);
   }
-  trail.from = { x, y, t: now };
+  trail.from = { x, y, t: now, recent };
 }
 
 function pruneTrail(trail, now) {

@@ -19,6 +19,8 @@ pub struct Trail {
     cells: HashMap<(i32, i32), (Instant, f32)>,
     /// Where the pointer was, until it left the window.
     last: Option<(f32, f32)>,
+    /// The newest squares of the path itself, five at most, oldest first.
+    path: Vec<(i32, i32)>,
 }
 
 /// One line, shared by the layers that paint it.
@@ -40,19 +42,43 @@ fn shows(cell: (i32, i32), strength: f32, age: Duration) -> f32 {
 }
 
 impl Trail {
-    /// The pointer is at `to`: lays squares from where it was, with a few fainter ones on one side.
+    /// The pointer is at `to`: lays squares from where it was, with a few fainter ones beside straight stretches.
     fn lay(&mut self, to: (f32, f32), now: Instant) {
         let from = self.last.replace(to).unwrap_or(to);
         let (dx, dy) = (to.0 - from.0, to.1 - from.1);
         // A step every 2 px leaves no gap.
         let steps = ((dx.hypot(dy) / 2.0).ceil() as usize).clamp(1, MOST);
-        let (side_x, side_y) = if dx.abs() >= dy.abs() { (0, 1) } else { (1, 0) };
         for i in 1..=steps {
             let t = i as f32 / steps as f32;
-            let (x, y) = (((from.0 + dx * t) / CELL).floor() as i32, ((from.1 + dy * t) / CELL).floor() as i32);
-            self.cells.insert((x, y), (now, 1.0));
-            if noise((x, y)) > 0.72 {
-                self.cells.entry((x.saturating_add(side_x), y.saturating_add(side_y))).or_insert((now, 0.5));
+            let cell = (((from.0 + dx * t) / CELL).floor() as i32, ((from.1 + dy * t) / CELL).floor() as i32);
+            self.cells.insert(cell, (now, 1.0));
+            if self.path.last() != Some(&cell) {
+                self.extend(cell, now);
+            }
+        }
+    }
+
+    /// A new square of the path. It keeps the line at most two squares across: no corner squares, and a fainter one only
+    /// beside a straight stretch.
+    fn extend(&mut self, cell: (i32, i32), now: Instant) {
+        // Squares that touch at a corner need no third one between them.
+        if let Some(&[before, corner]) = self.path.last_chunk()
+            && before.0.abs_diff(cell.0) == 1
+            && before.1.abs_diff(cell.1) == 1
+        {
+            self.cells.remove(&corner);
+            self.path.pop();
+        }
+        self.path.push(cell);
+        if self.path.len() > 5 {
+            self.path.remove(0);
+        }
+        if let [first, _, middle, _, _] = self.path[..] {
+            let row = self.path.iter().all(|square| square.1 == first.1);
+            let column = self.path.iter().all(|square| square.0 == first.0);
+            if (row || column) && noise(middle) > 0.72 {
+                let beside = if row { (middle.0, middle.1.saturating_add(1)) } else { (middle.0.saturating_add(1), middle.1) };
+                self.cells.entry(beside).or_insert((now, 0.5));
             }
         }
     }
@@ -60,6 +86,7 @@ impl Trail {
     /// The pointer left the window: the next move starts a new path.
     fn leave(&mut self) {
         self.last = None;
+        self.path.clear();
     }
 
     /// Drops the squares that are gone; whether any is left.
