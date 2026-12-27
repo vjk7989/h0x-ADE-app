@@ -9,6 +9,9 @@ all-features = true
 [advisories]
 # Unmaintained crates warn; known vulnerabilities fail.
 unmaintained = "workspace"
+# cargo-deny does not look at our own copy of zbus: zbus 5.19.0 in vendor/zbus
+# carries the fix of RUSTSEC-2026-0724, proven by tests/dbus_unknown_header.rs.
+# Drop both when nothing needs zbus 5 any more.
 ignore = [
     # rsa (Marvin timing attack) comes in through the mods' WebCrypto (the
     # quickjs-jit-stdlib crypto module); no fixed release exists. Revisit when

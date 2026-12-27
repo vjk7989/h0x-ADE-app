@@ -70,9 +70,8 @@ smol = { workspace = true }
 strum = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+# HyperOx: no oo7 (no keyring storage) and no notify-rust (direct D-Bus calls).
 calloop = "0.14.3"
-notify-rust = { workspace = true }
 raw-window-handle = { workspace = true }
 ashpd = { workspace = true, optional = true }
 filedescriptor = { version = "0.8.2", optional = true }

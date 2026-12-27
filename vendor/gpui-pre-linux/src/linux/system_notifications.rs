@@ -1,5 +1,6 @@
-//! System notifications over the XDG notifications D-Bus interface, via
-//! `notify-rust`.
+//! System notifications over the XDG notifications D-Bus interface.
+//!
+//! HyperOx: calls the interface directly over `ashpd`'s zbus, without `notify-rust`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -14,6 +15,10 @@ use gpui::{
 /// The XDG action key invoked when the user activates the notification body
 /// rather than a specific action button.
 const DEFAULT_ACTION: &str = "default";
+
+/// Both the well-known bus name and the interface of the notification service.
+const SERVICE: &str = "org.freedesktop.Notifications";
+const OBJECT_PATH: &str = "/org/freedesktop/Notifications";
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 
@@ -36,60 +41,48 @@ impl SystemNotificationState {
     }
 
     pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
-        let mut builder = notify_rust::Notification::new();
-        if let Some(app_name) = app_name {
-            builder.appname(app_name);
-        }
-        builder
-            .summary(&notification.title)
-            .body(&notification.body)
-            .action(DEFAULT_ACTION, DEFAULT_ACTION);
-        let mut action_ids = HashMap::new();
-        for (index, action) in notification.actions.iter().enumerate() {
-            let transport_id = format!("gpui-action-{index}");
-            builder.action(&transport_id, &action.label);
-            action_ids.insert(transport_id, action.id.clone());
-        }
-        let built = builder.finalize();
-
+        let request = NotifyRequest::new(app_name, &notification);
         let sender = self.response_sender.clone();
-        let tag = notification.tag.clone();
-        // `show` connects to the session bus and `wait_for_action` blocks
-        // until the notification closes, so both run off the UI thread.
-        let spawn_result = std::thread::Builder::new()
-            .name("system-notification".to_string())
-            .spawn(move || match built.show() {
-                Ok(handle) => handle.wait_for_action(|action| {
-                    let action_id = match action {
-                        // Sent by `notify-rust` when the notification closes
-                        // without being activated.
-                        "__closed" => return,
-                        transport_id => {
-                            let Some(action_id) = response_action_id(transport_id, &action_ids)
-                            else {
-                                log::warn!(
-                                    "system notification returned unknown action {transport_id:?}"
-                                );
-                                return;
-                            };
-                            action_id
+        let tag = notification.tag;
+        // Connecting to the session bus and waiting for the notification to
+        // close both block, so they run off the UI thread.
+        #[cfg(any(feature = "wayland", feature = "x11"))]
+        {
+            let spawn_result = std::thread::Builder::new()
+                .name("system-notification".to_string())
+                .spawn(move || {
+                    let invoked = ashpd::zbus::block_on(async {
+                        let connection = ashpd::zbus::Connection::session().await?;
+                        notify_and_wait(&connection, &request).await
+                    });
+                    let transport_id = match invoked {
+                        Ok(Some(transport_id)) => transport_id,
+                        // Closed without being activated.
+                        Ok(None) => return,
+                        Err(error) => {
+                            log::warn!("failed to show system notification: {error}");
+                            return;
                         }
+                    };
+                    let Some(action_id) = response_action_id(&transport_id, &request.action_ids)
+                    else {
+                        log::warn!("system notification returned unknown action {transport_id:?}");
+                        return;
                     };
                     sender
                         .unbounded_send(SystemNotificationResponse { tag, action_id })
                         .ok();
-                }),
-                Err(error) => log::warn!("failed to show system notification: {error}"),
-            });
-        if let Err(error) = spawn_result {
-            log::warn!("failed to spawn system notification thread: {error}");
+                });
+            if let Err(error) = spawn_result {
+                log::warn!("failed to spawn system notification thread: {error}");
+            }
         }
     }
 
     pub(crate) fn dismiss(&self, _tag: &str) {
         // The XDG notifications protocol only allows closing via the
-        // server-assigned id on a live handle, which `wait_for_action`
-        // consumes; stale notifications simply age out of the shade.
+        // server-assigned id, which stays on the thread waiting for the
+        // response; stale notifications simply age out of the shade.
     }
 
     pub(crate) fn on_response(
@@ -116,6 +109,106 @@ impl SystemNotificationState {
             }));
         }
     }
+}
+
+/// The arguments of `Notify` that come from a [`SystemNotification`].
+struct NotifyRequest {
+    app_name: String,
+    summary: String,
+    body: String,
+    /// Alternating action keys and labels, the default action first.
+    actions: Vec<String>,
+    /// The caller's action id for each action key other than the default.
+    action_ids: HashMap<String, SharedString>,
+}
+
+impl NotifyRequest {
+    fn new(app_name: Option<&str>, notification: &SystemNotification) -> Self {
+        let app_name = match app_name {
+            Some(app_name) => app_name.to_string(),
+            None => std::env::current_exe()
+                .ok()
+                .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+                .unwrap_or_default(),
+        };
+        let mut actions = vec![DEFAULT_ACTION.to_string(), DEFAULT_ACTION.to_string()];
+        let mut action_ids = HashMap::new();
+        for (index, action) in notification.actions.iter().enumerate() {
+            let transport_id = format!("gpui-action-{index}");
+            actions.push(transport_id.clone());
+            actions.push(action.label.to_string());
+            action_ids.insert(transport_id, action.id.clone());
+        }
+        Self {
+            app_name,
+            summary: notification.title.to_string(),
+            body: notification.body.to_string(),
+            actions,
+            action_ids,
+        }
+    }
+}
+
+/// Shows a notification and waits until it is answered or closed.
+///
+/// Returns the invoked action key, or `None` if the notification closed without
+/// one or the connection ended.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+async fn notify_and_wait(
+    connection: &ashpd::zbus::Connection,
+    request: &NotifyRequest,
+) -> ashpd::zbus::Result<Option<String>> {
+    use ashpd::zbus::{MatchRule, MessageStream, message, zvariant::Value};
+
+    // Subscribe before `Notify`, so that a fast response is not lost.
+    let rule = MatchRule::builder()
+        .msg_type(message::Type::Signal)
+        .interface(SERVICE)?
+        .build();
+    let mut signals = MessageStream::for_match_rule(rule, connection, None).await?;
+
+    let id: u32 = connection
+        .call_method(
+            Some(SERVICE),
+            OBJECT_PATH,
+            Some(SERVICE),
+            "Notify",
+            &(
+                request.app_name.as_str(),
+                0u32, // replaces no notification
+                "",   // no icon
+                request.summary.as_str(),
+                request.body.as_str(),
+                &request.actions,
+                HashMap::<&str, Value<'_>>::new(), // no hints
+                -1i32,                             // the server's default timeout
+            ),
+        )
+        .await?
+        .body()
+        .deserialize()?;
+
+    // The stream ends after an error when the connection does.
+    while let Some(Ok(signal)) = signals.next().await {
+        match signal.header().member().map(|member| member.as_str()) {
+            Some("ActionInvoked") => {
+                if let Ok((signal_id, action)) = signal.body().deserialize::<(u32, String)>()
+                    && signal_id == id
+                {
+                    return Ok(Some(action));
+                }
+            }
+            Some("NotificationClosed") => {
+                if let Ok((signal_id, _reason)) = signal.body().deserialize::<(u32, u32)>()
+                    && signal_id == id
+                {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 fn response_action_id(

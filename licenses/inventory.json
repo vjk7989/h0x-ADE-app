@@ -29,6 +29,7 @@
     "vendor/quickjs-jit-runtime/Cargo.toml",
     "vendor/quickjs-jit-runtime/LICENSE",
     "vendor/taffy/Cargo.toml",
+    "vendor/zbus/Cargo.toml",
     "about.toml",
     "scripts/notices.ts",
     "scripts/notices.hbs",
@@ -72,6 +73,13 @@
       "source": "https://github.com/DioxusLabs/taffy/tree/v0.13.0",
       "files": [
         "vendor/taffy/LICENSE"
+      ]
+    },
+    {
+      "name": "zbus",
+      "source": "https://github.com/z-galaxy/zbus/tree/zbus-5.19.0",
+      "files": [
+        "vendor/zbus/LICENSE"
       ]
     },
     {
