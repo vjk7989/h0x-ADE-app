@@ -4136,7 +4136,8 @@ impl AppWindow {
     /// Opens a clicked text file in the files panel, showing the panel first. The file is
     /// shown in its folder only when the panel can't be shown or its mod doesn't listen.
     fn open_in_files(&mut self, path: PathBuf, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
-        // The panel reads only inside the folders mods may use; elsewhere the system opens it.
+        // The panel reads only inside the folders mods may use; elsewhere known text types open in
+        // the default app and others are shown in their folder.
         if crate::mod_files::check(&path, &crate::mod_files::allowed_roots()).is_err() {
             crate::links::open_text_elsewhere(&path);
             return;
