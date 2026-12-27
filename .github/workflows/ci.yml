@@ -117,6 +117,10 @@ jobs:
       - name: Voice helper tests
         timeout-minutes: 25
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p h0x-voice
+      # Our copy talks to the notification service itself; its tests are in the module.
+      - name: Test Linux notifications
+        if: runner.os == 'Linux'
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' -p gpui-pre-linux --lib system_notifications
       - name: Note the sources the cache was built from
         if: env.SAVE_CACHES == 'true' && steps.cache.outputs.cache-hit != 'true'
         run: scripts/ci-sources record

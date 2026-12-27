@@ -244,4 +244,330 @@ mod tests {
         );
         assert_eq!(response_action_id("unknown", &action_ids), None);
     }
+
+    fn notification(title: &str, body: &str, actions: &[(&str, &str)]) -> SystemNotification {
+        SystemNotification {
+            tag: "tag".into(),
+            title: SharedString::from(title.to_string()),
+            body: SharedString::from(body.to_string()),
+            actions: actions
+                .iter()
+                .map(|(id, label)| gpui::SystemNotificationAction {
+                    id: SharedString::from(id.to_string()),
+                    label: SharedString::from(label.to_string()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_request_without_actions_has_only_the_default_one() {
+        let request = NotifyRequest::new(Some("App"), &notification("Title", "Body", &[]));
+        assert_eq!(request.app_name, "App");
+        assert_eq!(request.summary, "Title");
+        assert_eq!(request.body, "Body");
+        assert_eq!(request.actions, ["default", "default"]);
+        assert!(request.action_ids.is_empty());
+    }
+
+    #[test]
+    fn a_request_keeps_the_order_of_the_actions() {
+        let actions = [("open", "Open it"), ("default", "")];
+        let request = NotifyRequest::new(Some("App"), &notification("Title", "Body", &actions));
+        assert_eq!(
+            request.actions,
+            [
+                "default",
+                "default",
+                "gpui-action-0",
+                "Open it",
+                "gpui-action-1",
+                ""
+            ]
+        );
+        assert_eq!(
+            request.action_ids,
+            HashMap::from([
+                ("gpui-action-0".to_string(), SharedString::from("open")),
+                ("gpui-action-1".to_string(), SharedString::from("default")),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_request_keeps_empty_texts_and_special_characters() {
+        let request = NotifyRequest::new(Some(""), &notification("", "", &[]));
+        assert_eq!(request.app_name, "");
+        assert_eq!(request.summary, "");
+        assert_eq!(request.body, "");
+
+        let text = "<b>50 %</b> &amp; \"ü\"你🦀\n\tend";
+        let request = NotifyRequest::new(Some(text), &notification(text, text, &[("id", text)]));
+        assert_eq!(request.app_name, text);
+        assert_eq!(request.summary, text);
+        assert_eq!(request.body, text);
+        assert_eq!(request.actions[3], text);
+    }
+
+    #[test]
+    fn a_request_without_an_app_name_uses_the_name_of_the_program() {
+        let request = NotifyRequest::new(None, &notification("Title", "Body", &[]));
+        let program = std::env::current_exe().unwrap();
+        assert_eq!(
+            request.app_name,
+            program.file_name().unwrap().to_str().unwrap()
+        );
+    }
+
+    /// `notify_and_wait` against a small bus on a socket pair. The session bus is not used, and
+    /// every wait has a time limit.
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    mod on_a_bus {
+        use super::*;
+
+        use std::io::{Read as _, Write as _};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        use ashpd::zbus;
+        use zbus::Message;
+        use zbus::export::serde::Serialize;
+        use zbus::zvariant::serialized::{Context, Data};
+        use zbus::zvariant::{DynamicType, LE, OwnedValue};
+
+        const LIMIT: Duration = Duration::from_secs(10);
+        /// The id that the service gives the notification.
+        const ID: u32 = 7;
+
+        /// The service's side of the connection.
+        struct Bus(UnixStream);
+
+        impl Bus {
+            fn read(&self, length: usize) -> Vec<u8> {
+                let mut bytes = vec![0; length];
+                (&self.0).read_exact(&mut bytes).unwrap();
+                bytes
+            }
+
+            fn read_line(&self) -> String {
+                let mut line = Vec::new();
+                while !line.ends_with(b"\r\n") {
+                    line.extend(self.read(1));
+                }
+                String::from_utf8(line).unwrap().trim_end().to_string()
+            }
+
+            fn read_call(&self, member: &str) -> Message {
+                let mut bytes = self.read(16);
+                assert_eq!(bytes[0], b'l');
+                let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                let rest = number(12).next_multiple_of(8) + number(4);
+                bytes.extend(self.read(rest as usize));
+                // SAFETY: zbus made these bytes, and they refer to no file descriptors.
+                let call =
+                    unsafe { Message::from_bytes(Data::new(bytes, Context::new_dbus(LE, 0))) }
+                        .unwrap();
+                assert_eq!(call.header().member().unwrap().as_str(), member);
+                call
+            }
+
+            fn send(&self, message: zbus::Result<Message>) {
+                (&self.0).write_all(message.unwrap().data()).unwrap();
+            }
+
+            fn reply(&self, call: &Message, body: &(impl Serialize + DynamicType)) {
+                self.send(Message::method_return(&call.header()).and_then(|m| m.build(body)));
+            }
+
+            fn signal(&self, member: &str, body: &(impl Serialize + DynamicType)) {
+                self.signal_of(SERVICE, member, body);
+            }
+
+            fn signal_of(
+                &self,
+                interface: &str,
+                member: &str,
+                body: &(impl Serialize + DynamicType),
+            ) {
+                self.send(
+                    Message::signal(OBJECT_PATH, interface, member).and_then(|m| m.build(body)),
+                );
+            }
+
+            /// Everything up to the first call of `notify_and_wait`.
+            fn welcome(&self) {
+                assert_eq!(self.read(1), [0]);
+                assert!(self.read_line().starts_with("AUTH EXTERNAL "));
+                (&self.0)
+                    .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                    .unwrap();
+                assert_eq!(self.read_line(), "NEGOTIATE_UNIX_FD");
+                assert_eq!(self.read_line(), "BEGIN");
+                (&self.0).write_all(b"AGREE_UNIX_FD\r\n").unwrap();
+                self.reply(&self.read_call("Hello"), &":1.1");
+            }
+        }
+
+        /// Runs `notify_and_wait`. `serve` gets the `Notify` call and plays the service; the bus
+        /// stays connected after it, until there is a result.
+        fn run(
+            request: NotifyRequest,
+            serve: impl FnOnce(&Bus, &Message) + Send + 'static,
+        ) -> zbus::Result<Option<String>> {
+            let (client, bus) = UnixStream::pair().unwrap();
+            bus.set_read_timeout(Some(LIMIT)).unwrap();
+            bus.set_write_timeout(Some(LIMIT)).unwrap();
+            let service = thread::spawn(move || {
+                let bus = Bus(bus);
+                bus.welcome();
+                // The subscription comes before the notification.
+                bus.reply(&bus.read_call("AddMatch"), &());
+                serve(&bus, &bus.read_call("Notify"));
+                bus
+            });
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                sender.send(zbus::block_on(async {
+                    let connection = zbus::connection::Builder::unix_stream(client)
+                        .build()
+                        .await?;
+                    notify_and_wait(&connection, &request).await
+                }))
+            });
+            let result = receiver.recv_timeout(LIMIT);
+            drop(service.join().expect("the service failed"));
+            result.expect("no result within the time limit")
+        }
+
+        fn request() -> NotifyRequest {
+            let actions = [("open", "Open"), ("later", "Later")];
+            NotifyRequest::new(Some("App"), &notification("Title", "Body", &actions))
+        }
+
+        #[test]
+        fn notify_gets_the_arguments_of_the_specification() {
+            let text = "<b>50 %</b> ü 🦀";
+            let request = NotifyRequest::new(Some("App"), &notification(text, "", &[("id", text)]));
+            let result = run(request, move |bus, notify| {
+                let header = notify.header();
+                assert_eq!(
+                    header.destination().unwrap().as_str(),
+                    "org.freedesktop.Notifications"
+                );
+                assert_eq!(
+                    header.path().unwrap().as_str(),
+                    "/org/freedesktop/Notifications"
+                );
+                assert_eq!(
+                    header.interface().unwrap().as_str(),
+                    "org.freedesktop.Notifications"
+                );
+                let body = notify.body();
+                assert_eq!(body.signature().to_string_no_parens(), "susssasa{sv}i");
+                type Arguments = (
+                    String,
+                    u32,
+                    String,
+                    String,
+                    String,
+                    Vec<String>,
+                    HashMap<String, OwnedValue>,
+                    i32,
+                );
+                let (app_name, replaces, icon, summary, text_body, actions, hints, timeout) =
+                    body.deserialize::<Arguments>().unwrap();
+                assert_eq!(app_name, "App");
+                assert_eq!(replaces, 0);
+                assert_eq!(icon, "");
+                assert_eq!(summary, text);
+                assert_eq!(text_body, "");
+                assert_eq!(actions, ["default", "default", "gpui-action-0", text]);
+                assert!(hints.is_empty());
+                assert_eq!(timeout, -1);
+                bus.reply(notify, &ID);
+                bus.signal("NotificationClosed", &(ID, 1u32));
+            });
+            assert_eq!(result.unwrap(), None);
+        }
+
+        #[test]
+        fn a_click_returns_its_action_and_other_notifications_are_ignored() {
+            let result = run(request(), |bus, notify| {
+                bus.reply(notify, &ID);
+                bus.signal("ActionInvoked", &(ID + 1, "gpui-action-0"));
+                bus.signal("NotificationClosed", &(ID + 1, 1u32));
+                bus.signal("ActionInvoked", &(ID, "gpui-action-1"));
+                bus.signal("NotificationClosed", &(ID, 2u32));
+            });
+            assert_eq!(result.unwrap().as_deref(), Some("gpui-action-1"));
+        }
+
+        #[test]
+        fn a_closed_notification_returns_no_action() {
+            let result = run(request(), |bus, notify| {
+                bus.reply(notify, &ID);
+                bus.signal("NotificationClosed", &(ID, 2u32));
+                bus.signal("ActionInvoked", &(ID, "default"));
+            });
+            assert_eq!(result.unwrap(), None);
+        }
+
+        #[test]
+        fn a_click_before_the_reply_is_not_lost() {
+            let result = run(request(), |bus, notify| {
+                bus.signal("ActionInvoked", &(ID, "default"));
+                bus.reply(notify, &ID);
+            });
+            assert_eq!(result.unwrap().as_deref(), Some("default"));
+        }
+
+        #[test]
+        fn signals_that_do_not_fit_are_ignored() {
+            let result = run(request(), |bus, notify| {
+                bus.reply(notify, &ID);
+                bus.signal("ActionInvoked", &());
+                bus.signal("ActionInvoked", &ID);
+                bus.signal("ActionInvoked", &("7", "default"));
+                bus.signal("NotificationClosed", &(ID, "expired"));
+                bus.signal("ActivationToken", &(ID, "token"));
+                bus.signal_of("org.example.Other", "ActionInvoked", &(ID, "default"));
+                bus.signal("ActionInvoked", &(ID, "gpui-action-0"));
+            });
+            assert_eq!(result.unwrap().as_deref(), Some("gpui-action-0"));
+        }
+
+        #[test]
+        fn a_bus_that_goes_away_ends_the_wait() {
+            let result = run(request(), |bus, notify| {
+                bus.reply(notify, &ID);
+                bus.0.shutdown(Shutdown::Both).unwrap();
+            });
+            assert_eq!(result.unwrap(), None);
+        }
+
+        #[test]
+        fn a_bus_that_goes_away_before_the_reply_is_an_error() {
+            let result = run(request(), |bus, _| {
+                bus.0.shutdown(Shutdown::Both).unwrap();
+            });
+            assert!(result.is_err());
+        }
+
+        #[test]
+        fn a_missing_notification_service_is_an_error() {
+            const UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
+            let result = run(request(), |bus, notify| {
+                bus.send(
+                    Message::error(&notify.header(), UNKNOWN).and_then(|m| m.build(&"no service")),
+                );
+            });
+            match result {
+                Err(zbus::Error::MethodError(name, _, _)) => assert_eq!(name.as_str(), UNKNOWN),
+                other => panic!("expected a method error, got {other:?}"),
+            }
+        }
+    }
 }
