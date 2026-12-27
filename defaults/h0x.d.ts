@@ -384,7 +384,8 @@ export function accountRemove(uid: string): string | null;
 export function copyText(text: string): string | null;
 
 /** What the app runs with: the shown layout's look (theme name, fonts, sizes, terminal
- *  padding and opacity) with the person's zoom and sounds. */
+ *  padding and opacity) with the person's zoom and sounds, and `reduce_motion`: whether the
+ *  system asks for less motion. */
 export function settings(): Record<string, unknown>;
 
 /** Every key binding: { section, keys, action }. */

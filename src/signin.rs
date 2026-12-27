@@ -2,8 +2,8 @@
 //! skipped once (auth.rs keeps the marker). The browser does the signing in; this window only
 //! waits for it. Then the main window opens.
 //!
-//! The look is cook/SPEC.md section 10: the app theme, a frosted card, a dot-matrix mark and a
-//! clear band of falling code rising from the bottom. Colors are theme tokens (`settings::color`) with alpha.
+//! The look: solid cards on a page, a dot-matrix mark, falling code in the margins and a pixel line at the pointer.
+//! Colors are this screen's own fixed palette, light or dark, read as theme tokens (`settings::color`).
 
 use crate::mods::Request;
 use gpui::prelude::FluentBuilder as _;
@@ -161,16 +161,37 @@ fn window_options(bounds: WindowBounds) -> WindowOptions {
     }
 }
 
-/// The settings this screen uses: always the light theme (settings.json's light one, else paper), whatever the appearance
-/// setting says. The main window loads its own settings later.
-fn theme_settings(person: &crate::settings::Person) -> crate::settings::Settings {
-    crate::settings::Settings::compose(&crate::settings::Person { appearance: crate::settings::Appearance::Light, ..person.clone() }, &crate::layout::Look::default(), false)
+/// This screen's own colors (token, light, dark), laid over the theme so their contrast is known. `blocked` stays the theme's.
+const PALETTE: [(&str, &str, &str); 12] = [
+    ("raised", "#ededf0", "#0a0a0c"),
+    ("popover", "#ffffff", "#16161a"),
+    ("background", "#ffffff", "#16161a"),
+    ("foreground", "#101114", "#f3f3f5"),
+    ("muted", "#52545c", "#aeb0b9"),
+    ("dim", "#52545c", "#aeb0b9"),
+    ("border", "#d5d5dc", "#2a2a31"),
+    ("input", "#c3c3cc", "#3a3a44"),
+    ("solid", "#101114", "#f3f3f5"),
+    ("solid_foreground", "#ffffff", "#0b0b0d"),
+    ("accent", "#6a1ff0", "#b494ff"),
+    ("ring", "#6a1ff0", "#b494ff"),
+];
+
+/// The settings this screen uses: paper or darkmatter by the appearance setting (`system_dark` is what the system says),
+/// with the fixed palette instead of the person's theme and colors. The main window loads its own settings later.
+fn theme_settings(person: &crate::settings::Person, system_dark: bool) -> crate::settings::Settings {
+    let person = crate::settings::Person { theme: None, colors: Default::default(), ..person.clone() };
+    let mut settings = crate::settings::Settings::compose(&person, &crate::layout::Look::default(), system_dark);
+    let dark = settings.dark;
+    settings.colors = PALETTE.iter().map(|&(token, lite, night)| (token.to_string(), if dark { night } else { lite }.to_string())).collect();
+    settings
 }
 
 pub fn open(core: Arc<crate::core_link::Core>, requests: async_channel::Receiver<Request>, cx: &mut App) {
     // This screen opens before the main window loads settings and themes: until then the colors are the built-in graphite.
     let person = crate::settings::load_person().unwrap_or_default();
-    crate::settings::set(theme_settings(&person));
+    let system_dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    crate::settings::set(theme_settings(&person, system_dark));
     let visible = cx.primary_display().map(|d| (f32::from(d.visible_bounds().size.width), f32::from(d.visible_bounds().size.height)));
     // The operating system's reduced-motion setting, for the code texture.
     gpui_base::apply_system_reduce_motion(cx);
@@ -636,7 +657,7 @@ impl Rain {
     }
 }
 
-/// How much of a glyph shows: faded over the top 56 px of the band, and (to 20%) behind the cards, so text on them stays legible.
+/// How much of a glyph shows: faded over the top 56 px of the band, quiet, and nothing behind a card or within 6 px of one.
 /// `y` is the cell's top in the band, `distance` the gap from its box to the card.
 fn cell_weight(y: f32, band: f32, distance: f32, light: bool) -> f32 {
     if band <= 0.0 {
@@ -644,7 +665,7 @@ fn cell_weight(y: f32, band: f32, distance: f32, light: bool) -> f32 {
     }
     let t = (y / 56.0).min(1.0);
     let fade = t * t * (3.0 - 2.0 * t);
-    fade * if light { 1.15 } else { 1.0 } * (0.2 + 0.8 * ((distance - 6.0) / 28.0).clamp(0.0, 1.0))
+    fade * if light { 1.15 } else { 1.0 } * 0.5 * ((distance - 6.0) / 28.0).clamp(0.0, 1.0)
 }
 
 /// The distance between a cell's box and the card's box (0 when they overlap).
@@ -662,6 +683,8 @@ struct RainPaint {
     rain: Option<((usize, usize), Rain)>,
     lines: HashMap<(u8, u8), ShapedLine>,
     cell_w: Option<f32>,
+    /// The pointer's pixel line.
+    line: crate::pixel_line::Shared,
 }
 
 fn paint_rain(state: &Rc<RefCell<RainPaint>>, tiles: &[(f32, f32, f32, f32)], light: bool, frame: u64, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -781,9 +804,15 @@ fn light() -> bool {
     crate::settings::theme_is_light(&crate::settings::get().theme)
 }
 
-/// The decorative color: the accent on dark themes, the ink on light ones.
+/// The dot mark's color.
 fn tint() -> Hsla {
-    if light() { c("foreground") } else { c("accent") }
+    c("foreground")
+}
+
+/// The face and the text of a button that cannot be used yet.
+fn off_colors() -> (Hsla, Hsla) {
+    let (face, ink) = if light() { (0xdedee4, 0x4d4f57) } else { (0x2a2a31, 0xb0b2bb) };
+    (rgb(face).into(), rgb(ink).into())
 }
 
 /// Outer 2px `ring` band (4px out) with a 2px `background` gap against the element; later shadows paint on top.
@@ -796,39 +825,24 @@ fn z(v: f32, s: f32) -> Pixels {
     px(v * s)
 }
 
-/// A veil over the glass: white at `dark` on dark themes, black at `lite` on light ones.
+/// A veil over a card: white at `dark` on dark themes, black at `lite` on light ones.
 fn veil(light: bool, dark: f32, lite: f32) -> Hsla {
     if light { black().opacity(lite) } else { white().opacity(dark) }
 }
 
-/// A layer filling its parent, with the parent's corners.
-fn inset(radius: Pixels) -> Div {
-    div().absolute().top(px(0.0)).left(px(0.0)).right(px(0.0)).bottom(px(0.0)).rounded(radius)
-}
-
-/// A glass tile: GPUI has no element backdrop blur, so a low-alpha fill over the code band (clearly visible through it), a
-/// diagonal sheen, a bright hairline edge, a highlight along the top and a soft drop shadow (cook/SPEC-v2.md section 2).
-fn glass(id: &'static str, radius: f32, s: f32, light: bool) -> Stateful<Div> {
-    let r = z(radius, s);
-    let mut tile = div().id(id).relative().rounded(r).border_1().border_color(if light { c("muted").opacity(0.30) } else { white().opacity(0.18) });
-    tile.style().box_shadow = Some(if light {
+/// A card: a solid face, a 1 px edge and a soft shadow, which the face hides where it lies under it. `line` paints the
+/// pointer's line over the face, below the content.
+fn card(id: &'static str, radius: f32, s: f32, light: bool, line: impl IntoElement) -> Stateful<Div> {
+    let mut card = div().id(id).relative().rounded(z(radius, s)).border_1().border_color(c("border")).bg(c("popover"));
+    card.style().box_shadow = Some(if light {
         vec![
-            BoxShadow::new(px(0.0), z(24.0, s), black().opacity(0.22)).blur_radius(z(60.0, s)).spread_radius(z(-28.0, s)),
-            BoxShadow::new(px(0.0), z(1.0, s), black().opacity(0.10)).blur_radius(z(2.0, s)),
+            BoxShadow::new(px(0.0), z(14.0, s), black().opacity(0.20)).blur_radius(z(32.0, s)).spread_radius(z(-10.0, s)),
+            BoxShadow::new(px(0.0), z(1.0, s), black().opacity(0.08)).blur_radius(z(2.0, s)),
         ]
     } else {
-        vec![
-            BoxShadow::new(px(0.0), z(24.0, s), black().opacity(0.45)).blur_radius(z(60.0, s)).spread_radius(z(-24.0, s)),
-            BoxShadow::new(px(0.0), z(1.0, s), black().opacity(0.30)).blur_radius(z(2.0, s)),
-        ]
+        vec![BoxShadow::new(px(0.0), z(18.0, s), black().opacity(0.80)).blur_radius(z(40.0, s)).spread_radius(z(-12.0, s))]
     });
-    let (top, bottom) = if light { (0.22, 0.05) } else { (0.14, 0.03) };
-    // A shadow paints under the whole tile in GPUI, not only outside it: light tiles sit on the page's own
-    // color first, so the shadow does not grey them (dark ones get their body from the raised fill).
-    tile.when(light, |d| d.child(inset(r).bg(c("muted").opacity(0.12))))
-        .when(!light, |d| d.child(inset(r).bg(c("raised").opacity(0.25))))
-        .child(inset(r).bg(linear_gradient(135.0, linear_color_stop(white().opacity(top), 0.0), linear_color_stop(white().opacity(bottom), 1.0))))
-        .child(div().absolute().top(px(0.0)).left(r).right(r).h(px(1.0)).bg(white().opacity(if light { 1.0 } else { 0.45 })))
+    card.child(line)
 }
 
 /// A duotone icon: its soft fill layer under its line layer, one tint at two strengths.
@@ -863,6 +877,7 @@ fn consent_row(agreed: bool, focus: &FocusHandle, s: f32, light: bool, toggle: i
             .line_height(z(18.0, s))
             .text_color(c("foreground"))
             .underline()
+            .text_decoration_color(c("accent"))
             .focus(|mut d| {
                 d.box_shadow = Some(ring());
                 d
@@ -909,11 +924,14 @@ fn consent_row(agreed: bool, focus: &FocusHandle, s: f32, light: bool, toggle: i
 
 /// The main action: a solid button with a lit top edge and a soft lift, and the focus ring while it has focus
 /// (not `focus_visible`: the ring must not hide after a mouse move).
-/// `off`: it cannot be used yet (faded, no hover). `external`: it opens the browser, so it shows the link glyph.
+/// `off`: it cannot be used yet (its own quiet colors, no lift, no hover). `external`: it opens the browser, so it shows the link glyph.
 fn primary_button(id: &'static str, label: &'static str, s: f32, off: bool, external: bool) -> Stateful<Div> {
     let lift = BoxShadow::new(px(0.0), z(8.0, s), c("solid").opacity(0.7)).blur_radius(z(20.0, s)).spread_radius(z(-10.0, s));
+    let (face, ink) = if off { off_colors() } else { (c("solid"), c("solid_foreground")) };
     let mut focused = ring();
-    focused.push(lift.clone());
+    if !off {
+        focused.push(lift.clone());
+    }
     let mut button = div()
         .id(id)
         .tab_index(0)
@@ -926,23 +944,23 @@ fn primary_button(id: &'static str, label: &'static str, s: f32, off: bool, exte
         .gap(z(7.0, s))
         .rounded(z(12.0, s))
         .border_1()
-        .border_color(c("solid"))
-        .bg(c("solid"))
-        .text_color(c("solid_foreground"))
+        .border_color(face)
+        .bg(face)
+        .text_color(ink)
         .cursor_pointer()
         .text_size(z(14.0, s))
         .font_weight(FontWeight::MEDIUM)
-        .when(off, |d| d.opacity(0.4).cursor_default())
+        .when(off, |d| d.cursor_default())
         .when(!off, |d| d.hover(|d| d.opacity(0.92)))
         .focus(move |mut d| {
             d.box_shadow = Some(focused);
             d
         });
-    button.style().box_shadow = Some(vec![lift]);
+    button.style().box_shadow = (!off).then(|| vec![lift]);
     button
-        .child(div().absolute().top(px(0.0)).left(z(12.0, s)).right(z(12.0, s)).h(px(1.0)).bg(white().opacity(0.25)))
+        .when(!off, |d| d.child(div().absolute().top(px(0.0)).left(z(12.0, s)).right(z(12.0, s)).h(px(1.0)).bg(white().opacity(0.25))))
         .child(label)
-        .when(external, |d| d.child(svg().data(OPEN_ICON).size(z(15.0, s)).flex_none().text_color(c("solid_foreground"))))
+        .when(external, |d| d.child(svg().data(OPEN_ICON).size(z(15.0, s)).flex_none().text_color(ink)))
 }
 
 /// Every primary label opens the browser except Continue, which only records the agreement.
@@ -950,8 +968,8 @@ fn opens_browser(label: &str) -> bool {
     label != CONTINUE
 }
 
-/// Cancel and Skip: a quiet glass button. `off`: it cannot be used yet (faded, no hover).
-fn quiet_button(id: &'static str, label: &'static str, s: f32, light: bool, off: bool) -> Stateful<Div> {
+/// Cancel and Skip: a quiet button. `off`: it cannot be used yet (quiet text, no hover).
+fn quiet_button(id: &'static str, label: &'static str, s: f32, off: bool) -> Stateful<Div> {
     let ring = ring();
     div()
         .id(id)
@@ -963,14 +981,14 @@ fn quiet_button(id: &'static str, label: &'static str, s: f32, light: bool, off:
         .items_center()
         .rounded(z(10.0, s))
         .border_1()
-        .border_color(veil(light, 0.12, 0.10))
-        .bg(veil(light, 0.06, 0.04))
-        .text_color(c("foreground"))
+        .border_color(c("input"))
+        .bg(c("popover"))
+        .text_color(if off { off_colors().1 } else { c("foreground") })
         .cursor_pointer()
         .text_size(z(13.0, s))
         .font_weight(FontWeight::MEDIUM)
-        .when(off, |d| d.opacity(0.4).cursor_default())
-        .when(!off, |d| d.hover(move |d| d.bg(veil(light, 0.10, 0.07))))
+        .when(off, |d| d.cursor_default())
+        .when(!off, |d| d.hover(|d| d.bg(c("raised"))))
         .focus(move |mut d| {
             d.box_shadow = Some(ring);
             d
@@ -1028,10 +1046,10 @@ fn spinner() -> Div {
     ))
 }
 
-/// A feature tile: a tinted icon box, then the name and what it does at the bottom.
-fn feature(i: usize, s: f32, compact: bool, tint: Hsla, light: bool) -> Stateful<Div> {
+/// A feature tile: an icon on a soft fill, then the name and what it does at the bottom.
+fn feature(i: usize, s: f32, compact: bool, light: bool, line: impl IntoElement) -> Stateful<Div> {
     let (pad, icon_box, icon, name, name_lh, benefit, benefit_lh) = if compact { (14.0, 32.0, 20.0, 13.0, 17.0, 11.5, 15.0) } else { (18.0, 44.0, 24.0, 14.0, 19.0, 12.5, 17.0) };
-    glass(PERK_IDS[i], 22.0, s, light)
+    card(PERK_IDS[i], 22.0, s, light, line)
         .flex()
         .flex_col()
         .px(z(pad, s))
@@ -1045,10 +1063,8 @@ fn feature(i: usize, s: f32, compact: bool, tint: Hsla, light: bool) -> Stateful
                 .items_center()
                 .justify_center()
                 .rounded(z(if compact { 10.0 } else { 12.0 }, s))
-                .bg(tint.opacity(0.10))
-                .border_1()
-                .border_color(tint.opacity(0.22))
-                .child(duo(PERK_FILLS[i], PERKS[i].0, z(icon, s), tint)),
+                .bg(rgb(if light { 0xf4f1fd } else { 0x1c1728 }))
+                .child(duo(PERK_FILLS[i], PERKS[i].0, z(icon, s), c("accent"))),
         )
         .child(div().flex_1())
         .child(div().text_size(z(name, s)).line_height(z(name_lh, s)).font_weight(FontWeight::SEMIBOLD).text_color(c("foreground")).child(PERKS[i].1))
@@ -1064,6 +1080,9 @@ impl Render for SignIn {
         let view = if self.only { content_only() } else { content(self.state) };
         let idle = matches!(self.state, State::Idle);
         let off = blocked(self.ask, self.agreed);
+        let trail = self.rain.borrow().line.clone();
+        let line_color: Hsla = rgb(if light { 0x7a2cff } else { 0xa57eff }).into();
+        let line = || crate::pixel_line::layer(trail.clone(), line_color);
         let status = view.status.map(|status| {
             let (title, body, tone) = match &status {
                 Status::Waiting => (WAITING_TITLE, Some(WAITING_BODY), c("accent")),
@@ -1099,7 +1118,7 @@ impl Render for SignIn {
 
         // The hero: title, what the app is, the sign-in action and, until a sign-in is under way, Skip.
         let (pad_x, pad_top, pad_bottom, title, title_lh) = if compact { (26.0, 24.0, 20.0, 26.0, 32.0) } else { (32.0, 30.0, 26.0, 32.0, 38.0) };
-        let hero = glass("signin-card", if compact { 22.0 } else { 26.0 }, s, light)
+        let hero = card("signin-card", if compact { 22.0 } else { 26.0 }, s, light, line())
             .flex()
             .flex_col()
             .px(z(pad_x, s))
@@ -1123,7 +1142,7 @@ impl Render for SignIn {
                         let id = if idle { "signin" } else { "retry" };
                         d.child(primary_button(id, label, s, off, opens_browser(label)).track_focus(&self.primary_focus).on_click(cx.listener(|this, _, w, cx| this.start(w, cx))))
                     })
-                    .when_some(view.secondary, |d, label| d.child(quiet_button("cancel", label, s, light, false).on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx)))))
+                    .when_some(view.secondary, |d, label| d.child(quiet_button("cancel", label, s, false).on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx)))))
                     .when_some(view.note, |d, note| {
                         let row = div().flex().text_size(z(12.5, s)).line_height(z(18.0, s)).text_color(c("muted"));
                         d.child(match note.split_once(TEAM_DOMAIN) {
@@ -1150,7 +1169,7 @@ impl Render for SignIn {
                                 .flex()
                                 .items_center()
                                 .gap(z(14.0, s))
-                                .child(quiet_button("signin-skip", SKIP, s, light, off).track_focus(&self.skip_focus).on_click(cx.listener(|this, _, w, cx| this.skip(w, cx))))
+                                .child(quiet_button("signin-skip", SKIP, s, off).track_focus(&self.skip_focus).on_click(cx.listener(|this, _, w, cx| this.skip(w, cx))))
                                 .child(div().id("signin-skip-note").text_size(z(12.5, s)).line_height(z(18.0, s)).text_color(c("muted")).children(SKIP_NOTE.map(|line| div().child(line)))),
                         ),
                 )
@@ -1160,7 +1179,7 @@ impl Render for SignIn {
         let team = link_row("team", GLOBE_FILL, GLOBE_LINE, TEAM_DOMAIN, TEAM_NOTE, TEAM_URL, s, light);
         let partner = link_row("partner", CHAIN_FILL, CHAIN_LINE, PARTNER_DOMAIN, PARTNER_NOTE, PARTNER_URL, s, light);
         let mark = if compact {
-            glass("signin-mark", 22.0, s, light)
+            card("signin-mark", 22.0, s, light, line())
                 .w_full()
                 .h(px(56.0))
                 .flex()
@@ -1169,7 +1188,7 @@ impl Render for SignIn {
                 .child(div().w(px(1.0)).h(px(32.0)).flex_none().bg(veil(light, 0.07, 0.06)))
                 .child(partner.flex_1().min_w(px(0.0)))
         } else {
-            glass("signin-mark", 22.0, s, light)
+            card("signin-mark", 22.0, s, light, line())
                 .flex_none()
                 .w(z(COL, s))
                 .h(z(HERO_H, s))
@@ -1208,7 +1227,7 @@ impl Render for SignIn {
 
         // "Coming soon" and the two features.
         let features = (0..2).map(|i| {
-            let tile = feature(i, s, compact, tint, light);
+            let tile = feature(i, s, compact, light, line());
             if compact { tile.flex_1().min_w(px(0.0)).h(px(122.0)) } else { tile.flex_none().w(z(FEATURE_W, s)).h(z(FEATURE_H, s)) }
         });
         let gap = if compact { 10.0 } else { GAP };
@@ -1255,8 +1274,9 @@ impl Render for SignIn {
         let animating = rain_runs(cx.reduce_motion(), window.is_window_active());
         let frame = shown_frame(self.frame, animating);
         let rain_state = self.rain.clone();
-        // The compact cards stack at heights that depend on their content: the code shows at its 30% across the window.
-        let tiles = if compact { vec![(0.0, 0.0, width, height)] } else { tile_rects(width, height, s).to_vec() };
+        // The compact cards stack at heights that depend on their content: the code shows only beside their column.
+        let side = (width - compact_width(width)) / 2.0;
+        let tiles = if compact { vec![(side, 0.0, width - side, height)] } else { tile_rects(width, height, s).to_vec() };
         let band = lay.band;
 
         div()
@@ -1278,6 +1298,7 @@ impl Render for SignIn {
                     .size_full(),
                 ),
             )
+            .child(crate::pixel_line::page(trail.clone(), line_color))
             .child(
                 div()
                     .absolute()
@@ -1423,16 +1444,24 @@ mod tests {
     }
 
     #[test]
-    fn the_screen_is_light_in_every_appearance() {
+    fn the_screen_follows_the_appearance_setting() {
         use crate::settings::{Appearance, Person, color, parse_hex, set};
-        // Light whatever the settings file or the system say; the dark theme is never used here.
-        for appearance in [Appearance::Dark, Appearance::Light, Appearance::System] {
-            set(super::theme_settings(&Person { appearance, ..Default::default() }));
-            assert_eq!(color("background"), parse_hex("#ffffff").unwrap(), "{appearance:?}: paper's white page");
-            assert!(super::light(), "{appearance:?}");
+        for (appearance, system_dark, dark) in [
+            (Appearance::Light, false, false),
+            (Appearance::Light, true, false),
+            (Appearance::Dark, false, true),
+            (Appearance::Dark, true, true),
+            (Appearance::System, false, false),
+            (Appearance::System, true, true),
+        ] {
+            set(super::theme_settings(&Person { appearance, ..Default::default() }, system_dark));
+            let (card, page) = if dark { ("#16161a", "#0a0a0c") } else { ("#ffffff", "#ededf0") };
+            assert_eq!(color("background"), parse_hex(card).unwrap(), "{appearance:?} {system_dark}");
+            assert_eq!(color("raised"), parse_hex(page).unwrap(), "{appearance:?} {system_dark}");
+            assert_eq!(super::light(), !dark, "{appearance:?} {system_dark}");
         }
-        assert_eq!(super::theme_settings(&Person::default()).theme, "paper");
-        assert!(!super::theme_settings(&Person { appearance: Appearance::Dark, ..Default::default() }).dark);
+        assert_eq!(super::theme_settings(&Person::default(), false).theme, "paper");
+        assert_eq!(super::theme_settings(&Person::default(), true).theme, "darkmatter");
     }
 
     #[test]
@@ -1501,13 +1530,13 @@ mod tests {
         use super::{card_distance, cell_weight};
         assert_eq!(cell_weight(0.0, 200.0, 1000.0, false), 0.0, "invisible at the top of the band");
         assert_eq!(cell_weight(0.0, 0.0, 1000.0, false), 0.0, "an empty band shows nothing");
-        assert!((cell_weight(150.0, 200.0, 1000.0, false) - 1.0).abs() < 1e-6, "full from 56 px below the top");
-        assert!((cell_weight(190.0, 200.0, 1000.0, false) - 1.0).abs() < 1e-6);
-        assert!(cell_weight(28.0, 200.0, 1000.0, false) > 0.0 && cell_weight(28.0, 200.0, 1000.0, false) < 1.0);
-        assert!((cell_weight(150.0, 200.0, 1000.0, true) - 1.15).abs() < 1e-6, "light themes are boosted to match dark");
-        assert!((cell_weight(150.0, 200.0, 6.0, false) - 0.2).abs() < 1e-6, "within 6 px of the card: 20%");
-        assert!((cell_weight(150.0, 200.0, 20.0, false) - 0.6).abs() < 1e-6);
-        assert!((cell_weight(150.0, 200.0, 34.0, false) - 1.0).abs() < 1e-6);
+        assert!((cell_weight(150.0, 200.0, 1000.0, false) - 0.5).abs() < 1e-6, "full (half strength) from 56 px below the top");
+        assert!((cell_weight(190.0, 200.0, 1000.0, false) - 0.5).abs() < 1e-6);
+        assert!(cell_weight(28.0, 200.0, 1000.0, false) > 0.0 && cell_weight(28.0, 200.0, 1000.0, false) < 0.5);
+        assert!((cell_weight(150.0, 200.0, 1000.0, true) - 0.575).abs() < 1e-6, "light themes are boosted to match dark");
+        assert_eq!(cell_weight(150.0, 200.0, 6.0, false), 0.0, "within 6 px of the card: nothing");
+        assert!((cell_weight(150.0, 200.0, 20.0, false) - 0.25).abs() < 1e-6);
+        assert!((cell_weight(150.0, 200.0, 34.0, false) - 0.5).abs() < 1e-6);
         let card = (100.0, 100.0, 500.0, 400.0);
         assert_eq!(card_distance((200.0, 200.0, 9.0, 14.0), card), 0.0, "inside");
         assert_eq!(card_distance((520.0, 200.0, 9.0, 14.0), card), 20.0, "right of it");
@@ -1515,32 +1544,29 @@ mod tests {
         assert_eq!(card_distance((60.0, 60.0, 10.0, 10.0), card), (30.0_f32).hypot(30.0), "diagonal");
     }
 
-    // VQA-POLISH-1 D1: behind a card the rain drops to 20% so card text stays legible; outside it shows in full.
+    // Nothing shows behind a card or within 6 px of one; outside it rises to half strength.
     #[test]
-    fn the_rain_is_dimmed_inside_and_at_the_card_and_full_away_from_it() {
+    fn the_rain_is_gone_inside_and_at_the_card_and_quiet_away_from_it() {
         use super::{card_distance, cell_weight};
         let card = (100.0, 100.0, 500.0, 400.0);
         let weight = |cell: (f32, f32, f32, f32)| cell_weight(150.0, 200.0, card_distance(cell, card), false);
-        assert!((weight((200.0, 200.0, 9.0, 14.0)) - 0.2).abs() < 1e-6, "inside the card: 20%");
-        assert!((weight((491.0, 200.0, 9.0, 14.0)) - 0.2).abs() < 1e-6, "flush with the right edge, inside: 20%");
-        assert!((weight((500.0, 200.0, 9.0, 14.0)) - 0.2).abs() < 1e-6, "starting on the right edge: 20%");
-        assert!((weight((95.0, 200.0, 9.0, 14.0)) - 0.2).abs() < 1e-6, "overlapping the left edge: 20%");
-        assert!((weight((506.0, 200.0, 9.0, 14.0)) - 0.2).abs() < 1e-6, "6 px out: still 20%");
+        assert_eq!(weight((200.0, 200.0, 9.0, 14.0)), 0.0, "inside the card");
+        assert_eq!(weight((491.0, 200.0, 9.0, 14.0)), 0.0, "flush with the right edge, inside");
+        assert_eq!(weight((500.0, 200.0, 9.0, 14.0)), 0.0, "starting on the right edge");
+        assert_eq!(weight((95.0, 200.0, 9.0, 14.0)), 0.0, "overlapping the left edge");
+        assert_eq!(weight((506.0, 200.0, 9.0, 14.0)), 0.0, "6 px out: still nothing");
         let just_past = weight((507.0, 200.0, 9.0, 14.0));
-        assert!(just_past > 0.2 && just_past < 1.0, "7 px out: rising, {just_past}");
-        assert!((weight((534.0, 200.0, 9.0, 14.0)) - 1.0).abs() < 1e-6, "34 px out: full");
-        assert!((weight((535.0, 200.0, 9.0, 14.0)) - 1.0).abs() < 1e-6, "35 px out: full, never more");
-        assert!((weight((5000.0, 5000.0, 9.0, 14.0)) - 1.0).abs() < 1e-6, "far away: full");
+        assert!(just_past > 0.0 && just_past < 0.5, "7 px out: rising, {just_past}");
+        assert!((weight((534.0, 200.0, 9.0, 14.0)) - 0.5).abs() < 1e-6, "34 px out: full");
+        assert!((weight((535.0, 200.0, 9.0, 14.0)) - 0.5).abs() < 1e-6, "35 px out: full, never more");
+        assert!((weight((5000.0, 5000.0, 9.0, 14.0)) - 0.5).abs() < 1e-6, "far away: full");
         // Both sides of each limit on the distance itself.
-        for (d, want) in [(-5.0, 0.2), (0.0, 0.2), (5.999, 0.2), (6.0, 0.2), (34.0, 1.0), (34.001, 1.0), (1e9, 1.0)] {
+        for (d, want) in [(-5.0, 0.0), (0.0, 0.0), (5.999, 0.0), (6.0, 0.0), (34.0, 0.5), (34.001, 0.5), (1e9, 0.5)] {
             assert!((cell_weight(150.0, 200.0, d, false) - want).abs() < 1e-4, "distance {d}");
         }
-        assert!(cell_weight(150.0, 200.0, 6.5, false) > 0.2 && cell_weight(150.0, 200.0, 33.5, false) < 1.0);
-        // Outside shows five times what a card lets through, in both themes.
+        assert!(cell_weight(150.0, 200.0, 6.5, false) > 0.0 && cell_weight(150.0, 200.0, 33.5, false) < 0.5);
         for light in [false, true] {
-            let (inside, outside) = (cell_weight(150.0, 200.0, 0.0, light), cell_weight(150.0, 200.0, 100.0, light));
-            assert!(inside > 0.0, "light {light}: the rain stays visible behind a card");
-            assert!((outside / inside - 5.0).abs() < 1e-4, "light {light}: {outside} / {inside}");
+            assert_eq!(cell_weight(150.0, 200.0, 0.0, light), 0.0, "light {light}: nothing behind a card");
         }
         // A zero-size card is a point: a cell over it is dimmed, one away from it is not, and nothing is NaN.
         let point = (300.0, 300.0, 300.0, 300.0);
@@ -1549,7 +1575,7 @@ mod tests {
         assert_eq!(card_distance((300.0, 300.0, 0.0, 0.0), point), 0.0, "a zero-size cell on a zero-size card");
         for cell in [(295.0, 295.0, 10.0, 10.0), (400.0, 300.0, 9.0, 14.0), (300.0, 300.0, 0.0, 0.0)] {
             let w = cell_weight(150.0, 200.0, card_distance(cell, point), false);
-            assert!(w.is_finite() && (0.2 - 1e-6..=1.0 + 1e-6).contains(&w), "{cell:?}: {w}");
+            assert!(w.is_finite() && (0.0..=0.5 + 1e-6).contains(&w), "{cell:?}: {w}");
         }
         // No band, or a negative one, shows nothing even far from the card.
         assert_eq!(cell_weight(150.0, 0.0, 1000.0, true), 0.0);
@@ -2235,7 +2261,7 @@ mod tests {
                 assert!(weight >= last - 1e-6, "{w}x{h}: weaker at y {y} ({weight}) than above it ({last})");
                 last = weight;
             }
-            assert!((last - 1.0).abs() < 1e-6, "{w}x{h}: full strength at the bottom");
+            assert!((last - 0.5).abs() < 1e-6, "{w}x{h}: full strength at the bottom");
         }
     }
 
@@ -2247,15 +2273,15 @@ mod tests {
                 for distance in [0.0, 0.5, 5.999, 6.0, 6.001, 20.0, 33.999, 34.0, 34.001, 1000.0, f32::MAX] {
                     for y in [0.0, 1.0, 14.0, band * 0.5, band * 0.75, band, band + 13.0] {
                         let weight = cell_weight(y, band, distance, light);
-                        assert!(weight.is_finite() && (0.0..=if light { 1.15 } else { 1.0 }).contains(&weight), "y {y} band {band} distance {distance} light {light}: {weight}");
+                        assert!(weight.is_finite() && (0.0..=if light { 0.575 } else { 0.5 }).contains(&weight), "y {y} band {band} distance {distance} light {light}: {weight}");
                         assert!(band > 0.0 || weight == 0.0, "an empty band shows nothing: {weight}");
                     }
                 }
             }
         }
-        // Inside a card (distance 0) the texture still shows, at 20% of its strength.
-        assert!((cell_weight(300.0, 400.0, 0.0, false) - 0.2).abs() < 1e-6);
-        assert!((cell_weight(300.0, 400.0, 0.0, true) - 0.23).abs() < 1e-6);
+        // Inside a card (distance 0) the texture does not show.
+        assert_eq!(cell_weight(300.0, 400.0, 0.0, false), 0.0);
+        assert_eq!(cell_weight(300.0, 400.0, 0.0, true), 0.0);
         // Closer to the card never shows more.
         let mut last = 0.0;
         for d in 0..=60 {
@@ -2272,17 +2298,19 @@ mod tests {
             let (dark, light) = (cell_weight(y, 200.0, distance, false), cell_weight(y, 200.0, distance, true));
             assert!((light - 1.15 * dark).abs() < 1e-6, "y {y} distance {distance}: {light} vs {dark}");
         }
-        // A head at full strength: 80 alpha levels in dark, 92 in light; even behind a card it stays visible.
+        // A head at full strength: 40 alpha levels in dark, 46 in light; behind a card none.
         let (_, head) = Rain::new(5, 10).cell(0, 4, 0).expect("column 0's first head");
         let level = |w: f32| (head * w * 100.0).round() as u8;
-        assert_eq!((level(cell_weight(190.0, 200.0, 1000.0, false)), level(cell_weight(190.0, 200.0, 1000.0, true))), (80, 92));
-        assert_eq!((level(cell_weight(190.0, 200.0, 0.0, false)), level(cell_weight(190.0, 200.0, 0.0, true))), (16, 18));
-        // The faintest glyph (a trail's end or noise, 0.10) behind a card still paints in both themes.
-        assert!(((0.10_f32 * cell_weight(190.0, 200.0, 0.0, true) * 100.0).round() as u8) > 0);
+        assert_eq!((level(cell_weight(190.0, 200.0, 1000.0, false)), level(cell_weight(190.0, 200.0, 1000.0, true))), (40, 46));
+        assert_eq!((level(cell_weight(190.0, 200.0, 0.0, false)), level(cell_weight(190.0, 200.0, 0.0, true))), (0, 0));
+        // The faintest glyph (a trail's end or noise, 0.10) still paints in the open in both themes.
+        for light in [false, true] {
+            assert!(((0.10_f32 * cell_weight(190.0, 200.0, 1000.0, light) * 100.0).round() as u8) > 0, "light {light}");
+        }
     }
 
     #[test]
-    fn the_glow_is_gone_the_page_is_raised_and_the_glass_is_translucent() {
+    fn the_glow_is_gone_the_page_is_raised_and_the_cards_are_solid() {
         // Only the screen's own code counts, not these tests.
         let source = include_str!("signin.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!source.contains("fn wash(") && !source.contains("wash("), "no glow behind the grid");
@@ -2292,15 +2320,11 @@ mod tests {
         let root = &source[source.find("\"signin-root\"").expect("the root")..];
         let first_bg = root.find(".bg(c(\"").expect("a page fill");
         assert!(root[first_bg..].starts_with(".bg(c(\"raised\"))"), "{}", &root[first_bg..first_bg + 40]);
-        // Every themed fill of a glass tile carries an alpha: nothing opaque hides the code band.
-        let glass = &source[source.find("fn glass(").expect("glass")..];
-        let glass = &glass[..glass[1..].find("\nfn ").expect("the next fn") + 1];
-        let fills: Vec<&str> = glass.match_indices(".bg(c(\"").map(|(i, _)| &glass[i..]).collect();
-        assert!(fills.len() >= 2, "a light and a dark body");
-        for fill in fills {
-            let after = &fill[fill.find("\")").expect("token end") + 2..];
-            assert!(after.starts_with(".opacity("), "an opaque glass fill: {}", &fill[..40.min(fill.len())]);
-        }
+        // A card's face is opaque: its shadow and the code do not show through it.
+        let card = &source[source.find("fn card(").expect("card")..];
+        let card = &card[..card[1..].find("\nfn ").expect("the next fn") + 1];
+        assert!(card.contains(".bg(c(\"popover\"))") && !card.contains(".bg(c(\"popover\").opacity("), "a solid face");
+        assert!(!card.contains("linear_gradient") && !card.contains("white()"), "no sheen, no top line");
     }
 
     // Runs itself again in a child process with its own app home (`H0X_ADE_HOME`, a folder name with a space and a

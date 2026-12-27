@@ -25,6 +25,41 @@ const PANELS = [
   { id: "todo", icon: "list-checks", title: "To-do", about: "Your to-do lists, kept as Markdown files. Tick tasks off with Space." },
 ];
 
+// The welcome's violet: by the lightness of the window it is drawn on.
+function violet(t) {
+  const n = parseInt(t.popover.slice(1, 7), 16);
+  return 0.2126 * (n >> 16) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255) > 127.5 ? "#7a2cff" : "#a57eff";
+}
+
+// The pixel line at the pointer: 4 px squares along its path. LIFE plus a tick stays under 0.7 s.
+const CELL = 4, LIFE = 660, TICK = 34, MOST = 150;
+
+function laySquare(cells, gx, gy, t) {
+  const key = `${gx},${gy}`, old = cells.get(key);
+  cells.delete(key);
+  cells.set(key, { x: gx * CELL, y: gy * CELL, t: old && old.t > t ? old.t : t });
+  if (cells.size > MOST) cells.delete(cells.keys().next().value);
+}
+
+// Lays squares from the last point to (x, y). After a silence it starts afresh: the pointer may have left the window.
+function layTrail(trail, x, y, now) {
+  const from = trail.from && now - trail.from.t < 200 ? trail.from : { x, y };
+  const steps = Math.max(1, Math.ceil(Math.hypot(x - from.x, y - from.y) / CELL));
+  // A few stray squares sit beside the path, on one side only, so it stays within 8 px.
+  const flat = Math.abs(x - from.x) >= Math.abs(y - from.y);
+  for (let i = Math.max(1, steps - MOST + 1); i <= steps; i++) {
+    const gx = Math.floor((from.x + ((x - from.x) * i) / steps) / CELL);
+    const gy = Math.floor((from.y + ((y - from.y) * i) / steps) / CELL);
+    laySquare(trail.cells, gx, gy, now);
+    if ((gx * 7 + gy * 13) % 9 === 0) laySquare(trail.cells, flat ? gx : gx + 1, flat ? gy + 1 : gy, now - 250);
+  }
+  trail.from = { x, y, t: now };
+}
+
+function pruneTrail(trail, now) {
+  for (const [key, c] of trail.cells) if (now - c.t >= LIFE) trail.cells.delete(key);
+}
+
 // The key bound to a command, as people press it: "Ctrl+Shift+P".
 function bound(action) {
   const k = keys().find((b) => b.section === "global" && b.action === action);
@@ -51,6 +86,8 @@ export default class Welcome extends View {
     this.foundVia = true; // settings.json found_via; null (not yet asked) shows the question
     this.openCodeInstalled = false;
     this.openCodeStarted = false;
+    this.trail = { cells: new Map(), from: null };
+    this.ticker = null; // repaints while squares are alive
     this.handle = cx.focus_handle();
     this.handle.focus();
     // It opens while the window is still starting, which takes the keyboard
@@ -86,6 +123,29 @@ export default class Welcome extends View {
     } catch {
       this.machines = [];
     }
+  }
+
+  pointerAt(p, cx) {
+    if (settings().reduce_motion) return;
+    layTrail(this.trail, p.x, p.y, Date.now());
+    this.ticker ??= cx.timer.every(TICK, (cx) => {
+      pruneTrail(this.trail, Date.now());
+      if (!this.trail.cells.size) {
+        this.ticker.cancel();
+        this.ticker = null;
+      }
+      cx.notify();
+    });
+  }
+
+  // The line's squares, under everything else in the window.
+  line(t) {
+    const color = violet(t), now = Date.now();
+    return div()
+      .absolute()
+      .inset_0()
+      .overflow_hidden()
+      .children([...this.trail.cells.values()].map((c) => div().absolute().left(c.x).top(c.y).size(CELL).bg(color).opacity(Math.max(0, 1 - (now - c.t) / LIFE))));
   }
 
   done(outcome) {
@@ -239,7 +299,7 @@ export default class Welcome extends View {
       .cursor_pointer()
       .text_size(12.5)
       .font_medium()
-      .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground).hover((s) => s.opacity(0.88)))
+      .when(primary, (el) => el.bg(t.foreground).text_color(t.background).hover((s) => s.opacity(0.88)))
       .when(!primary, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground).bg(t.hover)))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(onClick)
@@ -382,21 +442,21 @@ export default class Welcome extends View {
 
   // Agent security, up front: what it guards, and that it's off until turned on in Settings > Security.
   security(t) {
+    const color = violet(t);
     const point = (title, body) =>
-      v_flex().gap(2).child(div().text_size(13).font_semibold().text_color(t.foreground).child(title)).child(this.para(t, body));
+      v_flex().gap(2).pl(12).border_l(2).border_color(color).child(div().text_size(13).font_semibold().text_color(t.foreground).child(title)).child(this.para(t, body));
     return v_flex()
       .id("w-security")
       .gap(12)
       .p(14)
-      .rounded(8)
+      .rounded(12)
       .border_1()
-      .border_color(t.accent + "55")
-      .bg(t.accent + "0f")
+      .border_color(t.border)
       .child(
         h_flex()
           .gap(10)
           .items_center()
-          .child(svg(I("shield-check")).size(18).text_color(t.accent).flex_none())
+          .child(svg(I("shield-check")).size(18).text_color(color).flex_none())
           .child(div().text_size(15).font_semibold().text_color(t.foreground).child("Your agents, kept in check"))
           .child(this.stateTag(t, "info", "free")),
       )
@@ -409,7 +469,8 @@ export default class Welcome extends View {
           .gap(10)
           .items_center()
           .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.muted).child("Off until you turn it on in Settings \u203a Security."))
-          .child(this.button(t, "w-security-open", "Open Security", true, () => this.openSecurity(), "arrow-right")),
+          // Quiet, with an edge: the one solid button is the window's own, at the bottom.
+          .child(this.button(t, "w-security-open", "Open Security", false, () => this.openSecurity(), "arrow-right").border_1().border_color(t.input).text_color(t.foreground)),
       );
   }
 
@@ -673,7 +734,79 @@ export default class Welcome extends View {
     const next = this.page < PAGES ? (this.page === 2 && !this.machines.length ? "Not now" : "Next") : spaces().length ? "Done" : "Open a space";
     const dots = h_flex()
       .gap(4)
-      .children([...Array(PAGES)].map((_, i) => i + 1).map((p) => div().w(p === this.page ? 16 : 6).h(6).rounded(3).bg(p === this.page ? t.foreground : t.input)));
+      .children([...Array(PAGES)].map((_, i) => i + 1).map((p) => div().w(p === this.page ? 16 : 6).h(6).rounded(3).bg(p === this.page ? violet(t) : t.input)));
+    // The line is made last, though drawn first: an element without an id is known by when it was made,
+    // so squares made earlier would change the others' identity at every repaint.
+    const header = h_flex()
+      .flex_none()
+      .h(48)
+      // Only the header drags the window, and only it shows the grab hand.
+      .cursor_grab()
+      .pl(18)
+      .pr(12)
+      .gap(10)
+      .items_center()
+      .border_b(1)
+      .border_color(t.border)
+      .child(svg("mods/workspace-chrome/hyperox-mark.svg").size(20).text_color(t.foreground).flex_none())
+      .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Welcome to Hyper-0x"))
+      .child(div().px(5).h(18).flex().items_center().rounded(4).border_1().border_color(t.input).text_color(t.muted).font_family(this.mono()).text_size(10.5).child("beta"))
+      .child(div().flex_1())
+      .child(div().text_size(11).text_color(t.dim).child("Drag to move"))
+      .child(
+        div()
+          .id("w-close")
+          .w(26)
+          .h(26)
+          .rounded(6)
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_color(t.muted)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click(() => this.done("skipped"))
+          .child(svg(I("x")).size(14)),
+      );
+    // A bar that always shows: a page taller than the window should look it.
+    const body = div()
+      .relative()
+      .flex_1()
+      .min_h(0)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(
+        div()
+          .id(`w-body-${this.page}`)
+          .size_full()
+          .overflow_y_scroll()
+          // Padding inside, not on the scroll area: there it counts as
+          // content and a page that fits still shows a bar.
+          .child(div().px(22).pt(22).pb(20).child([this.pageOne, this.pageTwo, this.pageThree, this.pageFour][this.page - 1].call(this, t))),
+      )
+      .child(Scrollbar.vertical(`w-body-${this.page}`).mode("always").absolute().inset_0());
+    const footer = h_flex()
+      .flex_none()
+      .h(54)
+      .pl(20)
+      .pr(14)
+      .gap(6)
+      .items_center()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .border_t(1)
+      .border_color(t.border)
+      .child(dots)
+      .child(div().flex_1())
+      .child(h_flex().gap(14).mr(12).child(this.hint(t, "Enter", next.toLowerCase())).child(this.hint(t, "Esc", "close")))
+      .when(this.page > 1, (el) => el.child(this.button(t, "w-back", "Back", false, (_e, cx) => go(this.page - 1, cx))))
+      .child(
+        this.page < PAGES
+          ? this.button(t, "w-next", next, true, (_e, cx) => {
+            if (this.page === 3) this.installOpenCodeIfWanted();
+            go(this.page + 1, cx);
+          }, "arrow-right")
+          : this.button(t, "w-start", next, true, () => this.start(), "arrow-right"),
+      );
     return v_flex()
       .id("welcome")
       .track_focus(this.handle)
@@ -691,81 +824,11 @@ export default class Welcome extends View {
         else return;
         cx.stop_propagation();
       })
-      .child(
-        h_flex()
-          .flex_none()
-          .h(48)
-          // Only the header drags the window, and only it shows the grab hand.
-          .cursor_grab()
-          .pl(18)
-          .pr(12)
-          .gap(10)
-          .items_center()
-          .border_b(1)
-          .border_color(t.border)
-          .child(svg("mods/workspace-chrome/hyperox-mark.svg").size(20).text_color(t.foreground).flex_none())
-          .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("Welcome to Hyper-0x"))
-          .child(div().px(5).h(18).flex().items_center().rounded(4).border_1().border_color(t.input).text_color(t.muted).font_family(this.mono()).text_size(10.5).child("beta"))
-          .child(div().flex_1())
-          .child(div().text_size(11).text_color(t.dim).child("Drag to move"))
-          .child(
-            div()
-              .id("w-close")
-              .w(26)
-              .h(26)
-              .rounded(6)
-              .flex()
-              .items_center()
-              .justify_center()
-              .text_color(t.muted)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-              .on_click(() => this.done("skipped"))
-              .child(svg(I("x")).size(14)),
-          ),
-      )
-      // A bar that always shows: a page taller than the window should look it.
-      .child(
-        div()
-          .relative()
-          .flex_1()
-          .min_h(0)
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .child(
-            div()
-              .id(`w-body-${this.page}`)
-              .size_full()
-              .overflow_y_scroll()
-              // Padding inside, not on the scroll area: there it counts as
-              // content and a page that fits still shows a bar.
-              .child(div().px(22).pt(22).pb(20).child([this.pageOne, this.pageTwo, this.pageThree, this.pageFour][this.page - 1].call(this, t))),
-          )
-          .child(Scrollbar.vertical(`w-body-${this.page}`).mode("always").absolute().inset_0()),
-      )
-      .child(
-        h_flex()
-          .flex_none()
-          .h(54)
-          .pl(20)
-          .pr(14)
-          .gap(6)
-          .items_center()
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .border_t(1)
-          .border_color(t.border)
-          .child(dots)
-          .child(div().flex_1())
-          .child(h_flex().gap(14).mr(12).child(this.hint(t, "Enter", next.toLowerCase())).child(this.hint(t, "Esc", "close")))
-          .when(this.page > 1, (el) => el.child(this.button(t, "w-back", "Back", false, (_e, cx) => go(this.page - 1, cx))))
-          .child(
-            this.page < PAGES
-              ? this.button(t, "w-next", next, true, (_e, cx) => {
-                if (this.page === 3) this.installOpenCodeIfWanted();
-                go(this.page + 1, cx);
-              }, "arrow-right")
-              : this.button(t, "w-start", next, true, () => this.start(), "arrow-right"),
-          ),
-      );
+      .on_mouse_move((e, cx) => this.pointerAt(e.local_position, cx))
+      .on_hover((over) => {
+        if (!over) this.trail.from = null;
+      })
+      .child(this.line(t))
+      .children([header, body, footer]);
   }
 }
