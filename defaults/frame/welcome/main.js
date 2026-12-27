@@ -43,7 +43,14 @@ function laySquare(cells, gx, gy, t) {
 
 // Lays squares from the last point to (x, y). After a silence it starts afresh: the pointer may have left the window.
 function layTrail(trail, x, y, now) {
-  const from = trail.from && now - trail.from.t < 200 ? trail.from : { x, y };
+  // Not a place on any screen: lay nothing, and start afresh at the next one.
+  if (!(Math.hypot(x, y) < 1e10)) {
+    trail.from = null;
+    return;
+  }
+  pruneTrail(trail, now);
+  const quiet = trail.from ? now - trail.from.t : -1;
+  const from = quiet >= 0 && quiet < 200 ? trail.from : { x, y };
   const steps = Math.max(1, Math.ceil(Math.hypot(x - from.x, y - from.y) / CELL));
   // A few stray squares sit beside the path, on one side only, so it stays within 8 px.
   const flat = Math.abs(x - from.x) >= Math.abs(y - from.y);
@@ -57,7 +64,8 @@ function layTrail(trail, x, y, now) {
 }
 
 function pruneTrail(trail, now) {
-  for (const [key, c] of trail.cells) if (now - c.t >= LIFE) trail.cells.delete(key);
+  // A square from the future means the clock was set back: gone too.
+  for (const [key, c] of trail.cells) if (now - c.t >= LIFE || c.t > now) trail.cells.delete(key);
 }
 
 // The key bound to a command, as people press it: "Ctrl+Shift+P".
@@ -140,12 +148,16 @@ export default class Welcome extends View {
 
   // The line's squares, under everything else in the window.
   line(t) {
+    if (settings().reduce_motion) {
+      this.trail.cells.clear();
+      this.trail.from = null;
+    }
     const color = violet(t), now = Date.now();
     return div()
       .absolute()
       .inset_0()
       .overflow_hidden()
-      .children([...this.trail.cells.values()].map((c) => div().absolute().left(c.x).top(c.y).size(CELL).bg(color).opacity(Math.max(0, 1 - (now - c.t) / LIFE))));
+      .children([...this.trail.cells.values()].map((c) => div().absolute().left(c.x).top(c.y).size(CELL).bg(color).opacity(Math.min(1, Math.max(0, 1 - (now - c.t) / LIFE)))));
   }
 
   done(outcome) {
@@ -299,7 +311,7 @@ export default class Welcome extends View {
       .cursor_pointer()
       .text_size(12.5)
       .font_medium()
-      .when(primary, (el) => el.bg(t.foreground).text_color(t.background).hover((s) => s.opacity(0.88)))
+      .when(primary, (el) => el.bg(t.foreground).text_color(t.popover).hover((s) => s.opacity(0.88)))
       .when(!primary, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground).bg(t.hover)))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(onClick)

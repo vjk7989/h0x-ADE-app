@@ -3,7 +3,7 @@
 //! Each test loads the shipped mod, finds the control by its element id in a drawn frame (the handler GPUI would
 //! run: its left mouse-down, then its click) and presses it, then checks what the press did: the host calls and
 //! their arguments, the overlay closing, the command run. A control that is not in the frame fails the test.
-use super::render_tests::{Calls, Empty, Staged, account_value, advance, agents_fixture, fixture, module, props, updates, written};
+use super::render_tests::{Calls, Empty, Staged, account_value, advance, agents_fixture, describe_with_values, files_keys, files_wait, fixture, module, props, updates, written};
 use super::{from_host, to_host};
 use gpui::TestAppContext;
 use gpui_shell::{Capabilities, HostError, HostModule, HostValue, ShellRuntime, plugin::DescriptionSession, policy::Policy};
@@ -386,6 +386,432 @@ fn welcome_security_card_says_it_is_off_and_opens_the_security_settings(cx: &mut
     assert!(p.trees[0].contains("w-security") && p.trees[0].contains("Off until you turn it on"), "{}", p.trees[0]);
     assert_eq!(p.runs(), [("app.settings".to_owned(), json!({"section":"security"}))]);
     assert_eq!(p.closes(), 1, "the welcome closes so Settings shows");
+}
+
+// The welcome's own functions, run by a script: `checks` calls `check(ok, what)` and the answer lists what failed.
+fn welcome_checks(cx: &mut TestAppContext, checks: &str) -> String {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let script = staged.0.join("frame/welcome/main.js");
+    let text = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(&script, text + "\nexport { violet, laySquare, layTrail, pruneTrail, CELL, LIFE, TICK, MOST };\n").unwrap();
+    std::fs::write(
+        staged.0.join("main.js"),
+        "import { View, div } from 'gpui-kit';\nimport { violet, laySquare, layTrail, pruneTrail, CELL, LIFE, TICK, MOST } from './frame/welcome/main.js';\n\
+         const bad = [], check = (ok, what) => { if (!ok) bad.push(what); };\nconst fresh = () => ({ cells: new Map(), from: null });\n"
+            .to_owned()
+            + checks
+            + "\nexport default class extends View { render() { return div().child('FAILED ' + bad.slice(0, 20).join('; ') + ' END'); } }\n",
+    )
+    .unwrap();
+    let policy = Policy::new()
+        .with_capabilities(Capabilities::new().read_roots([staged.0.clone()]))
+        .with_host_module(module(values_with(props()), Rc::default()))
+        .unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let tree = window
+        .update(cx, |_, window, cx| {
+            let mut session = DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), staged.0.clone(), policy, window, cx).unwrap();
+            session.describe(window, cx).unwrap()
+        })
+        .unwrap();
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    tree
+}
+
+#[gpui::test]
+fn welcome_pixel_line_has_no_gaps_keeps_its_caps_and_ends_within_700_ms(cx: &mut TestAppContext) {
+    let tree = welcome_checks(
+        cx,
+        r###"
+// The squares laid on the path at `t` (the stray ones beside it are laid as older), and whether they hang together.
+const onPath = (trail, t) => new Set([...trail.cells].filter(([, c]) => c.t === t).map(([key]) => key));
+const onePiece = (cells, start) => {
+  const seen = new Set([start]), open = [start];
+  while (open.length) {
+    const [x, y] = open.pop().split(",").map(Number);
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+      const next = `${x + i},${y + j}`;
+      if (cells.has(next) && !seen.has(next)) { seen.add(next); open.push(next); }
+    }
+  }
+  return cells.has(start) && seen.size === cells.size;
+};
+const key = (x, y) => `${Math.floor(x / CELL)},${Math.floor(y / CELL)}`;
+const width = (trail, axis) => new Set([...trail.cells.values()].map((c) => c[axis])).size * CELL;
+for (const [x, y] of [[300.5, 300.25], [0, 0], [-37, -90.5]]) {
+  for (const [dx, dy] of [[400, 0], [-400, 0], [0, 400], [0, -400], [300, 300], [-300, -300], [300, -300], [-300, 300], [400, 37], [-41, 400], [-333, -100], [3, -1]]) {
+    const what = `${x},${y} by ${dx},${dy}`, trail = fresh();
+    layTrail(trail, x, y, 1000);
+    layTrail(trail, x + dx, y + dy, 1010);
+    const path = onPath(trail, 1010);
+    check(trail.cells.has(key(x, y)) && path.has(key(x + dx, y + dy)), what + ": from end to end");
+    check(onePiece(new Set([...path, key(x, y)]), key(x, y)), what + ": in one piece");
+    check(dy !== 0 || width(trail, "y") <= 8, what + ": over 8 px high");
+    check(dx !== 0 || width(trail, "x") <= 8, what + ": over 8 px wide");
+    check([...trail.cells.values()].every((c) => c.x % CELL === 0 && c.y % CELL === 0), what + ": off the grid");
+  }
+}
+// However far the jump, at most 150 are alive: the end of the path, whole.
+for (const [x, y] of [[600, 0], [5000, 5000], [-1e6, 3], [1e9, -1e9]]) {
+  const trail = fresh();
+  layTrail(trail, 0, 0, 1000);
+  layTrail(trail, x, y, 1010);
+  const path = onPath(trail, 1010);
+  check(MOST === 150 && trail.cells.size <= 150, `${x},${y}: ${trail.cells.size} alive`);
+  check(path.size > 75 && onePiece(path, key(x, y)), `${x},${y}: the end of the path is whole`);
+}
+// The same point twice is one place, as new; a square never gets older than it was.
+{
+  const trail = fresh();
+  layTrail(trail, 9, 9, 1000);
+  const size = trail.cells.size;
+  layTrail(trail, 9, 9, 1100);
+  check(trail.cells.size === size && trail.cells.get("2,2").t === 1100, "the same point twice");
+  laySquare(trail.cells, 2, 2, 500);
+  check(trail.cells.get("2,2").t === 1100, "an older stray made it older");
+}
+// Leaving, or 200 ms of silence, breaks the path; 199 ms does not.
+for (const [wait, left, joined] of [[10, true, false], [200, false, false], [199, false, true]]) {
+  const trail = fresh();
+  layTrail(trail, 0, 0, 1000);
+  if (left) trail.from = null;
+  layTrail(trail, 200, 0, 1000 + wait);
+  check(trail.cells.has("25,0") === joined && trail.cells.has("50,0"), `after ${wait} ms, left ${left}`);
+}
+// Positions that are no numbers lay nothing, and the line goes on after them.
+for (const [x, y] of [[NaN, 5], [5, NaN], [NaN, NaN]]) {
+  const trail = fresh();
+  layTrail(trail, 0, 0, 1000);
+  const size = trail.cells.size;
+  layTrail(trail, x, y, 1010);
+  check(trail.cells.size === size, `${x},${y}: laid something`);
+  layTrail(trail, 100, 100, 1020);
+  layTrail(trail, 140, 100, 1030);
+  check(onPath(trail, 1030).size === 10, `${x},${y}: the line stopped`);
+}
+// Gone at LIFE, and the tick after it still comes by 700 ms.
+{
+  const trail = fresh();
+  layTrail(trail, 0, 0, 1000);
+  pruneTrail(trail, 1000 + LIFE - 1);
+  check(trail.cells.has("0,0"), "dropped early");
+  pruneTrail(trail, 1000 + LIFE);
+  check(trail.cells.size === 0, "still there");
+  check(LIFE + TICK <= 700, `${LIFE + TICK} ms`);
+}
+// The clock set back: squares laid "later" than now are gone, and the next one starts afresh.
+{
+  const trail = fresh();
+  layTrail(trail, 0, 0, 100000);
+  layTrail(trail, 200, 0, 100010);
+  pruneTrail(trail, 100009);
+  check(!trail.cells.has("50,0") && trail.cells.has("0,0"), "only those from later go");
+  layTrail(trail, 400, 0, 5000);
+  check(trail.cells.has("100,0") && trail.cells.size <= 2 && [...trail.cells.values()].every((c) => c.t <= 5000), `${trail.cells.size} after the clock went back`);
+}
+// The violet: by the lightness of the window's face, in every form a theme can draw; never an error on one it can not.
+for (const [face, want] of [
+  ["#ffffff", "#7a2cff"], ["#FFFFFF", "#7a2cff"], ["#ffffff80", "#7a2cff"], ["#c0c0c0", "#7a2cff"], ["#808080", "#7a2cff"], ["#00ff00", "#7a2cff"],
+  ["#7f7f7f", "#a57eff"], ["#16161A", "#a57eff"], ["#000000", "#a57eff"], ["#000000ff", "#a57eff"], ["#ff0000", "#a57eff"], ["#0000ff", "#a57eff"],
+]) check(violet({ popover: face }) === want, `violet on ${face}: ${violet({ popover: face })}`);
+for (const face of ["ffffff", " #ffffff ", "##ffffff", "+fffff", "", "red"]) {
+  let got;
+  try { got = violet({ popover: face }); } catch (e) { got = String(e); }
+  check(got === "#7a2cff" || got === "#a57eff", `violet on "${face}": ${got}`);
+}
+"###,
+    );
+    assert!(tree.contains("FAILED  END"), "{tree}");
+}
+
+// A counter stops an endless loop, so a wrong script fails here instead of hanging the run.
+#[gpui::test]
+fn welcome_pixel_line_does_not_hang_on_an_endless_or_enormous_jump(cx: &mut TestAppContext) {
+    let tree = welcome_checks(
+        cx,
+        r#"
+for (const [x, y] of [[Infinity, 5], [5, -Infinity], [Infinity, Infinity], [-Infinity, Infinity], [1e300, 1e300], [Infinity, NaN]]) {
+  let laid = 0;
+  const cells = new Map(), set = cells.set.bind(cells);
+  cells.set = (key, c) => { if (++laid > 10000) throw new Error("endless"); return set(key, c); };
+  const trail = { cells, from: null };
+  try {
+    layTrail(trail, 0, 0, 1000);
+    layTrail(trail, x, y, 1010);
+    layTrail(trail, 100, 100, 1020);
+    check(cells.size <= MOST, `${x},${y}: ${cells.size} alive`);
+  } catch (e) { check(false, `${x},${y}: ${e.message}`); }
+}
+"#,
+    );
+    assert!(tree.contains("FAILED  END"), "{tree}");
+}
+
+// The welcome in a real window: `Date.now` is the test's (`t.now`, each call counted in `t.asked`) and a timer keeps its state in `t.state`.
+const LIVE_WELCOME: &str = r#"
+import Real from './frame/welcome/main.js';
+import { setShared, shared } from 'h0x';
+let asked = 0;
+Date.now = () => { setShared('t.asked', ++asked); return shared('t.now'); };
+export default class Scenario extends Real {
+  init(props, cx) {
+    super.init(props, cx);
+    cx.timer.every(10, () => setShared('t.state', { page: this.page, cells: this.trail.cells.size, ticking: this.ticker !== null }));
+  }
+}
+"#;
+
+// What lies behind the welcome: the app's window drag starts from a press the welcome lets through.
+struct Behind(gpui::Entity<gpui_shell::ShellRoot>, Rc<RefCell<usize>>);
+impl gpui::Render for Behind {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+        let presses = self.1.clone();
+        gpui::div().size_full().on_mouse_down(gpui::MouseButton::Left, move |_, _, _| *presses.borrow_mut() += 1).child(self.0.clone())
+    }
+}
+
+#[gpui::test]
+fn welcome_clicks_keys_scrolling_and_dragging_work_while_the_line_is_alive_and_its_timer_ends(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point, px};
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), LIVE_WELCOME).unwrap();
+    let values = values_with(props());
+    let settings = values["settings"].clone();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let put = |key: &str, value: Value| {
+        calls.borrow_mut().shared.insert(key.into(), value);
+    };
+    put("t.now", json!(1_000_000));
+    gpui_shell::policy::set_default(
+        Policy::new()
+            .with_storage_path(staged.0.join("live-welcome.json"))
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(module(values, calls.clone()))
+            .unwrap(),
+    );
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let presses = Rc::new(RefCell::new(0));
+    let behind = presses.clone();
+    let window = cx.add_window(|window, cx| Behind(runtime.try_load(&staged.0, window, cx).unwrap(), behind));
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let visual = &mut visual;
+    // The size the app opens it at.
+    visual.simulate_resize(gpui::size(px(660.), px(600.)));
+    visual.update(|window, _| window.activate_window());
+    let draw = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    files_wait(visual, 650);
+    draw(visual);
+    let state = |visual: &mut VisualTestContext| {
+        files_wait(visual, 10);
+        calls.borrow().shared["t.state"].clone()
+    };
+    // A fast move through the header: 100 px are 25 squares and the first.
+    let sweep = |visual: &mut VisualTestContext, y: f32| {
+        for x in [100., 200.] {
+            visual.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::default());
+        }
+    };
+    assert_eq!(state(visual), json!({"page": 1, "cells": 0, "ticking": false}), "a still pointer starts nothing");
+    sweep(visual, 24.);
+    let alive = state(visual);
+    assert!(alive["cells"].as_u64().unwrap() >= 25 && alive["ticking"] == true, "{alive}");
+
+    // A press on the header reaches the window behind, one on the page does not.
+    draw(visual);
+    for (y, want) in [(24., 1), (300., 1)] {
+        visual.simulate_mouse_down(point(px(200.), px(y)), MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_up(point(px(200.), px(y)), MouseButton::Left, Modifiers::default());
+        assert_eq!(*presses.borrow(), want, "pressed at {y}");
+    }
+
+    // The page scrolls, and stays where it was when the squares change. The security points have a violet edge.
+    let edge = |visual: &mut VisualTestContext| {
+        draw(visual);
+        let violets = ["#7a2cff", "#a57eff"].map(|c| crate::settings::parse_hex(c).unwrap());
+        let same = |a: gpui::Hsla, b: gpui::Hsla| (a.h - b.h).abs() < 0.01 && (a.s - b.s).abs() < 0.01 && (a.l - b.l).abs() < 0.01 && a.a > 0.9;
+        visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let tops = window.painted_quads().into_iter().filter(|q| violets.iter().any(|v| same(q.border_color, *v))).map(|q| q.bounds.origin.y.0 / scale);
+            tops.fold(f32::MAX, f32::min)
+        })
+    };
+    let before = edge(visual);
+    assert!(before < 600., "the security points are on the page");
+    visual.simulate_event(gpui::ScrollWheelEvent {
+        position: point(px(300.), px(300.)),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+        ..Default::default()
+    });
+    let scrolled = edge(visual);
+    assert!((before - scrolled - 40.).abs() < 1., "scrolled from {before} to {scrolled}");
+    sweep(visual, 200.);
+    files_wait(visual, 50);
+    assert!((edge(visual) - scrolled).abs() < 1., "the page jumped to {}", edge(visual));
+
+    // Next, with a repaint and fewer squares between the press and the release.
+    let next = point(px(630.), px(573.));
+    visual.simulate_mouse_move(next, None, Modifiers::default());
+    draw(visual);
+    visual.simulate_mouse_down(next, MouseButton::Left, Modifiers::default());
+    put("t.now", json!(1_000_500));
+    files_wait(visual, 50);
+    draw(visual);
+    visual.simulate_mouse_up(next, MouseButton::Left, Modifiers::default());
+    let now = state(visual);
+    assert!(now["page"] == 2 && now["cells"].as_u64().unwrap() > 0, "{now}");
+    for (keys, page) in [("left", 1), ("enter", 2), ("right", 3), ("left", 2)] {
+        sweep(visual, 24.);
+        files_keys(visual, keys);
+        let now = state(visual);
+        assert!(now["page"] == page && now["ticking"] == true, "{keys}: {now}");
+    }
+
+    // The timer ends by itself once the last squares are old, and also when the clock is set back.
+    let none = json!({"page": 2, "cells": 0, "ticking": false});
+    for now in [1_002_000, 500_000] {
+        sweep(visual, 24.);
+        assert_eq!(state(visual)["ticking"], true);
+        put("t.now", json!(now));
+        files_wait(visual, 50);
+        assert_eq!(state(visual), none, "at {now}");
+    }
+
+    // Reduced motion, switched on: the living squares go at once, no new ones come, and the timer ends.
+    sweep(visual, 24.);
+    assert_eq!(state(visual)["ticking"], true);
+    let mut reduced = settings.clone();
+    reduced["reduce_motion"] = json!(true);
+    put("fixture.settings", reduced);
+    // One tick repaints, which drops the squares; the next finds none and ends the timer.
+    for _ in 0..2 {
+        files_wait(visual, 50);
+        draw(visual);
+    }
+    assert_eq!(state(visual), none, "the living squares are gone");
+    sweep(visual, 24.);
+    assert_eq!(state(visual), none, "reduced motion lays nothing and starts no timer");
+    // Off again: a new path, not one from where the pointer was (one square, perhaps one beside it).
+    put("fixture.settings", settings);
+    visual.simulate_mouse_move(point(px(600.), px(24.)), None, Modifiers::default());
+    let again = state(visual);
+    assert!((1..=2).contains(&again["cells"].as_u64().unwrap()), "{again}");
+
+    // Escape still closes; then the window goes with squares alive, and no timer of the line is left.
+    sweep(visual, 24.);
+    files_keys(visual, "escape");
+    assert_eq!(calls.borrow().shared["frame.welcomed"], json!("skipped"));
+    assert!(calls.borrow().effects.iter().any(|(name, args)| name == "closeOverlay" && args[0] == "o1"), "{:?}", calls.borrow().effects);
+    let still = state(visual);
+    assert!(still["ticking"] == true && still["cells"].as_u64().unwrap() > 0, "{still}");
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+    let asked = calls.borrow().shared["t.asked"].clone();
+    for _ in 0..20 {
+        files_wait(visual, 50);
+    }
+    assert_eq!(calls.borrow().shared["t.asked"], asked, "the line's timer ran after the window closed");
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+}
+
+#[gpui::test]
+fn welcome_draws_no_squares_at_all_with_reduced_motion_even_ones_laid_before(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Laid an hour "later" than now, as after the clock was set back: still no stronger than 1.
+    let setup = "this.trail.cells.set('1,1', { x: 4, y: 4, t: Date.now() + 3600000 });";
+    for (reduced, squares) in [(false, 1), (true, 0)] {
+        let mut values = values_with(props());
+        values.get_mut("settings").unwrap()["reduce_motion"] = json!(reduced);
+        let tree = describe_with_values(cx, &staged, "frame/welcome", values, Some(setup)).unwrap();
+        let drawn: Vec<&str> = tree.lines().filter(|l| l.contains(".size[Number(4.0)]")).collect();
+        assert_eq!(drawn.len(), squares, "reduced motion {reduced}: {tree}");
+        assert!(drawn.iter().all(|l| l.contains(".opacity[Number(1.0)]")), "{drawn:?}");
+    }
+}
+
+#[gpui::test]
+fn settings_tell_scripts_about_reduced_motion_and_keep_everything_else(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(
+        staged.0.join("main.js"),
+        "import { View, div } from 'gpui-kit';\nimport { settings } from 'h0x';\nimport { note } from 'fixture';\nexport default class extends View { render() { note(settings()); return div(); } }\n",
+    )
+    .unwrap();
+    let notes = Rc::new(RefCell::new(Vec::<Value>::new()));
+    let noted = notes.clone();
+    // The app's own `settings()`, not the fixture's.
+    let policy = Policy::new()
+        .with_capabilities(Capabilities::new().read_roots([staged.0.clone()]))
+        .with_host_module(super::module(super::Instance { name: "test".into(), props: Value::Null }, 1))
+        .unwrap()
+        .with_host_module(HostModule::new("fixture").function("note", move |a| {
+            noted.borrow_mut().push(from_host(a.value(0)?));
+            Ok(HostValue::Null)
+        }))
+        .unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    let mut session = window
+        .update(cx, |_, window, cx| DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), staged.0.clone(), policy, window, cx))
+        .unwrap()
+        .unwrap();
+    let want = from_host(&to_host(&serde_json::to_value(&*crate::settings::get()).unwrap()));
+    assert!(want.as_object().unwrap().len() > 10 && want.get("reduce_motion").is_none(), "{want}");
+    for reduced in [false, true, false] {
+        cx.update(|app| app.set_reduce_motion(reduced));
+        notes.borrow_mut().clear();
+        window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap();
+        let mut got = notes.borrow().last().cloned().expect("the script asked");
+        assert_eq!(got.as_object_mut().unwrap().remove("reduce_motion"), Some(json!(reduced)));
+        assert_eq!(got, want, "everything else as before");
+    }
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn welcome_main_button_and_violet_are_readable_in_every_shipped_theme(cx: &mut TestAppContext) {
+    fn contrast(a: &str, b: &str) -> f32 {
+        let light = |color: &str| {
+            let color = gpui::Rgba::from(crate::settings::parse_hex(color).unwrap_or_else(|| panic!("{color}")));
+            let ch = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * ch(color.r) + 0.7152 * ch(color.g) + 0.0722 * ch(color.b)
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/defaults/themes")).unwrap();
+    let mut names: Vec<String> = files.map(|f| f.unwrap().file_name().to_str().unwrap().trim_end_matches(".json").to_owned()).collect();
+    names.extend(crate::settings::PRESETS.iter().map(|n| n.to_string()));
+    assert!(names.len() >= 15, "{names:?}");
+    let mut bad = Vec::new();
+    for name in names {
+        crate::settings::set(crate::settings::Settings { theme: name.clone(), ..Default::default() });
+        let theme = crate::settings::theme();
+        let tree = describe_with_values(cx, &staged, "frame/welcome", values_with(props()), None).unwrap();
+        // The button is drawn in these two colors, so their contrast is what the person sees.
+        let (face, ink) = (&theme["foreground"], &theme["popover"]);
+        let button = tree.lines().find(|l| l.contains(":id[Str(\"w-next\")]")).unwrap_or_else(|| panic!("{name}: no main button: {tree}"));
+        assert!(button.contains(&format!(".bg[Str({face:?})]")) && button.contains(&format!(".text_color[Str({ink:?})]")), "{name}: {button}");
+        if contrast(face, ink) < 4.5 {
+            bad.push(format!("{name}: main button {ink} on {face}, {:.2}", contrast(face, ink)));
+        }
+        let violets: Vec<&str> = ["#7a2cff", "#a57eff"].into_iter().filter(|v| tree.contains(v)).collect();
+        assert_eq!(violets.len(), 1, "{name}: one violet: {violets:?}");
+        if contrast(violets[0], &theme["popover"]) < 3.0 {
+            bad.push(format!("{name}: {} on {}", violets[0], theme["popover"]));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 // ---------------------------------------------------------------- what's new

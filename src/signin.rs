@@ -161,8 +161,9 @@ fn window_options(bounds: WindowBounds) -> WindowOptions {
     }
 }
 
-/// This screen's own colors (token, light, dark), laid over the theme so their contrast is known. `blocked` stays the theme's.
-const PALETTE: [(&str, &str, &str); 12] = [
+/// This screen's own colors (token, light, dark), laid over the theme so their contrast is known. `blocked` is the value of
+/// paper and darkmatter as shipped, so that an edited theme file cannot change it.
+const PALETTE: [(&str, &str, &str); 13] = [
     ("raised", "#ededf0", "#0a0a0c"),
     ("popover", "#ffffff", "#16161a"),
     ("background", "#ffffff", "#16161a"),
@@ -175,6 +176,7 @@ const PALETTE: [(&str, &str, &str); 12] = [
     ("solid_foreground", "#ffffff", "#0b0b0d"),
     ("accent", "#6a1ff0", "#b494ff"),
     ("ring", "#6a1ff0", "#b494ff"),
+    ("blocked", "#c93c2c", "#ed5350"),
 ];
 
 /// The settings this screen uses: paper or darkmatter by the appearance setting (`system_dark` is what the system says),
@@ -801,7 +803,7 @@ fn c(name: &str) -> Hsla {
 }
 
 fn light() -> bool {
-    crate::settings::theme_is_light(&crate::settings::get().theme)
+    !crate::settings::get().dark
 }
 
 /// The dot mark's color.
@@ -2704,5 +2706,192 @@ mod tests {
         assert!(crate::auth::screen_needed(), "the skip is not remembered");
         click(cx, boxes[0]);
         assert!(view.read_with(cx, |v, _| v.agreed && !super::blocked(v.ask, v.agreed)), "the box unlocks Sign in and Skip");
+    }
+
+    /// WCAG contrast of two opaque colors.
+    fn contrast(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
+        let light = |color: gpui::Hsla| {
+            let color = gpui::Rgba::from(color);
+            let ch = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * ch(color.r) + 0.7152 * ch(color.g) + 0.0722 * ch(color.b)
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_text_color_is_readable_on_its_face_in_light_and_dark() {
+        use super::{c, off_colors, veil};
+        for dark in [false, true] {
+            crate::settings::set(super::theme_settings(&crate::settings::Person::default(), dark));
+            let light = super::light();
+            assert_eq!(light, !dark);
+            let (card, page) = (c("popover"), c("raised"));
+            let (off_face, off_ink) = off_colors();
+            let mut pairs = vec![
+                ("the main button", c("solid_foreground"), c("solid"), 4.5),
+                ("the main button, off", off_ink, off_face, 4.5),
+                ("Skip, off", off_ink, card, 4.5),
+                ("blocked on the card", c("blocked"), card, 4.5),
+                ("the spinner and the link underline", c("accent"), card, 3.0),
+            ];
+            // The hint line stands on the page, a hovered quiet button has the page's color, a hovered link row a veil.
+            for (face, name) in [(card, "card"), (page, "page"), (card.blend(veil(light, 0.05, 0.04)), "link row")] {
+                pairs.extend(["foreground", "muted", "dim"].map(|ink| (name, c(ink), face, 4.5)));
+            }
+            // The status box is its tone at 10% over the card; the icon in it has that tone.
+            for tone in [c("accent"), c("blocked")] {
+                let face = card.blend(tone.opacity(0.10));
+                pairs.extend([("status text", c("foreground"), face, 4.5), ("status body", c("muted"), face, 4.5), ("status icon", tone, face, 3.0)]);
+            }
+            for (what, ink, face, least) in pairs {
+                assert!(ink.a == 1.0 && face.a == 1.0, "dark {dark}, {what}: opaque");
+                assert!(contrast(ink, face) >= least, "dark {dark}, {what}: {:.2} is under {least}", contrast(ink, face));
+            }
+        }
+    }
+
+    #[test]
+    fn a_persons_theme_and_colors_never_reach_this_screen_and_come_back_after_it() {
+        use crate::layout::{Look, ThemeChoice};
+        use crate::settings::{Appearance, Person, Settings, set, theme};
+        let colors = [("popover", "#ff00ff80"), ("foreground", "#ff0000"), ("blocked", "#111111"), ("raised", " 00ff00 "), ("accent", "#ffffff"), ("solid", "nonsense")];
+        let person = |appearance, choice| Person { appearance, theme: Some(choice), colors: colors.map(|(k, v)| (k.to_string(), v.to_string())).into(), ..Default::default() };
+        for choice in [
+            ThemeChoice::One("win98".into()),
+            ThemeChoice::Pair { light: "neo-brutalism".into(), dark: "voltage".into() },
+            ThemeChoice::One("no-such-theme".into()),
+            ThemeChoice::One(String::new()),
+        ] {
+            for (appearance, system_dark) in [(Appearance::Light, true), (Appearance::Dark, false), (Appearance::System, false), (Appearance::System, true)] {
+                let what = format!("{choice:?} {appearance:?} {system_dark}");
+                set(super::theme_settings(&Person { appearance, ..Default::default() }, system_dark));
+                let (plain, light) = (theme(), super::light());
+                let own = person(appearance, choice.clone());
+                set(super::theme_settings(&own, system_dark));
+                assert_eq!(theme(), plain, "{what}: the same colors as for a new person");
+                assert_eq!(super::light(), light, "{what}");
+                // The main window's own settings afterwards: the person's colors, nothing of this screen's.
+                set(Settings::compose(&own, &Look::default(), system_dark));
+                for (token, value) in colors {
+                    assert_eq!(theme()[token], value, "{what}: {token}");
+                }
+                assert_eq!(crate::settings::get().colors, own.colors, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_edited_or_broken_dark_theme_file_changes_nothing_here() {
+        in_own_process("own_dark_theme_file");
+    }
+
+    // In a process with an app home of its own: the person's themes/darkmatter.json, first light with its own `blocked`, then no theme at all.
+    #[test]
+    fn own_dark_theme_file() {
+        use crate::settings::{Person, Settings, color, set, theme_is_light};
+        if !running_alone("own_dark_theme_file") {
+            return;
+        }
+        // Every color this screen asks for is one of its own.
+        let source = include_str!("signin.rs").split("#[cfg(test)]").next().unwrap();
+        let asked: Vec<&str> = [" c(\"", "(c(\"", "color(\""].iter().flat_map(|call| source.split(call).skip(1)).map(|rest| &rest[..rest.find('"').unwrap()]).collect();
+        assert!(asked.len() > 30, "{asked:?}");
+        for name in &asked {
+            assert!(super::PALETTE.iter().any(|(token, ..)| token == name), "{name} comes from the theme file");
+        }
+        let look = || {
+            set(super::theme_settings(&Person::default(), true));
+            let (face, ink) = super::off_colors();
+            (super::PALETTE.map(|(token, ..)| color(token)), super::light(), face, ink)
+        };
+        let shipped = look();
+        assert!(!shipped.1);
+        let text = include_str!("../defaults/themes/darkmatter.json");
+        let edited = text.replace("\"background\": \"#121113\"", "\"background\": \"#ffffff\"").replace("\"blocked\": \"#ed5350\"", "\"blocked\": \"#fefefe\"");
+        let themes = crate::mods::app_dir().join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(themes.join("darkmatter.json"), edited).unwrap();
+        set(Settings { theme: "darkmatter".into(), ..Default::default() });
+        assert!(theme_is_light("darkmatter") && color("blocked") == crate::settings::parse_hex("#fefefe").unwrap(), "the edited file is the one in use");
+        assert_eq!(look(), shipped, "an edited file");
+        std::fs::write(themes.join("darkmatter.json"), "{").unwrap();
+        assert_eq!(look(), shipped, "a broken file");
+    }
+
+    // What the window really draws: solid cards where the code expects them, and code no stronger than its place allows.
+    #[gpui::test]
+    fn the_drawn_cards_are_solid_and_the_code_stays_quiet_and_off_them_at_every_size(cx: &mut gpui::TestAppContext) {
+        use super::{CELL_H, Mode, c, card_distance, cell_weight, layout, tile_rects};
+        use gpui::{px, size};
+        let (view, cx) = screen(cx, State::Idle, true, None);
+        for dark in [false, true] {
+            crate::settings::set(super::theme_settings(&crate::settings::Person::default(), dark));
+            for (w, h) in [(842.0, 684.0), (840.0, 680.0), (1280.0, 800.0), (1600.0, 950.0), (620.0, 460.0), (760.0, 640.0), (839.0, 1200.0)] {
+                let what = format!("{w}x{h} dark {dark}");
+                cx.simulate_resize(size(px(w), px(h)));
+                view.update(cx, |v, cx| {
+                    v.rain.borrow_mut().lines.clear();
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let lay = layout(w, h);
+                // Every solid rounded box: (left, top, right, bottom, corner, face).
+                let boxes = cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let scale = window.scale_factor();
+                    let mut boxes: Vec<(f32, f32, f32, f32, f32, gpui::Hsla)> = Vec::new();
+                    for q in window.painted_quads() {
+                        let Some(face) = q.background.as_solid().filter(|face| face.a > 0.0) else { continue };
+                        let (x, y) = (q.bounds.origin.x.0 / scale, q.bounds.origin.y.0 / scale);
+                        let found = (x, y, x + q.bounds.size.width.0 / scale, y + q.bounds.size.height.0 / scale, q.corner_radii.top_left.0 / scale, face);
+                        if !boxes.contains(&found) {
+                            boxes.push(found);
+                        }
+                    }
+                    boxes
+                });
+                let cards: Vec<_> = boxes.iter().filter(|b| b.4 > 21.0 && b.2 - b.0 > 200.0).collect();
+                let rects: Vec<(f32, f32, f32, f32)> = cards.iter().map(|b| (b.0, b.1, b.2, b.3)).collect();
+                assert!(cards.iter().all(|b| b.5 == c("popover") && b.5.a == 1.0), "{what}: solid faces: {cards:?}");
+                let near = |a: f32, b: f32| (a - b).abs() <= 1.0;
+                let keep_off = if lay.mode == Mode::Regular {
+                    assert_eq!(rects.len(), 4, "{what}: {rects:?}");
+                    for t in tile_rects(w, h, lay.scale) {
+                        assert!(rects.iter().any(|r| near(r.0, t.0) && near(r.1, t.1) && near(r.2, t.2) && near(r.3, t.3)), "{what}: a card at {t:?}: {rects:?}");
+                    }
+                    rects
+                } else {
+                    // The smallest window cuts the last card off.
+                    assert!((3..=4).contains(&rects.len()), "{what}: {rects:?}");
+                    // The whole column the cards stand in is kept free.
+                    let (left, right) = rects.iter().fold((f32::MAX, 0.0_f32), |(l, r), b| (l.min(b.0), r.max(b.2)));
+                    vec![(left, 0.0, right, h)]
+                };
+                // The strongest glyph (0.8) in the most open cell; half a px for cards drawn on whole pixels.
+                let (cell_w, strongest) = view.read_with(cx, |v, _| {
+                    let rain = v.rain.borrow();
+                    (rain.cell_w.expect("the code was drawn"), rain.lines.keys().map(|(_, level)| *level).max())
+                });
+                let mut open = 0.0_f32;
+                for col in 0..(w / cell_w).ceil() as usize {
+                    for row in 0..(lay.band / CELL_H).ceil() as usize {
+                        let (x, y) = (col as f32 * cell_w + 1.0, row as f32 * CELL_H);
+                        let distance = keep_off.iter().map(|r| card_distance((x, y, cell_w, CELL_H), *r)).fold(f32::MAX, f32::min);
+                        open = open.max(cell_weight(y, lay.band, distance + 0.5, !dark));
+                    }
+                }
+                let strongest = strongest.unwrap_or(0);
+                assert!(f32::from(strongest) <= (open * 80.0).ceil(), "{what}: level {strongest}, the most open cell allows {}", open * 80.0);
+                assert!(strongest <= if dark { 40 } else { 46 }, "{what}: over half of the old strength: {strongest}");
+                assert!(strongest > 0 || w < 700.0, "{what}: the code still shows in the margins");
+                // The feature icons on their soft fill, at the default size.
+                if (w, h) == (842.0, 684.0) {
+                    let fills: Vec<_> = boxes.iter().filter(|b| near(b.2 - b.0, 44.0) && near(b.3 - b.1, 44.0) && near(b.4, 12.0)).collect();
+                    assert_eq!(fills.len(), 2, "{what}: {fills:?}");
+                    assert!(fills.iter().all(|b| b.5.a == 1.0 && contrast(c("accent"), b.5) >= 3.0), "{what}: {fills:?}");
+                }
+            }
+        }
     }
 }
