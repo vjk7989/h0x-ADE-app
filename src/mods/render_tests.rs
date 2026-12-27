@@ -7090,7 +7090,8 @@ pub(super) fn files_module(values: BTreeMap<String, Value>, disk: Rc<RefCell<Fil
         write.borrow_mut().insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
-    // The host decides like a terminal click: programs are shown in their folder, the rest opened.
+    // Stands in for the host, whose real choice is `links::kind` (a video is shown in its folder there):
+    // here a program answers "revealed" and any other file "opened".
     let opens = disk.clone();
     module = module.function("openFile", move |a| {
         let path = a.string(0)?.to_owned();
@@ -7264,7 +7265,8 @@ pub(super) fn describe_files(
     tree
 }
 
-// A file that is not text goes to the system, never to the editor: a card says what was done.
+// A file that is not text goes to the host, never to the editor: a card says what the host did (the stand-in answers
+// "opened" for the video; the real host shows one in its folder).
 #[gpui::test]
 fn files_panel_hands_a_video_to_the_system_and_a_program_to_its_folder_and_previews_text(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
@@ -14616,7 +14618,7 @@ fn files_panel_decides_by_extension_whatever_its_case_and_never_hands_dotfiles_o
     assert_eq!(opens(&disk).len(), handed);
 }
 
-// A video opened from a terminal link is handed to the system once. When the folder context settles a moment later
+// A file the host answers "opened" for (here a video, by the stand-in's rule) is handed over once. When the folder context settles a moment later
 // (`rekey`), the card stays: the system app is not started a second time without a click.
 #[gpui::test]
 fn files_panel_never_reopens_a_linked_video_in_the_system_app_when_the_folder_context_settles(cx: &mut TestAppContext) {

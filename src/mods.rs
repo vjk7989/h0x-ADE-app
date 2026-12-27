@@ -1116,7 +1116,7 @@ enum OpenPlan {
     Text,
     /// The system's default app opens it.
     Open,
-    /// Shown in its folder (programs are never run).
+    /// Shown in its folder: every file that is not text or a known document or picture (programs are never run).
     Reveal,
 }
 
@@ -2729,36 +2729,39 @@ mod tests {
     }
 
     #[test]
-    fn open_file_never_opens_a_folder_a_program_behind_a_video_name_or_a_trailing_dot() {
+    fn open_file_opens_a_document_but_never_a_video_a_folder_a_disguised_program_or_a_trailing_dot() {
         use crate::links::{Kind, kind};
         let dir = open_scratch("plans");
-        let folder = dir.join("clips.mp4");
-        std::fs::create_dir_all(&folder).unwrap();
-        assert_eq!(open_plan(kind(&folder), false), OpenPlan::Reveal, "a folder named like a video is shown, not opened");
-        std::fs::write(dir.join("clip.mp4"), "\0\0\0 ftyp").unwrap();
-        std::fs::write(dir.join("setup.exe"), "MZ").unwrap();
+        for name in ["clip.pdf", "clip.mp4", "setup.exe", "noext"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
         std::fs::write(dir.join("SETUP.EXE"), "MZ").ok();
-        std::fs::write(dir.join("noext"), "\x7fELF").unwrap();
-        assert_eq!(open_plan(kind(&dir.join("clip.mp4")), false), OpenPlan::Open);
-        assert_eq!(open_plan(kind(&dir.join("clip.mp4")), true), OpenPlan::Reveal);
-        for name in ["setup.exe", "SETUP.EXE", "noext", "clip.mp4.", "clip.mp4 ", "a.txt:stream"] {
+        assert_eq!(open_plan(kind(&dir.join("clip.pdf")), false), OpenPlan::Open);
+        assert_eq!(open_plan(kind(&dir.join("clip.pdf")), true), OpenPlan::Reveal);
+        for name in ["clip.mp4", "setup.exe", "SETUP.EXE", "noext", "clip.mp4.", "clip.mp4 ", "clip.pdf.", "clip.pdf ", "a.txt:stream"] {
             assert_eq!(open_plan(kind(&dir.join(name)), false), OpenPlan::Reveal, "{name}");
         }
-        // A link named like a video that leads to a program (needs Developer Mode on Windows: skipped without).
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(dir.join("setup.exe"), dir.join("movie.mp4")).is_ok();
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_file(dir.join("setup.exe"), dir.join("movie.mp4")).is_ok();
-        if linked {
-            assert_eq!(kind(&dir.join("movie.mp4")), Kind::Reveal);
-            assert_eq!(open_plan(kind(&dir.join("movie.mp4")), false), OpenPlan::Reveal, "the link's target decides");
-        }
-        // A dangling link is not there to open.
-        #[cfg(unix)]
-        {
-            if std::os::unix::fs::symlink(dir.join("gone.exe"), dir.join("dangling.mp4")).is_ok() {
-                let dangling = dir.join("dangling.mp4");
-                assert_eq!(open_file(dangling.to_str().unwrap(), false), format!("the file is not there: {}", dangling.to_str().unwrap()));
+        for ext in ["mp4", "pdf"] {
+            let folder = dir.join(format!("clips.{ext}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            assert_eq!(open_plan(kind(&folder), false), OpenPlan::Reveal, "a folder named like a {ext} file is shown, not opened");
+            // A link named like one that leads to a program (needs Developer Mode on Windows: skipped without).
+            let link = dir.join(format!("movie.{ext}"));
+            #[cfg(unix)]
+            let linked = std::os::unix::fs::symlink(dir.join("setup.exe"), &link).is_ok();
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::symlink_file(dir.join("setup.exe"), &link).is_ok();
+            if linked {
+                assert_eq!(kind(&link), Kind::Reveal, "{ext}");
+                assert_eq!(open_plan(kind(&link), false), OpenPlan::Reveal, "{ext}: the link's target decides");
+            }
+            // A dangling link is not there to open.
+            #[cfg(unix)]
+            {
+                let dangling = dir.join(format!("dangling.{ext}"));
+                if std::os::unix::fs::symlink(dir.join("gone.exe"), &dangling).is_ok() {
+                    assert_eq!(open_file(dangling.to_str().unwrap(), false), format!("the file is not there: {}", dangling.to_str().unwrap()));
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

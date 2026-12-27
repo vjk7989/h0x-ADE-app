@@ -2426,28 +2426,52 @@ fn files_and_spaces_panels_ask_git_only_with_read_only(cx: &mut TestAppContext) 
             space("s2", "Remote", json!("remote"), false)
         ]),
     );
-    let (_, calls) = press(cx, &staged, "mods/spaces", values, &replies, &[], &[]);
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls
+        .borrow_mut()
+        .replies
+        .extend(replies.map(|(k, v)| (k.to_owned(), v)));
+    let policy_spaces = policy(&staged, module(values, calls.clone()));
+    // The list first looks at its spaces' git half a second after it starts.
+    drive(cx, &staged, "mods/spaces", policy_spaces, &[], 600);
     let c = calls.borrow();
-    for sub in ["rev-parse", "symbolic-ref", "rev-list"] {
-        assert!(c.execs.iter().any(|a| a[1] == sub), "{sub}: {:?}", c.execs);
-    }
+    assert!(c.unexpected.is_empty(), "{:?}", c.unexpected);
     assert_eq!(c.execs.len(), c.exec_options.len());
+    for on in [Value::Null, json!("remote")] {
+        for sub in ["rev-parse", "symbolic-ref", "rev-list"] {
+            assert!(
+                c.execs
+                    .iter()
+                    .zip(&c.exec_options)
+                    .any(|(args, options)| args[1] == sub && options["on"] == on),
+                "{sub} on {on}: {:?} {:?}",
+                c.execs,
+                c.exec_options
+            );
+        }
+    }
     for (args, options) in c.execs.iter().zip(&c.exec_options) {
         assert_eq!(options["readOnly"], json!(true), "{args:?}");
     }
 
-    let disk = files_disk(&[]);
-    let mut values = files_values(idle_agent());
-    values.insert("layout".into(), panel_layout(false, "files"));
-    let policy = files_policy(&staged, values, &disk);
-    drive(cx, &staged, "mods/files", policy, &[], 150);
-    let disk = disk.borrow();
-    let git: Vec<_> = disk.execs.iter().filter(|e| e.0 == "git").collect();
-    for sub in ["rev-parse", "status"] {
-        assert!(git.iter().any(|e| e.1[0] == sub), "{sub}: {git:?}");
-    }
-    for call in git {
-        assert_eq!(call.2["readOnly"], json!(true), "{call:?}");
+    for on in [Value::Null, json!("remote")] {
+        let disk = files_disk(&[]);
+        let mut values = files_values(idle_agent());
+        values.insert("layout".into(), panel_layout(false, "files"));
+        values.get_mut("spaces").unwrap()[0]["machine"] = on.clone();
+        let policy = files_policy(&staged, values, &disk);
+        drive(cx, &staged, "mods/files", policy, &[], 150);
+        let disk = disk.borrow();
+        let git: Vec<_> = disk.execs.iter().filter(|e| e.0 == "git").collect();
+        for sub in ["rev-parse", "status"] {
+            assert!(
+                git.iter().any(|e| e.1[0] == sub && e.2["on"] == on),
+                "{sub} on {on}: {git:?}"
+            );
+        }
+        for call in git {
+            assert_eq!(call.2["readOnly"], json!(true), "{call:?}");
+        }
     }
 }
 

@@ -351,7 +351,7 @@ export default class Files extends View {
     const context = this.context, root = this.root, on = local ? null : this.on, full = /^(\/|[A-Za-z]:\/)/.test(path) ? path : `${root}/${path}`;
     cx.spawn(async cx => {
       try {
-        // A video or a program is never read as text: the system opens it (or shows it in its folder).
+        // Never read as text: the system opens a known document or picture, and shows any other file (a video, a program) in its folder.
         if (!on && !fresh && nonText(path)) {
           if (restoring) { this.opened = { full, how: "opened" }; cx.notify(); return; }
           const how = openFile(full);

@@ -50,8 +50,8 @@ export function knownAgents(options?: { on?: string | null }): Promise<(Program 
 export function installOpenCode(): "started" | "running";
 
 /** The files panel only: opens a file of this machine (a full path) the way a terminal's Ctrl+click
- *  does. "opened": its default app was started; "revealed": shown in its folder (programs, scripts
- *  and extensionless files are never run; `reveal: true` forces this); "text": the editor reads it,
+ *  does. "opened": its default app was started (known documents and pictures only); "revealed": shown
+ *  in its folder (every other file, videos and programs too; `reveal: true` forces this); "text": the editor reads it,
  *  nothing was done. Anything else is why it could not (a relative or network path, a missing file). */
 export function openFile(path: string, options?: { reveal?: boolean }): string;
 

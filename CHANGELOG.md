@@ -8,7 +8,7 @@ Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.
 
 ### Changed
 
-- `Ctrl`+click (`Cmd`+click on a Mac) on a file opens documents and pictures of well-known types in their usual app and text files in the editor. Every other file is shown in its folder.
+- `Ctrl`+click (`Cmd`+click on a Mac) on a file opens documents and pictures of well-known types in their usual app and text files in the editor. Every other file, videos and archives included, is shown in its folder. The Files panel follows the same rule.
 - The Files, Changes and Spaces panels read a project with git without starting helper programs named in the project's own settings. Git LFS works as before. Changes inside a submodule no longer mark it as changed; a submodule on another commit still shows.
 
 ### Fixed
