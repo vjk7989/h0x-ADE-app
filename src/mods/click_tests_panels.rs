@@ -2920,3 +2920,302 @@ fn agents_rail_rows_focus_and_the_unfold_button_brings_the_sidebar_back(cx: &mut
         );
     }
 }
+
+// The lines of the row with `id`, up to the next row of the agents list.
+fn agent_row(tree: &str, id: &str) -> String {
+    let lines: Vec<&str> = tree.lines().collect();
+    let row = |l: &str| l.contains(":id[Str(\"ag-") || l.contains(":id[Str(\"sub-");
+    let at = lines
+        .iter()
+        .position(|l| l.contains(&format!(":id[Str(\"{id}\")]")))
+        .unwrap_or_else(|| panic!("no {id}: {tree}"));
+    let end = lines[at + 1..].iter().position(|l| row(l)).map_or(lines.len(), |n| at + 1 + n);
+    lines[at..end].join("\n")
+}
+
+#[gpui::test]
+fn agents_rows_show_the_given_name_another_branch_and_the_last_report(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    let program = values["agents"][0]["program"].clone();
+    let long = "feature/".repeat(40);
+    let terminals = values.get_mut("terminals").unwrap().as_array_mut().unwrap();
+    terminals[0]["branch"] = json!("main");
+    terminals[0]["labels"] = json!({"h0x.name":"My main"});
+    let kid = |address: &str, patch: Value| {
+        let mut kid = json!({"address":address,"name":"started","title":"own title","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"idle","program":program,"branch":"main"});
+        kid.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        kid
+    };
+    terminals.extend([
+        kid("k1", json!({"labels":{"h0x.name":"Given"},"branch":"docs","last_report":{"turn":1,"text":"All 12 tests pass\nnext: docs"}})),
+        kid("k2", json!({"labels":{"h0x.name":""},"last_report":{"turn":1,"text":""}})),
+        kid("k3", json!({"name":null,"branch":null,"last_report":null})),
+        kid("k4", json!({"name":long,"branch":long})),
+        kid("k5", json!({"status":null})),
+        kid("k6", json!({"status":""})),
+    ]);
+    terminals.last_mut().unwrap().as_object_mut().unwrap().remove("branch");
+    let steps = [("ag-t1", "right"), ("sub-k1", "right")];
+    let (trees, calls) = press(cx, &staged, "mods/agents", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    assert_eq!(pressed(tree, &steps), 2);
+    let menu = |terminal: &str| json!(["openOverlay", [{"mod":"menu","kind":"popup","width":220,"props":{"tab":"agent","target":{"terminal":terminal}}}]]);
+    assert_eq!(picked(&calls.borrow().effects, &["openOverlay", "run"]), [menu("t1"), menu("k1")]);
+
+    assert!(agent_row(tree, "ag-t1").contains("My main"), "{tree}");
+    let k1 = agent_row(tree, "sub-k1");
+    assert!(k1.contains("text \"Given\"") && !k1.contains("started") && k1.contains("text \"docs\""), "{k1}");
+    assert!(k1.lines().next().unwrap().contains(":tooltip[Str(\"All 12 tests pass"), "{k1}");
+    // The main session's branch goes without saying; so does one that isn't known.
+    let k2 = agent_row(tree, "sub-k2");
+    assert!(k2.contains("text \"started\"") && !k2.contains("text \"main\"") && !k2.contains(":tooltip"), "{k2}");
+    let k3 = agent_row(tree, "sub-k3");
+    assert!(k3.contains("text \"Pi\"") && !k3.contains("text \"main\"") && !k3.contains("text \"null\"") && !k3.contains(":tooltip"), "{k3}");
+    let k4 = agent_row(tree, "sub-k4");
+    let cut: Vec<&str> = k4.lines().collect();
+    let texts: Vec<usize> = (1..cut.len()).filter(|i| cut[*i].contains(&format!("text {long:?}"))).collect();
+    assert_eq!(texts.len(), 2, "the name and the branch: {k4}");
+    assert!(texts.iter().all(|i| cut[i - 1].contains(".truncate") && cut[i - 1].contains(".min_w[Number(0.0)]")), "{k4}");
+    // No state is not the ring of one that has finished.
+    for (id, runs) in [("sub-k2", false), ("sub-k5", true), ("sub-k6", true)] {
+        assert_eq!(agent_row(tree, id).contains("spinner.svg"), runs, "{id}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn agents_rows_list_no_one_and_fifty_sessions_and_the_fold_counts_them(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for n in [0, 1, 50] {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.get_mut("terminals").unwrap().as_array_mut().unwrap().extend((0..n).map(|i| {
+            json!({"address":format!("k{i}"),"name":format!("kid {i}"),"title":"","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","program":null,"branch":format!("b{i}")})
+        }));
+        let steps: &[(&str, &str)] = if n == 0 { &[] } else { &[("fold-t1", "click")] };
+        let (trees, _) = press(cx, &staged, "mods/agents", values, &[], &[], steps);
+        let rows = |tree: &str| tree.matches(":id[Str(\"sub-k").count();
+        assert_eq!(rows(&trees[0]), n);
+        let tree = trees.last().unwrap();
+        pressed(tree, steps);
+        assert_eq!(rows(tree), 0, "folded: {tree}");
+        assert_eq!(tree.contains(":id[Str(\"fold-t1\")]"), n > 0, "{tree}");
+        assert!(n == 0 || agent_row(tree, "ag-t1").contains(&format!("text \"{n}\"")), "{tree}");
+    }
+}
+
+// ---- New session from here ----
+
+// The dialog under `terminal`, on a fixture where Claude, Codex, OpenCode, Gemini and Aider are installed.
+// `setup` runs before the first press: `press(key, alt)` is a key, `submit(field, secondary)` Enter in "name" or
+// "task". The clipboard starts with "before".
+fn session_dialog(
+    cx: &mut TestAppContext,
+    staged: &Staged,
+    terminal: &str,
+    edit: impl FnOnce(&mut BTreeMap<String, Value>),
+    replies: &[(&str, Value)],
+    setup: &str,
+    steps: &[(&str, &str)],
+) -> (String, Rc<RefCell<Calls>>) {
+    let folder = staged.0.join("session-probe");
+    std::fs::create_dir_all(&folder).unwrap();
+    let js = r#"import Real from '../mods/session/main.js';
+import { InputState, TextareaState } from 'gpui-base';
+export default class Probe extends Real {
+  init(p, cx) {
+    const heard = {}, real = [["name", InputState], ["task", TextareaState]].map(([k, K]) => [k, K, K.new]);
+    for (const [k, K, make] of real) K.new = (o) => {
+      const s = make(o), on = s.on;
+      s.on = (n, f) => { if (n === "submit") heard[k] = f; return on.call(s, n, f); };
+      return s;
+    };
+    super.init(p, cx);
+    for (const [, K, make] of real) K.new = make;
+    cx.timer.after(20, (cx) => {
+      const press = (key, alt = false) => this.key({ key, modifiers: { alt } }, { stop_propagation() {}, notify() {} });
+      const submit = (field, secondary = false) => heard[field]({ secondary }, cx);
+      SETUP;
+      cx.notify();
+    });
+  }
+}
+"#;
+    std::fs::write(folder.join("main.js"), js.replace("SETUP", setup)).unwrap();
+    let mut p = props();
+    p["terminal"] = json!(terminal);
+    let mut values = fixture(true, p, updates("current", "current"));
+    let agent = |key: &str, name: &str, run: Value, installed: bool| json!({"key":key,"name":name,"icon":null,"tint":true,"run":run,"slot":null,"custom":false,"installed":installed});
+    values.insert("knownAgentsList".into(), json!([
+        agent("claude", "Claude Code", json!(["claude"]), true),
+        agent("goose", "Goose", json!(["goose"]), false),
+        agent("codex", "Codex", json!(["codex"]), true),
+        agent("opencode", "OpenCode", json!(["opencode"]), true),
+        agent("gemini", "Gemini", json!(["gemini"]), true),
+        agent("aider", "Aider", json!(["aider","--model","gpt 5"]), true),
+    ]));
+    edit(&mut values);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+    let (mut trees, calls) = press(cx, staged, "session-probe", values, replies, &[], steps);
+    let tree = trees.pop().unwrap();
+    pressed(&tree, steps);
+    (tree, calls)
+}
+
+// What it did, without the arguments it left out.
+fn session_effects(calls: &Rc<RefCell<Calls>>) -> Vec<Value> {
+    let mut done = picked(&calls.borrow().effects, &["run", "closeOverlay", "openOverlay"]);
+    for args in done.iter_mut().filter_map(|e| e[1].get_mut(1)?.as_object_mut()) {
+        args.retain(|_, v| !v.is_null());
+    }
+    done
+}
+
+fn git_top(top: &str) -> (&'static str, Value) {
+    ("git rev-parse --show-toplevel", json!({"code":0,"stdout":format!("{top}\n"),"stderr":""}))
+}
+
+#[gpui::test]
+fn new_session_dialog_gives_each_installed_agent_its_task_the_way_it_takes_one(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = "Read every file. ".repeat(2000);
+    for task in ["Fix \"it\", it's $HOME\nand `x` in C:\\src %PATH%", long.trim(), "", " \n "] {
+        let typed = !task.trim().is_empty();
+        for (key, argv, first) in [
+            ("claude", json!(["claude"]), Some(task)),
+            ("codex", json!(["codex"]), Some(task)),
+            ("opencode", if typed { json!(["opencode", "--prompt", task]) } else { json!(["opencode"]) }, None),
+            ("gemini", if typed { json!(["gemini", "-i", task]) } else { json!(["gemini"]) }, None),
+            ("aider", json!(["aider", "--model", "gpt 5"]), None),
+        ] {
+            let id = format!("ns-agent-{key}");
+            let steps = [(id.as_str(), "click"), ("ns-start", "click")];
+            let setup = format!("this.task.set_value({})", json!(task));
+            let (tree, calls) = session_dialog(cx, &staged, "t1", |_| {}, &[], &setup, &steps);
+            let mut args = json!({"terminal":"t1","argv":argv});
+            if let Some(first) = first.filter(|_| typed) { args["task"] = json!(first); }
+            assert_eq!(session_effects(&calls), [json!(["closeOverlay", ["o1"]]), json!(["run", ["session.new", args]])], "{key}");
+            let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+            assert_eq!(copied, if key == "aider" && typed { task } else { "before" }, "{key}");
+            assert_eq!(tree.contains("Aider can't be given a first task"), key == "aider", "{tree}");
+            assert!(!tree.contains("ns-agent-goose"), "not installed: {tree}");
+            assert!(tree.contains("This folder is not in a git repository.") && calls.borrow().cores.is_empty(), "{tree}");
+        }
+    }
+    // Nothing installed: nothing to start.
+    let none = |v: &mut BTreeMap<String, Value>| { v.insert("knownAgentsList".into(), json!([])); };
+    let (tree, calls) = session_dialog(cx, &staged, "t1", none, &[], "", &[("ns-start", "click")]);
+    assert!(tree.contains("No agent is installed there.") && session_effects(&calls).is_empty(), "{tree}");
+}
+
+#[gpui::test]
+fn new_session_dialog_starts_nothing_when_its_own_copy_of_the_files_fails(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let start = [("ns-start", "click")];
+    let made = |path: &str| ("worktree create", json!({"code":0,"stdout":json!({"path":path}).to_string(),"stderr":""}));
+    // In a git project the copy is on, here and on another machine.
+    for (terminal, top, path, on) in [("t1", "/fixture/project", "/fixture/wt/docs", None), ("remote/t5", "C:/Users/Jane Doe/app", "C:\\Users\\Jane Doe\\wt\\docs", Some("remote"))] {
+        let edit = |v: &mut BTreeMap<String, Value>| {
+            v.get_mut("panes").unwrap()[0]["terminal"] = json!(terminal);
+            v.get_mut("terminals").unwrap()[0]["address"] = json!(terminal);
+        };
+        let (_, calls) = session_dialog(cx, &staged, terminal, edit, &[git_top(top), made(path)], "this.name.set_value('docs')", &start);
+        assert_eq!(session_effects(&calls), [json!(["closeOverlay", ["o1"]]), json!(["run", ["session.new", {"terminal":terminal,"argv":["claude"],"name":"docs","folder":path}]])]);
+        let folder = format!("--folder={top}");
+        let want: Vec<&str> = ["worktree", "create", "--json"].into_iter().chain(on.map(|m| ["--on", m]).into_iter().flatten()).chain([folder.as_str(), "--", "docs"]).collect();
+        let c = calls.borrow();
+        assert_eq!(c.cores, [want]);
+        assert_eq!(c.exec_options[0]["on"].as_str(), on, "git is asked there: {:?}", c.exec_options);
+    }
+    // Without a name the branch is named after the agent.
+    let (_, calls) = session_dialog(cx, &staged, "t1", |_| {}, &[git_top("/fixture/project"), made("/wt/x")], "", &start);
+    assert!(calls.borrow().cores[0].last().unwrap().starts_with("claude-"), "{:?}", calls.borrow().cores);
+    // Switched off: no copy, the parent's folder.
+    let (_, calls) = session_dialog(cx, &staged, "t1", |_| {}, &[git_top("/fixture/project")], "", &[("ns-own", "click"), ("ns-start", "click")]);
+    assert!(calls.borrow().cores.is_empty());
+    assert_eq!(session_effects(&calls)[1], json!(["run", ["session.new", {"terminal":"t1","argv":["claude"]}]]));
+    // It can't be made: say why, keep the dialog and what was typed.
+    for (code, stdout, stderr, says) in [
+        (1, "", r#"{"error":{"kind":"exists","message":"branch docs already exists"}}"#, "branch docs already exists"),
+        (1, "", "", ""),
+        (127, "", "sh: h0x-core: not found", ""),
+        (0, "", "", ""),
+        (0, "{}", "", "h0x-core did not say where the worktree is."),
+        (0, r#"{"path":""}"#, "", "h0x-core did not say where the worktree is."),
+        (0, r#"{"path":7}"#, "", "h0x-core did not say where the worktree is."),
+        (0, "null", "", "h0x-core did not say where the worktree is."),
+    ] {
+        let reply = ("worktree create", json!({"code":code,"stdout":stdout,"stderr":stderr}));
+        let steps = [("ns-agent-aider", "click"), ("ns-start", "click"), ("ns-start", "click")];
+        let (tree, calls) = session_dialog(cx, &staged, "t1", |_| {}, &[git_top("/fixture/project"), reply], "this.task.set_value('go')", &steps);
+        assert!(session_effects(&calls).is_empty(), "{code} {stdout:?} {stderr:?}: {:?}", calls.borrow().effects);
+        assert!(tree.contains(says) && tree.contains("text \"Start\""), "{code} {stdout:?} {stderr:?}: {tree}");
+        assert_eq!(calls.borrow().cores.len(), 2, "it can be tried again");
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("before"));
+    }
+}
+
+#[gpui::test]
+fn new_session_dialog_refuses_a_name_that_is_taken_or_not_allowed_before_making_anything(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (longest, too_long) = ("a".repeat(32), "a".repeat(33));
+    let rule = "A name is 1 to 32 of a-z 0-9 - _ .";
+    let made = ("worktree create", json!({"code":0,"stdout":r#"{"path":"/wt/x"}"#,"stderr":""}));
+    for (name, taken, says) in [
+        ("docs", "t7", "A session named docs is already running."),
+        (" docs ", "t7", "A session named docs is already running."),
+        // The same name on another machine is another session.
+        ("docs", "remote/t7", ""),
+        (longest.as_str(), "t7", ""),
+        ("a.b_c-9", "t7", ""),
+        (too_long.as_str(), "t7", rule),
+        ("Docs", "t7", rule),
+        ("my docs", "t7", rule),
+        ("d\u{f6}cs", "t7", rule),
+        ("a/b", "t7", rule),
+    ] {
+        let edit = |v: &mut BTreeMap<String, Value>| {
+            v.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":taken,"name":"docs","argv":["pi"],"parent":null,"labels":{},"state":"live"}));
+        };
+        let setup = format!("this.name.set_value({})", json!(name));
+        let (tree, calls) = session_dialog(cx, &staged, "t1", edit, &[git_top("/fixture/project"), made.clone()], &setup, &[("ns-start", "click")]);
+        let starts = says.is_empty();
+        assert_eq!((session_effects(&calls).len(), calls.borrow().cores.len()), if starts { (2, 1) } else { (0, 0) }, "{name:?}");
+        assert!(tree.contains(says), "{name:?}: {tree}");
+        if starts { assert_eq!(session_effects(&calls)[1][1][1]["name"], json!(name)); }
+    }
+}
+
+#[gpui::test]
+fn new_session_dialog_works_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let made = ("worktree create", json!({"code":0,"stdout":r#"{"path":"/wt/x"}"#,"stderr":""}));
+    for (keys, argv, copies) in [
+        ("submit('name')", json!(["claude"]), 1),
+        // Installed ones only, around both ends; without Alt the arrows are the text field's.
+        ("press('down', true); press('down'); submit('name')", json!(["codex"]), 1),
+        ("press('up', true); submit('name')", json!(["aider", "--model", "gpt 5"]), 1),
+        ("press('up', true); press('down', true); submit('name')", json!(["claude"]), 1),
+        ("press('w', true); submit('task', true)", json!(["claude"]), 0),
+        ("press('w', true); press('w', true); press('w'); submit('task', true)", json!(["claude"]), 1),
+        // Twice at once starts one.
+        ("submit('name'); submit('task', true)", json!(["claude"]), 1),
+    ] {
+        let (_, calls) = session_dialog(cx, &staged, "t1", |_| {}, &[git_top("/fixture/project"), made.clone()], keys, &[]);
+        let done = session_effects(&calls);
+        assert_eq!((done.len(), &done[0]), (2, &json!(["closeOverlay", ["o1"]])), "{keys}: {done:?}");
+        assert_eq!(done[1][1][1]["argv"], argv, "{keys}");
+        assert_eq!(calls.borrow().cores.len(), copies, "{keys}");
+    }
+    // Enter in the task is a new line; Escape closes and starts nothing.
+    for (keys, closes) in [("submit('task')", 0), ("press('enter'); press('x')", 0), ("this.task.set_value('go'); press('escape')", 1)] {
+        let (_, calls) = session_dialog(cx, &staged, "t1", |_| {}, &[git_top("/fixture/project"), made.clone()], keys, &[]);
+        assert_eq!(session_effects(&calls), vec![json!(["closeOverlay", ["o1"]]); closes], "{keys}");
+        assert!(calls.borrow().cores.is_empty(), "{keys}");
+    }
+}

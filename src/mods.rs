@@ -822,6 +822,21 @@ pub fn publish_trees(v: Value) -> bool {
 pub fn publish_terminals(v: Value) -> bool {
     publish("terminals", |s| (std::mem::replace(&mut s.terminals, v.clone()), v))
 }
+/// Puts each terminal's git branch, once read, into what `terminals()` answers.
+pub fn add_branches(list: &mut Value, folders: &std::collections::HashMap<String, crate::model::FolderInfo>) {
+    for t in list.as_array_mut().into_iter().flatten() {
+        let branch = t["address"].as_str().and_then(|a| folders.get(a)).and_then(|f| f.branch.clone());
+        if let Some(t) = t.as_object_mut() {
+            t.insert("branch".into(), branch.into());
+        }
+    }
+}
+/// The branches again, after git answered; returns whether `terminals()` changed.
+pub fn publish_branches(folders: &std::collections::HashMap<String, crate::model::FolderInfo>) -> bool {
+    let mut list = SNAPSHOT.with(|s| s.borrow().terminals.clone());
+    add_branches(&mut list, folders);
+    publish_terminals(list)
+}
 pub fn terminal_address(word: &str, source: &str) -> Option<String> {
     SNAPSHOT.with(|s| {
         let s = s.borrow();

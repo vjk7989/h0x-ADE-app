@@ -182,6 +182,7 @@ impl EventLines {
             }
             "status" => set(&["status", "records", "reported"]),
             "turn" => set(&["turn"]),
+            "report" => set(&["last_report"]),
             "title" => set(&["title"]),
             "labels" => set(&["labels"]),
             "keep" => set(&["keep"]),
@@ -497,6 +498,22 @@ impl Core {
         display: Value,
         token_saver: Option<&str>,
     ) -> Result<String> {
+        self.run_with(json!({}), argv, cwd, labels, on, size, display, token_saver)
+    }
+
+    /// `run` with more `terminal.run` parameters (`parent`, `name`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with(
+        &self,
+        more: Value,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        labels: Value,
+        on: Option<&str>,
+        size: Option<(u16, u16)>,
+        display: Value,
+        token_saver: Option<&str>,
+    ) -> Result<String> {
         let mut env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
         // Claude launches only: the core's shim reads it to choose its HyperOx settings.
         if let Some(v) = token_saver {
@@ -507,6 +524,9 @@ impl Core {
             env["H0X_SESSIONS_HINT"] = "0".into();
         }
         let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display});
+        for (key, value) in more.as_object().into_iter().flatten() {
+            params[key.as_str()] = value.clone();
+        }
         // Released cores ignore unknown parameters, including when forwarding to another machine.
         if let Some((cols, rows)) = size {
             params["size"] = json!({"cols": cols, "rows": rows});

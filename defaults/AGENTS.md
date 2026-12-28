@@ -645,6 +645,8 @@ The main ones:
   history, not the program: negative lines or pages go up, toward history; pages may be
   fractional, one page is the terminal's rows; on the alternate screen, such as vim or less,
   there is no history, so nothing moves),
+  `terminal.rename {terminal, name?}` (a session's name in the lists, with or
+  without a pane; no name asks the person, an empty one: its own again),
   `terminal.pin {terminal, pinned}` (pins an agent to the top of the agent lists;
   kept on the terminal as `h0x.pinned`, so every Hyper-0x ADE client shows it, and
   gone when the terminal ends; read it as `agents()` `pinned`),
@@ -916,6 +918,7 @@ has 120 programs (agents, editors, runtimes, tools, databases, infra);
   mod showing it, including images that were missing or invalid on first load.
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
+  `session` (New session from here, on `session.new`),
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts),
   and `worktree` (Hyper-0x Worktrees, git worktrees as spaces, done by

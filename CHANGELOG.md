@@ -5,6 +5,7 @@
 ### Added
 
 - A session that an agent starts opens beside it: the main session on the left, the others in a column on the right, from the fourth on as tabs. The keyboard, the zoom and the tab on screen stay as they are, and nothing gets narrower than 60 columns or lower than 10 rows. Such a pane closes 10 seconds after its session has finished and reported, unless you have used it; the session keeps running and stays in the list. Ctrl+Shift+S (Cmd+Shift+S on a Mac) shows only the main session and brings the others back. Settings has switches for the split and for closing, and a choice of layout: main on the left, equal grid or columns.
+- New session from here, in the menu of a pane and of a row of the agents list: pick an agent, give it a name and a task, and in a git project its own copy of the files. Rename in a row's menu names a session, with or without a pane. The list shows each session's own name, its branch when it differs, and its last report when you point at it.
 
 ## [0.1.53] - 2026-12-28
 

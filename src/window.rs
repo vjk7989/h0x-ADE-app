@@ -2271,6 +2271,7 @@ impl AppWindow {
         }
         self.live = live;
         self.closing_terminals.retain(|addr, completed| !*completed || self.live.contains_key(addr));
+        mods::add_branches(&mut list, &self.model.folder_info);
         // A new sub-agent changes only this list; mods that show teams need to redraw.
         let terminals_changed = mods::publish_terminals(list);
         self.tend_terminals(true, window, cx);
@@ -2837,7 +2838,7 @@ impl AppWindow {
 
     /// The name of a tab made for a terminal that's already running.
     fn kept_name(&self, addr: &str) -> String {
-        self.live.get(addr).and_then(|r| r["name"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
+        self.live.get(addr).and_then(given_name).map(str::to_owned)
             .or_else(|| self.model.agents.get(addr).and_then(|a| a.app.as_deref()).map(crate::programs::name)).unwrap_or_else(|| addr.to_owned())
     }
 
@@ -2894,6 +2895,9 @@ impl AppWindow {
                         }
                     }
                     if changed {
+                        if mods::publish_branches(&this.model.folder_info) {
+                            this.refresh_snapshot_mods(cx);
+                        }
                         this.publish(cx);
                         cx.notify();
                     }
@@ -3129,6 +3133,54 @@ impl AppWindow {
         self.model.add_tab(&space, Tab::new(&ctx, name.trim(), &pane, &addr));
         self.model.active = Some(space.clone());
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
+    }
+
+    /// A terminal `parent` started, on its machine, in `folder` (default: the parent's).
+    /// It gets its pane like one an agent started; with `sessions_beside` off, a tab in
+    /// the space of the parent's pane.
+    fn new_session(&mut self, parent: &str, name: Option<&str>, folder: Option<String>, argv: Vec<String>, task: Option<&str>, window: &Window) -> Result<Value, String> {
+        if !self.live.contains_key(parent) {
+            return Err(format!("no terminal {parent:?}"));
+        }
+        let (on, local) = match parent.split_once('/') {
+            Some((m, id)) => (Some(m), id),
+            None => (None, parent),
+        };
+        self.require_document(on)?;
+        let folder = folder.or_else(|| self.cwds.get(parent).cloned()).unwrap_or_default();
+        let space = self.model.pane_of(parent)
+            .filter(|_| !settings::get().sessions_beside)
+            .and_then(|p| self.model.space_of(&p).map(|s| s.id.clone()));
+        let (ctx, pane) = (self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
+        let argv = session_argv(Some(argv), on).unwrap_or_default();
+        let route = Self::route_for(|p| self.core.call_timeout("route", p, std::time::Duration::from_millis(300)), &argv, &folder, task, on);
+        let mut labels = spawn_labels(space.as_deref().unwrap_or_default(), &ctx, on, &argv);
+        if space.is_none()
+            && let Some(l) = labels.as_object_mut()
+        {
+            l.remove("h0x.space");
+            l.remove("h0x.tab");
+        }
+        let mut more = json!({ "parent": local });
+        if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+            more["name"] = name.into();
+        }
+        let token_saver = token_saver_flag(&argv);
+        let run = Self::agent_argv(Some(argv), task, on, route.as_ref()).ok_or("session.new needs argv")?;
+        let cwd = Some(folder).filter(|f| !f.is_empty());
+        let start = |run: Vec<String>| self.core.run_with(more.clone(), run, cwd.clone(), labels.clone(), on, None, crate::terminal::initial_display(window), token_saver);
+        let addr = match start(run.clone()) {
+            // An agent on a machine without `sh` (Windows): in its PowerShell instead.
+            Err(e) if on.is_some() && run.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => start(Self::powershell_argv(&run)),
+            r => r,
+        }
+        .map_err(|e| format!("cannot start a terminal: {e:#}"))?;
+        if let Some(space) = space {
+            self.born.borrow_mut().insert(addr.clone(), Instant::now());
+            self.model.add_tab(&space, Tab::new(&ctx, "", &pane, &addr));
+            self.model.active = Some(space);
+        }
+        Ok(json!({ "terminal": addr }))
     }
 
     /// A tab whose only pane is a mod (a file, a board), shown at once.
@@ -3602,6 +3654,10 @@ impl AppWindow {
                 args["id"] = json!(id);
                 ("rename space", "empty: named after its folder", current)
             }
+            "terminal.rename" => {
+                let current = Self::arg(&args, "terminal").and_then(|t| self.live.get(t)).and_then(given_name).map(str::to_owned);
+                ("rename session", "empty: its own name", current)
+            }
             _ => {
                 let id = Self::owned(&args, "id").or_else(|| self.model.active_tab().map(|c| c.id.clone()));
                 let current = id.as_deref().and_then(|i| self.model.tab(i)).map(|c| c.name.clone());
@@ -3669,6 +3725,14 @@ impl AppWindow {
                     let j = if name == "space.next" { (i + 1) % n } else { (i + n - 1) % n };
                     self.model.active = Some(self.model.spaces[j].id.clone());
                 }
+            }
+            "session.new" => {
+                let (Some(parent), Some(argv)) = (Self::owned(a, "terminal"), Self::argv(a)) else { return self.fail("session.new needs terminal and argv") };
+                let folder = Self::owned(a, "folder");
+                let r = self.new_session(&parent, Self::arg(a, "name"), folder.clone(), argv, Self::arg(a, "task"), window)
+                    // A folder made for it (a worktree) stays: say where it is.
+                    .map_err(|e| match folder { Some(f) => format!("{e}; folder kept: {f}"), None => e });
+                self.answer(r);
             }
             // ---- tabs
             "tab.new" => {
@@ -3879,6 +3943,22 @@ impl AppWindow {
                     .spawn(async move {
                         if let Err(e) = core.call("terminal.label", params) {
                             tracing::warn!("pin label: {e:#}");
+                        }
+                    })
+                    .detach();
+            }
+            "terminal.rename" => {
+                let Some(name) = Self::arg(a, "name") else { return self.fail("terminal.rename needs name (empty: its own)") };
+                let t = Self::arg(a, "terminal").unwrap_or_default().to_owned();
+                if !self.live.contains_key(&t) {
+                    return self.fail(format!("no running terminal {t:?}"));
+                }
+                let core = self.core.clone();
+                let params = json!({ "terminal": t, "labels": { "h0x.name": one_line_name(name) } });
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(e) = core.call("terminal.label", params) {
+                            tracing::warn!("name label: {e:#}");
                         }
                     })
                     .detach();
@@ -6207,6 +6287,18 @@ fn spawn_labels(space: &str, tab: &str, on: Option<&str>, program: &[String]) ->
 /// `H0X_TOKEN_SAVER` (`1` on, `0` off) for a Claude launch of `program`: the core's `claude` shim adds the hooks from it.
 fn token_saver_flag(program: &[String]) -> Option<&'static str> {
     crate::programs::token_saver_env(crate::settings::get().token_saver, program)
+}
+
+/// The name a person gave a terminal (`h0x.name`), else the one it was started with.
+fn given_name(record: &Value) -> Option<&str> {
+    [record.pointer("/labels/h0x.name"), record.get("name")].into_iter().flatten()
+        .filter_map(Value::as_str).find(|s| !s.is_empty())
+}
+
+/// A typed name as kept: one line without control characters, trimmed, at most 64 characters.
+fn one_line_name(name: &str) -> String {
+    let line: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')).collect();
+    line.trim().chars().take(64).collect::<String>().trim_end().to_owned()
 }
 
 /// A local Claude gets its own session id; on another machine it stays as asked (no usage is read there).

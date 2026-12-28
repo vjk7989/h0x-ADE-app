@@ -67,6 +67,15 @@ const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[
 const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
 
+// The name a person gave it, else the one it was started with (`--name`).
+const given = (t) => t?.labels?.["h0x.name"] || t?.name;
+
+// The row's menu (right click).
+const rowMenu = (terminal) => (_e, cx) => {
+  cx.stop_propagation();
+  openOverlay({ mod: "menu", kind: "popup", width: 220, props: { tab: "agent", target: { terminal } } });
+};
+
 function duration(ms) {
   const m = Math.floor(ms / 60000);
   if (m < 1) return "<1m";
@@ -192,11 +201,14 @@ export default class Agents extends View {
     });
   }
 
-  subRow(t, s, shown, compact, since, now) {
+  subRow(t, s, shown, compact, since, now, mainBranch) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
     const pic = icon(k.program, 14, t.foreground);
     const on = k.address === shown;
+    // Its own worktree's branch; cut before the name is.
+    const branch = k.branch !== mainBranch ? k.branch : null;
+    const report = k.last_report?.text;
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
@@ -210,14 +222,19 @@ export default class Agents extends View {
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
+      .on_mouse_down("right", rowMenu(k.address))
+      .when(Boolean(report), (el) => el.tooltip(report))
       .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+      .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+        .child(div().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(given(k) || k.template || k.program?.name || k.address))
+        .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(branch))))
       // A pinned kept sub-agent has a row of its own, and that row says it is busy.
       .when(st === "working" && !this.ownRow.has(k.address), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).mr(6).child(busyVerb(k.address, since.get(k.tab) ?? null, now))))
-      .child(this.status(t, { status: st }, compact));
+      // One that reports no state runs on: never drawn as finished.
+      .child(this.status(t, { status: st || "working" }, compact));
   }
 
   // SEC-SHOW-2: calls the Safe agents guard blocked here; loud while some are unseen, muted after.
@@ -270,11 +287,12 @@ export default class Agents extends View {
     list = [...pinned, ...rest];
     setAgentOrder(list.map((a) => a.address));
 
+    const byAddress = new Map(all.map((k) => [k.address, k]));
     const withKids = (a, i) => {
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, workingSince, now))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, workingSince, now, byAddress.get(a.address)?.branch))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
@@ -314,10 +332,12 @@ export default class Agents extends View {
     const labels = new Map(list.map(a => {
       const tab = tabById.get(a.tab);
       const many = tabCounts.get(a.tab) > 1;
-      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
+      // A given name, else its tab's or own title.
+      return [a.address, given(byAddress.get(a.address)) || (tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || ""))];
     }));
     const label = (a) => labels.get(a.address);
-    const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
+    // An automatic tab number says nothing; a given name of digits does.
+    const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) && !given(byAddress.get(a.address)) ? null : label(a)]));
     const seen = {};
     for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
     for (const a of list) {
@@ -387,6 +407,7 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_mouse_down("right", rowMenu(a.address))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
             cx.stop_propagation();

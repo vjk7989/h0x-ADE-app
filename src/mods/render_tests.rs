@@ -6723,6 +6723,8 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
         ("mods/menu", json!({"tab":"pane","target":{"pane":"p1","terminal":"t1"}})),
         ("mods/menu", json!({"tab":"tab","target":{"id":"tab1","space":"s1"}})),
         ("mods/menu", json!({"tab":"space","target":{"id":"s1"}})),
+        ("mods/menu", json!({"tab":"agent","target":{"terminal":"t1"}})),
+        ("mods/session", json!({"terminal":"missing"})),
         ("mods/prompt", json!({"machines":true})),
         (
             "mods/confirm",
@@ -6744,7 +6746,7 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
         p.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
         describe(cx, &staged, entry, true, p, updates("current", "current"), None).unwrap();
     }
-    eprintln!("18 local-state/overlay cases, each twice: {:?}", start.elapsed());
+    eprintln!("20 local-state/overlay cases, each twice: {:?}", start.elapsed());
 }
 
 #[gpui::test]
@@ -11209,7 +11211,7 @@ fn terminal_menu_offers_pane_items_only_for_a_pane_in_a_tab_and_never_on_a_sessi
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let pane_items = ["Split right", "Split down", "Zoom", "Close pane"];
-    let items = |tree: &str| (0..10).filter(|i| tree.contains(&format!(":id[Str(\"mi-{i}\")]"))).count();
+    let items = |tree: &str| (0..20).filter(|i| tree.contains(&format!(":id[Str(\"mi-{i}\")]"))).count();
     let menu = |cx: &mut TestAppContext, populated: bool, target: Value, kept: bool| {
         let mut p = props();
         p["tab"] = json!("pane");
@@ -11231,7 +11233,7 @@ fn terminal_menu_offers_pane_items_only_for_a_pane_in_a_tab_and_never_on_a_sessi
         // Copy and Paste (0.1.29) come first on every terminal.
         assert!(tree.contains("Copy") && tree.contains("Paste"), "{pane}: {tree}");
         // t2's agent is idle (done), so it also offers a restart; t1's is working.
-        assert_eq!(items(&tree), if terminal == "t2" { 9 } else { 8 }, "{pane}: {tree}");
+        assert_eq!(items(&tree), if terminal == "t2" { 10 } else { 9 }, "{pane}: {tree}");
         assert_eq!(tree.contains("Restart agent"), terminal == "t2", "{pane}: {tree}");
         assert!(tree.contains("Auto-resume") && tree.contains("✓"), "{pane}: on by default: {tree}");
     }
@@ -11242,12 +11244,12 @@ fn terminal_menu_offers_pane_items_only_for_a_pane_in_a_tab_and_never_on_a_sessi
         assert!(!tree.contains(label), "{label}: {tree}");
     }
     assert!(tree.contains("Send right-clicks to pane"), "the terminal's own item stays: {tree}");
-    assert_eq!(items(&tree), 4, "{tree}");
+    assert_eq!(items(&tree), 5, "{tree}");
 
     // A kept sub-agent in a window still goes back under its parent.
     let tree = menu(cx, true, json!({"pane":"w1:term", "terminal":"t3"}), true);
     assert!(tree.contains("Send back to Build") && !tree.contains("Close pane") && !tree.contains("Zoom"), "{tree}");
-    assert_eq!(items(&tree), 5, "{tree}");
+    assert_eq!(items(&tree), 6, "{tree}");
 
     // Auto-resume off: the item stays, unchecked.
     let mut values = fixture(true, { let mut p = props(); p["tab"] = json!("pane"); p["target"] = json!({"pane":"p1", "terminal":"t1"}); p }, updates("current", "current"));

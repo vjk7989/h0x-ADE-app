@@ -85,6 +85,8 @@ export function busyVerb(id: string, workingSince: number | null, now: number): 
  *   team.only {pane?} (only the main session; again: the sessions it started too).
  *   Pane menus get target { pane, terminal }.
  * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down"}, terminal.kill {terminal},
+ *   terminal.rename {terminal, name?} (a session's name in the lists, pane or not; empty: its own again),
+ *   session.new {terminal, argv, name?, task?, folder?} (a session with this terminal as its parent),
  *   terminal.keep {terminal, place?} (a running one without a pane, e.g. a sub-agent, gets one),
  *   terminal.park {terminal} (its pane goes, it keeps running; the menu's "Send back"),
  *   terminal.peek {terminal} (peek over the tab, with keep-as-tab and close),
@@ -254,8 +256,8 @@ export function panes(): PaneInfo[];
 export function setAgentOrder(addresses: string[]): null;
 
 /** Every core terminal as `h0x-core ls --json` describes it (address, argv, name, template, parent,
- *  labels, state, ...), with `status` as a plain word, the agent's report in `report`, and
- *  `program` (see Program). Parent addresses use the same machine names as `address`;
+ *  labels, state, ...), with `status` as a plain word, the agent's report in `report`,
+ *  `program` (see Program) and the git `branch` of its folder (null: none, or not read yet). Parent addresses use the same machine names as `address`;
  *  parents on this computer use bare terminal IDs. Parents that cannot be mapped
  *  stay as the core reported them. Live. */
 export function terminals(): any[];

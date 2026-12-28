@@ -12,6 +12,8 @@ struct TeamCore {
     silent: Option<&'static str>,
     /// Whose program has ended.
     ended: Option<&'static str>,
+    /// The parameters of each `terminal.run` it started.
+    runs: Vec<serde_json::Value>,
 }
 
 type Team = std::sync::Arc<std::sync::Mutex<TeamCore>>;
@@ -26,7 +28,14 @@ fn team_core(team: &Team) -> std::sync::Arc<crate::core_link::Core> {
         let placing = params["labels"].get("h0x.space").is_some();
         let call = match method {
             "terminal.label" if placing => format!("label {addr} {} {}", params["labels"]["h0x.space"].as_str().unwrap(), params["labels"]["h0x.tab"].as_str().unwrap()),
+            "terminal.label" if params["labels"].get("h0x.name").is_some() => format!("name {addr} {}", params["labels"]["h0x.name"].as_str().unwrap()),
             "terminal.label" => return Some(Ok(Value::Null)),
+            "terminal.run" if team.refuses.iter().any(|(_, c)| *c == "run") => return Some(Err(json!({"message": "the name is taken"}))),
+            "terminal.run" => {
+                team.runs.push(params.clone());
+                let machine = params["on"].as_str().map(|m| format!("{m}/")).unwrap_or_default();
+                return Some(Ok(json!({"address": format!("{machine}t{}", team.runs.len() + 1)})));
+            }
             "terminal.keep" => format!("keep {addr} {}", params["keep"]),
             "terminal.kill" => format!("kill {addr}"),
             "terminal.get" if team.ended == Some(addr.as_str()) => return Some(Ok(json!({"state": "finished", "reason": "exited"}))),
@@ -1991,4 +2000,153 @@ fn team_switches(cx: &mut gpui::TestAppContext) {
     assert_eq!(team_shown(&view, cx), ["t2"], "9 s after it is on again");
     team_pass(&view, 1, cx);
     assert_eq!(team_tabs(&view, cx), ["sp1: t1"], "10 s after");
+}
+
+// New sessions and names from the menus (TEAM-4, TEAM-5).
+
+#[test]
+fn a_given_name_comes_before_the_started_one_and_is_kept_as_one_short_line() {
+    use serde_json::json;
+    for (record, want) in [
+        (json!({"name": "docs", "labels": {"h0x.name": "My docs"}}), Some("My docs")),
+        (json!({"name": "docs", "labels": {"h0x.name": ""}}), Some("docs")),
+        (json!({"name": "docs", "labels": {"h0x.name": 7}}), Some("docs")),
+        (json!({"name": "docs", "labels": null}), Some("docs")),
+        (json!({"name": "docs"}), Some("docs")),
+        (json!({"name": "", "labels": {}}), None),
+        (json!({"name": null, "labels": {"h0x.name": null}}), None),
+        (json!(null), None),
+    ] {
+        assert_eq!(super::given_name(&record), want, "{record}");
+    }
+    let wide = "\u{1f600}".repeat(64);
+    for (typed, want) in [
+        ("", String::new()),
+        (" \r\n\t ", String::new()),
+        ("  My docs ", "My docs".into()),
+        ("one\r\ntwo\u{2028}three\u{2029}\u{1b}[31m", "onetwothree[31m".into()),
+        ("x".repeat(64).as_str(), "x".repeat(64)),
+        ("x".repeat(65).as_str(), "x".repeat(64)),
+        (format!("{wide}a").as_str(), wide.clone()),
+        // Cut at a space: none is left at the end.
+        (format!("{} tail", "x".repeat(63)).as_str(), "x".repeat(63)),
+        (r"C:\work\docs", r"C:\work\docs".into()),
+    ] {
+        assert_eq!(super::one_line_name(typed), want, "{typed:?}");
+    }
+}
+
+#[test]
+fn each_listed_terminal_carries_the_branch_of_its_own_folder() {
+    use serde_json::json;
+    let folder = |branch: Option<&str>| crate::model::FolderInfo { top: "/src".into(), branch: branch.map(Into::into) };
+    let folders = [("t1".to_owned(), folder(Some("main"))), ("m/t1".to_owned(), folder(Some("docs"))), ("t2".to_owned(), folder(None))].into();
+    let mut list = json!([{"address": "t1", "name": "a"}, {"address": "m/t1", "branch": "old"}, {"address": "t2", "branch": "old"}, {"address": "t9"}, {}, null]);
+    crate::mods::add_branches(&mut list, &folders);
+    assert_eq!(list, json!([{"address": "t1", "name": "a", "branch": "main"}, {"address": "m/t1", "branch": "docs"}, {"address": "t2", "branch": null}, {"address": "t9", "branch": null}, {"branch": null}, null]));
+    for mut empty in [json!([]), json!(null)] {
+        let before = empty.clone();
+        crate::mods::add_branches(&mut empty, &folders);
+        assert_eq!(empty, before);
+    }
+}
+
+#[test]
+fn a_new_session_from_here_runs_under_its_parent_and_stays_in_the_parents_space() {
+    in_own_process("team_session_new");
+}
+
+#[gpui::test]
+fn team_session_new(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_session_new") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let new = |args: serde_json::Value, cx: &mut gpui::VisualTestContext| team_run(&view, "session.new", args, cx);
+    let runs = || team.lock().unwrap().runs.clone();
+    let argv = |task: Option<&str>, on: Option<&str>| json!(super::AppWindow::agent_argv(Some(vec!["codex".into()]), task, on, None).unwrap());
+    let own_place = |run: &serde_json::Value| run["labels"].get("h0x.space").is_some() || run["labels"].get("h0x.tab").is_some();
+    let task = "Fix \"it\", it's $HOME\nand `x` in C:\\src";
+
+    // Its own copy of the files: beside its parent all the same.
+    view.update(cx, |this, _| { this.cwds.insert("t1".into(), "/src/app".into()); });
+    assert_eq!(new(json!({"terminal": "t1", "argv": ["codex"], "name": " docs ", "task": task, "folder": "/wt/docs"}), cx), json!({"terminal": "t2"}));
+    let run = &runs()[0];
+    assert_eq!((&run["parent"], &run["name"], &run["cwd"], &run["on"]), (&json!("t1"), &json!("docs"), &json!("/wt/docs"), &json!(null)));
+    assert_eq!(run["argv"], argv(Some(task), None));
+    assert!(!own_place(run) && run["env"].get("H0X_SESSIONS_HINT").is_none(), "{run}");
+    let there = |addr: &str| { let mut rec = team_rec(addr, Some("t1")); rec["cwd"] = "/wt/docs".into(); rec };
+    let main = team_rec("t1", None);
+    team_list(&view, &team, &[main.clone(), there("t2")], cx);
+    team_ticks(&view, 2, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)"]);
+    let all = [main.clone(), there("t2"), there("t3"), there("t4"), there("t5")];
+    team_list(&view, &team, &all, cx);
+    team_ticks(&view, 4, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5"], "as a tab too");
+
+    // Nothing filled in: the parent's folder, no name and no first message.
+    team_reset(&view, &team, cx);
+    view.update(cx, |this, _| { this.cwds.insert("t1".into(), "/src/app".into()); });
+    for (n, args) in [json!({}), json!({"name": "", "task": "", "folder": null}), json!({"name": "  ", "task": " \n "})].into_iter().enumerate() {
+        let mut args = args;
+        (args["terminal"], args["argv"]) = (json!("t1"), json!(["codex"]));
+        new(args, cx);
+        let run = &runs()[n];
+        assert_eq!((&run["cwd"], &run["argv"]), (&json!("/src/app"), &argv(None, None)), "{run}");
+        assert!(run["name"].is_null(), "{run}");
+    }
+
+    // Nothing starts and nothing moves.
+    team_reset(&view, &team, cx);
+    for args in [json!({"terminal": "t8", "argv": ["codex"]}), json!({"terminal": "t1"}), json!({"terminal": "t1", "argv": []}), json!({"argv": ["codex"]})] {
+        assert!(new(args.clone(), cx)["error"].is_string(), "{args}");
+    }
+    team.lock().unwrap().refuses.push(("", "run"));
+    let error = new(json!({"terminal": "t1", "argv": ["codex"], "name": "docs", "folder": "/wt/docs"}), cx)["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("the name is taken") && error.contains("/wt/docs"), "it says why, and where the copy is: {error}");
+    assert_eq!((runs(), team_tabs(&view, cx)), (vec![], vec!["sp1: t1".to_owned()]));
+
+    // Panes for new sessions switched off: a tab in the parent's space, and none for a parent without a pane.
+    team_reset(&view, &team, cx);
+    team_set(&view, |p| p.sessions_beside = false, cx);
+    new(json!({"terminal": "t1", "argv": ["codex"], "folder": "/wt/docs"}), cx);
+    let run = &runs()[0];
+    assert_eq!((&run["labels"]["h0x.space"], &run["env"]["H0X_SESSIONS_HINT"]), (&json!("sp1"), &json!("0")), "{run}");
+    let tab = view.update(cx, |this, _| this.model.pane_of("t2").and_then(|p| this.model.tab_of(&p)).map(|t| t.id.clone()));
+    assert_eq!(run["labels"]["h0x.tab"].as_str(), tab.as_deref());
+    let recs = [main.clone(), there("t2"), team_rec("t9", None)];
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 2, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1", "sp1: t2"]);
+    new(json!({"terminal": "t9", "argv": ["codex"]}), cx);
+    assert!(!own_place(&runs()[1]), "{}", runs()[1]);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1", "sp1: t2"]);
+    team_set(&view, |p| p.sessions_beside = true, cx);
+
+    // On another machine: there, under the name its core knows the parent by.
+    team_with_remote(&view, &team, cx);
+    assert_eq!(new(json!({"terminal": "m/t1", "argv": ["codex"], "task": task, "folder": r"C:\wt\docs"}), cx), json!({"terminal": "m/t2"}));
+    let run = &runs()[0];
+    assert_eq!((&run["on"], &run["parent"], &run["cwd"]), (&json!("m"), &json!("t1"), &json!(r"C:\wt\docs")));
+    assert_eq!(run["argv"], argv(Some(task), Some("m")));
+    let mut child = team_rec("m/t2", Some("m/t1"));
+    child["cwd"] = r"C:\wt\docs".into();
+    team_list(&view, &team, &[main, team_rec("m/t1", None), child], cx);
+    team_ticks(&view, 2, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1", "m/sp1: (m/t1 | m/t2)"]);
+
+    // A name typed for a session goes to its core; an empty one takes it away.
+    let calls = team_calls(&team).len();
+    for (args, asked) in [
+        (json!({"terminal": "t1", "name": "  My docs\n "}), "name t1 My docs"),
+        (json!({"terminal": "t1", "name": ""}), "name t1 "),
+        (json!({"terminal": "m/t2", "name": "docs"}), "name m/t2 docs"),
+    ] {
+        team_run(&view, "terminal.rename", args.clone(), cx);
+        assert_eq!(team_calls(&team).last().map(String::as_str), Some(asked), "{args}");
+    }
+    assert!(team_run(&view, "terminal.rename", json!({"terminal": "t8", "name": "x"}), cx)["error"].is_string());
+    assert_eq!(team_run(&view, "terminal.rename", json!({"terminal": "t1"}), cx), json!({"asked": "name"}));
+    assert!(view.update(cx, |this, _| this.overlays.iter().any(|o| o.id == "rename")));
+    assert_eq!(team_calls(&team).len(), calls + 3, "nothing sent before the person answers");
 }

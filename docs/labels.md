@@ -60,6 +60,12 @@ client's usual order.
 In the desktop app, mods pin with `terminal.pin {terminal, pinned}` and
 read `pinned` from `agents()`; they never write the label themselves.
 
+## `h0x.name=<text>`: the name a person gave
+
+One line, at most 64 characters. Shown instead of the name the terminal was
+started with. Written empty to remove it. In the desktop app, mods write it
+with `terminal.rename {terminal, name}`.
+
 ## `h0x.agent=<key>`: the agent a terminal was started for
 
 Set once when a client starts a terminal for a known agent: its key in
