@@ -666,7 +666,7 @@ impl Setup {
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(UPDATING, || crate::core_bin::update().map(|_| crate::update::core_brought_up_to_date()).map(|()| None).inspect_err(|e| crate::analytics::report("core_update_failed", "update", e)), window, cx);
+        self.run(UPDATING, || crate::update::update_core_now().map(|()| None), window, cx);
     }
 
     /// A core of ours that is too old for this app is updated without waiting for the click: right after an

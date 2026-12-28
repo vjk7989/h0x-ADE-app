@@ -1104,6 +1104,38 @@ pub fn update_core() {
     });
 }
 
+/// `h0x-core update` for the setup screen, on the caller's thread, holding the background updater off
+/// (`update_core`, and its retry after a failure). One already running is waited for, not doubled.
+pub fn update_core_now() -> Result<(), String> {
+    let mut c = CORE.lock().unwrap();
+    if c.updating {
+        drop(c);
+        while core().updating {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        core().error.map_or(Ok(()), Err)?;
+    } else {
+        c.updating = true;
+        c.error = None;
+        drop(c);
+        let result = crate::core_bin::update();
+        let now = result.is_ok().then(|| crate::core_bin::version(&crate::core_bin::path())).flatten();
+        let mut c = CORE.lock().unwrap();
+        c.updating = false;
+        if let Err(e) = result {
+            crate::analytics::report("core_update_failed", "update", &e);
+            c.error = Some(e.clone());
+            return Err(e);
+        }
+        if let Some(now) = now {
+            c.version = Some(now.trim_start_matches("h0x-core ").to_owned());
+        }
+        c.ready = None;
+    }
+    core_brought_up_to_date();
+    Ok(())
+}
+
 /// An empty `to` or `from` (not known) is left out of the text.
 fn rolled_back_text(part: &str, to: &str, from: &str) -> String {
     let to = if to.is_empty() { String::new() } else { format!(" to {to}") };
@@ -2118,10 +2150,10 @@ pub fn after_update(connected: std::sync::Arc<crate::core_link::Core>) {
     });
 }
 
-/// Whether the core answers and no package manager owns it, as `after_update` asks.
+/// Whether the core says whose it is and no package manager owns it. No answer is not a yes.
 pub fn core_is_ours() -> bool {
     crate::core_link::Core::connect()
-        .is_ok_and(|core| !after_update_managed(core.call("server.status", serde_json::json!({})).map_err(|e| e.to_string())))
+        .is_ok_and(|core| core.call("server.status", serde_json::json!({})).is_ok_and(|status| !after_update_managed(Ok(status))))
 }
 
 fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
