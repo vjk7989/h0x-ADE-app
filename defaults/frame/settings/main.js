@@ -49,6 +49,12 @@ function readable(muted, bg) {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5 ? muted : b < 0.18 ? "#ffffff" : "#000000";
 }
 
+const SESSION_LAYOUTS = [
+  ["main-left", "Main on the left"],
+  ["grid", "Equal grid"],
+  ["columns", "Columns"],
+];
+
 const APPEARANCES = [
   [null, "System"],
   ["light", "Light"],
@@ -764,6 +770,44 @@ export default class Settings extends View {
       );
   }
 
+  // Sessions an agent starts: whether they get a pane, where, and whether it closes by itself.
+  newSessions(t, cx) {
+    const p = this.person;
+    const beside = p.sessions_beside !== false;
+    const close = p.sessions_close_when_done !== false;
+    const layout = SESSION_LAYOUTS.some(([value]) => value === p.sessions_layout) ? p.sessions_layout : "main-left";
+    const off = beside ? "" : " Turn on the first switch to use this.";
+    const picker = h_flex()
+      .p(2)
+      .gap(2)
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
+      .children(SESSION_LAYOUTS.map(([value, label]) =>
+        div()
+          .id(`st-sl-${value}`)
+          .px(12)
+          .py(4)
+          .rounded(6)
+          .text_size(13)
+          .when(layout === value, (el) => el.bg(t.raised).text_color(beside ? t.foreground : t.dim).border_1().border_color(t.border))
+          .when(layout !== value, (el) => el.text_color(beside ? readable(t.muted, t.background) : t.dim))
+          .when(beside, (el) => el.cursor_pointer()
+            .hover((s) => s.text_color(readable(t.foreground, t.background)))
+            .on_click((_e, cx) => this.change((q) => { if (value === "main-left") delete q.sessions_layout; else q.sessions_layout = value; }, cx)))
+          .child(label)));
+    return v_flex()
+      .w_full()
+      .child(this.row(t, "Show new sessions beside the one that started them", "A session an agent starts gets a pane. Off: it is only in the list on the left.",
+        this.toggle(t, "st-sessions-beside", beside, (_e, cx) => this.change((q) => { if (beside) q.sessions_beside = false; else delete q.sessions_beside; }, cx))))
+      .child(this.row(t, "Layout for new sessions", "Used for the next session; open panes stay where they are." + off, picker))
+      .child(this.row(t, "Close a session's pane when its task is done", "10 seconds after it has finished and reported, unless you have used the pane. The session stays in the list." + off,
+        beside
+          ? this.toggle(t, "st-sessions-close", close, (_e, cx) => this.change((q) => { if (close) q.sessions_close_when_done = false; else delete q.sessions_close_when_done; }, cx))
+          : div().w(36).h(20).rounded(10).p(2).bg(t.hover).child(div().w(16).h(16).rounded(8).bg(t.muted))));
+  }
+
   look(t, cx) {
     const s = settings();
     const p = this.person;
@@ -823,6 +867,9 @@ export default class Settings extends View {
       .child(div().h(18))
       .child(this.heading(t, "Panels"))
       .child(this.row(t, "To-do list", "Show the To-do button and panel.", this.toggle(t, "st-todo", todoOn, () => this.setTodoPanel(!todoOn))))
+      .child(div().h(18))
+      .child(this.heading(t, "New sessions"))
+      .child(this.newSessions(t, cx))
       .child(div().h(18))
       .child(this.heading(t, "Terminal"))
       .child(

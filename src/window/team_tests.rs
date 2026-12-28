@@ -57,8 +57,17 @@ fn open_team<'a>(cx: &'a mut gpui::TestAppContext, width: f32, height: f32) -> (
 }
 
 fn open_team_in<'a>(cx: &'a mut gpui::TestAppContext, layout: serde_json::Value, width: f32, height: f32) -> (TeamView, &'a mut gpui::VisualTestContext, Team) {
-    let (view, cx) = open_window(cx, "unused", "", layout);
+    open_team_mod(cx, "unused", "", layout, width, height)
+}
+
+fn open_team_mod<'a>(cx: &'a mut gpui::TestAppContext, name: &str, main_js: &str, layout: serde_json::Value, width: f32, height: f32) -> (TeamView, &'a mut gpui::VisualTestContext, Team) {
+    let (view, cx) = open_window(cx, name, main_js, layout);
     cx.run_until_parked();
+    if !main_js.is_empty() {
+        // The mod loads while the core is still the one that is never there.
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    }
     let team = Team::default();
     view.update(cx, |this, _| this.core = team_core(&team));
     team_size(width, height, cx);
@@ -333,6 +342,17 @@ fn team_one_listing(cx: &mut gpui::TestAppContext) {
     assert_eq!(team_screen(&view, &["tb1"], cx), screen);
 }
 
+/// The smallest window side where `measure` reaches `want`.
+fn team_side(want: u16, cx: &mut gpui::VisualTestContext, measure: &dyn Fn(f32, &mut gpui::VisualTestContext) -> u16) -> f32 {
+    let (mut low, mut high) = (100, 4000);
+    while low < high {
+        let mid = (low + high) / 2;
+        if measure(mid as f32, cx) >= want { high = mid; } else { low = mid + 1; }
+    }
+    assert_eq!((measure(low as f32 - 1.0, cx), measure(low as f32, cx)), (want - 1, want));
+    low as f32
+}
+
 #[test]
 fn a_pane_needs_60_columns_and_10_rows_else_the_child_opens_as_a_tab() {
     in_own_process("team_room");
@@ -342,18 +362,8 @@ fn a_pane_needs_60_columns_and_10_rows_else_the_child_opens_as_a_tab() {
 fn team_room(cx: &mut gpui::TestAppContext) {
     if !running_alone("team_room") { return; }
     let (view, cx, team) = open_team(cx, 1800.0, 900.0);
-    // The smallest window side where `measure` reaches `want`.
-    let side = |want: u16, cx: &mut gpui::VisualTestContext, measure: &dyn Fn(f32, &mut gpui::VisualTestContext) -> u16| {
-        let (mut low, mut high) = (100, 4000);
-        while low < high {
-            let mid = (low + high) / 2;
-            if measure(mid as f32, cx) >= want { high = mid; } else { low = mid + 1; }
-        }
-        assert_eq!((measure(low as f32 - 1.0, cx), measure(low as f32, cx)), (want - 1, want));
-        low as f32
-    };
     team_children(&view, &team, &["t2"], cx);
-    let wide = side(60, cx, &|w, cx| {
+    let wide = team_side(60, cx, &|w, cx| {
         team_size(w, 900.0, cx);
         team_grid(&view, "t2", cx).0
     });
@@ -375,7 +385,7 @@ fn team_room(cx: &mut gpui::TestAppContext) {
         team_reset(&view, &team, cx);
         team_children(&view, &team, children, cx);
         assert_eq!(team_tabs(&view, cx), [full]);
-        let high = side(10, cx, &|h, cx| {
+        let high = team_side(10, cx, &|h, cx| {
             team_size(1800.0, h, cx);
             children.iter().map(|c| team_grid(&view, c, cx).1).min().unwrap()
         });
@@ -1394,7 +1404,7 @@ fn team_task_lost(cx: &mut gpui::TestAppContext) {
         }
         team_pass(&view, 60, cx);
         let calls = team_calls(&team).split_off(placed);
-        let asked: &[&str] = match case { "label" => &["label t2  "], "keep" => &["label t2  ", "keep t2 false"], _ => &[] };
+        let asked: &[&str] = match case { "label" => &["label t2  "], "keep" => &["label t2  ", "keep t2 false", "label t2 sp1 tb1", "keep t2 true"], _ => &[] };
         assert_eq!(calls, asked, "{case}");
         for _ in 0..3 {
             team_list(&view, &team, if case == "ended" { &done[..1] } else { &done }, cx);
@@ -1460,11 +1470,11 @@ fn team_task_used_late(cx: &mut gpui::TestAppContext) {
     use serde_json::json;
     if !running_alone("team_task_used_late") { return; }
     let (view, cx, team) = open_team(cx, 1800.0, 900.0);
-    for case in ["nothing", "focused", "typed into", "Keep"] {
+    for case in ["nothing", "focused", "looked at", "typed into", "Keep"] {
         team_reset(&view, &team, cx);
         team_list(&view, &team, &[team_rec("t1", None), team_done("t2", Some("t1"))], cx);
         team_ticks(&view, 1, cx);
-        let pane = view.update(cx, |this, _| this.model.pane_of("t2").unwrap());
+        let (pane, placed) = (view.update(cx, |this, _| this.model.pane_of("t2").unwrap()), team_calls(&team).len());
         let held = view.update_in(cx, |this, window, cx| {
             let since = this.auto_panes.get_mut("t2").and_then(Option::as_mut).expect("t2 is done");
             *since = since.checked_sub(std::time::Duration::from_secs(10)).unwrap();
@@ -1476,6 +1486,7 @@ fn team_task_used_late(cx: &mut gpui::TestAppContext) {
         match case {
             "nothing" => {}
             "focused" => { team_run(&view, "pane.focus", json!({"pane": pane}), cx); }
+            "looked at" => for to in [pane.as_str(), "p1"] { team_run(&view, "pane.focus", json!({"pane": to}), cx); },
             "typed into" => view.update(cx, |this, cx| this.terms[&pane].view.update(cx, |v, _| {
                 v.plug_in();
                 assert!(v.type_text("x"));
@@ -1484,6 +1495,494 @@ fn team_task_used_late(cx: &mut gpui::TestAppContext) {
         }
         team_answer(&view, "t2", cx);
         team_ticks(&view, 1, cx);
+        // Taken by the person: the core gets its labels and keep back, so it is placed after a restart too.
+        let asked: &[&str] = if case == "nothing" { &["label t2  ", "keep t2 false"] } else { &["label t2  ", "keep t2 false", "label t2 sp1 tb1", "keep t2 true"] };
+        assert_eq!(team_calls(&team).split_off(placed), asked, "{case}");
+        // And it stays from now on, with the keyboard back in the main session.
+        team_run(&view, "pane.focus", json!({"pane": "p1"}), cx);
+        for _ in 0..2 {
+            team_list(&view, &team, &[team_rec("t1", None), team_done("t2", Some("t1"))], cx);
+            team_pass(&view, 60, cx);
+        }
         assert_eq!(team_tabs(&view, cx), [if case == "nothing" { "sp1: t1" } else { "sp1: (t1 | t2)" }], "{case}");
+        assert_eq!(team_calls(&team).len(), placed + asked.len(), "{case}");
     }
+}
+
+// Only the main session (TEAM-9): the sessions it started are hidden and run on.
+
+/// What is on screen: the shown tab, or its zoomed pane.
+fn team_on_screen(view: &TeamView, cx: &mut gpui::VisualTestContext) -> String {
+    view.update(cx, |this, _| this.model.active_tab().map(|t| team_shape(t.shown())).unwrap_or_default())
+}
+
+/// Each main session shown alone with the number of its hidden sessions, and the tabs
+/// left out: `t1:5 hides t5, t6`. Empty: nothing is hidden and nobody is shown alone.
+fn team_hides(view: &TeamView, cx: &mut gpui::VisualTestContext) -> String {
+    view.update(cx, |this, _| {
+        let mains: Vec<String> = this.model.tabs().filter(|t| t.only).map(|t| {
+            let main = t.zoomed.as_deref().and_then(|p| t.root.find(p)).and_then(|n| n.terminal()).expect("alone is zoomed");
+            format!("{main}:{}", this.hidden_sessions(main, &t.id))
+        }).collect();
+        let tabs: Vec<String> = this.model.tabs().filter(|t| this.model.hidden.contains(&t.id)).map(|t| team_shape(&t.root)).collect();
+        assert!(this.model.hidden.len() == tabs.len(), "a tab that is gone is still hidden");
+        if tabs.is_empty() { mains.join(" ") } else { format!("{} hides {}", mains.join(" "), tabs.join(", ")) }
+    })
+}
+
+/// `args` with the terminal in `pane` or `id` replaced by its pane or tab.
+fn team_place(view: &TeamView, mut args: serde_json::Value, cx: &mut gpui::VisualTestContext) -> serde_json::Value {
+    view.update(cx, |this, _| {
+        for key in ["pane", "id"] {
+            let Some(pane) = args[key].as_str().and_then(|a| this.model.pane_of(a)) else { continue };
+            args[key] = if key == "pane" { pane.into() } else { this.model.tab_of(&pane).unwrap().id.clone().into() };
+        }
+    });
+    args
+}
+
+#[test]
+fn one_key_shows_only_the_main_session_and_again_brings_all_back_in_their_places() {
+    in_own_process("team_only_main");
+}
+
+/// Six sessions of t1, one of them beside the person's u2, and the person's u1 in its own tab;
+/// a mod notes what the headers and tab bars get.
+#[gpui::test]
+fn team_only_main(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_only_main") { return; }
+    let probe = r#"import { View, div } from "gpui-kit";
+import { panes, spaces, trees, setShared } from "h0x";
+export default class Probe extends View {
+  render() {
+    const names = (tab) => panes().filter((p) => p.tab === tab.id).map((p) => p.terminal).join("+");
+    setShared("team.seen", {
+      button: panes().filter((p) => p.hidden != null).map((p) => `${p.terminal}: ${p.hidden} hidden, ${p.needs_you}`),
+      tabs: spaces().flatMap((s) => s.tabs).map((t) => names(t) + (t.hidden === false ? "" : ` hidden ${t.hidden}`)),
+      kept: (trees() ?? []).flatMap((s) => s.tabs).length,
+    });
+    return div();
+  }
+}
+"#;
+    let layout = json!({"id": "root", "type": "row", "children": [
+        {"id": "probe", "type": "block", "size": {"px": 40}, "content": {"mod": "team-probe"}},
+        {"id": "context", "type": "block", "content": {"tab": "active"}}
+    ]});
+    let (view, cx, team) = open_team_mod(cx, "team-probe", probe, layout, 1840.0, 900.0);
+    let seen = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        crate::mods::shared("team.seen").expect("the mod has drawn")
+    };
+    view.update_in(cx, |this, window, cx| {
+        assert!(this.model.add_tab_behind("sp1", super::Tab::new("tb8", "", "q7", "t7")));
+        assert!(this.model.split_behind("q7", super::Axis::Row, "q2", "u2"));
+        assert!(this.model.add_tab_behind("sp1", super::Tab::new("tb9", "", "q1", "u1")));
+        this.sync(window, cx);
+    });
+    let mut recs = vec![team_rec("t1", None), team_rec("u1", None), team_rec("u2", None), team_with_status("t7", Some("t1"), "blocked")];
+    team_list(&view, &team, &recs, cx);
+    cx.run_until_parked();
+    recs.extend([("t2", "blocked"), ("t3", "working"), ("t4", "idle"), ("t5", "error"), ("t6", "idle")].map(|(a, status)| team_with_status(a, Some("t1"), status)));
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 6, cx);
+    let tabs = ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5", "sp1: t6", "sp1: u1", "sp1: (t7 | u2)"];
+    assert_eq!(team_tabs(&view, cx), tabs);
+    let shown = json!({"button": [], "tabs": ["t1+t2+t3+t4", "t5", "t6", "u1", "t7+u2"], "kept": 5});
+    assert_eq!(seen(cx), shown);
+    let sizes = ["t1", "t2", "t3", "t4", "t5", "t6"].map(|a| team_grid(&view, a, cx));
+    let placed = team_calls(&team).len();
+
+    // The key, from one of its sessions.
+    team_run(&view, "pane.focus", json!({"terminal": "t3"}), cx);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-shift-s" } else { "ctrl-shift-s" });
+    cx.run_until_parked();
+    let only = "t1:5 hides t5, t6";
+    let check = |want: &str, hides: &str, case: &str, cx: &mut gpui::VisualTestContext| {
+        assert_eq!(team_on_screen(&view, cx), want, "{case}");
+        assert_eq!(team_hides(&view, cx), hides, "{case}");
+    };
+    check("t1", only, "the key", cx);
+    let typing = |cx: &mut gpui::VisualTestContext| view.update_in(cx, |this, window, _| this.terms["p1"].focus.is_focused(window));
+    assert!(typing(cx), "the keyboard goes to the main session");
+    // t7 needs the person too; its pane beside u2 isn't hidden. A saved workspace is made of `trees()`.
+    assert_eq!(seen(cx), json!({"button": ["t1: 5 hidden, 3"], "tabs": ["t1+t2+t3+t4", "t5 hidden true", "t6 hidden true", "u1", "t7+u2"], "kept": 5}));
+
+    // The next and previous tab and the number keys pass over the hidden ones; the mode stays.
+    for (command, args, want) in [
+        ("tab.next", json!({}), "u1"),
+        ("tab.next", json!({}), "(t7 | u2)"),
+        ("tab.next", json!({}), "t1"),
+        ("tab.prev", json!({}), "(t7 | u2)"),
+        ("tab.prev", json!({}), "u1"),
+        ("tab.prev", json!({}), "t1"),
+        ("tab.select", json!({"index": 2}), "u1"),
+        ("tab.select", json!({"index": 3}), "(t7 | u2)"),
+        ("tab.select", json!({"index": 4}), "(t7 | u2)"),
+        ("tab.select", json!({"index": 1}), "t1"),
+    ] {
+        team_run(&view, command, args.clone(), cx);
+        check(want, only, &format!("{command} {args}"), cx);
+    }
+    // A place among all tabs, the hidden ones counted.
+    team_run(&view, "tab.move", json!({"id": "tb9", "index": 1}), cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: u1", "sp1: (t1 | (t2 / t3 / t4))", "sp1: t5", "sp1: t6", "sp1: (t7 | u2)"]);
+    team_run(&view, "tab.move", json!({"id": "tb9", "index": 4}), cx);
+    assert_eq!(team_tabs(&view, cx), tabs);
+
+    // One that starts now is hidden too.
+    let screen = team_screen(&view, &["tb1"], cx);
+    recs.push(team_rec("t8", Some("t1")));
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 1, cx);
+    assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+    check("t1", "t1:6 hides t5, t6, t8", "a new session", cx);
+
+    // The button in the header.
+    team_run(&view, "team.only", json!({"pane": "p1"}), cx);
+    check("(t1 | (t2 / t3 / t4))", "", "again", cx);
+    assert!(typing(cx));
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5", "sp1: t6", "sp1: t8", "sp1: u1", "sp1: (t7 | u2)"]);
+    assert_eq!(["t1", "t2", "t3", "t4", "t5", "t6"].map(|a| team_grid(&view, a, cx)), sizes);
+    assert_eq!(seen(cx), json!({"button": [], "tabs": ["t1+t2+t3+t4", "t5", "t6", "t8", "u1", "t7+u2"], "kept": 6}));
+    let others: Vec<_> = team_calls(&team).split_off(placed).into_iter().filter(|c| !c.contains(" t8 ")).collect();
+    assert!(others.is_empty(), "the hidden ones run on, untouched: {others:?}");
+}
+
+#[test]
+fn going_to_a_hidden_session_or_losing_the_main_one_shows_everything_again() {
+    in_own_process("team_only_left");
+}
+
+#[gpui::test]
+fn team_only_left(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_only_left") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let full = "(t1 | (t2 / t3 / t4))";
+    // In the narrow window every session has a tab of its own. "": any tab.
+    let (wide, narrow) = (1800.0, 700.0);
+    for (width, command, args, want) in [
+        (wide, "team.only", json!({}), full),
+        (wide, "team.only", json!({"pane": "t3"}), full),
+        (wide, "pane.focus", json!({"terminal": "t2"}), full),
+        (wide, "pane.go", json!({"direction": "right"}), full),
+        (wide, "terminal.show", json!({"terminal": "t3"}), full),
+        (wide, "terminal.keep", json!({"terminal": "t5", "place": "tab"}), "t5"),
+        (wide, "agent.focus", json!({"terminal": "t5"}), "t5"),
+        (wide, "tab.select", json!({"id": "t5"}), "t5"),
+        (wide, "pane.zoom", json!({"pane": "p1"}), full),
+        (wide, "pane.zoom", json!({"pane": "t2"}), "t2"),
+        (wide, "pane.close", json!({"pane": "p1"}), "(t2 / t3 / t4)"),
+        (narrow, "team.only", json!({}), "t1"),
+        (narrow, "tab.select", json!({"id": "t4"}), "t4"),
+        (narrow, "pane.zoom", json!({"pane": "p1"}), "t1"),
+        (narrow, "pane.close", json!({"pane": "p1"}), ""),
+    ] {
+        let case = format!("{width} {command} {args}");
+        team_size(width, 900.0, cx);
+        team_reset(&view, &team, cx);
+        team_children(&view, &team, &["t2", "t3", "t4", "t5"], cx);
+        let tabs = team_tabs(&view, cx);
+        assert_eq!(tabs.len(), if width == wide { 2 } else { 5 }, "{tabs:?}");
+        team_run(&view, "team.only", json!({}), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(team_on_screen(&view, cx), "t1", "{case}");
+        assert_eq!(team_hides(&view, cx), if width == wide { "t1:4 hides t5" } else { "t1:4 hides t2, t3, t4, t5" }, "{case}");
+        let args = team_place(&view, args, cx);
+        team_run(&view, command, args, cx);
+        assert_eq!(team_hides(&view, cx), "", "{case}");
+        let shown = team_on_screen(&view, cx);
+        assert!(if want.is_empty() { !shown.is_empty() } else { shown == want }, "{case}: {shown}");
+        let kills: Vec<_> = team_calls(&team).into_iter().filter(|c| c.starts_with("kill")).collect();
+        if command == "pane.close" {
+            assert_eq!(kills, ["kill t1"], "{case}");
+        } else {
+            assert_eq!((team_tabs(&view, cx), kills), (tabs, vec![]), "{case}");
+        }
+    }
+    // A session ends by itself: the last hidden one, one of two, the main one.
+    team_size(wide, 900.0, cx);
+    for (gone, children, hides, want) in [("t2", &["t2"][..], "", "t1"), ("t2", &["t2", "t3"], "t1:1", "t1"), ("t1", &["t2"], "", "t2")] {
+        team_reset(&view, &team, cx);
+        team_children(&view, &team, children, cx);
+        team_run(&view, "team.only", json!({}), cx);
+        assert_eq!(team_hides(&view, cx), format!("t1:{}", children.len()));
+        team.lock().unwrap().ended = Some(gone);
+        let recs: Vec<_> = [team_rec("t1", None)].into_iter().chain(children.iter().map(|c| team_rec(c, Some("t1")))).filter(|r| r["address"] != gone).collect();
+        team_list(&view, &team, &recs, cx);
+        team_ticks(&view, 2, cx);
+        assert_eq!((team_hides(&view, cx), team_on_screen(&view, cx)), (hides.to_owned(), want.to_owned()), "{gone} of {children:?}");
+    }
+}
+
+#[test]
+fn hiding_lasts_over_a_restart_and_is_apart_for_each_main_session_and_machine() {
+    in_own_process("team_only_kept");
+}
+
+#[gpui::test]
+fn team_only_kept(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_only_kept") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let check = |want: &str, hides: &str, case: &str, cx: &mut gpui::VisualTestContext| {
+        assert_eq!(team_on_screen(&view, cx), want, "{case}");
+        assert_eq!(team_hides(&view, cx), hides, "{case}");
+    };
+    let only = |pane: &str, cx: &mut gpui::VisualTestContext| { team_run(&view, "team.only", json!({"pane": pane}), cx); };
+
+    // It started nothing: the person's own split stays as it is.
+    view.update_in(cx, |this, window, cx| { this.model.split_behind("p1", super::Axis::Row, "q1", "u1"); this.sync(window, cx); });
+    team_list(&view, &team, &[team_rec("t1", None), team_rec("u1", None)], cx);
+    let screen = team_screen(&view, &["tb1"], cx);
+    for pane in ["p1", "q1", "gone"] { only(pane, cx); }
+    check("(t1 | u1)", "", "no sessions", cx);
+    assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+    // The same with one that runs without a pane: there is nothing to hide.
+    let recs = [team_rec("t1", None), team_rec("u1", None), team_rec("t2", Some("t1"))];
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 2, cx);
+    check("(t1 | t2 | u1)", "", "its pane is open", cx);
+    team_run(&view, "terminal.park", json!({"terminal": "t2"}), cx);
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 1, cx);
+    let screen = team_screen(&view, &["tb1"], cx);
+    for pane in ["p1", "q1"] { only(pane, cx); }
+    check("(t1 | u1)", "", "a session without a pane", cx);
+    assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+
+    // Hidden panes close when their task is done (TEAM-8): hiding them was no use of them.
+    team_reset(&view, &team, cx);
+    let all = ["t2", "t3", "t4", "t5"];
+    team_children(&view, &team, &all, cx);
+    only("p1", cx);
+    let screen = team_screen(&view, &["tb1"], cx);
+    for (working, tabs, hides) in [("t4", "sp1: (t1 | t4)", "t1:1"), ("", "sp1: t1", "")] {
+        let recs: Vec<_> = [team_rec("t1", None)].into_iter()
+            .chain(all.iter().map(|a| if *a == working { team_with_status(a, Some("t1"), "working") } else { team_done(a, Some("t1")) })).collect();
+        team_list(&view, &team, &recs, cx);
+        team_pass(&view, 9, cx);
+        assert_eq!(team_screen(&view, &["tb1"], cx), screen, "still alone");
+        team_pass(&view, 1, cx);
+        assert_eq!(team_tabs(&view, cx), [tabs]);
+        check("t1", hides, tabs, cx);
+    }
+
+    // A restart: alone from the first moment, before any session is listed. When the main
+    // session is listed and all it started have ended meanwhile, everything is shown.
+    for (listed, want, hides) in [(&all[..], "t1", "t1:4 hides t5"), (&[][..], "(t1 | (t2 / t3 / t4))", "")] {
+        team_reset(&view, &team, cx);
+        team_children(&view, &team, &all, cx);
+        only("p1", cx);
+        let tabs = team_tabs(&view, cx);
+        let (layout, saved) = view.update(cx, |this, _| (
+            serde_json::to_string(&crate::mirror::Document::capture(&this.model, None)).unwrap(),
+            serde_json::to_string(&crate::mirror::View::capture(&this.model)).unwrap(),
+        ));
+        view.update_in(cx, |this, window, cx| {
+            this.model = crate::model::Model::default();
+            this.live.clear();
+            this.listed_once = false;
+            this.auto_panes.clear();
+            this.team_hid.clear();
+            serde_json::from_str::<crate::mirror::Document>(&layout).unwrap().replace(&mut this.model, None);
+            serde_json::from_str::<crate::mirror::View>(&saved).unwrap().apply(&mut this.model);
+            this.sync(window, cx);
+        });
+        check("t1", "t1:0", "nothing listed yet", cx);
+        team_children(&view, &team, listed, cx);
+        check(want, hides, "listed", cx);
+        if !hides.is_empty() { only("p1", cx); }
+        check("(t1 | (t2 / t3 / t4))", "", "off after a restart", cx);
+        assert_eq!(team_tabs(&view, cx), tabs);
+    }
+
+    // Two main sessions, each alone in its tab.
+    team_size(700.0, 900.0, cx);
+    team_reset(&view, &team, cx);
+    view.update_in(cx, |this, window, cx| { this.model.add_tab_behind("sp1", super::Tab::new("tb9", "", "q1", "u1")); this.sync(window, cx); });
+    let mains = [team_rec("t1", None), team_rec("u1", None)];
+    team_list(&view, &team, &mains, cx);
+    team_list(&view, &team, &[&mains[..], &[team_rec("t2", Some("t1")), team_rec("u2", Some("u1"))]].concat(), cx);
+    team_ticks(&view, 2, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1", "sp1: t2", "sp1: u1", "sp1: u2"]);
+    only("p1", cx);
+    check("t1", "t1:1 hides t2", "the first", cx);
+    only("q1", cx);
+    check("u1", "t1:1 u1:1 hides t2, u2", "both", cx);
+    team_run(&view, "tab.next", json!({}), cx);
+    check("t1", "t1:1 u1:1 hides t2, u2", "from one to the other", cx);
+    let t2 = team_place(&view, json!({"id": "t2"}), cx);
+    team_run(&view, "tab.select", t2, cx);
+    check("t2", "u1:1 hides u2", "only the first is over", cx);
+
+    // The same numbers on another machine.
+    team_size(1800.0, 900.0, cx);
+    team_with_remote(&view, &team, cx);
+    team_list(&view, &team, &[team_rec("t1", None), team_rec("m/t1", None), team_rec("t2", Some("t1")), team_rec("m/t2", Some("m/t1"))], cx);
+    team_ticks(&view, 1, cx);
+    only("m/p1", cx);
+    check("m/t1", "m/t1:1", "remote", cx);
+    team_run(&view, "space.select", json!({"id": "sp1"}), cx);
+    check("(t1 | t2)", "m/t1:1", "here nothing is hidden", cx);
+    only("m/p1", cx);
+    check("(m/t1 | m/t2)", "", "remote, off", cx);
+
+    // A listing without anything in it says nothing about the sessions.
+    team_reset(&view, &team, cx);
+    team_children(&view, &team, &all, cx);
+    only("p1", cx);
+    team_list(&view, &team, &[], cx);
+    cx.run_until_parked();
+    assert_eq!(team_on_screen(&view, cx), "t1", "an empty listing");
+    team_children(&view, &team, &all, cx);
+    check("t1", "t1:4 hides t5", "listed again", cx);
+}
+
+// The settings for new sessions (TEAM-3).
+
+fn team_set(view: &TeamView, change: impl FnOnce(&mut crate::settings::Person), cx: &mut gpui::VisualTestContext) {
+    view.update_in(cx, |this, window, cx| this.write_person(change, window, cx));
+    cx.run_until_parked();
+}
+
+#[test]
+fn the_layout_for_new_sessions_places_the_next_one_and_keeps_every_limit() {
+    in_own_process("team_layouts");
+}
+
+#[gpui::test]
+fn team_layouts(cx: &mut gpui::TestAppContext) {
+    use crate::settings::SessionsLayout::{Columns, Grid, MainLeft};
+    if !running_alone("team_layouts") { return; }
+    let (view, cx, team) = open_team(cx, 3600.0, 900.0);
+    let all = ["t2", "t3", "t4", "t5"];
+    let spread = |sizes: &[u16]| sizes.iter().max().unwrap() - sizes.iter().min().unwrap();
+    for (layout, wants) in [
+        (Grid, ["(t1 | t2)", "(t1 | (t2 / t3))", "((t1 / t4) | (t2 / t3))"]),
+        (Columns, ["(t1 | t2)", "(t1 | t2 | t3)", "(t1 | t2 | t3 | t4)"]),
+    ] {
+        team_size(3600.0, 900.0, cx);
+        team_reset(&view, &team, cx);
+        team_set(&view, |p| p.sessions_layout = layout, cx);
+        let screen = team_screen(&view, &["tb1"], cx);
+        for n in 1..=4 {
+            team_children(&view, &team, &all[..n], cx);
+            let mut want = vec![format!("sp1: {}", wants[n.min(3) - 1])];
+            if n == 4 { want.push("sp1: t5".into()); }
+            assert_eq!(team_tabs(&view, cx), want);
+            assert_eq!(team_screen(&view, &["tb1"], cx), screen, "{want:?}");
+        }
+        let (cols, rows): (Vec<_>, Vec<_>) = ["t1", "t2", "t3", "t4"].map(|a| team_grid(&view, a, cx)).into_iter().unzip();
+        assert!(spread(&cols) <= 1 && spread(&rows) <= 1, "{layout:?}: {cols:?} x {rows:?}");
+
+        // The smallest window all four fit in; one pixel less and the ones too many get tabs.
+        let four = |cx: &mut gpui::VisualTestContext| ["t1", "t2", "t3", "t4"].map(|a| team_grid(&view, a, cx));
+        let (full, tight, least) = if layout == Grid {
+            let high = team_side(10, cx, &|h, cx| { team_size(3600.0, h, cx); four(cx).iter().map(|s| s.1).min().unwrap() });
+            ((3600.0, high), (3600.0, high - 1.0), vec!["sp1: (t1 | t2)", "sp1: t3", "sp1: t4"])
+        } else {
+            let wide = team_side(60, cx, &|w, cx| { team_size(w, 900.0, cx); four(cx).iter().map(|s| s.0).min().unwrap() });
+            ((wide, 900.0), (wide - 1.0, 900.0), vec!["sp1: (t1 | t2 | t3)", "sp1: t4"])
+        };
+        let fits = format!("sp1: {}", wants[2]);
+        for ((width, height), want) in [(full, vec![fits.as_str()]), (tight, least)] {
+            team_size(width, height, cx);
+            team_reset(&view, &team, cx);
+            team_children(&view, &team, &all[..3], cx);
+            assert_eq!(team_tabs(&view, cx), want, "{layout:?} in {width} x {height}");
+        }
+    }
+
+    // Another choice moves nothing; the next session follows it.
+    team_size(3600.0, 900.0, cx);
+    for (first, then, two, three) in [
+        (MainLeft, Columns, "sp1: (t1 | t2)", "sp1: (t1 | t2 | t3)"),
+        (Columns, MainLeft, "sp1: (t1 | t2)", "sp1: (t1 | (t2 / t3))"),
+        (Columns, Grid, "sp1: (t1 | t2)", "sp1: (t1 | (t2 / t3))"),
+    ] {
+        team_reset(&view, &team, cx);
+        team_set(&view, |p| p.sessions_layout = first, cx);
+        team_children(&view, &team, &["t2"], cx);
+        let sizes = ["t1", "t2"].map(|a| team_grid(&view, a, cx));
+        team_set(&view, |p| p.sessions_layout = then, cx);
+        team_children(&view, &team, &["t2"], cx);
+        assert_eq!(team_tabs(&view, cx), [two], "{first:?} to {then:?}");
+        assert_eq!(["t1", "t2"].map(|a| team_grid(&view, a, cx)), sizes, "{first:?} to {then:?}");
+        team_children(&view, &team, &["t2", "t3"], cx);
+        assert_eq!(team_tabs(&view, cx), [three], "{first:?} to {then:?}");
+    }
+
+    // Columns share the main session's room; the person's own pane keeps its width.
+    team_reset(&view, &team, cx);
+    team_set(&view, |p| p.sessions_layout = Columns, cx);
+    view.update_in(cx, |this, window, cx| {
+        this.model.split_behind("p1", super::Axis::Row, "q1", "u1");
+        for (id, weight) in [("p1", 3.0), ("q1", 1.0)] {
+            this.model.tab_mut("tb1").unwrap().root.find_mut(id).unwrap().size = Some(super::Span::Weight { weight });
+        }
+        this.sync(window, cx);
+    });
+    let own = team_grid(&view, "u1", cx);
+    let recs = [team_rec("t1", None), team_rec("u1", None), team_rec("t2", Some("t1")), team_rec("t3", Some("t1"))];
+    team_list(&view, &team, &recs[..2], cx);
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 3, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2 | t3 | u1)"]);
+    let cols = ["t1", "t2", "t3"].map(|a| team_grid(&view, a, cx).0);
+    assert!(spread(&cols) <= 1 && team_grid(&view, "u1", cx).0.abs_diff(own.0) <= 1, "{cols:?}, u1 {own:?}");
+}
+
+#[test]
+fn switched_off_no_session_gets_a_pane_and_no_pane_closes_by_itself() {
+    in_own_process("team_switches");
+}
+
+#[gpui::test]
+fn team_switches(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_switches") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let toasts = team_toasts(&view, cx);
+    // t2 has its pane, the core is asked for t3, t4 waits its turn; then off.
+    let all = ["t2", "t3", "t4", "t5", "t6"];
+    let recs = |n: usize| -> Vec<_> { [team_rec("t1", None)].into_iter().chain(all[..n].iter().map(|a| team_rec(a, Some("t1")))).collect() };
+    team_children(&view, &team, &all[..1], cx);
+    team_list(&view, &team, &recs(3), cx);
+    team_hold(&view, "t3", cx);
+    team_set(&view, |p| p.sessions_beside = false, cx);
+    team_answer(&view, "t3", cx);
+    team_ticks(&view, 2, cx);
+    // t5 starts while it is off.
+    for _ in 0..2 { team_list(&view, &team, &recs(4), cx); team_ticks(&view, 2, cx); }
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)"], "off");
+    assert_eq!(team_calls(&team), ["label t2 sp1 tb1", "keep t2 true", "label t3 sp1 tb1", "keep t3 true", "label t3  ", "keep t3 false"], "t3 is taken back, the others are never asked for");
+    assert!(view.update(cx, |this, _| all[..4].iter().all(|a| this.live.contains_key(*a))), "all in the list");
+    assert_eq!(team_toasts(&view, cx), toasts);
+    // On again: only what starts from now on.
+    team_set(&view, |p| p.sessions_beside = true, cx);
+    for _ in 0..2 { team_list(&view, &team, &recs(4), cx); team_ticks(&view, 2, cx); }
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)"], "on again");
+    team_list(&view, &team, &recs(5), cx);
+    team_ticks(&view, 2, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t6))"]);
+
+    // Closing by itself: off after 9 s, and the 10 s begin again when it is on.
+    team_reset(&view, &team, cx);
+    let done = [team_rec("t1", None), team_done("t2", Some("t1"))];
+    team_list(&view, &team, &done, cx);
+    team_ticks(&view, 2, cx);
+    team_pass(&view, 9, cx);
+    team_set(&view, |p| p.sessions_close_when_done = false, cx);
+    for _ in 0..3 { team_list(&view, &team, &done, cx); team_pass(&view, 60, cx); }
+    assert_eq!(team_shown(&view, cx), ["t2"], "off");
+    team_set(&view, |p| p.sessions_close_when_done = true, cx);
+    team_ticks(&view, 1, cx);
+    team_pass(&view, 9, cx);
+    assert_eq!(team_shown(&view, cx), ["t2"], "9 s after it is on again");
+    team_pass(&view, 1, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"], "10 s after");
 }

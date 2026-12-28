@@ -18983,3 +18983,83 @@ fn the_narrow_agent_row_shows_a_shield_glyph_only_while_calls_were_blocked(cx: &
     assert!(!on.contains("\u{26e8} 5"), "the narrow row has no number: {on}");
     assert!(!tree_for(0).contains("\u{26e8}"));
 }
+
+// TEAM-9: while only the main session shows, its header says how many sessions are hidden.
+#[gpui::test]
+fn the_pane_headers_count_hidden_sessions_and_a_press_shows_them(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // The button is made twice; the first one gives access to the handler of the second.
+    let setup = "const real = this.hiddenButton.bind(this); this.hiddenButton = (...a) => { \
+        const proto = Object.getPrototypeOf(real(...a)), click = proto.on_click; let press; \
+        proto.on_click = function (f) { press = f; return click.call(this, f); }; \
+        const el = real(...a); proto.on_click = click; \
+        if (!this.once) { this.once = true; this.press = () => press(null, { stop_propagation() {} }); } \
+        return el; };";
+    let win98 = " - ";
+    for (entry, id, dot, setup) in [("mods/pane", "ph-team-p1", " \u{b7} ", setup), ("mods/terminals-pane", "th-team-p1", " \u{b7} ", setup), ("mods/win98", "pw-team-p1", win98, "")] {
+        for (hidden, needs_you) in [(None, 0), (Some(1), 0), (Some(12), 2)] {
+            let mut p = props();
+            p["role"] = json!("window");
+            let mut values = fixture(true, p, updates("current", "current"));
+            if let Some(hidden) = hidden {
+                let pane = &mut values.get_mut("panes").unwrap()[0];
+                (pane["hidden"], pane["needs_you"]) = (json!(hidden), json!(needs_you));
+            }
+            let (trees, calls) = describe_pressing(cx, &staged, entry, values, None, setup, 1);
+            let tree = &trees[0];
+            let Some(hidden) = hidden else {
+                assert!(!tree.contains(id), "{entry}: {tree}");
+                continue;
+            };
+            let needs = if needs_you > 0 { format!("{dot}{needs_you} needs you") } else { String::new() };
+            let want = format!("{hidden} hidden{needs}{dot}Show");
+            assert!(tree.contains(id) && tree.contains(&format!("\"{want}\"")), "{entry}: no {want}: {tree}");
+            if !setup.is_empty() {
+                let c = calls.borrow();
+                let runs: Vec<&Vec<Value>> = c.effects.iter().filter(|(n, _)| n == "run").map(|(_, a)| a).collect();
+                assert_eq!(runs, [&vec![json!("team.only"), json!({"pane":"p1"})]], "{entry}");
+            }
+        }
+    }
+}
+
+// TEAM-9: the three tab bars leave the hidden tabs out; a drag counts them in the new place.
+#[gpui::test]
+fn the_tab_bars_leave_hidden_tabs_out_and_a_drag_lands_at_the_real_place(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Drags the first tab onto the third with the handlers of the second draw.
+    let drag = "const view = this, render = this.render; Object.getPrototypeOf(this).render = function (...a) { \
+        const root = render.apply(this, a); if (this.once) return root; this.once = true; \
+        const proto = Object.getPrototypeOf(root), { id, on_mouse_down, on_mouse_up } = proto, got = {}; \
+        proto.id = function (name) { this.__name = name; return id.call(this, name); }; \
+        proto.on_mouse_down = function (b, f) { if (b === 'left') got[`${this.__name} down`] = f; return on_mouse_down.call(this, b, f); }; \
+        proto.on_mouse_up = function (b, f) { if (b === 'left') got[`${this.__name} up`] = f; return on_mouse_up.call(this, b, f); }; \
+        const drawn = render.apply(this, a); Object.assign(proto, { id, on_mouse_down, on_mouse_up }); \
+        view.press = () => { got['tab-tab1 down']({ click_count: 1 }, { stop_propagation() {} }); got['tab-tab3 up'](); }; \
+        return drawn; };";
+    for (entry, prefix, setup) in [("mods/tabs", "tab-", drag), ("mods/terminals-bar", "tm-", ""), ("mods/win98", "tb-", "")] {
+        let mut p = props();
+        p["role"] = json!("taskbar");
+        let mut values = fixture(true, p, updates("current", "current"));
+        let tabs = &mut values.get_mut("spaces").unwrap()[0]["tabs"];
+        // The first as an app without this field publishes it.
+        let tab = |n: usize, hidden: bool| {
+            let mut tab = tabs[0].clone();
+            (tab["id"], tab["index"], tab["active"], tab["hidden"]) = (json!(format!("tab{n}")), json!(n), json!(false), json!(hidden));
+            tab
+        };
+        let more = [tab(2, true), tab(3, false)];
+        tabs.as_array_mut().unwrap().extend(more);
+        let replies = [("sh", json!({"code":0, "stdout":"", "stderr":""}))];
+        let (trees, calls) = describe_pressing_replying(cx, &staged, entry, values, None, &[], &replies, setup, 1);
+        let shown = [1, 2, 3].map(|n| trees[0].contains(&format!("{prefix}tab{n}")));
+        assert_eq!(shown, [true, false, true], "{entry}: {}", trees[0]);
+        if !setup.is_empty() {
+            let c = calls.borrow();
+            let moves: Vec<&Vec<Value>> = c.effects.iter().filter(|(n, a)| n == "run" && a[0] == "tab.move").map(|(_, a)| a).collect();
+            assert_eq!(moves, [&vec![json!("tab.move"), json!({"id":"tab1", "index":3})]], "{:?}", c.effects);
+        }
+    }
+}

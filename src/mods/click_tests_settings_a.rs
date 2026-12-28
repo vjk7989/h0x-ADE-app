@@ -416,6 +416,42 @@ fn settings_look_todo_switch_hides_then_shows_the_todo_panel(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn settings_look_new_sessions_write_only_what_differs_from_the_default(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (id, before, want) in [
+        ("st-sessions-beside", json!({"zoom": 1.25}), json!({"zoom": 1.25, "sessions_beside": false})),
+        // Switched on again, the choices made below it are still there.
+        ("st-sessions-beside", json!({"sessions_beside": false, "sessions_layout": "grid"}), json!({"sessions_layout": "grid"})),
+        ("st-sl-grid", json!({"zoom": 1.25}), json!({"zoom": 1.25, "sessions_layout": "grid"})),
+        ("st-sl-columns", json!({"sessions_layout": "grid"}), json!({"sessions_layout": "columns"})),
+        ("st-sl-main-left", json!({"zoom": 1.25, "sessions_layout": "grid"}), json!({"zoom": 1.25})),
+        ("st-sessions-close", json!({"zoom": 1.25}), json!({"zoom": 1.25, "sessions_close_when_done": false})),
+        ("st-sessions-close", json!({"sessions_close_when_done": false}), json!({})),
+        // A wrong value shows as the default: on.
+        ("st-sessions-beside", json!({"sessions_beside": "no"}), json!({"sessions_beside": false})),
+        ("st-sessions-close", json!({"sessions_layout": "rows", "sessions_close_when_done": 0}), json!({"sessions_layout": "rows", "sessions_close_when_done": false})),
+    ] {
+        let (_, calls) = Page::settings("look").settings_file(Some(&before.to_string())).press(cx, &staged, &[id]);
+        assert_eq!(last_written(&calls), want, "{id} from {before}");
+    }
+    // The first switch off: the other two rows say why and can't be pressed.
+    for beside in [true, false] {
+        let file = json!({"sessions_beside": beside, "sessions_layout": "grid"}).to_string();
+        let (trees, _) = Page::settings("look").settings_file(Some(&file)).press(cx, &staged, &[]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains("st-sessions-beside"), "{tree}");
+        assert_eq!(tree.matches("Turn on the first switch to use this.").count(), if beside { 0 } else { 2 }, "{tree}");
+        assert_eq!(tree.contains("st-sessions-close"), beside, "{tree}");
+        for value in ["main-left", "grid", "columns"] {
+            let id = format!(":id[Str(\"st-sl-{value}\")]");
+            let line = tree.lines().find(|l| l.contains(&id)).unwrap_or_else(|| panic!("no {id}: {tree}"));
+            assert_eq!(line.contains(".cursor_pointer"), beside, "{line}");
+        }
+    }
+}
+
+#[gpui::test]
 fn settings_look_clipboard_switch_turns_program_copy_on_then_off(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();

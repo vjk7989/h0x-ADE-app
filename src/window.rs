@@ -17,7 +17,7 @@ mod click_tests;
 use crate::layout::{Axis, Background as Paint, Content, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
 use crate::mods::{self, Found, Instance, Request};
-use crate::settings;
+use crate::settings::{self, SessionsLayout};
 use crate::layout_sync;
 use crate::terminal::{TerminalEvent, TerminalView, scroll_target};
 use gpui::prelude::FluentBuilder as _;
@@ -2581,7 +2581,11 @@ impl AppWindow {
     /// A new agent that another one started gets a pane by it. One at a time for
     /// each parent: where the next goes depends on where the last went.
     fn place_new_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A setting to switch this off returns here.
+        // Off: nothing waits, so switching it on places only sessions started after.
+        if !settings::get().sessions_beside {
+            self.new_children.clear();
+            return;
+        }
         self.drop_expired_children();
         if self.draining || QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -2608,8 +2612,9 @@ impl AppWindow {
     /// Parks each pane HyperOx made for a child, `CLOSE_AFTER` its task is done:
     /// the session runs on and stays in the list.
     fn close_done_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A setting to switch this off joins this `if`.
-        if self.draining || QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+        if !settings::get().sessions_close_when_done || self.draining || QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+            // Switched on again, the wait starts again.
+            self.auto_panes.values_mut().for_each(|since| *since = None);
             return;
         }
         let mut watched = std::mem::take(&mut self.auto_panes);
@@ -2676,7 +2681,7 @@ impl AppWindow {
         let Some(pane) = self.model.pane_of(&main) else { return };
         let Some(tab) = self.model.tab_of(&pane) else { return };
         let (id, on) = (tab.id.clone(), tab.only && tab.zoomed.as_deref() == Some(pane.as_str()));
-        if !on && !self.live.keys().any(|a| self.descends(a, &main)) {
+        if !on && !self.has_paned_session(&main) {
             return;
         }
         // The keyboard goes to (or stays in) the main session.
@@ -2687,6 +2692,11 @@ impl AppWindow {
         self.focused_block = None;
         self.focused_pane = None;
         self.swapped.remove(&pane);
+    }
+
+    /// Whether a session `main` started, itself or through others, has a pane.
+    fn has_paned_session(&self, main: &str) -> bool {
+        self.live.keys().any(|a| self.descends(a, main) && self.model.pane_of(a).is_some())
     }
 
     /// The sessions `main` started that `team.only` keeps off the screen: their
@@ -2722,19 +2732,20 @@ impl AppWindow {
                 Some(id) => vec![id],
                 None => {
                     self.model.hidden = hidden;
-                    let counts: Vec<(String, usize)> = self.model.tabs().filter(|t| t.only)
+                    let counts: Vec<(String, usize, bool, bool)> = self.model.tabs().filter(|t| t.only)
                         .filter_map(|t| {
                             let main = t.zoomed.as_deref().and_then(|p| t.root.find(p)).and_then(Node::terminal)?;
-                            Some((t.id.clone(), self.hidden_sessions(main, &t.id)))
+                            // Its machine has been listed (its record is here): nothing ends before that.
+                            let listed = self.live.contains_key(main);
+                            Some((t.id.clone(), self.hidden_sessions(main, &t.id), listed, !self.has_paned_session(main)))
                         })
                         .collect();
-                    self.team_hid.retain(|id| counts.iter().any(|(tab, _)| tab == id));
+                    self.team_hid.retain(|id| counts.iter().any(|(tab, ..)| tab == id));
                     let mut ended = Vec::new();
-                    for (id, count) in counts {
+                    for (id, count, listed, none) in counts {
                         if count > 0 {
                             self.team_hid.insert(id);
-                        } else if self.team_hid.remove(&id) {
-                            // Never before one was seen: a restart keeps the mode.
+                        } else if listed && (self.team_hid.remove(&id) || none) {
                             ended.push(id);
                         }
                     }
@@ -2769,8 +2780,9 @@ impl AppWindow {
 
     /// Where a child of `parent` goes: the space, the agent whose column it is,
     /// and the pane to split with the panes of that column (no split: a new tab).
-    /// The first child goes right of its parent, the next ones below it. A child's
-    /// children join that column; one with a tab of its own starts its own there.
+    /// The first child goes right of its parent, the next ones where the person's
+    /// `sessions_layout` says (default: below it). A child's children join their
+    /// parent's; one with a tab of its own starts its own there.
     /// None: the list only.
     fn beside_place(&self, parent: &str, child: &str, pane: &str, window: &Window) -> Option<(String, String, Option<(String, Axis, Vec<String>)>)> {
         if !self.live.contains_key(parent) { return None; }
@@ -2789,18 +2801,38 @@ impl AppWindow {
         if below.len() >= 3 {
             return Some((space, anchor, None));
         }
-        let (target, axis) = below.last().map_or((anchor_pane, Axis::Row), |n| (n.id.clone(), Axis::Column));
-        let column: Vec<String> = below.iter().map(|n| n.id.clone()).chain([pane.to_owned()]).collect();
+        let layout = settings::get().sessions_layout;
+        // The agent's pane and its sessions' panes.
+        let team: Vec<&str> = std::iter::once(anchor_pane.as_str()).chain(below.iter().map(|n| n.id.as_str())).collect();
+        let (target, axis) = match below.last() {
+            None => (anchor_pane.as_str(), Axis::Row),
+            Some(last) => match layout {
+                SessionsLayout::MainLeft => (last.id.as_str(), Axis::Column),
+                SessionsLayout::Columns => (last.id.as_str(), Axis::Row),
+                // The last one that isn't stacked with another yet: two by two with four.
+                SessionsLayout::Grid => {
+                    let stacked = |p: &str| tab.root.parent_of(p).is_some_and(|n| n.axis() == Some(Axis::Column)
+                        && n.children().iter().any(|c| c.id != p && team.contains(&c.id.as_str())));
+                    (team.iter().rev().copied().find(|p| !stacked(p)).unwrap_or(last.id.as_str()), Axis::Column)
+                }
+            },
+        };
+        // The panes that share the room equally with the new one.
+        let shared = if layout == SessionsLayout::MainLeft { &team[1..] } else { &team[..] };
+        let even: Vec<String> = shared.iter().map(|p| (*p).to_owned()).chain([pane.to_owned()]).collect();
+        let target = target.to_owned();
         let mut trial = tab.clone();
         trial.zoomed = None;
         trial.root.split(&target, axis, model::pane(pane, child), "trial".into());
-        model::even_column(&mut trial.root, &column);
+        model::even(&mut trial.root, &even, axis);
         if self.shown_size(&trial, pane, window).is_some_and(|(cols, _)| cols < 60)
-            || column.iter().any(|p| self.shown_size(&trial, p, window).is_some_and(|(_, rows)| rows < 10))
+            || even.iter().any(|p| self.shown_size(&trial, p, window)
+                // Columns narrow them all.
+                .is_some_and(|(cols, rows)| rows < 10 || (layout == SessionsLayout::Columns && cols < 60)))
         {
             return Some((space, anchor, None));
         }
-        Some((space, anchor, Some((target, axis, column))))
+        Some((space, anchor, Some((target, axis, even))))
     }
 
     /// The name of a tab made for a terminal that's already running.
@@ -3281,7 +3313,7 @@ impl AppWindow {
             let used = self.auto_panes.remove(&address).is_none()
                 || self.model.focused_pane().as_ref() == Some(&pane)
                 || self.typed_into(&address, cx);
-            let put_back = result.as_ref().map_or_else(|(_, labelled)| *labelled, |()| used);
+            let put_back = result.as_ref().map_or_else(|(_, labelled)| *labelled, |_| used);
             if put_back && let (Some(space), Some(tab)) = (self.model.space_of(&pane), self.model.tab_of(&pane)) {
                 let (space, tab) = (space.id.clone(), tab.id.clone());
                 if let Err((error, _)) = &result {
@@ -3325,7 +3357,8 @@ impl AppWindow {
             TerminalChange::Beside { parent, tab, pane, name, .. } => {
                 let machine = address.split_once('/').map(|(m, _)| m);
                 if self.model.pane_of(&address).is_some() { return; }
-                let place = if self.live.contains_key(&address) && self.require_document(machine).is_ok() {
+                // Switched off while the core was asked: not placed.
+                let place = if settings::get().sessions_beside && self.live.contains_key(&address) && self.require_document(machine).is_ok() {
                     self.beside_place(&parent, &address, &pane, window)
                 } else {
                     None
@@ -3341,7 +3374,7 @@ impl AppWindow {
                     if let Some(id) = self.model.tab_of(&pane).map(|t| t.id.clone())
                         && let Some(t) = self.model.tab_mut(&id)
                     {
-                        model::even_column(&mut t.root, &column);
+                        model::even(&mut t.root, &column, axis);
                     }
                 } else {
                     let tab = if self.model.tab(&tab).is_some() { self.model.fresh_id_on("tb", machine) } else { tab };

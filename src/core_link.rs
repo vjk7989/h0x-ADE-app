@@ -502,6 +502,10 @@ impl Core {
         if let Some(v) = token_saver {
             env["H0X_TOKEN_SAVER"] = v.into();
         }
+        // No pane for new sessions: the core then tells an agent nothing about them.
+        if !crate::settings::get().sessions_beside {
+            env["H0X_SESSIONS_HINT"] = "0".into();
+        }
         let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display});
         // Released cores ignore unknown parameters, including when forwarding to another machine.
         if let Some((cols, rows)) = size {
@@ -1042,6 +1046,24 @@ mod tests {
                 assert_eq!(params["keep"], true);
                 assert_eq!(params["argv"], json!(["claude", "go"]), "argv untouched: no --settings of the app's");
             }
+        }
+    }
+
+    #[test]
+    fn run_tells_the_core_of_sessions_beside_only_when_that_is_off_here_and_on_another_machine() {
+        let cases = [(None, None), (Some("box"), None), (None, Some("1")), (Some("box"), Some("0"))];
+        let launch = |beside| {
+            crate::settings::set(crate::settings::Settings { sessions_beside: beside, ..Default::default() });
+            cases.map(|(on, saver)| run_params(&["claude"], on, saver))
+        };
+        let (off, on) = (launch(false), launch(true));
+        for ((machine, saver), (off, on)) in cases.into_iter().zip(off.into_iter().zip(on)) {
+            let mut want = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
+            if let Some(v) = saver { want["H0X_TOKEN_SAVER"] = v.into(); }
+            assert_eq!(on["env"], want, "{machine:?} {saver:?}");
+            want["H0X_SESSIONS_HINT"] = "0".into();
+            assert_eq!(off["env"], want, "{machine:?} {saver:?}");
+            assert_eq!(off["on"], json!(machine));
         }
     }
 

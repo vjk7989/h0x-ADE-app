@@ -829,6 +829,13 @@ What's about the user, never a look:
 - `smart_routing`: `true` lets the core pick a tool set and, for read-only work, a
   cheaper model for a Claude Code launch that has a task (default `false`); it
   needs `token_saver` on, and any failure leaves the plain Token Saver launch.
+- `sessions_beside`: `false` stops giving a session that an agent starts a pane
+  beside it (default `true`); it is still in the list on the left.
+  `sessions_layout`: where the next such pane goes, `"main-left"` (default: the
+  agent on the left, its sessions below each other on the right), `"grid"` (two
+  by two) or `"columns"` (next to each other). `sessions_close_when_done`:
+  `false` keeps such a pane when its session's task is done (default `true`).
+  All three are in Settings → Look; any other value reads as the default.
 - `pane_scrollbars`: `false` hides the scroll position thumb at a terminal
   pane's right edge (default `true`). It shows only when the pane has
   scrollback — never on the alternate screen (editors, pagers) — and

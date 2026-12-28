@@ -88,3 +88,8 @@ environment. The core's `claude` shim reads it and adds the hooks itself
 (`--settings`), unless the person gave their own `--settings`, which always
 wins (ADR-129). There is no `h0x.ts` label any more, and the app puts no
 settings in the launch's argv.
+
+In the same way, with "Show new sessions beside the one that started them"
+switched off (`sessions_beside`), a terminal gets `H0X_SESSIONS_HINT=0`: the
+core then doesn't tell its agent how to open more sessions. It applies to
+terminals started after the change.

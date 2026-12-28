@@ -666,10 +666,11 @@ pub fn pane(id: &str, address: &str) -> Node {
     Node::block(id, Content::Terminal { terminal: address.to_owned() })
 }
 
-/// Gives the blocks of a column that hold `panes` equal shares of what they have
-/// together; the last of `panes` names the column. Other blocks and fixed sizes stay.
-pub fn even_column(root: &mut Node, panes: &[String]) {
-    let Some(column) = panes.last().and_then(|p| root.parent_of(p)).filter(|n| n.axis() == Some(Axis::Column)).map(|n| n.id.clone()) else { return };
+/// Gives the blocks of a row or column (`axis`) that hold `panes` equal shares of what
+/// they have together; the last of `panes` names it. Other blocks and fixed sizes stay.
+pub fn even(root: &mut Node, panes: &[String], axis: Axis) {
+    // One pane shares with nobody.
+    let Some(column) = panes.last().filter(|_| panes.len() > 1).and_then(|p| root.parent_of(p)).filter(|n| n.axis() == Some(axis)).map(|n| n.id.clone()) else { return };
     let Some(children) = root.find_mut(&column).and_then(Node::children_mut) else { return };
     let shared: Vec<&mut Node> = children.iter_mut()
         .filter(|c| !matches!(c.size, Some(Size::Px { .. })) && panes.iter().any(|p| c.find(p).is_some()))
@@ -1354,29 +1355,113 @@ mod tests {
     }
 
     #[test]
-    fn an_even_column_shares_only_what_its_named_panes_had() {
-        let weight = |weight| Some(Size::Weight { weight });
-        let column = |sizes: &[Option<Size>]| {
-            let blocks = sizes.iter().enumerate().map(|(i, size)| Node { size: *size, ..pane(&format!("b{i}"), "t") }).collect();
-            Node::container("root", Axis::Column, blocks)
-        };
-        let even = |mut root: Node, panes: &[&str]| {
-            even_column(&mut root, &panes.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>());
-            root.children().iter().map(|c| c.size).collect::<Vec<_>>()
-        };
-        assert_eq!(even(column(&[weight(1.0), weight(0.5), weight(0.5)]), &["b1", "b2"]), [weight(1.0), weight(0.5), weight(0.5)]);
-        assert_eq!(even(column(&[weight(2.0), weight(1.0), None]), &["b1", "b2"]), [weight(2.0), weight(1.0), weight(1.0)]);
-        assert_eq!(even(column(&[weight(0.5), weight(0.25), weight(0.25)]), &["b0", "b1", "b2"]), [weight(1.0 / 3.0); 3]);
-        // A fixed size is the person's.
-        let fixed = Some(Size::Px { px: 120.0 });
-        assert_eq!(even(column(&[fixed, weight(3.0), weight(1.0)]), &["b0", "b1", "b2"]), [fixed, weight(2.0), weight(2.0)]);
-        assert_eq!(even(column(&[fixed, fixed]), &["b0", "b1"]), [fixed, fixed]);
-        // Nothing named, unknown, or not in a column: nothing changes.
-        for panes in [&[][..], &["gone"], &["b0", "gone"]] {
-            assert_eq!(even(column(&[weight(3.0), weight(1.0)]), panes), [weight(3.0), weight(1.0)], "{panes:?}");
+    fn only_the_main_session_ends_with_its_zoom_and_never_by_what_happens_behind_it() {
+        type Act = fn(&mut Model);
+        let cases: [(&str, Act, Option<&str>, bool); 11] = [
+            ("nothing", |_| {}, Some("x1"), true),
+            ("focus on it", |m| { m.focus_pane("x1"); }, Some("x1"), true),
+            ("another tab", |m| { m.select_tab("c2"); }, Some("x1"), true),
+            ("a split behind", |m| { m.split_behind("x3", Axis::Column, "n", "t9"); }, Some("x1"), true),
+            ("a hidden pane closes", |m| { m.remove_pane("x2"); }, Some("x1"), true),
+            ("zoom of no pane", |m| { m.toggle_zoom("nope"); }, Some("x1"), true),
+            ("focus on another", |m| { m.focus_pane("x2"); }, None, false),
+            ("its zoom", |m| { m.toggle_zoom("x1"); }, None, false),
+            ("another's zoom", |m| { m.toggle_zoom("x2"); }, Some("x2"), false),
+            ("a split", |m| { m.split("x1", Axis::Row, "n", "t9"); }, None, false),
+            ("it closes", |m| { m.remove_pane("x1"); }, None, false),
+        ];
+        for (case, act, zoomed, only) in cases {
+            let mut m = three_panes_and_another_tab();
+            let c = m.tab_mut("c1").unwrap();
+            (c.zoomed, c.only) = (Some("x1".into()), true);
+            act(&mut m);
+            let c = m.tab("c1").unwrap();
+            assert_eq!((c.zoomed.as_deref(), c.only), (zoomed, only), "{case}");
         }
-        let row = Node::container("root", Axis::Row, vec![Node { size: weight(3.0), ..pane("b0", "t") }, Node { size: weight(1.0), ..pane("b1", "t") }]);
-        assert_eq!(even(row, &["b0", "b1"]), [weight(3.0), weight(1.0)]);
-        assert_eq!(even(pane("b0", "t"), &["b0"]), []);
+        // Alone in its tab, which doesn't zoom otherwise.
+        let mut m = model_with_one();
+        let c = m.tab_mut("c1").unwrap();
+        (c.zoomed, c.only) = (Some("x1".into()), true);
+        assert!(!m.toggle_zoom("x1"));
+        let c = m.tab("c1").unwrap();
+        assert_eq!((c.zoomed.as_deref(), c.only), (None, false));
+    }
+
+    #[test]
+    fn a_closed_or_settled_tab_hands_over_to_one_that_is_not_hidden() {
+        for (shown, hidden, closed, settled) in [
+            ("c1", &["c2"][..], "c3", "c3"),
+            ("c4", &["c3"], "c2", "c1"),
+            ("c3", &["c4"], "c2", "c1"),
+            ("c2", &["c1", "c3"], "c4", "c4"),
+            // Nothing else to show: never an empty space.
+            ("c1", &["c2", "c3", "c4"], "c4", "c1"),
+        ] {
+            let model = || {
+                let mut m = model_with_one();
+                for n in 2..=4 { m.add_tab("p1", Tab::new(&format!("c{n}"), "", &format!("x{n}"), &format!("t{n}"))); }
+                m.select_tab(shown);
+                m.hidden = hidden.iter().map(|h| (*h).to_owned()).collect();
+                m
+            };
+            let mut m = model();
+            // Every tab says so to the tab bars.
+            let json = space_json(&m, m.space("p1").unwrap(), 0, None, "/");
+            let told: Vec<_> = json["tabs"].as_array().unwrap().iter().map(|t| t["hidden"].as_bool().unwrap()).collect();
+            assert_eq!(told, ["c1", "c2", "c3", "c4"].map(|c| hidden.contains(&c)));
+            m.remove_tab(shown);
+            assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some(closed), "{shown} closed, {hidden:?} hidden");
+            let mut m = model();
+            m.settle(shown, 5);
+            assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some(settled), "{shown} settled, {hidden:?} hidden");
+        }
+    }
+
+    #[test]
+    fn a_saved_view_keeps_only_the_main_session_and_an_older_one_loads_without_it() {
+        use crate::mirror::View;
+        let mut m = three_panes_and_another_tab();
+        m.tab_mut("c1").unwrap().zoomed = Some("x1".into());
+        // As 0.1.53 wrote it: no such field.
+        let older = serde_json::to_string(&View::capture(&m)).unwrap();
+        assert!(!older.contains("only"), "{older}");
+        m.tab_mut("c1").unwrap().only = true;
+        let saved = serde_json::to_string(&View::capture(&m)).unwrap();
+        for (text, pane_gone, zoomed, only) in [(&older, false, Some("x1"), false), (&saved, false, Some("x1"), true), (&saved, true, None, false)] {
+            let mut m = three_panes_and_another_tab();
+            if pane_gone { m.remove_pane("x1"); }
+            serde_json::from_str::<View>(text).unwrap().apply(&mut m);
+            let c = m.tab("c1").unwrap();
+            assert_eq!((c.zoomed.as_deref(), c.only), (zoomed, only), "{pane_gone} {text}");
+        }
+    }
+
+    #[test]
+    fn an_even_column_or_row_shares_only_what_its_named_panes_had() {
+        for (axis, other) in [(Axis::Column, Axis::Row), (Axis::Row, Axis::Column)] {
+            let weight = |weight| Some(Size::Weight { weight });
+            let line = |axis: Axis, sizes: &[Option<Size>]| {
+                let blocks = sizes.iter().enumerate().map(|(i, size)| Node { size: *size, ..pane(&format!("b{i}"), "t") }).collect();
+                Node::container("root", axis, blocks)
+            };
+            let column = |sizes: &[Option<Size>]| line(axis, sizes);
+            let even = |mut root: Node, panes: &[&str]| {
+                super::even(&mut root, &panes.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>(), axis);
+                root.children().iter().map(|c| c.size).collect::<Vec<_>>()
+            };
+            assert_eq!(even(column(&[weight(1.0), weight(0.5), weight(0.5)]), &["b1", "b2"]), [weight(1.0), weight(0.5), weight(0.5)]);
+            assert_eq!(even(column(&[weight(2.0), weight(1.0), None]), &["b1", "b2"]), [weight(2.0), weight(1.0), weight(1.0)]);
+            assert_eq!(even(column(&[weight(0.5), weight(0.25), weight(0.25)]), &["b0", "b1", "b2"]), [weight(1.0 / 3.0); 3]);
+            // A fixed size is the person's.
+            let fixed = Some(Size::Px { px: 120.0 });
+            assert_eq!(even(column(&[fixed, weight(3.0), weight(1.0)]), &["b0", "b1", "b2"]), [fixed, weight(2.0), weight(2.0)]);
+            assert_eq!(even(column(&[fixed, fixed]), &["b0", "b1"]), [fixed, fixed]);
+            // Nothing or one named, unknown, or along the other axis: nothing changes.
+            for panes in [&[][..], &["b0"], &["gone"], &["b0", "gone"]] {
+                assert_eq!(even(column(&[weight(3.0), weight(1.0)]), panes), [weight(3.0), weight(1.0)], "{panes:?}");
+            }
+            assert_eq!(even(line(other, &[weight(3.0), weight(1.0)]), &["b0", "b1"]), [weight(3.0), weight(1.0)]);
+            assert_eq!(even(pane("b0", "t"), &["b0"]), []);
+        }
     }
 }
