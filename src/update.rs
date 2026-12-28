@@ -686,7 +686,9 @@ mod runtime {
         let out = command.output().map_err(|e| format!("cannot run h0x update: {e}"))?;
         // A failure keeps the end of what h0x said, as one line.
         let said = crate::analytics::one_line(&String::from_utf8_lossy(&out.stderr), usize::MAX);
-        let tail: String = said.chars().skip(said.chars().count().saturating_sub(300)).collect();
+        // unmanaged() reads this text, so that refusal is kept whole.
+        let kept = if unmanaged(&said) { usize::MAX } else { 300 };
+        let tail: String = said.chars().skip(said.chars().count().saturating_sub(kept)).collect();
         let mut update = parse(&out.stdout).map_err(|e| format!("{e} {tail}").trim().to_owned())?;
         if let Some((_, error)) = update.failure()
             && !tail.is_empty()
@@ -4216,6 +4218,143 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let first = found.into_iter().find(|bin| runtime::version(bin).is_some());
         assert_eq!(first, Some(real), "foreign ones are skipped, and the first real one wins");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_h0x_update_ends_with_the_last_of_what_it_said_as_one_scrubbed_line() {
+        if !in_own_home("a_failed_h0x_update_ends_with_the_last_of_what_it_said_as_one_scrubbed_line") {
+            return;
+        }
+        // As in an app started from an h0x pane. SAFETY: the child process runs this test alone.
+        unsafe { std::env::set_var("H0X_ENV", "1") };
+        let dir = crate::mods::app_dir().join("fake h0x");
+        std::fs::create_dir_all(&dir).unwrap();
+        // It notes how it was called, then prints `<itself>.out` and `<itself>.err`.
+        let bin = dir.join(if cfg!(windows) { "h0x.cmd" } else { "h0x" });
+        #[cfg(unix)]
+        fake_exe(&bin, "echo \"[$H0X_ENV] $*\" > \"$0.ran\"; cat \"$0.out\"; cat \"$0.err\" >&2");
+        #[cfg(windows)]
+        std::fs::write(&bin, "@echo [%H0X_ENV%] %*>\"%~f0.ran\"\r\n@type \"%~f0.out\"\r\n@type \"%~f0.err\" 1>&2\r\n").unwrap();
+        let file = |end: &str| dir.join(format!("{}{end}", bin.file_name().unwrap().to_str().unwrap()));
+        let update = |out: &str, err: &str| {
+            std::fs::write(file(".out"), out).unwrap();
+            std::fs::write(file(".err"), err).unwrap();
+            ended(runtime::run(&bin))
+        };
+        let failed = |text: &str| Ended::Failed(text.into());
+        let error = r#"{"updated":false,"error":"download failed"}"#;
+
+        assert_eq!(update(error, ""), failed("download failed"), "it said nothing more");
+        assert_eq!(std::fs::read_to_string(file(".ran")).unwrap().trim(), "[] update --yes --json", "H0X_ENV is not passed on");
+        assert_eq!(update(error, " \r\n\t\n"), failed("download failed"));
+        assert_eq!(update(error, "curl: (6) no host\r\n\r\n\tsecond  line\n"), failed("download failed: curl: (6) no host second line"));
+        assert_eq!(update(r#"{"error":{"message":"no space"}}"#, "disk full"), failed(r#"{"message":"no space"}: disk full"#));
+        assert_eq!(update(r#"{"rolled_back":true}"#, "it did not start"), Ended::RolledBack("rolled back: it did not start".into()));
+        assert_eq!(update("", ""), failed("h0x update printed nothing"));
+        assert_eq!(update("", "no such command\n"), failed("h0x update printed nothing no such command"));
+        assert_eq!(update("Segmentation fault", "core\ndumped"), failed("h0x update: unreadable reply core dumped"));
+        // What is no failure stays none, whatever was said.
+        assert_eq!(update(r#"{"updated":true,"to":"0.9.6"}"#, "warning: slow disk"), Ended::Updated(Some("0.9.6".into())));
+        assert_eq!(update(r#"{"updated":false,"deferred":true}"#, "warning: busy"), Ended::Current);
+        assert_eq!(update(r#"{"error":"/x/h0x is not managed by the h0x installer"}"#, "hint"), Ended::Current);
+        assert_eq!(update("", "h0x is not managed by the h0x installer"), Ended::Current);
+
+        // The last 300 characters, however much there was.
+        for (said, tail) in [("b".repeat(300), "b".repeat(300)), (format!("a{}", "b".repeat(300)), "b".repeat(300)), (format!("start {}", "\u{e9}".repeat(500_000)), "\u{e9}".repeat(300))] {
+            assert!(update(error, &said) == failed(&format!("download failed: {tail}")), "{} characters", said.chars().count());
+        }
+        // No folder, user name or key of a link; a link cut by the limit keeps none either.
+        let home = crate::mods::home().join("h0x").display().to_string();
+        let link = "https://files.example/h0x.zip?key=topsecret&user=janedoe";
+        for said in [format!("{home}: denied\n/home/janedoe/h0x: denied\nC:\\Users\\janedoe\\h0x: denied\n{link}"), format!("{link} {}", "z".repeat(280))] {
+            let Ended::Failed(text) = update(error, &said) else { panic!("a failure") };
+            assert!(text.starts_with("download failed: ") && text.contains(".zip") && !text.contains('\n'), "{text}");
+            for private in [home.as_str(), "janedoe", "topsecret"] {
+                assert!(!text.contains(private), "{private} in {text}");
+            }
+        }
+    }
+
+    /// Windows: `h0x` from its own install folder before an older one still named by PATH.
+    #[cfg(windows)]
+    #[test]
+    fn the_installed_h0x_is_found_before_the_one_on_path_and_after_the_one_beside_the_core() {
+        if !in_own_home("the_installed_h0x_is_found_before_the_one_on_path_and_after_the_one_beside_the_core") {
+            return;
+        }
+        let dir = crate::mods::app_dir().join("Jane's PC");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A program that prints the file `<itself>.says`; without one it fails. Windows' own compiler makes it.
+        let (source, program) = (dir.join("says.cs"), dir.join("says.exe"));
+        std::fs::write(&source, "class P { static void Main() { System.Console.Write(System.IO.File.ReadAllText(System.Reflection.Assembly.GetExecutingAssembly().Location + \".says\")); } }").unwrap();
+        let compiler = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+        run(crate::spawn::command(compiler).arg("/nologo").arg(format!("/out:{}", program.display())).arg(&source)).unwrap();
+        let put = |folder: PathBuf, says: Option<&str>| {
+            std::fs::create_dir_all(&folder).unwrap();
+            let bin = folder.join("h0x.exe");
+            std::fs::copy(&program, &bin).unwrap();
+            let words = folder.join("h0x.exe.says");
+            match says {
+                Some(says) => std::fs::write(words, says).unwrap(),
+                None => drop(std::fs::remove_file(words)),
+            }
+            bin
+        };
+        let local = dir.join("Local");
+        let stable = local.join("Programs").join("HyperOx").join("bin");
+        let old = put(local.join("Programs").join("HyperOx").join("releases").join("0.9.15"), Some("h0x 0.9.15"));
+        crate::core_bin::use_core(dir.join("core").join("h0x-core.exe"));
+        // SAFETY: the child process runs this test alone.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", &local);
+            std::env::set_var("PATH", old.parent().unwrap());
+        }
+        assert_eq!(runtime::find(), Some(old.clone()), "not installed there: PATH, as before");
+        std::fs::create_dir_all(&stable).unwrap();
+        assert_eq!(runtime::find(), Some(old.clone()), "an empty folder");
+        put(stable.clone(), None);
+        assert_eq!(runtime::find(), Some(old.clone()), "a program there that does not answer");
+        put(stable.clone(), Some("hexdump 2.1"));
+        assert_eq!(runtime::find(), Some(old.clone()), "another program there");
+        let installed = put(stable, Some("h0x 0.9.17"));
+        assert_eq!(runtime::find(), Some(installed.clone()));
+        for none in [None, Some("")] {
+            // SAFETY: as above.
+            unsafe {
+                match none {
+                    Some(empty) => std::env::set_var("LOCALAPPDATA", empty),
+                    None => std::env::remove_var("LOCALAPPDATA"),
+                }
+            }
+            assert_eq!(runtime::find(), Some(old.clone()), "LOCALAPPDATA {none:?}");
+        }
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", &local);
+            std::env::remove_var("PATH");
+        }
+        assert_eq!(runtime::find(), Some(installed), "no PATH");
+        let beside = put(dir.join("runtime"), Some("h0x 0.9.1"));
+        assert_eq!(runtime::find(), Some(beside), "the one beside the core stays first");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elsewhere_only_path_says_where_h0x_is() {
+        if !in_own_home("elsewhere_only_path_says_where_h0x_is") {
+            return;
+        }
+        let dir = crate::mods::app_dir();
+        let on_path = dir.join("bin").join("h0x");
+        fake_exe(&on_path, "echo h0x 0.9.15");
+        fake_exe(&dir.join("Local/Programs/HyperOx/bin/h0x"), "echo h0x 0.9.17");
+        crate::core_bin::use_core(dir.join("none").join("core").join("h0x-core"));
+        // SAFETY: the child process runs this test alone.
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", dir.join("Local"));
+            std::env::set_var("PATH", on_path.parent().unwrap());
+        }
+        assert_eq!(runtime::find(), Some(on_path));
     }
 
     #[test]
