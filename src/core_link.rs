@@ -617,6 +617,29 @@ pub fn offline() -> Arc<Core> {
     })
 }
 
+/// A core for tests that answers each call with what `answer` gives for its method
+/// and parameters, at once; `None`: it never answers.
+#[cfg(test)]
+pub fn answering(answer: impl Fn(&str, &Value) -> Option<Result<Value, Value>> + Send + 'static) -> Arc<Core> {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let mut core = Arc::into_inner(offline()).unwrap();
+    core.writer = writer;
+    core.routes = Arc::default();
+    let routes = core.routes.clone();
+    std::thread::spawn(move || {
+        for frame in frames {
+            // Only calls have an id: terminal input and credits don't.
+            let Ok(request) = serde_json::from_slice::<Value>(&frame[HEADER..]) else { continue };
+            let (Some(id), Some(method)) = (request["id"].as_u64(), request["method"].as_str()) else { continue };
+            let Some(reply) = answer(method, &request["params"]) else { continue };
+            if let Some(waiting) = routes.lock().unwrap().replies.remove(&id) {
+                let _ = waiting.send(reply);
+            }
+        }
+    });
+    Arc::new(core)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

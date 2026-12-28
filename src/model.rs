@@ -3,7 +3,7 @@
 //! how they're split. Plus which pane has focus and agent attention (done vs
 //! seen) with HyperOx's rollup. Pure data; the window drives it.
 
-use crate::layout::{Axis, Content, Node};
+use crate::layout::{Axis, Content, Node, Size};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -318,6 +318,30 @@ impl Model {
         true
     }
 
+    /// `split`, leaving the tab's focus and zoom where the person has them.
+    pub fn split_behind(&mut self, target: &str, axis: Axis, new_pane: &str, address: &str) -> bool {
+        let Some(c) = self.tab_of(target) else { return false };
+        let (id, focused, before, zoomed) = (c.id.clone(), c.focused.clone(), c.before.clone(), c.zoomed.clone());
+        if !self.split(target, axis, new_pane, address) {
+            return false;
+        }
+        let Some(c) = self.tab_mut(&id) else { return false };
+        (c.focused, c.before, c.zoomed) = (focused, before, zoomed);
+        true
+    }
+
+    /// `add_tab`, leaving the space on the tab it shows.
+    pub fn add_tab_behind(&mut self, space: &str, ctx: Tab) -> bool {
+        let keep = self.space(space).and_then(|p| p.active.clone());
+        if !self.add_tab(space, ctx) {
+            return false;
+        }
+        if let Some(p) = self.space_mut(space) {
+            p.active = keep;
+        }
+        true
+    }
+
     /// Rearranges existing panes in one tab without changing their terminal addresses.
     /// No edge swaps their places; an edge places the source beside the target.
     pub fn move_pane(&mut self, source: &str, target: &str, edge: Option<crate::layout::Edge>) -> bool {
@@ -625,6 +649,21 @@ impl Model {
 
 pub fn pane(id: &str, address: &str) -> Node {
     Node::block(id, Content::Terminal { terminal: address.to_owned() })
+}
+
+/// Gives the blocks of a column that hold `panes` equal shares of what they have
+/// together; the last of `panes` names the column. Other blocks and fixed sizes stay.
+pub fn even_column(root: &mut Node, panes: &[String]) {
+    let Some(column) = panes.last().and_then(|p| root.parent_of(p)).filter(|n| n.axis() == Some(Axis::Column)).map(|n| n.id.clone()) else { return };
+    let Some(children) = root.find_mut(&column).and_then(Node::children_mut) else { return };
+    let shared: Vec<&mut Node> = children.iter_mut()
+        .filter(|c| !matches!(c.size, Some(Size::Px { .. })) && panes.iter().any(|p| c.find(p).is_some()))
+        .collect();
+    let total: f32 = shared.iter().map(|c| if let Some(Size::Weight { weight }) = c.size { weight } else { 1.0 }).sum();
+    let weight = total / shared.len() as f32;
+    for c in shared {
+        c.size = Some(Size::Weight { weight });
+    }
 }
 
 /// A folder as a name: its last part, `~` for the home folder (`/` and `\` both).
@@ -1273,5 +1312,55 @@ mod tests {
         assert_eq!(m.active.as_deref(), Some("p1"));
         assert_eq!(m.focused_pane().as_deref(), Some("x1"));
         assert_eq!(m.active_tab().map(|c| addresses(c.shown())).unwrap_or_default(), ["t1"]);
+    }
+
+    #[test]
+    fn a_split_or_tab_behind_changes_no_focus_order_zoom_or_tab_and_an_unknown_target_nothing() {
+        let mut m = Model::default();
+        m.add_space("p1", "", "/", Tab::new("c1", "", "x1", "t1"));
+        assert!(m.split("x1", Axis::Row, "x2", "t2") && m.split("x2", Axis::Column, "x3", "t3"));
+        m.focus_pane("x1");
+        for zoomed in [None, Some("x1"), Some("x3")] {
+            m.tab_mut("c1").unwrap().zoomed = zoomed.map(str::to_owned);
+            let state = |m: &Model| { let c = m.tab("c1").unwrap(); (c.focused.clone(), c.before.clone(), c.zoomed.clone(), m.space("p1").unwrap().active.clone(), m.active.clone()) };
+            let (before, panes) = (state(&m), m.tab("c1").unwrap().root.panes().len());
+            let new = format!("n{panes}");
+            assert!(m.split_behind("x3", Axis::Column, &new, "t9"));
+            assert_eq!(m.tab("c1").unwrap().root.panes().len(), panes + 1);
+            assert_eq!(state(&m), before, "{zoomed:?}");
+            assert!(m.add_tab_behind("p1", Tab::new(&format!("c{new}"), "", &format!("y{new}"), "t8")));
+            assert_eq!(state(&m), before, "{zoomed:?}");
+        }
+        let was = format!("{:?}", m.spaces);
+        assert!(!m.split_behind("gone", Axis::Row, "z", "t7") && !m.add_tab_behind("gone", Tab::new("cz", "", "z", "t7")));
+        assert!(!m.split_behind("", Axis::Row, "z", "t7"));
+        assert_eq!(format!("{:?}", m.spaces), was);
+    }
+
+    #[test]
+    fn an_even_column_shares_only_what_its_named_panes_had() {
+        let weight = |weight| Some(Size::Weight { weight });
+        let column = |sizes: &[Option<Size>]| {
+            let blocks = sizes.iter().enumerate().map(|(i, size)| Node { size: *size, ..pane(&format!("b{i}"), "t") }).collect();
+            Node::container("root", Axis::Column, blocks)
+        };
+        let even = |mut root: Node, panes: &[&str]| {
+            even_column(&mut root, &panes.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>());
+            root.children().iter().map(|c| c.size).collect::<Vec<_>>()
+        };
+        assert_eq!(even(column(&[weight(1.0), weight(0.5), weight(0.5)]), &["b1", "b2"]), [weight(1.0), weight(0.5), weight(0.5)]);
+        assert_eq!(even(column(&[weight(2.0), weight(1.0), None]), &["b1", "b2"]), [weight(2.0), weight(1.0), weight(1.0)]);
+        assert_eq!(even(column(&[weight(0.5), weight(0.25), weight(0.25)]), &["b0", "b1", "b2"]), [weight(1.0 / 3.0); 3]);
+        // A fixed size is the person's.
+        let fixed = Some(Size::Px { px: 120.0 });
+        assert_eq!(even(column(&[fixed, weight(3.0), weight(1.0)]), &["b0", "b1", "b2"]), [fixed, weight(2.0), weight(2.0)]);
+        assert_eq!(even(column(&[fixed, fixed]), &["b0", "b1"]), [fixed, fixed]);
+        // Nothing named, unknown, or not in a column: nothing changes.
+        for panes in [&[][..], &["gone"], &["b0", "gone"]] {
+            assert_eq!(even(column(&[weight(3.0), weight(1.0)]), panes), [weight(3.0), weight(1.0)], "{panes:?}");
+        }
+        let row = Node::container("root", Axis::Row, vec![Node { size: weight(3.0), ..pane("b0", "t") }, Node { size: weight(1.0), ..pane("b1", "t") }]);
+        assert_eq!(even(row, &["b0", "b1"]), [weight(3.0), weight(1.0)]);
+        assert_eq!(even(pane("b0", "t"), &["b0"]), []);
     }
 }

@@ -1865,6 +1865,29 @@ fn long_space_names_use_the_sidebar_width(cx: &mut TestAppContext) {
     assert!(icon.contains(".flex_none"), "a worktree's icon keeps its size while the name gives way: {icon}");
 }
 
+/// A child agent's name in the left list and on its tab: any name is shown, cut to the room there.
+#[gpui::test]
+fn child_agent_names_of_any_kind_are_cut_in_the_list_and_on_the_tab(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let names = ["n".repeat(200), "\u{1f600}\u{1f469}\u{200d}\u{1f4bb} fix".into(), "\u{5ea}\u{5d9}\u{5e7}\u{5d5}\u{5df} \u{627}\u{644}\u{627}\u{62e}\u{62a}\u{628}\u{627}\u{631}".into(), String::new()];
+    for name in names {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        let program = values["agents"][0]["program"].clone();
+        values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"t3","name":name,"title":"","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","report":{"app":"pi"},"program":program,"cwd":"/fixture/project"}));
+        values.get_mut("spaces").unwrap()[0]["tabs"][0].as_object_mut().unwrap().extend([("name".into(), json!(name)), ("named".into(), json!(true))]);
+        // A child without a name goes by its program.
+        for (entry, row, shown) in [("mods/agents", "sub-t3", if name.is_empty() { "Pi" } else { &name }), ("mods/tabs", "tab-tab1", name.as_str())] {
+            let tree = describe_with_values(cx, &staged, entry, values.clone(), None).unwrap();
+            let lines: Vec<&str> = tree.lines().collect();
+            let at = lines.iter().position(|l| l.contains(row)).unwrap_or_else(|| panic!("{entry}: no {row}: {tree}"));
+            if shown.is_empty() { continue; }
+            let text = lines[at..].iter().position(|l| l.contains(&format!("text {shown:?}"))).unwrap_or_else(|| panic!("{entry}: {shown:?} is not shown: {tree}"));
+            assert!(lines[at + text - 1].contains(".truncate"), "{entry}: {}", lines[at + text - 1]);
+        }
+    }
+}
+
 #[gpui::test]
 fn rebuilt_machine_offers_connect_only_for_identity_mismatch(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);

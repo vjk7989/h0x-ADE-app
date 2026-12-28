@@ -1,0 +1,1057 @@
+// Agents that agents start get a pane beside their parent (TEAM-1): the listing is
+// fed to the window, the core is a stand-in that keeps labels and can refuse or stay silent.
+
+/// What the stand-in core was asked, the labels it holds, and how it treats a terminal.
+#[derive(Default)]
+struct TeamCore {
+    /// `label <addr> <space> <tab>`, `keep <addr> <bool>`, `kill <addr>`, in order.
+    calls: Vec<String>,
+    labels: std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// `(terminal, call)` it answers with an error, or not at all.
+    refuses: Vec<(&'static str, &'static str)>,
+    silent: Option<&'static str>,
+}
+
+type Team = std::sync::Arc<std::sync::Mutex<TeamCore>>;
+type TeamView = gpui::Entity<super::AppWindow>;
+
+fn team_core(team: &Team) -> std::sync::Arc<crate::core_link::Core> {
+    use serde_json::{Value, json};
+    let team = team.clone();
+    crate::core_link::answering(move |method, params| {
+        let mut team = team.lock().unwrap();
+        let addr = params["terminal"].as_str().unwrap_or_default().to_owned();
+        let placing = params["labels"].get("h0x.space").is_some();
+        let call = match method {
+            "terminal.label" if placing => format!("label {addr} {} {}", params["labels"]["h0x.space"].as_str().unwrap(), params["labels"]["h0x.tab"].as_str().unwrap()),
+            "terminal.label" => return Some(Ok(Value::Null)),
+            "terminal.keep" => format!("keep {addr} {}", params["keep"]),
+            "terminal.kill" => format!("kill {addr}"),
+            _ => return Some(Err(json!({"message": "not here"}))),
+        };
+        team.calls.push(call);
+        if team.silent == Some(addr.as_str()) {
+            return None;
+        }
+        if team.refuses.iter().any(|(a, c)| *a == addr && method.ends_with(c)) {
+            return Some(Err(json!({"message": "refused"})));
+        }
+        if placing {
+            // An empty label is no label.
+            let labels = team.labels.entry(addr).or_default();
+            for (k, v) in params["labels"].as_object().unwrap() {
+                if v == "" { labels.remove(k); } else { labels.insert(k.clone(), v.clone()); }
+            }
+        }
+        Some(Ok(Value::Null))
+    })
+}
+
+/// The window at `width` x `height` with only the tabs in it, space `sp1` with `t1`
+/// in pane `p1`, which has the keyboard; `t1` is listed already.
+fn open_team<'a>(cx: &'a mut gpui::TestAppContext, width: f32, height: f32) -> (TeamView, &'a mut gpui::VisualTestContext, Team) {
+    open_team_in(cx, serde_json::json!({"id": "context", "type": "block", "content": {"tab": "active"}}), width, height)
+}
+
+fn open_team_in<'a>(cx: &'a mut gpui::TestAppContext, layout: serde_json::Value, width: f32, height: f32) -> (TeamView, &'a mut gpui::VisualTestContext, Team) {
+    let (view, cx) = open_window(cx, "unused", "", layout);
+    cx.run_until_parked();
+    let team = Team::default();
+    view.update(cx, |this, _| this.core = team_core(&team));
+    team_size(width, height, cx);
+    team_reset(&view, &team, cx);
+    (view, cx, team)
+}
+
+fn team_size(width: f32, height: f32, cx: &mut gpui::VisualTestContext) {
+    cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+/// `t1` alone again, as after a start.
+fn team_reset(view: &TeamView, team: &Team, cx: &mut gpui::VisualTestContext) {
+    *team.lock().unwrap() = TeamCore::default();
+    view.update_in(cx, |this, window, cx| {
+        this.model = crate::model::Model::default();
+        this.model.add_space("sp1", "", "/tmp", super::Tab::new("tb1", "", "p1", "t1"));
+        this.live.clear();
+        this.new_children.clear();
+        this.sync(window, cx);
+    });
+    team_open_machine(view, "", cx);
+    team_list(view, team, &[team_rec("t1", None)], cx);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.update(cx, |this, cx| this.terms["p1"].focus.focus(window, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+/// The layout of `machine` (empty: this one) can be changed.
+fn team_open_machine(view: &TeamView, machine: &str, cx: &mut gpui::VisualTestContext) {
+    view.update(cx, |this, _| {
+        let slot = this.documents.entry(machine.to_owned()).or_default();
+        (slot.connected, slot.available, slot.read_attempted) = (true, true, true);
+    });
+}
+
+/// A running Claude, as a core lists it.
+fn team_rec(addr: &str, parent: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"address": addr, "parent": parent, "state": "live", "argv": ["claude"], "name": format!("agent {addr}"), "labels": {}})
+}
+
+/// One listing, with the labels the core holds. Its replies come when the test lets things settle.
+fn team_list(view: &TeamView, team: &Team, recs: &[serde_json::Value], cx: &mut gpui::VisualTestContext) {
+    let mut recs = recs.to_vec();
+    for rec in &mut recs {
+        if let Some(labels) = team.lock().unwrap().labels.get(rec["address"].as_str().unwrap()) {
+            rec["labels"] = labels.clone().into();
+        }
+    }
+    view.update_in(cx, |this, window, cx| this.terminals_listed(serde_json::json!({"terminals": recs}), window, cx));
+}
+
+/// The replies come, then `n` ticks, each with its replies.
+fn team_ticks(view: &TeamView, n: usize, cx: &mut gpui::VisualTestContext) {
+    cx.run_until_parked();
+    for _ in 0..n {
+        view.update_in(cx, |this, window, cx| this.tend_terminals(false, window, cx));
+        cx.run_until_parked();
+    }
+}
+
+/// `t1` with these children, listed, and every reply in.
+fn team_children(view: &TeamView, team: &Team, children: &[&str], cx: &mut gpui::VisualTestContext) {
+    let recs: Vec<_> = [team_rec("t1", None)].into_iter().chain(children.iter().map(|c| team_rec(c, Some("t1")))).collect();
+    team_list(view, team, &recs, cx);
+    team_ticks(view, children.len() + 1, cx);
+}
+
+/// A tab as its terminals: `a | b` side by side, `a / b` below each other.
+fn team_shape(node: &crate::layout::Node) -> String {
+    match node.axis() {
+        None => node.terminal().unwrap_or("?").to_owned(),
+        Some(axis) => {
+            let parts: Vec<String> = node.children().iter().map(team_shape).collect();
+            let shape = parts.join(if axis == super::Axis::Row { " | " } else { " / " });
+            if parts.len() > 1 { format!("({shape})") } else { shape }
+        }
+    }
+}
+
+/// Every tab as `space: shape`.
+fn team_tabs(view: &TeamView, cx: &mut gpui::VisualTestContext) -> Vec<String> {
+    view.update(cx, |this, _| this.model.spaces.iter().flat_map(|s| s.tabs.iter().map(move |t| format!("{}: {}", s.id, team_shape(&t.root)))).collect())
+}
+
+/// Everything about the screen that is the person's: the workspace, each one's tab, each tab's
+/// focused pane, the ones focused before and the zoom, and the pane with the keyboard.
+fn team_screen(view: &TeamView, tabs: &[&str], cx: &mut gpui::VisualTestContext) -> String {
+    view.update_in(cx, |this, window, _| {
+        let spaces: Vec<_> = this.model.spaces.iter().map(|s| (&s.id, &s.active)).collect();
+        let tabs: Vec<_> = tabs.iter().map(|t| this.model.tab(t).map(|t| (&t.focused, &t.before, &t.zoomed))).collect();
+        let keys: Vec<_> = this.terms.iter().filter(|(_, t)| t.focus.is_focused(window)).map(|(id, _)| id).collect();
+        format!("{:?} {spaces:?} {tabs:?} {keys:?}", this.model.active)
+    })
+}
+
+/// The grid `addr`'s pane has when its tab is shown and nothing is zoomed.
+fn team_grid(view: &TeamView, addr: &str, cx: &mut gpui::VisualTestContext) -> (u16, u16) {
+    view.update_in(cx, |this, window, _| {
+        let pane = this.model.pane_of(addr).unwrap_or_else(|| panic!("{addr} has no pane"));
+        let mut tab = this.model.tab_of(&pane).unwrap().clone();
+        tab.zoomed = None;
+        this.shown_size(&tab, &pane, window).unwrap()
+    })
+}
+
+fn team_toasts(view: &TeamView, cx: &mut gpui::VisualTestContext) -> usize {
+    view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count())
+}
+
+fn team_calls(team: &Team) -> Vec<String> {
+    team.lock().unwrap().calls.clone()
+}
+
+/// The placement of `addr` is asked of the core and not answered yet.
+fn team_waits(view: &TeamView, addr: &str, cx: &mut gpui::VisualTestContext) -> bool {
+    view.update(cx, |this, _| this.pending_terminals.get(addr).is_some_and(|p| matches!(p.change, super::TerminalChange::Beside { .. })))
+}
+
+/// The answer to `addr`'s placement stays away until `team_answer`; the window goes on waiting for it.
+fn team_hold(view: &TeamView, addr: &str, cx: &mut gpui::VisualTestContext) {
+    assert!(team_waits(view, addr, cx), "{addr} is not being placed");
+    let held = view.update(cx, |this, _| this.pending_terminals.remove(addr).unwrap());
+    cx.run_until_parked();
+    view.update(cx, |this, _| this.pending_terminals.insert(addr.to_owned(), held));
+}
+
+fn team_answer(view: &TeamView, addr: &str, cx: &mut gpui::VisualTestContext) {
+    view.update_in(cx, |this, window, cx| {
+        let held = this.pending_terminals.remove(addr).unwrap();
+        let result = held.reply.try_recv().expect("the core has answered");
+        this.apply_terminal_change(addr.to_owned(), held.change, result, window, cx);
+    });
+}
+
+fn team_run(view: &TeamView, name: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext) -> serde_json::Value {
+    let reply = view.update_in(cx, |this, window, cx| this.run_as(name, args, true, window, cx));
+    cx.run_until_parked();
+    reply
+}
+
+/// Turns back the clock of a child that waits for its pane.
+fn team_age(view: &TeamView, addr: &str, secs: u64, cx: &mut gpui::VisualTestContext) {
+    view.update(cx, |this, _| {
+        let since = this.new_children.get_mut(addr).unwrap_or_else(|| panic!("{addr} is not waiting"));
+        *since = since.checked_sub(std::time::Duration::from_secs(secs)).unwrap();
+    });
+}
+
+#[test]
+fn an_agents_first_child_opens_right_of_it_and_typing_goes_on_in_the_parent() {
+    in_own_process("team_first_child");
+}
+
+#[gpui::test]
+fn team_first_child(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_first_child") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let typed = |pane: &str, cx: &mut gpui::VisualTestContext| view.update(cx, |this, cx| String::from_utf8(this.terms[pane].view.read(cx).sent.borrow().concat()).unwrap());
+    let plug = |cx: &mut gpui::VisualTestContext| {
+        view.update(cx, |this, cx| for term in this.terms.values() { term.view.update(cx, |v, _| v.plug_in()); });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    plug(cx);
+    let screen = team_screen(&view, &["tb1"], cx);
+    let toasts = team_toasts(&view, cx);
+
+    team_list(&view, &team, &[team_rec("t1", None), team_rec("t2", Some("t1"))], cx);
+    team_hold(&view, "t2", cx);
+    cx.simulate_keystrokes("a");
+    assert_eq!(typed("p1", cx), "a", "while the core is asked");
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"], "no pane before the core keeps it");
+    team_answer(&view, "t2", cx);
+    cx.run_until_parked();
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)"]);
+    assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+    plug(cx);
+    cx.simulate_keystrokes("b");
+    assert_eq!(typed("p1", cx), "ab", "after the split");
+    let child = view.update(cx, |this, _| this.model.pane_of("t2").unwrap());
+    assert_eq!(typed(&child, cx), "");
+    // The core keeps it where it is, as the Keep button would.
+    assert_eq!(team_calls(&team), ["label t2 sp1 tb1", "keep t2 true"]);
+    assert_eq!(team_toasts(&view, cx), toasts);
+    // Listed again and again: one pane.
+    for _ in 0..3 { team_children(&view, &team, &["t2"], cx); }
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)"]);
+}
+
+#[test]
+fn a_second_and_third_child_share_the_column_evenly_and_later_ones_get_tabs() {
+    in_own_process("team_column");
+}
+
+#[gpui::test]
+fn team_column(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_column") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let screen = team_screen(&view, &["tb1"], cx);
+    team_children(&view, &team, &["t2"], cx);
+    let parent = team_grid(&view, "t1", cx);
+    let wants = [
+        vec!["sp1: (t1 | (t2 / t3))"],
+        vec!["sp1: (t1 | (t2 / t3 / t4))"],
+        vec!["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5"],
+    ];
+    let all = ["t2", "t3", "t4", "t5"];
+    for (i, want) in wants.iter().enumerate() {
+        team_children(&view, &team, &all[..i + 2], cx);
+        assert_eq!(&team_tabs(&view, cx), want);
+        assert_eq!(team_grid(&view, "t1", cx), parent, "the parent keeps its size");
+        let rows: Vec<u16> = all[..(i + 2).min(3)].iter().map(|a| team_grid(&view, a, cx).1).collect();
+        assert!(rows.iter().max().unwrap() - rows.iter().min().unwrap() <= 1, "equal heights: {rows:?}");
+        assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+    }
+    // One of the column closes: the next child takes its place, not a tab.
+    let gone = view.update(cx, |this, _| this.model.pane_of("t3").unwrap());
+    team_run(&view, "pane.close", serde_json::json!({"pane": gone}), cx);
+    team_children(&view, &team, &["t2", "t4", "t5", "t7"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t4 / t7))", "sp1: t5"]);
+}
+
+#[test]
+fn the_tabs_of_later_children_stand_in_the_order_they_started() {
+    in_own_process("team_tab_order");
+}
+
+/// Cases 3 and 7: five children, the fourth's tab before the fifth's.
+#[gpui::test]
+fn team_tab_order(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_tab_order") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    team_children(&view, &team, &["t2", "t3", "t4", "t5", "t6"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5", "sp1: t6"]);
+    // Each in a listing of its own.
+    team_reset(&view, &team, cx);
+    for n in 1..=5 { team_children(&view, &team, &["t2", "t3", "t4", "t5", "t6"][..n], cx); }
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5", "sp1: t6"]);
+}
+
+#[test]
+fn children_in_one_listing_are_all_placed_once_in_the_order_they_started() {
+    in_own_process("team_one_listing");
+}
+
+#[gpui::test]
+fn team_one_listing(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_one_listing") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let screen = team_screen(&view, &["tb1"], cx);
+    // Started 8, 9, 10; listed in another order. t10 is not before t9.
+    team_children(&view, &team, &["t10", "t8", "t9"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t8 / t9 / t10))"]);
+    team_children(&view, &team, &["t9", "t10", "t8"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t8 / t9 / t10))"]);
+    assert_eq!(team_calls(&team).iter().filter(|c| c.starts_with("label")).count(), 3, "none twice: {:?}", team_calls(&team));
+    team_reset(&view, &team, cx);
+    // Three listings in a row, each before the core has answered the one before.
+    for n in 2..=4 {
+        let recs: Vec<_> = [team_rec("t1", None)].into_iter().chain((2..=n).map(|i| team_rec(&format!("t{i}"), Some("t1")))).collect();
+        team_list(&view, &team, &recs, cx);
+    }
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"]);
+    team_ticks(&view, 4, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3 / t4))"]);
+    assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+}
+
+#[test]
+fn a_pane_needs_60_columns_and_10_rows_else_the_child_opens_as_a_tab() {
+    in_own_process("team_room");
+}
+
+#[gpui::test]
+fn team_room(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_room") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    // The smallest window side where `measure` reaches `want`.
+    let side = |want: u16, cx: &mut gpui::VisualTestContext, measure: &dyn Fn(f32, &mut gpui::VisualTestContext) -> u16| {
+        let (mut low, mut high) = (100, 4000);
+        while low < high {
+            let mid = (low + high) / 2;
+            if measure(mid as f32, cx) >= want { high = mid; } else { low = mid + 1; }
+        }
+        assert_eq!((measure(low as f32 - 1.0, cx), measure(low as f32, cx)), (want - 1, want));
+        low as f32
+    };
+    team_children(&view, &team, &["t2"], cx);
+    let wide = side(60, cx, &|w, cx| {
+        team_size(w, 900.0, cx);
+        team_grid(&view, "t2", cx).0
+    });
+    for (width, want) in [(wide - 1.0, vec!["sp1: t1", "sp1: t2"]), (wide, vec!["sp1: (t1 | t2)"])] {
+        team_size(width, 900.0, cx);
+        team_reset(&view, &team, cx);
+        let screen = team_screen(&view, &["tb1"], cx);
+        team_children(&view, &team, &["t2"], cx);
+        assert_eq!(team_tabs(&view, cx), want, "a window {width} wide");
+        assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+    }
+    // Alone, then two and three below each other: the lowest of them decides.
+    for (children, full, tab) in [
+        (&["t2"][..], "sp1: (t1 | t2)", vec!["sp1: t1", "sp1: t2"]),
+        (&["t2", "t3"][..], "sp1: (t1 | (t2 / t3))", vec!["sp1: (t1 | t2)", "sp1: t3"]),
+        (&["t2", "t3", "t4"][..], "sp1: (t1 | (t2 / t3 / t4))", vec!["sp1: (t1 | (t2 / t3))", "sp1: t4"]),
+    ] {
+        team_size(1800.0, 1200.0, cx);
+        team_reset(&view, &team, cx);
+        team_children(&view, &team, children, cx);
+        assert_eq!(team_tabs(&view, cx), [full]);
+        let high = side(10, cx, &|h, cx| {
+            team_size(1800.0, h, cx);
+            children.iter().map(|c| team_grid(&view, c, cx).1).min().unwrap()
+        });
+        for (height, want) in [(high - 1.0, tab), (high, vec![full])] {
+            team_size(1800.0, height, cx);
+            team_reset(&view, &team, cx);
+            team_children(&view, &team, children, cx);
+            assert_eq!(team_tabs(&view, cx), want, "a window {height} high");
+        }
+    }
+}
+
+#[test]
+fn a_1440_by_900_window_with_the_left_list_open_splits_for_three_children() {
+    in_own_process("team_usual_window");
+}
+
+/// The shipped layout, its mods replaced by an empty one.
+#[gpui::test]
+fn team_usual_window(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_usual_window") { return; }
+    fn empty_mods(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => for (key, value) in map {
+                if key == "mod" { *value = "unused".into(); } else { empty_mods(value); }
+            },
+            serde_json::Value::Array(list) => list.iter_mut().for_each(empty_mods),
+            _ => {}
+        }
+    }
+    let mut layout = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+    empty_mods(&mut layout);
+    let (view, cx, team) = open_team_in(cx, layout, 1440.0, 900.0);
+    let list = view.update(cx, |this, _| this.bounds.borrow()["sidebar"].size.width);
+    assert!((f32::from(list) - 268.0 * super::settings::zoom()).abs() <= 1.0, "the left list is open: {list:?}");
+    let alone = team_grid(&view, "t1", cx);
+    let screen = team_screen(&view, &["tb1"], cx);
+    for (children, want) in [(&["t2"][..], "sp1: (t1 | t2)"), (&["t2", "t3"], "sp1: (t1 | (t2 / t3))"), (&["t2", "t3", "t4"], "sp1: (t1 | (t2 / t3 / t4))")] {
+        team_children(&view, &team, children, cx);
+        let cell = cx.update(|window, _| crate::terminal::cell_size(window));
+        assert_eq!(team_tabs(&view, cx), [want], "alone the parent has {alone:?} cells of {cell:?}");
+        for child in children {
+            let (cols, rows) = team_grid(&view, child, cx);
+            assert!(cols >= 60 && rows >= 10, "{child}: {cols} x {rows}");
+        }
+    }
+    assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+}
+
+#[test]
+fn a_child_of_a_zoomed_or_hidden_parent_is_placed_there_and_the_screen_stays() {
+    in_own_process("team_hidden_parent");
+}
+
+#[gpui::test]
+fn team_hidden_parent(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_hidden_parent") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 1400.0);
+    for (case, want) in [
+        ("zoomed", vec!["sp1: ((t1 | (t2 / t3)) / u1)"]),
+        ("another pane zoomed", vec!["sp1: ((t1 | (t2 / t3)) / u1)"]),
+        ("another tab", vec!["sp1: (t1 | (t2 / t3))", "sp1: u1"]),
+        ("another workspace", vec!["sp1: (t1 | (t2 / t3))", "sp2: u1"]),
+    ] {
+        team_reset(&view, &team, cx);
+        view.update_in(cx, |this, window, cx| {
+            match case {
+                "another tab" => assert!(this.model.add_tab("sp1", super::Tab::new("tb2", "", "q1", "u1"))),
+                "another workspace" => this.model.add_space("sp2", "", "/tmp", super::Tab::new("tb2", "", "q1", "u1")),
+                _ => {
+                    assert!(this.model.split("p1", super::Axis::Column, "q1", "u1"));
+                    let tab = this.model.tab_mut("tb1").unwrap();
+                    if case == "zoomed" { tab.focus("p1"); }
+                    tab.zoomed = Some(if case == "zoomed" { "p1" } else { "q1" }.into());
+                }
+            }
+            this.sync(window, cx);
+        });
+        let base = [team_rec("t1", None), team_rec("u1", None)];
+        team_list(&view, &team, &base, cx);
+        cx.run_until_parked();
+        let screen = team_screen(&view, &["tb1", "tb2"], cx);
+        for children in [&["t2"][..], &["t2", "t3"]] {
+            let recs: Vec<_> = base.iter().cloned().chain(children.iter().map(|c| team_rec(c, Some("t1")))).collect();
+            team_list(&view, &team, &recs, cx);
+            team_ticks(&view, 2, cx);
+            assert_eq!(team_screen(&view, &["tb1", "tb2"], cx), screen, "{case}");
+        }
+        assert_eq!(team_tabs(&view, cx), want, "{case}");
+    }
+}
+
+#[test]
+fn a_child_whose_program_is_known_late_is_placed_within_30_seconds_only() {
+    in_own_process("team_late_program");
+}
+
+#[gpui::test]
+fn team_late_program(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_late_program") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    for (age, placed) in [(2, true), (29, true), (30, false), (31, false)] {
+        team_reset(&view, &team, cx);
+        let mut child = team_rec("t2", Some("t1"));
+        child["argv"] = serde_json::json!(["zsh"]);
+        team_list(&view, &team, &[team_rec("t1", None), child.clone()], cx);
+        team_ticks(&view, 1, cx);
+        assert_eq!(team_tabs(&view, cx), ["sp1: t1"], "a shell so far");
+        team_age(&view, "t2", age, cx);
+        // Its shell runs Claude now.
+        child["foreground"] = serde_json::json!({"argv": ["claude"]});
+        for _ in 0..2 {
+            team_list(&view, &team, &[team_rec("t1", None), child.clone()], cx);
+            team_ticks(&view, 1, cx);
+        }
+        assert_eq!(team_tabs(&view, cx), [if placed { "sp1: (t1 | t2)" } else { "sp1: t1" }], "after {age} s");
+    }
+}
+
+#[test]
+fn an_agent_that_waits_its_turn_behind_a_slow_core_is_placed_however_long_that_takes() {
+    in_own_process("team_long_wait");
+}
+
+/// The 30 seconds are for a child whose program isn't known. A known agent listed with others
+/// waits only because they go one after the other: all of one listing are placed (case 7).
+#[gpui::test]
+fn team_long_wait(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_long_wait") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    team_list(&view, &team, &[team_rec("t1", None), team_rec("t2", Some("t1")), team_rec("t3", Some("t1"))], cx);
+    team_hold(&view, "t2", cx);
+    team_age(&view, "t3", 31, cx);
+    team_ticks(&view, 1, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"], "the core is still slow");
+    team_answer(&view, "t2", cx);
+    team_ticks(&view, 2, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3))"]);
+}
+
+#[test]
+fn builds_servers_and_shells_never_split_the_screen_even_with_a_status() {
+    in_own_process("team_no_agent");
+}
+
+#[gpui::test]
+fn team_no_agent(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_no_agent") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let children: Vec<_> = [
+        (json!(["cargo", "build"]), json!(null)),
+        (json!(["npm", "run", "dev"]), json!({"state": "working", "app": "npm"})),
+        (json!(["make"]), json!({"state": "blocked", "app": "a build"})),
+        (json!(["cargo", "test"]), json!({"state": "done"})),
+        (json!(["make"]), json!("working")),
+        (json!(["zsh"]), json!(null)),
+        (json!([r"C:\Windows\System32\cmd.exe"]), json!(null)),
+        (json!([]), json!({"state": "working", "app": ""})),
+        (json!(null), json!(null)),
+    ].into_iter().enumerate().map(|(i, (argv, status))| {
+        let mut rec = team_rec(&format!("t{}", i + 2), Some("t1"));
+        (rec["argv"], rec["status"]) = (argv, status);
+        rec
+    }).collect();
+    let recs: Vec<_> = [team_rec("t1", None)].into_iter().chain(children).collect();
+    for _ in 0..3 {
+        team_list(&view, &team, &recs, cx);
+        team_ticks(&view, 1, cx);
+    }
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"]);
+    assert_eq!(team_calls(&team), Vec::<String>::new());
+    // An agent started by its full path, with options, or only known by its own report, is one.
+    for (argv, status) in [
+        (json!([r"C:\Users\me\AppData\Roaming\npm\claude.exe", "fix it"]), json!(null)),
+        (json!(["/opt/homebrew/bin/codex", "exec", "fix it"]), json!(null)),
+        (json!(["zsh"]), json!({"state": "working", "app": "claude"})),
+    ] {
+        team_reset(&view, &team, cx);
+        let mut child = team_rec("t2", Some("t1"));
+        (child["argv"], child["status"]) = (argv.clone(), status);
+        team_list(&view, &team, &[team_rec("t1", None), child], cx);
+        team_ticks(&view, 1, cx);
+        assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)"], "{argv}");
+    }
+}
+
+#[test]
+fn a_childs_child_joins_the_same_column_and_one_whose_parent_has_no_pane_stays_in_the_list() {
+    in_own_process("team_grandchild");
+}
+
+#[gpui::test]
+fn team_grandchild(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_grandchild") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let mut recs = vec![team_rec("t1", None)];
+    for (addr, parent, want) in [
+        ("t2", "t1", vec!["sp1: (t1 | t2)"]),
+        ("t3", "t2", vec!["sp1: (t1 | (t2 / t3))"]),
+        ("t4", "t3", vec!["sp1: (t1 | (t2 / t3 / t4))"]),
+        ("t5", "t4", vec!["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5"]),
+    ] {
+        recs.push(team_rec(addr, Some(parent)));
+        team_list(&view, &team, &recs, cx);
+        team_ticks(&view, 1, cx);
+        assert_eq!(team_tabs(&view, cx), want);
+    }
+    team_reset(&view, &team, cx);
+    // t2 is a build with no pane; the agent it started stays in the list with it.
+    let mut build = team_rec("t2", Some("t1"));
+    build["argv"] = serde_json::json!(["make"]);
+    team_list(&view, &team, &[team_rec("t1", None), build.clone()], cx);
+    team_ticks(&view, 1, cx);
+    for _ in 0..2 {
+        team_list(&view, &team, &[team_rec("t1", None), build.clone(), team_rec("t3", Some("t2"))], cx);
+        team_ticks(&view, 2, cx);
+    }
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"]);
+    // A parent that names itself or a circle of parents ends.
+    team_reset(&view, &team, cx);
+    let circle = [team_rec("t1", Some("t2")), team_rec("t2", Some("t1")), team_rec("t3", Some("t3"))];
+    for _ in 0..2 {
+        team_list(&view, &team, &circle, cx);
+        team_ticks(&view, 2, cx);
+    }
+    assert!(view.update(cx, |this, _| this.model.pane_of("t3").is_none()));
+}
+
+#[test]
+fn a_child_of_an_agent_that_has_its_own_tab_gets_a_pane_in_that_workspace() {
+    in_own_process("team_child_of_a_tab");
+}
+
+/// The fourth child has a pane, in a tab of its own: what it starts is a child whose parent
+/// has a pane, in another tab (Decisions, case 6), so it is shown too.
+#[gpui::test]
+fn team_child_of_a_tab(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_child_of_a_tab") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    team_children(&view, &team, &["t2", "t3", "t4", "t5"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5"]);
+    let screen = team_screen(&view, &["tb1"], cx);
+    let mut recs: Vec<_> = [team_rec("t1", None)].into_iter().chain(["t2", "t3", "t4", "t5"].map(|c| team_rec(c, Some("t1")))).collect();
+    recs.push(team_rec("t6", Some("t5")));
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 3, cx);
+    assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+    let space = view.update(cx, |this, _| this.model.pane_of("t6").and_then(|p| this.model.space_of(&p)).map(|s| s.id.clone()));
+    assert_eq!(space.as_deref(), Some("sp1"), "{:?}", team_tabs(&view, cx));
+}
+
+#[test]
+fn nothing_is_placed_when_the_parent_or_child_is_gone_before_the_core_answers() {
+    in_own_process("team_gone");
+}
+
+#[gpui::test]
+fn team_gone(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_gone") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    for case in ["parent closed", "parent's program ended", "child ended", "both ended"] {
+        team_reset(&view, &team, cx);
+        view.update_in(cx, |this, window, cx| {
+            this.model.split("p1", super::Axis::Column, "q1", "u1");
+            this.sync(window, cx);
+        });
+        let (parent, other) = (team_rec("t1", None), team_rec("u1", None));
+        team_list(&view, &team, &[parent.clone(), other.clone()], cx);
+        cx.run_until_parked();
+        let toasts = team_toasts(&view, cx);
+        team_list(&view, &team, &[parent.clone(), other.clone(), team_rec("t2", Some("t1"))], cx);
+        team_hold(&view, "t2", cx);
+        match case {
+            "parent closed" => { team_run(&view, "pane.close", json!({"pane": "p1"}), cx); }
+            "parent's program ended" => {
+                view.update_in(cx, |this, window, cx| { this.model.remove_pane("p1"); this.sync(window, cx); });
+                team_list(&view, &team, &[other.clone(), team_rec("t2", Some("t1"))], cx);
+            }
+            "child ended" => team_list(&view, &team, &[parent.clone(), other.clone()], cx),
+            _ => {
+                view.update_in(cx, |this, window, cx| { this.model.remove_pane("p1"); this.sync(window, cx); });
+                team_list(&view, &team, std::slice::from_ref(&other), cx);
+            }
+        }
+        cx.run_until_parked();
+        team_answer(&view, "t2", cx);
+        team_ticks(&view, 3, cx);
+        assert_eq!(team_tabs(&view, cx), [if case == "child ended" { "sp1: (t1 / u1)" } else { "sp1: u1" }], "{case}");
+        let calls: Vec<_> = team_calls(&team).into_iter().filter(|c| !c.starts_with("kill")).collect();
+        assert_eq!(calls, ["label t2 sp1 tb1", "keep t2 true", "label t2  ", "keep t2 false"], "taken back, once: {case}");
+        assert_eq!(team_toasts(&view, cx), toasts, "{case}");
+        assert!(view.update(cx, |this, _| this.pending_terminals.is_empty() && this.changing_terminals.is_empty()), "{case}");
+    }
+}
+
+#[test]
+fn a_child_the_core_refuses_stays_in_the_list_quietly_and_the_others_are_placed() {
+    in_own_process("team_refused");
+}
+
+#[gpui::test]
+fn team_refused(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_refused") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let toasts = team_toasts(&view, cx);
+    // Refused: the label; only keep; the label, keep and taking them back. Last: no answer at all.
+    for case in ["label", "keep", "both", "silent"] {
+        team_reset(&view, &team, cx);
+        {
+            let mut team = team.lock().unwrap();
+            match case {
+                "both" => team.refuses = vec![("t2", "label"), ("t2", "keep")],
+                "silent" => team.silent = Some("t2"),
+                _ => team.refuses = vec![("t2", case)],
+            }
+        }
+        team_children(&view, &team, &["t2", "t3", "t4"], cx);
+        let calls = team_calls(&team).iter().filter(|c| c.contains(" t2 ")).count();
+        for _ in 0..5 { team_children(&view, &team, &["t2", "t3", "t4"], cx); }
+        assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t3 / t4))"], "{case}");
+        assert_eq!(team_calls(&team).iter().filter(|c| c.contains(" t2 ")).count(), calls, "{case}: asked again: {:?}", team_calls(&team));
+        assert!(!team.lock().unwrap().labels.get("t2").is_some_and(|l| l.contains_key("h0x.space")), "{case}: the core still has its label");
+        assert_eq!(team_toasts(&view, cx), toasts, "{case}: no message");
+    }
+}
+
+#[test]
+fn a_child_the_person_parks_stays_hidden_and_keep_brings_it_back() {
+    in_own_process("team_parked");
+}
+
+#[gpui::test]
+fn team_parked(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_parked") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let toasts = team_toasts(&view, cx);
+    team_children(&view, &team, &["t2"], cx);
+    assert_eq!(team_run(&view, "terminal.park", json!({"terminal": "t2"}), cx)["error"], json!(null));
+    for _ in 0..3 { team_children(&view, &team, &["t2"], cx); }
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"]);
+    // The next child is the first of the column again, and the parked one stays away.
+    team_children(&view, &team, &["t2", "t3"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t3)"]);
+    // Keep, as before: a tab of its own with the focus.
+    team_run(&view, "terminal.keep", json!({"terminal": "t2", "place": "tab"}), cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t3)", "sp1: t2"]);
+    assert!(view.update(cx, |this, _| this.model.focused_pane() == this.model.pane_of("t2")));
+    assert_eq!(team_toasts(&view, cx), toasts);
+    // A Park or Keep the core refuses still says so.
+    team.lock().unwrap().refuses = vec![("t2", "keep")];
+    team_run(&view, "terminal.park", json!({"terminal": "t2"}), cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t3)", "sp1: t2"]);
+    assert_eq!(team_toasts(&view, cx), toasts + 1);
+}
+
+#[test]
+fn children_already_running_at_start_or_reconnect_get_no_pane() {
+    in_own_process("team_start");
+}
+
+#[gpui::test]
+fn team_start(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_start") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    view.update(cx, |this, _| this.live.clear());
+    team_children(&view, &team, &["t2", "t3"], cx);
+    team_children(&view, &team, &["t2", "t3"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"], "the first list after a start");
+    team_children(&view, &team, &["t2", "t3", "t4"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t4)"]);
+    // The core is lost with t5 waiting for its program; t6 starts meanwhile.
+    let mut shell = team_rec("t5", Some("t1"));
+    shell["argv"] = serde_json::json!(["zsh"]);
+    let base: Vec<_> = [team_rec("t1", None)].into_iter().chain(["t2", "t3", "t4"].map(|c| team_rec(c, Some("t1")))).collect();
+    team_list(&view, &team, &[base.clone(), vec![shell]].concat(), cx);
+    cx.run_until_parked();
+    view.update(cx, |this, cx| this.reconnected(team_core(&team), cx));
+    team_open_machine(&view, "", cx);
+    for _ in 0..2 { team_children(&view, &team, &["t2", "t3", "t4", "t5", "t6"], cx); }
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t4)"], "the first list after a reconnect");
+    team_children(&view, &team, &["t2", "t3", "t4", "t5", "t6", "t7"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t4 / t7))"], "and the next one that starts");
+}
+
+/// `sp1` here with `t1`, and `m/sp1` on machine `m` with its own `t1`.
+fn team_with_remote(view: &TeamView, team: &Team, cx: &mut gpui::VisualTestContext) {
+    team_reset(view, team, cx);
+    view.update_in(cx, |this, window, cx| {
+        this.model.add_space("m/sp1", "", "/tmp", super::Tab::new("m/tb1", "", "m/p1", "m/t1"));
+        this.model.space_mut("m/sp1").unwrap().machine = Some("m".into());
+        this.model.active = Some("sp1".into());
+        this.away.clear();
+        this.sync(window, cx);
+    });
+    team_open_machine(view, "m", cx);
+    team_list(view, team, &[team_rec("t1", None), team_rec("m/t1", None)], cx);
+    cx.run_until_parked();
+}
+
+#[test]
+fn a_remote_agents_child_opens_on_its_machine_and_equal_numbers_stay_apart() {
+    in_own_process("team_remote");
+}
+
+#[gpui::test]
+fn team_remote(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_remote") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    team_with_remote(&view, &team, cx);
+    let screen = team_screen(&view, &["tb1", "m/tb1"], cx);
+    let base = [team_rec("t1", None), team_rec("m/t1", None)];
+    let first = [&base[..], &[team_rec("m/t2", Some("m/t1"))]].concat();
+    team_list(&view, &team, &first, cx);
+    team_ticks(&view, 1, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1", "m/sp1: (m/t1 | m/t2)"]);
+    // Its core knows its own ids, without the machine.
+    assert_eq!(team_calls(&team), ["label m/t2 sp1 tb1", "keep m/t2 true"]);
+    let both = [&first[..], &[team_rec("t2", Some("t1")), team_rec("m/t3", Some("m/t1"))]].concat();
+    team_list(&view, &team, &both, cx);
+    team_ticks(&view, 1, cx);
+    let want = ["sp1: (t1 | t2)", "m/sp1: (m/t1 | (m/t2 / m/t3))"];
+    assert_eq!(team_tabs(&view, cx), want);
+    // A parent on another machine, either way round: the list only.
+    let crossed = [&both[..], &[team_rec("m/t4", Some("t1")), team_rec("t3", Some("m/t1"))]].concat();
+    for _ in 0..2 {
+        team_list(&view, &team, &crossed, cx);
+        team_ticks(&view, 2, cx);
+    }
+    assert_eq!(team_tabs(&view, cx), want);
+    assert_eq!(team_screen(&view, &["tb1", "m/tb1"], cx), screen);
+}
+
+#[test]
+fn nothing_is_placed_within_10_seconds_after_a_machine_came_back() {
+    in_own_process("team_machine_back");
+}
+
+#[gpui::test]
+fn team_machine_back(cx: &mut gpui::TestAppContext) {
+    use std::time::{Duration, Instant};
+    if !running_alone("team_machine_back") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let machine = |state: &str, cx: &mut gpui::VisualTestContext| {
+        let list = serde_json::json!({"machines": [{"name": "m", "state": state, "since_ms": 1}]});
+        view.update_in(cx, |this, window, cx| { this.documents_updated(Some(list), vec![], window, cx); });
+    };
+    for (secs, placed) in [(0, false), (9, false), (11, true)] {
+        team_with_remote(&view, &team, cx);
+        let base = [team_rec("t1", None), team_rec("m/t1", None)];
+        machine("connecting", cx);
+        team_list(&view, &team, &base, cx);
+        machine("connected", cx);
+        team_open_machine(&view, "m", cx);
+        view.update(cx, |this, _| *this.away.get_mut("m").expect("seen away") = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap());
+        let back = [&base[..], &[team_rec("m/t2", Some("m/t1")), team_rec("t2", Some("t1"))]].concat();
+        for _ in 0..2 {
+            team_list(&view, &team, &back, cx);
+            team_ticks(&view, 1, cx);
+        }
+        // The local one is never held up by it.
+        let remote = if placed { "m/sp1: (m/t1 | m/t2)" } else { "m/sp1: m/t1" };
+        assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)", remote], "{secs} s after");
+    }
+}
+
+#[test]
+fn the_10_seconds_begin_when_the_machine_is_back_not_when_it_was_last_seen_away() {
+    in_own_process("team_machine_seen_back");
+}
+
+/// Machines are asked every few seconds: 4 s after it was last seen away it is found back,
+/// and 7 s after that its cached list may still be replaced.
+#[gpui::test]
+fn team_machine_seen_back(cx: &mut gpui::TestAppContext) {
+    use std::time::Duration;
+    if !running_alone("team_machine_seen_back") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    team_with_remote(&view, &team, cx);
+    for (state, secs) in [("connecting", 4), ("connected", 7)] {
+        let list = serde_json::json!({"machines": [{"name": "m", "state": state, "since_ms": 1}]});
+        view.update_in(cx, |this, window, cx| {
+            this.documents_updated(Some(list), vec![], window, cx);
+            let away = this.away.get_mut("m").expect("seen away");
+            *away = away.checked_sub(Duration::from_secs(secs)).unwrap();
+        });
+    }
+    team_open_machine(&view, "m", cx);
+    team_list(&view, &team, &[team_rec("t1", None), team_rec("m/t1", None), team_rec("m/t2", Some("m/t1"))], cx);
+    team_ticks(&view, 1, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1", "m/sp1: m/t1"]);
+}
+
+#[test]
+fn two_parents_children_are_placed_at_once_and_a_slow_one_holds_up_nobody() {
+    in_own_process("team_two_parents");
+}
+
+#[gpui::test]
+fn team_two_parents(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_two_parents") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    team_with_remote(&view, &team, cx);
+    let recs = [
+        team_rec("t1", None), team_rec("m/t1", None),
+        team_rec("m/t2", Some("m/t1")), team_rec("m/t3", Some("m/t1")), team_rec("t2", Some("t1")), team_rec("t3", Some("t1")),
+    ];
+    team_list(&view, &team, &recs, cx);
+    assert!(team_waits(&view, "m/t2", cx) && team_waits(&view, "t2", cx), "both at once");
+    assert!(!team_waits(&view, "m/t3", cx) && !team_waits(&view, "t3", cx), "one after the other for each parent");
+    // The remote answer stays away for a while.
+    team_hold(&view, "m/t2", cx);
+    team_ticks(&view, 1, cx);
+    assert_eq!(team_tabs(&view, cx)[0], "sp1: (t1 | (t2 / t3))");
+    team_answer(&view, "m/t2", cx);
+    team_ticks(&view, 2, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3))", "m/sp1: (m/t1 | (m/t2 / m/t3))"]);
+}
+
+#[test]
+fn the_persons_own_splits_and_dragged_sizes_stay_as_they_are() {
+    in_own_process("team_own_splits");
+}
+
+#[gpui::test]
+fn team_own_splits(cx: &mut gpui::TestAppContext) {
+    use super::Span;
+    if !running_alone("team_own_splits") { return; }
+    let (view, cx, team) = open_team(cx, 2600.0, 900.0);
+    // (u1 / u2) | t1 | u3, dragged to 1 : 3 : 0.5, and u1 : u2 to 0.4 : 1.6.
+    view.update_in(cx, |this, window, cx| {
+        this.model.split("p1", super::Axis::Row, "q3", "u3");
+        this.model.split("p1", super::Axis::Row, "q1", "u1");
+        let tab = this.model.tab_mut("tb1").unwrap();
+        assert!(tab.root.swap("p1", "q1"));
+        this.model.split("q1", super::Axis::Column, "q2", "u2");
+        let tab = this.model.tab_mut("tb1").unwrap();
+        let column = tab.root.parent_of("q1").unwrap().id.clone();
+        for (id, weight) in [(column.as_str(), 1.0), ("p1", 3.0), ("q3", 0.5), ("q1", 0.4), ("q2", 1.6)] {
+            tab.root.find_mut(id).unwrap().size = Some(Span::Weight { weight });
+        }
+        tab.focus("p1");
+        this.sync(window, cx);
+    });
+    let base: Vec<_> = [team_rec("t1", None)].into_iter().chain(["u1", "u2", "u3"].map(|u| team_rec(u, None))).collect();
+    team_list(&view, &team, &base, cx);
+    cx.run_until_parked();
+    assert_eq!(team_tabs(&view, cx), ["sp1: ((u1 / u2) | t1 | u3)"]);
+    let own = |cx: &mut gpui::VisualTestContext| ["u1", "u2", "u3"].map(|u| team_grid(&view, u, cx));
+    let (sizes, screen) = (own(cx), team_screen(&view, &["tb1"], cx));
+    let mut recs = base;
+    let mut parent = None;
+    for (child, want) in [("t2", "sp1: ((u1 / u2) | t1 | t2 | u3)"), ("t3", "sp1: ((u1 / u2) | t1 | (t2 / t3) | u3)"), ("t4", "sp1: ((u1 / u2) | t1 | (t2 / t3 / t4) | u3)")] {
+        recs.push(team_rec(child, Some("t1")));
+        team_list(&view, &team, &recs, cx);
+        team_ticks(&view, 1, cx);
+        assert_eq!(team_tabs(&view, cx), [want]);
+        // One more line between the panes takes a column at most.
+        for (now, was) in own(cx).iter().zip(&sizes) {
+            assert!(now.0.abs_diff(was.0) <= 1 && now.1 == was.1, "{child}: {now:?} was {was:?}");
+        }
+        let now = team_grid(&view, "t1", cx);
+        assert_eq!(*parent.get_or_insert(now), now, "{child}");
+        assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+    }
+    // The person widens the parent and moves a child to the left; both stay for the next child.
+    view.update_in(cx, |this, window, cx| {
+        this.model.split("p1", super::Axis::Column, "q4", "u4");
+        this.model.tab_mut("tb1").unwrap().root.find_mut("p1").unwrap().size = Some(Span::Weight { weight: 1.7 });
+        this.model.tab_mut("tb1").unwrap().focus("q4");
+        this.sync(window, cx);
+    });
+    let gone = view.update(cx, |this, _| this.model.pane_of("t4").unwrap());
+    team_run(&view, "pane.close", serde_json::json!({"pane": gone}), cx);
+    recs.retain(|r| r["address"] != "t4");
+    recs.push(team_rec("u4", None));
+    team_list(&view, &team, &recs, cx);
+    cx.run_until_parked();
+    let (sizes, screen) = (["u1", "u2", "u3", "u4", "t1"].map(|u| team_grid(&view, u, cx)), team_screen(&view, &["tb1"], cx));
+    recs.push(team_rec("t5", Some("t1")));
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 1, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: ((u1 / u2) | (t1 / u4) | (t2 / t3 / t5) | u3)"]);
+    assert_eq!(["u1", "u2", "u3", "u4", "t1"].map(|u| team_grid(&view, u, cx)), sizes);
+    assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+}
+
+#[test]
+fn placed_panes_come_back_in_the_same_places_after_a_restart() {
+    in_own_process("team_restart");
+}
+
+#[gpui::test]
+fn team_restart(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_restart") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let children = ["t2", "t3", "t4", "t5"];
+    team_children(&view, &team, &children, cx);
+    let tabs = team_tabs(&view, cx);
+    let sizes = children.map(|c| team_grid(&view, c, cx));
+    let kept = view.update(cx, |this, _| serde_json::to_string(&crate::mirror::Document::capture(&this.model, None)).unwrap());
+    view.update_in(cx, |this, window, cx| {
+        this.model = crate::model::Model::default();
+        this.live.clear();
+        this.listed_once = false;
+        serde_json::from_str::<crate::mirror::Document>(&kept).unwrap().replace(&mut this.model, None);
+        this.sync(window, cx);
+    });
+    for _ in 0..2 { team_children(&view, &team, &children, cx); }
+    assert_eq!(team_tabs(&view, cx), tabs);
+    assert_eq!(tabs, ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5"]);
+    assert_eq!(children.map(|c| team_grid(&view, c, cx)), sizes);
+    // A child started after it still joins.
+    team_children(&view, &team, &["t2", "t3", "t4", "t5", "t6"], cx);
+    let now = team_tabs(&view, cx);
+    assert!(now.len() == 3 && tabs.iter().all(|t| now.contains(t)) && now.contains(&"sp1: t6".to_owned()), "{now:?}");
+}
+
+#[test]
+fn closing_the_parent_leaves_its_placed_child_and_closing_the_child_ends_only_it() {
+    in_own_process("team_close");
+}
+
+#[gpui::test]
+fn team_close(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_close") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let kills = || team_calls(&team).into_iter().filter(|c| c.starts_with("kill")).collect::<Vec<_>>();
+    for (closed, left) in [("t1", "sp1: t2"), ("t2", "sp1: t1")] {
+        team_reset(&view, &team, cx);
+        // Listed again: the window has seen the core's label for it.
+        for _ in 0..2 { team_children(&view, &team, &["t2"], cx); }
+        let pane = view.update(cx, |this, _| this.model.pane_of(closed).unwrap());
+        team_run(&view, "pane.close", json!({"pane": pane}), cx);
+        assert_eq!(kills(), [format!("kill {closed}")]);
+        assert_eq!(team_tabs(&view, cx), [left]);
+    }
+}
+
+#[test]
+fn closing_the_parent_right_after_the_split_leaves_the_child_too() {
+    in_own_process("team_close_at_once");
+}
+
+/// The child is on screen, so it is kept (Decisions; case 17), whether or not a listing
+/// with its new label has come since.
+#[gpui::test]
+fn team_close_at_once(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_close_at_once") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    team_children(&view, &team, &["t2"], cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)"]);
+    team_run(&view, "pane.close", serde_json::json!({"pane": "p1"}), cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t2"]);
+    let kills: Vec<_> = team_calls(&team).into_iter().filter(|c| c.starts_with("kill")).collect();
+    assert_eq!(kills, ["kill t1"]);
+}
+
+#[test]
+fn a_child_with_an_empty_long_or_foreign_name_gets_its_tab() {
+    in_own_process("team_names");
+}
+
+#[gpui::test]
+fn team_names(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_names") { return; }
+    let (view, cx, team) = open_team(cx, 700.0, 900.0);
+    let names = ["n".repeat(200), "\u{1f600}\u{1f469}\u{200d}\u{1f4bb} fix".to_owned(), "\u{5ea}\u{5d9}\u{5e7}\u{5d5}\u{5df} \u{627}\u{644}\u{627}\u{62e}\u{62a}\u{628}\u{627}\u{631}".to_owned(), String::new()];
+    let recs: Vec<_> = [team_rec("t1", None)].into_iter().chain(names.iter().enumerate().map(|(i, name)| {
+        let mut rec = team_rec(&format!("t{}", i + 2), Some("t1"));
+        rec["name"] = name.clone().into();
+        rec
+    })).collect();
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 5, cx);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let tabs: Vec<String> = view.update(cx, |this, _| this.model.space("sp1").unwrap().tabs.iter().map(|t| t.name.clone()).collect());
+    assert!(tabs.len() == 5 && names[..3].iter().all(|n| tabs.contains(n)), "{tabs:?}");
+    assert!(tabs[1..].iter().all(|t| !t.is_empty()), "a child without a name still has a tab to click: {tabs:?}");
+}

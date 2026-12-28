@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- A session that an agent starts opens beside it: the main session on the left, the others in a column on the right, from the fourth on as tabs. The keyboard, the zoom and the tab on screen stay as they are, and nothing gets narrower than 60 columns or lower than 10 rows.
+
 ## [0.1.53] - 2026-12-28
 
 Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.31, which asks before a remote answer goes to a program it does not know.
