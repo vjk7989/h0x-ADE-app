@@ -187,9 +187,13 @@ pub(crate) fn download(url: &str, file: &Path, max_time: &str) -> Result<Vec<u8>
 pub(crate) fn seal(parent: &Path, bytes: &[u8], name: &str) -> Result<(PathBuf, PathBuf), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = parent.join(format!("sealed-{}-{nanos}", std::process::id()));
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let builder = {
+        let mut builder = builder;
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
     // Fails if the name exists, and never follows a planted link.
     builder.create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let file = dir.join(name);
@@ -1125,11 +1129,12 @@ fn check(root: &Path) -> (Result<Option<String>, String>, &'static str) {
     (result, first_kind.unwrap_or("download"))
 }
 
+#[cfg(test)]
 fn check_from(root: &Path, releases: &str) -> Result<Option<String>, String> {
     check_inner(root, releases).map_err(|(_, e)| e)
 }
 
-/// `check_from`, with the error's kind: "check" when the manifest couldn't be fetched or read
+/// The download from one release site, with the error's kind: "check" when the manifest couldn't be fetched or read
 /// (nothing was downloaded), "download" for anything after.
 fn check_inner(root: &Path, releases: &str) -> Result<Option<String>, (&'static str, String)> {
     let path = "latest/download/latest.json";

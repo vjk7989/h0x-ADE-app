@@ -267,6 +267,7 @@ mod keychain {
 
     /// The user's login keychain, named on every call so `security` never asks which
     /// one to use. Without the file `security` would wait on a dialog, so that is "unusable".
+    #[cfg(not(test))]
     pub fn login() -> io::Result<String> {
         let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("no HOME"))?;
         let path = Path::new(&home).join("Library/Keychains/login.keychain-db");

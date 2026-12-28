@@ -1413,14 +1413,18 @@ fn the_editor_helper_refusal_holds_for_every_way_an_import_can_name_it(cx: &mut 
             assert_eq!(answers[0].is_some(), answers[1].is_some(), "{imported}");
             answers.pop().unwrap()
         };
-        let mut allowed = vec![("./part.js".to_owned(), "v1"), ("./lib/jsconfig.json".to_owned(), "v4"), (absolute("part.js"), "v1")];
+        let allowed = vec![("./part.js".to_owned(), "v1"), ("./lib/jsconfig.json".to_owned(), "v4"), (absolute("part.js"), "v1")];
         #[cfg(unix)]
-        allowed.push(("./self/part.js".to_owned(), "v1"));
+        let allowed = {
+            let mut allowed = allowed;
+            allowed.push(("./self/part.js".to_owned(), "v1"));
+            allowed
+        };
         for (imported, shown) in &allowed {
             let tree = load(imported.as_str()).unwrap_or_else(|| panic!("{imported} must load"));
             assert!(tree.contains(*shown), "{imported}: {tree}");
         }
-        let mut refused = vec![
+        let refused = vec![
             "./jsconfig.json".to_owned(),
             "./sub/../jsconfig.json".to_owned(),
             "../helper-paths/jsconfig.json".to_owned(),
@@ -1432,7 +1436,11 @@ fn the_editor_helper_refusal_holds_for_every_way_an_import_can_name_it(cx: &mut 
             format!("file://{}", canonical.join("jsconfig.json").display().to_string().replace('\\', "/")),
         ];
         #[cfg(unix)]
-        refused.extend(["./alias.js".to_owned(), "./self/jsconfig.json".to_owned()]);
+        let refused = {
+            let mut refused = refused;
+            refused.extend(["./alias.js".to_owned(), "./self/jsconfig.json".to_owned()]);
+            refused
+        };
         for imported in &refused {
             assert_eq!(load(imported.as_str()), None, "{imported} reached the root editor config");
         }
@@ -5130,6 +5138,7 @@ fn settings_remote_partial_or_malformed_token_is_never_saved_on_a_pause(cx: &mut
         assert!(c.writes.is_empty() && c.removes.is_empty(), "{label:?} is not saved: {:?} {:?}", c.writes, c.removes);
         assert!(c.cores.iter().all(|a| a.get(..2) != Some(&["bridge".to_string(), "telegram".to_string()][..])), "{label:?}: {:?}", c.cores);
         assert!(c.effects.iter().all(|(n, _)| n != "notify"), "{label:?}: no toast: {:?}", c.effects);
+        assert!(!tree.contains("Bot token ✓ saved"), "{label:?}: not shown as saved: {tree}");
     }
 }
 
@@ -7198,7 +7207,7 @@ pub(super) fn mount_files(
     let runtime = ShellRuntime::new_isolated().unwrap();
     let window = cx.add_window(|window, cx| FilesMounted(runtime.try_load(&staged.0, window, cx).unwrap()));
     let root = window.update(cx, |mounted, _, _| mounted.0.clone()).unwrap();
-    let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+    let visual = gpui::VisualTestContext::from_window(*window, cx);
     visual.run_until_parked();
     (visual, runtime, root)
 }
@@ -16376,7 +16385,7 @@ fn security_polls_every_five_seconds_and_never_while_a_round_is_running(cx: &mut
 
 pub(super) fn profile_security(cx: &mut TestAppContext, staged: &Staged, mode: Option<&str>, replies: &[(&str, Value)], buttons: &[&str], presses: usize) -> (Vec<String>, Rc<RefCell<Calls>>) {
     let one = account_value(&[("u1", "google.com", "vijay")], Some("u1"));
-    let mut values = profile_values(one);
+    let values = profile_values(one);
     let config = mode.map(|m| format!("safe_agents = \"{m}\"\n"));
     let files: Vec<(&str, &str)> = config.as_deref().map(|f| (CORE_CONFIG, f)).into_iter().collect();
     let mut replies = replies.to_vec();
