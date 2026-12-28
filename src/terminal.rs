@@ -739,7 +739,7 @@ impl TerminalView {
         (self.ended, self.lost, self._reader) = (None, false, None);
     }
 
-    #[cfg(test)]
+    /// Whether anything was put in here: keys, a paste, a drop, dictation.
     pub(crate) fn was_typed_into(&self) -> bool {
         self.typed_at.get().is_some()
     }

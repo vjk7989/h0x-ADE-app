@@ -293,7 +293,7 @@ enum TerminalChange {
     Keep { space: String, tab: String, pane: String, name: String, target: Option<String>, axis: Axis },
     /// A new child of `parent` gets its pane; where is worked out again with the reply.
     Beside { parent: String, space: String, tab: String, pane: String, name: String },
-    /// `quiet`: taking back a `Beside`, which the person didn't ask for.
+    /// `quiet`: HyperOx's own (taking back a `Beside`, closing a pane whose task is done).
     Park { quiet: bool },
 }
 
@@ -304,6 +304,9 @@ struct PendingTerminalChange {
 
 /// How long a child not yet known as an agent may still get a pane.
 const NEW_CHILD_FOR: Duration = Duration::from_secs(30);
+
+/// How long a child's task has been done before its pane closes.
+const CLOSE_AFTER: Duration = Duration::from_secs(10);
 
 /// A core lists a remote machine's cached terminals while its line is down and
 /// replaces them after it is back: what appears this soon was already running.
@@ -471,6 +474,8 @@ pub struct AppWindow {
     away: HashMap<String, Instant>,
     /// Children whose placement was taken back: a label the core still holds places nothing.
     unplaced: HashSet<String>,
+    /// Children in a pane HyperOx made that the person hasn't touched, and since when their task is done.
+    auto_panes: HashMap<String, Option<Instant>>,
     /// Live folders by address (from the shell process).
     cwds: HashMap<String, String>,
     /// When each terminal's repo and branch were last read, and what it was doing.
@@ -602,6 +607,7 @@ impl AppWindow {
             rebaseline: false,
             away: HashMap::new(),
             unplaced: HashSet::new(),
+            auto_panes: HashMap::new(),
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
             born: RefCell::new(HashMap::new()),
@@ -1878,6 +1884,9 @@ impl AppWindow {
 
     /// Tells mods what changed (they re-render only if something did).
     fn publish(&mut self, cx: &mut Context<Self>) {
+        if let Some(addr) = self.model.focused_pane().and_then(|p| self.model.address_of(&p)) {
+            self.auto_panes.remove(&addr);
+        }
         let m = &self.model;
         let home = home();
         let spaces: Vec<Value> = m
@@ -2301,6 +2310,7 @@ impl AppWindow {
         // listing is ours, and must ring.
         let mut changed = self.reconcile(window, cx);
         self.place_new_children(window, cx);
+        self.close_done_panes(window, cx);
         let visible: HashSet<String> = self.visible_addresses().into_iter().collect();
         let mut alerts = Vec::new();
         let mut running = Vec::new();
@@ -2577,6 +2587,57 @@ impl AppWindow {
             let name = self.kept_name(&addr);
             self.new_children.remove(&addr);
             self.start_terminal_change(addr, TerminalChange::Beside { parent, space, tab, pane, name }, window, cx);
+        }
+    }
+
+    /// Parks each pane HyperOx made for a child, `CLOSE_AFTER` its task is done:
+    /// the session runs on and stays in the list.
+    fn close_done_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A setting to switch this off joins this `if`.
+        if self.draining || QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut watched = std::mem::take(&mut self.auto_panes);
+        let mut due = Vec::new();
+        watched.retain(|addr, since| {
+            let Some(pane) = self.model.pane_of(addr) else { return false };
+            // The person's from now on: it has the keyboard, or they typed into it.
+            if self.model.focused_pane() == Some(pane) || self.terms.values().any(|t| t.address == *addr && t.view.read(cx).was_typed_into()) {
+                return false;
+            }
+            if !self.task_done(addr) {
+                *since = None;
+            } else if since.get_or_insert_with(Instant::now).elapsed() >= CLOSE_AFTER {
+                due.push(addr.clone());
+                return false;
+            }
+            true
+        });
+        self.auto_panes = watched;
+        for addr in due {
+            self.start_terminal_change(addr, TerminalChange::Park { quiet: true }, window, cx);
+        }
+    }
+
+    /// Whether `addr` finished a turn and reported it, nothing it started still
+    /// works or needs the person, and its pane can be changed now.
+    fn task_done(&self, addr: &str) -> bool {
+        let busy = |r: &Value| matches!(r["status"].as_str(), Some("working" | "blocked" | "error"));
+        let Some(rec) = self.live.get(addr) else { return false };
+        // An older core sends no `last_report`: never done.
+        !busy(rec)
+            && rec["last_report"]["turn"].as_u64().is_some_and(|t| t.checked_add(1) == rec["turn"].as_u64())
+            && !self.live.iter().any(|(a, r)| busy(r) && self.descends(a, addr))
+            && self.require_document(addr.split_once('/').map(|(m, _)| m)).is_ok()
+            && !self.changing_terminals.contains(addr)
+            && !self.closing_terminals.contains_key(addr)
+    }
+
+    /// The person took a hand in this pane, split or tab: the panes in it stay.
+    fn stays(&mut self, id: &str) {
+        let node = self.model.tabs().find_map(|t| if t.id == id { Some(&t.root) } else { t.root.find(id) });
+        for addr in node.map(model::addresses).unwrap_or_default() {
+            self.auto_panes.remove(&addr);
         }
     }
 
@@ -3032,6 +3093,7 @@ impl AppWindow {
     /// Gives a running terminal without a pane (a sub-agent, say) one in the
     /// shown space and focuses it; already in a pane: focuses that.
     fn keep_terminal(&mut self, addr: &str, place: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
+        self.auto_panes.remove(addr);
         if let Some(p) = self.model.pane_of(addr) {
             self.model.focus_pane(&p);
             return Ok(json!({ "pane": p }));
@@ -3061,6 +3123,7 @@ impl AppWindow {
     fn park_terminal(&mut self, addr: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
         self.require_document(addr.split_once('/').map(|(m, _)| m))?;
         if self.changing_terminals.contains(addr) { return Err("This terminal already has a pane change in progress.".into()); }
+        self.auto_panes.remove(addr);
         self.start_terminal_change(addr.to_owned(), TerminalChange::Park { quiet: false }, window, cx);
         Ok(json!({"pending":true,"terminal":addr}))
     }
@@ -3166,6 +3229,7 @@ impl AppWindow {
                         self.model.move_tab(&tab, at + earlier + 2);
                     }
                 }
+                self.auto_panes.insert(address, None);
             }
             TerminalChange::Park { .. } => {
                 if let Some(pane) = self.model.pane_of(&address) { self.model.remove_pane(&pane); }
@@ -3474,10 +3538,12 @@ impl AppWindow {
                 let Some(name) = Self::arg(a, "name") else { return self.fail("tab.rename needs name (empty: its number)") };
                 let Some(c) = self.model.tab_mut(&id) else { return self.fail(format!("no tab {id:?}")) };
                 c.name = name.trim().to_owned();
+                if c.root.panes().len() == 1 { self.stays(&id); }
             }
             "tab.move" => {
                 let (Some(id), Some(i)) = (Self::arg(a, "id"), a.get("index").and_then(Value::as_u64)) else { return self.fail("tab.move needs id and index") };
                 if !self.model.move_tab(id, i as usize) { return self.fail(format!("no tab {id:?}")); }
+                if self.model.tab(id).is_some_and(|t| t.root.panes().len() == 1) { self.stays(id); }
             }
             "tab.settle" | "tab.unsettle" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
@@ -3536,6 +3602,7 @@ impl AppWindow {
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
+                    self.stays(&pane);
                     self.model.toggle_zoom(&pane);
                 }
             }
@@ -3580,7 +3647,11 @@ impl AppWindow {
                 let r = match (by, pane) {
                     (SwapBy::Direction(dir), Some(pane)) => self.swap_pane(&pane, explicit, dir),
                     (SwapBy::Direction(_), None) => Ok(()),
-                    (SwapBy::Target(target), Some(pane)) => self.model.swap_panes(&pane, target),
+                    (SwapBy::Target(target), Some(pane)) => {
+                        self.stays(&pane);
+                        self.stays(target);
+                        self.model.swap_panes(&pane, target)
+                    }
                     (SwapBy::Target(_), None) => Err("no pane to swap".into()),
                 };
                 if let Err(e) = r {
@@ -3855,6 +3926,7 @@ impl AppWindow {
             }
             "layout.resize" => {
                 let id = Self::arg(a, "id").unwrap_or_default();
+                self.stays(id);
                 let Some(n) = self.find_node_mut(id) else { return self.fail(format!("no node {id:?}")) };
                 if let Some(px) = a.get("px").and_then(Value::as_f64) {
                     n.size = Some(Span::Px { px: px as f32 });
@@ -4146,6 +4218,8 @@ impl AppWindow {
 
     fn swap_pane(&mut self, from: &str, explicit: bool, dir: &str) -> Result<(), String> {
         let neighbor = self.neighbor(from, dir, false);
+        self.stays(from);
+        if let Some(id) = &neighbor { self.stays(id); }
         swap_with_neighbor(&mut self.model, from, explicit, neighbor)
     }
 
@@ -5181,6 +5255,8 @@ impl AppWindow {
         let new_a = new_a.min(total - 24.0);
         let (a_id, b_id) = (a.id.clone(), b.id.clone());
         let (sa, sb) = (a.size, b.size);
+        self.stays(&a_id);
+        self.stays(&b_id);
         let Some(parent) = self.find_node_mut(&container) else { return };
         let Some(children) = parent.children_mut() else { return };
         let set = |children: &mut Vec<Node>, id: &str, s: Span| {

@@ -4,7 +4,7 @@
 
 ### Added
 
-- A session that an agent starts opens beside it: the main session on the left, the others in a column on the right, from the fourth on as tabs. The keyboard, the zoom and the tab on screen stay as they are, and nothing gets narrower than 60 columns or lower than 10 rows.
+- A session that an agent starts opens beside it: the main session on the left, the others in a column on the right, from the fourth on as tabs. The keyboard, the zoom and the tab on screen stay as they are, and nothing gets narrower than 60 columns or lower than 10 rows. Such a pane closes 10 seconds after its session has finished and reported, unless you have used it; the session keeps running and stays in the list.
 
 ## [0.1.53] - 2026-12-28
 
