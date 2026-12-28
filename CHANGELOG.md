@@ -6,6 +6,14 @@
 
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
 
+### Fixed
+
+- One wrong value in settings.json no longer makes the app drop the whole file and ask for the Terms at every start: only that setting is at its default. If the file cannot be read at all, the first screen says so and where it is.
+- Settings → Info → Send feedback opens the feedback form.
+- The Windows 98 start screen goes away if you change the layout while it is starting.
+- The update note no longer covers buttons: it waits while a window is open and sits above the Commit button in Changes.
+- The Install and How to use buttons in Settings have their normal width, and the Profile page fits a small window at large zoom.
+
 ## [0.1.53] - 2026-12-28
 
 Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.31, which asks before a remote answer goes to a program it does not know.

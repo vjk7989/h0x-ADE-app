@@ -358,9 +358,11 @@ impl Setup {
                     return;
                 }
                 // Remembered: next time HyperOx looks there first.
-                let mut person = settings::load_person().unwrap_or_default();
-                person.core = Some(bin.to_string_lossy().into_owned());
-                let _ = settings::write_person(&person);
+                // A damaged settings.json is left as it is: the pick then counts for this run only.
+                if let Ok(mut person) = settings::load_person() {
+                    person.core = Some(bin.to_string_lossy().into_owned());
+                    let _ = settings::write_person(&person);
+                }
                 crate::core_bin::use_core(bin);
                 this.start(window, cx);
             });
