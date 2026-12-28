@@ -14,6 +14,7 @@
 - The update note no longer covers buttons: it waits while a window is open and sits above the Commit button in Changes.
 - The Install and How to use buttons in Settings have their normal width, and the Profile page fits a small window at large zoom.
 - Pointing at a web link now shows its address.
+- Being offline no longer counts as a failed update in failure reports, and the same update failure is sent at most once a day.
 
 ## [0.1.53] - 2026-12-28
 

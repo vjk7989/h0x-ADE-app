@@ -215,14 +215,12 @@ const PUBLIC_KEY: &str = "RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXsTlHyrkp9Yq30qBki+t
 /// test builds) is not signed.
 fn signed(url: &str, bytes: &[u8]) -> Result<(), String> {
     let overrides = [env_url("H0X_ADE_RELEASES_URL"), env_url("H0X_CORE_RELEASES_URL")];
-    // A signature that does not download is refused below as missing.
-    let sig = || fetch(&format!("{url}.minisig")).ok();
     let name = url.rsplit('/').next().unwrap_or(url);
     // Unit tests: the loopback stub is checked against the test key when it serves a
     // signature, so a wrongly signed release is refused; a stub that serves none is unsigned.
     #[cfg(test)]
     if loopback_stub(url) {
-        return match sig() {
+        return match fetch(&format!("{url}.minisig")).ok() {
             None => Ok(()),
             Some(sig) => verify(bytes, Some(&sig), tests::TEST_KEY, name).map_err(|why| format!("{url}: not signed by the test key: {why}")),
         };
@@ -230,7 +228,54 @@ fn signed(url: &str, bytes: &[u8]) -> Result<(), String> {
     if loopback_stub(url) || under_override(url, overrides) || under_override(url, [env_url("H0X_RUNTIME_RELEASES_URL"), None]) {
         return Ok(());
     }
-    verify(bytes, sig().as_deref(), PUBLIC_KEY, name).map_err(|why| format!("{url}: not signed by the Hyper-0x ADE release key: {why}"))
+    // A signature that does not download is refused below as missing.
+    let got = fetch(&format!("{url}.minisig"));
+    verify(bytes, got.as_deref().ok(), PUBLIC_KEY, name).map_err(|why| {
+        // Kept in the text, so that `unreached` can tell these from a wrong signature.
+        let cause = match &got {
+            Err(e) if unreached(e) => format!(" ({e})"),
+            _ if bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start().starts_with(b"<") => WEB_PAGE.to_owned(),
+            _ => String::new(),
+        };
+        format!("{url}: not signed by the Hyper-0x ADE release key: {why}{cause}")
+    })
+}
+
+/// Added to a refusal when what came back is a web page (a captive portal), not the release file.
+const WEB_PAGE: &str = " (a web page came back)";
+
+/// Whether the server was not reached: a web page instead of the file, or curl's codes for no name, no
+/// connection, a failed handshake or certificate, a timeout and a cut connection.
+fn unreached(error: &str) -> bool {
+    error.ends_with(WEB_PAGE) || [5, 6, 7, 16, 18, 28, 35, 51, 52, 55, 56, 60, 92].iter().any(|code| error.contains(&format!("curl: ({code})")))
+}
+
+/// A failure report from the updater: none when the server was not reached, and the same one once a day.
+/// True when this one went out.
+fn report_failure(kind: &str, step: &str, error: &str) -> bool {
+    if unreached(error) {
+        return false;
+    }
+    let due = State::change(|state| state.report_due(kind, step, error, unix_now()));
+    if due {
+        crate::analytics::report(kind, step, error);
+    }
+    due
+}
+
+/// `h0x-core update` and `h0x update` say in their own words what failed: whether their release list
+/// can be had now tells if the server is the reason.
+fn offline(releases: &[String]) -> bool {
+    // A unit test asks a loopback stub or nothing: never the real site.
+    if cfg!(test) && !releases.iter().all(|base| loopback_stub(base)) {
+        return false;
+    }
+    first_ok(releases, |releases| curl_text(&format!("{releases}/latest/download/latest.json"))).is_err_and(|e| unreached(&e))
+}
+
+/// A notice's `text`, which says a report was sent only when one was.
+fn told(text: String, sent: bool) -> String {
+    if sent { text } else { text.replace(" A report was sent.", "") }
 }
 
 /// `url` is on one of the overridden releases sites.
@@ -544,7 +589,7 @@ pub fn start() {
                     }
                     Err(e) => {
                         tracing::warn!("update check: {e}");
-                        crate::analytics::report("update_failed", "check", &e);
+                        report_failure("update_failed", "check", &e);
                         wait = RETRY;
                         succeeded = false;
                     }
@@ -555,7 +600,7 @@ pub fn start() {
                     Ok(()) => crate::events::update_checked("core"),
                     Err(e) => {
                         tracing::warn!("core update check: {e}");
-                        crate::analytics::report("core_update_failed", "check", &e);
+                        report_failure("core_update_failed", "check", &e);
                         wait = RETRY;
                         succeeded = false;
                     }
@@ -835,7 +880,7 @@ fn check_runtime_of(bin: Option<PathBuf>) -> Result<(), String> {
         Err(e) => {
             tracing::warn!("runtime update check: {e}");
             if first_report(format!("{}: {e}", bin.display())) {
-                crate::analytics::report("runtime_update_failed", "check", &e);
+                report_failure("runtime_update_failed", "check", &e);
             }
         }
     }
@@ -1024,6 +1069,8 @@ fn update_runtime() {
         let from = runtime::version(&bin).unwrap_or_default();
         let started = unix_now();
         let result = if runtime::beside_app(&bin) { update_beside(&bin) } else { ended(runtime::run(&bin)) };
+        // Asked before the lock: it can take as long as a download's time limit.
+        let unheard = matches!(result, Ended::Failed(_)) && offline(&runtime_sources());
         let mut r = RUNTIME.lock().unwrap();
         r.updating = false;
         match result {
@@ -1033,14 +1080,14 @@ fn update_runtime() {
             }
             Ended::Failed(error) => {
                 r.failed = Some(version);
-                crate::analytics::report("runtime_update_failed", "update", &error);
-                notify("error", "Runtime update failed. A report was sent.".into());
+                let sent = !unheard && report_failure("runtime_update_failed", "update", &error);
+                notify("error", told("Runtime update failed. A report was sent.".into(), sent));
             }
             Ended::RolledBack(error) => {
                 r.failed = Some(version.clone());
-                crate::analytics::report("runtime_update_failed", "rollback", &error);
+                let sent = report_failure("runtime_update_failed", "rollback", &error);
                 crate::events::update_rolled_back("runtime", known(Some(from.as_str())), &version);
-                notify("error", rolled_back_text("Runtime", &version, &from));
+                notify("error", told(rolled_back_text("Runtime", &version, &from), sent));
             }
             Ended::Updated(to) => {
                 let to = to.unwrap_or(version);
@@ -1077,6 +1124,7 @@ pub fn update_core() {
         };
         let started = unix_now();
         let result = crate::core_bin::update_detailed(None);
+        let unheard = matches!(&result, Err(e) if !e.rolled_back) && offline(&core_sources());
         let mut c = CORE.lock().unwrap();
         c.updating = false;
         match result {
@@ -1092,11 +1140,11 @@ pub fn update_core() {
             }
             Err(e) => {
                 if e.rolled_back {
-                    crate::analytics::report("core_update_failed", "rollback", &e.message);
+                    let sent = report_failure("core_update_failed", "rollback", &e.message);
                     crate::events::update_rolled_back("core", known(from.as_deref()), known(target.as_deref()));
-                    notify("error", rolled_back_text("Core", target.as_deref().unwrap_or(""), from.as_deref().unwrap_or("")));
-                } else {
-                    crate::analytics::report("core_update_failed", "update", &e.message);
+                    notify("error", told(rolled_back_text("Core", target.as_deref().unwrap_or(""), from.as_deref().unwrap_or("")), sent));
+                } else if !unheard {
+                    report_failure("core_update_failed", "update", &e.message);
                 }
                 c.error = Some(e.message);
             }
@@ -1640,9 +1688,7 @@ pub fn started_ok() {
         return;
     }
     let version = env!("CARGO_PKG_VERSION");
-    let mut state = State::load();
-    let drop_previous = state.started(version);
-    state.save();
+    let drop_previous = State::change(|state| state.started(version));
     let _ = std::fs::write(started_marker(version), "");
     let _ = std::fs::write(crate::mods::app_dir().join("last-good.json"), serde_json::json!({ "version": version }).to_string());
     if drop_previous {
@@ -1653,9 +1699,7 @@ pub fn started_ok() {
 /// The app is quitting on purpose: a start that ends like this was not a failure, even if
 /// it never started OK (the setup screen, a quick quit). `swap` clears the marker.
 pub fn clean_exit() {
-    let mut state = State::load();
-    state.launching = None;
-    state.save();
+    State::change(|state| state.launching = None);
     if root().is_some() {
         let _ = std::fs::write(quit_marker(env!("CARGO_PKG_VERSION")), "");
     }
@@ -1665,14 +1709,12 @@ pub fn clean_exit() {
 /// is reported, counted, and shown once.
 pub fn after_start() {
     let Some(pending) = take_pending(&pending_path()) else { return };
-    let mut state = State::load();
-    let failures = state.rolled_back(&pending.from);
-    state.save();
+    let failures = State::change(|state| state.rolled_back(&pending.from));
     tracing::warn!("update: {} failed ({}), went back to {}; failure {failures}", pending.from, pending.reason, pending.to);
     let back = if pending.to.is_empty() { "the previous version" } else { pending.to.as_str() };
-    crate::analytics::report("app_update_failed", "rollback", &format!("{back} to {}: {}", pending.from, pending.reason));
+    let sent = report_failure("app_update_failed", "rollback", &format!("{back} to {}: {}", pending.from, pending.reason));
     crate::events::update_rolled_back("app", known(Some(&pending.to)), known(Some(&pending.from)));
-    notify("error", rolled_back_text("App", &pending.from, back));
+    notify("error", told(rolled_back_text("App", &pending.from, back), sent));
 }
 
 /// Puts the downloaded version in place of this one. The running app keeps
@@ -1697,24 +1739,22 @@ fn swap(root: &Path, version: &str) -> std::io::Result<()> {
     let _ = std::fs::remove_dir_all(&old);
     if let Err(e) = std::fs::rename(root, &old) {
         tracing::warn!("update: cannot move {} aside: {e}", root.display());
-        crate::analytics::report("update_failed", "swap", &format!("cannot move the old version aside: {e}"));
+        report_failure("update_failed", "swap", &format!("cannot move the old version aside: {e}"));
         return Err(e);
     }
     if let Err(e) = std::fs::rename(&staged, root) {
         tracing::warn!("update: cannot put the new version in place: {e}");
-        crate::analytics::report("update_failed", "swap", &format!("cannot put the new version in place: {e}"));
+        report_failure("update_failed", "swap", &format!("cannot put the new version in place: {e}"));
         if let Err(rollback) = std::fs::rename(&old, root) {
             tracing::error!("update: cannot restore the previous version: {rollback}");
-            crate::analytics::report("update_failed", "rollback", &rollback.to_string());
+            report_failure("update_failed", "rollback", &rollback.to_string());
         }
         return Err(e);
     }
     let _ = std::fs::remove_file(beside(root, ".new.json"));
     *READY.lock().unwrap() = None;
     let _ = std::fs::write(marker(), "");
-    let mut state = State::load();
-    state.swapped(version);
-    state.save();
+    State::change(|state| state.swapped(version));
     // A marker an earlier try of this version left must not count for this one.
     let _ = std::fs::remove_file(started_marker(version));
     let _ = std::fs::remove_file(quit_marker(version));
@@ -1974,6 +2014,8 @@ struct State {
     failures: u32,
     /// Skipped until a newer release appears.
     bad: Option<String>,
+    /// Failure reports of the last day (a hash of each, never its text), and when each went out (unix seconds).
+    reported: std::collections::BTreeMap<String, u64>,
 }
 
 impl State {
@@ -1981,12 +2023,55 @@ impl State {
         std::fs::read(crate::mods::app_dir().join("update-state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
+    /// Loads, changes and saves, one thread at a time, so no writer loses another's part.
+    fn change<T>(change: impl FnOnce(&mut State) -> T) -> T {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = State::load();
+        let out = change(&mut state);
+        state.save();
+        out
+    }
+
     fn save(&self) {
         let dir = crate::mods::app_dir();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(text) = serde_json::to_string(self) {
-            let _ = std::fs::write(dir.join("update-state.json"), text);
+            let _ = crate::persist::write_atomic(&dir.join("update-state.json"), text);
         }
+    }
+
+    /// True (and remembered) unless the same report went out in the last 24 hours.
+    fn report_due(&mut self, kind: &str, step: &str, error: &str, now: u64) -> bool {
+        // Long numbers change from one try to the next (process ids, times, sizes); short ones are error codes.
+        // Made one line first, so that a path's numbers do not split it.
+        let line = crate::analytics::one_line(error, usize::MAX);
+        let (mut plain, mut digits) = (format!("{kind} {step} "), String::new());
+        // The added space ends a run at the end of the line.
+        for c in line.chars().chain([' ']) {
+            if c.is_ascii_digit() {
+                digits.push(c);
+                continue;
+            }
+            if digits.len() < 4 {
+                plain.push_str(&digits);
+            }
+            digits.clear();
+            plain.push(c);
+        }
+        let key = sha256(plain.as_bytes())[..16].to_owned();
+        // A time ahead of the clock (it was set back since) counts as over.
+        self.reported.retain(|_, at| now.checked_sub(*at).is_some_and(|age| age < 24 * 60 * 60));
+        if self.reported.contains_key(&key) {
+            return false;
+        }
+        if self.reported.len() >= 50
+            && let Some(oldest) = self.reported.iter().min_by_key(|(_, at)| **at).map(|(key, _)| key.clone())
+        {
+            self.reported.remove(&oldest);
+        }
+        self.reported.insert(key, now);
+        true
     }
 
     /// `version` was put in place.
@@ -2101,6 +2186,7 @@ pub fn after_update(connected: std::sync::Arc<crate::core_link::Core>) {
         let latest = latest_core().map_err(|e| tracing::warn!("core release check after app update: {e}")).ok();
         let target = after_update_target(have.trim_start_matches("h0x-core "), latest.as_ref(), crate::core_link::GENERATION, crate::core_link::core_min());
         let result = crate::core_bin::update_to(Some(target));
+        let unheard = result.is_err() && offline(&core_sources());
         let mut core = CORE.lock().unwrap();
         core.updating = false;
         match result {
@@ -2111,7 +2197,9 @@ pub fn after_update(connected: std::sync::Arc<crate::core_link::Core>) {
             }
             Err(e) => {
                 tracing::warn!("h0x-core update: {e}");
-                crate::analytics::report("core_update_failed", "after_update", &e);
+                if !unheard {
+                    report_failure("core_update_failed", "after_update", &e);
+                }
                 core.error = Some(e);
             }
         }
@@ -4787,6 +4875,396 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
     }
 
     #[test]
+    fn only_an_error_from_a_server_that_was_not_reached_counts_as_unreached() {
+        for error in [
+            "https://github.com/x: curl: (6) Could not resolve host: github.com",
+            "https://github.com/x: curl: (5) Could not resolve proxy: proxy.local",
+            "https://github.com/x: curl: (7) Failed to connect to github.com port 443 after 3 ms: Couldn't connect to server",
+            "https://github.com/x: curl: (18) end of response with 100 bytes missing",
+            "https://github.com/x: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received",
+            "https://github.com/x: curl: (35) schannel: next InitializeSecurityContext failed: SEC_E_UNTRUSTED_ROOT (0x80090325)",
+            "https://github.com/x: curl: (52) Empty reply from server",
+            "https://github.com/x: curl: (56) Recv failure: Connection reset by peer",
+            "https://github.com/x: curl: (60) SSL certificate problem: self-signed certificate in certificate chain",
+            "https://github.com/x: curl: (92) HTTP/2 stream 0 was not closed cleanly: PROTOCOL_ERROR (err 1)",
+        ] {
+            assert!(unreached(error), "{error}");
+        }
+        for error in [
+            "",
+            "https://github.com/x: curl: (22) The requested URL returned error: 403",
+            "https://github.com/x: curl: (22) The requested URL returned error: 404",
+            "https://github.com/x: curl: (22) The requested URL returned error: 500",
+            "https://github.com/x: curl: (23) Failure writing output to destination",
+            "https://github.com/x: curl: (47) Maximum (5) redirects followed",
+            "https://github.com/x: not an https GitHub URL",
+            "https://github.com/x: not signed by the Hyper-0x ADE release key: its signature does not match: Invalid signature",
+            "https://github.com/x: not signed by the Hyper-0x ADE release key: it has no signature",
+            "the download is damaged (checksum mismatch)",
+            r"C:\Apps\h0x-ade.download: There is not enough space on the disk. (os error 112)",
+            "cannot put the new version in place: Access is denied. (os error 5)",
+            "exit code (7)",
+        ] {
+            assert!(!unreached(error), "{error}");
+        }
+    }
+
+    /// What the real curl says for each loopback server that fails in its own way.
+    #[test]
+    fn curls_own_words_tell_a_server_that_was_not_reached_from_one_that_answered() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut byte = [0];
+                    while !request.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let answer = match request.split(' ').nth(1).unwrap_or_default() {
+                        "/half" => "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc",
+                        "/404" => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        "/500" => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        "/late" => {
+                            std::thread::sleep(Duration::from_secs(20));
+                            ""
+                        }
+                        _ => "",
+                    };
+                    let _ = stream.write_all(answer.as_bytes());
+                });
+            }
+        });
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let file = std::env::temp_dir().join(format!("h0x-ade-unreached-{}", std::process::id()));
+        for (url, seconds, offline) in [
+            (format!("http://127.0.0.1:{port}/closed"), "10", true),
+            (format!("{base}/cut"), "10", true),
+            (format!("{base}/half"), "10", true),
+            (format!("{base}/late"), "1", true),
+            (format!("{base}/404"), "10", false),
+            (format!("{base}/500"), "10", false),
+        ] {
+            let err = download(&url, &file, seconds).unwrap_err();
+            assert_eq!(unreached(&err), offline, "{err}");
+        }
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Runs `curl_text` on a GitHub address with a `curl` first on PATH that runs the shell lines
+    /// `list` for the file and `sig` for its signature.
+    #[cfg(unix)]
+    fn curl_text_with(list: &str, sig: &str) -> Result<String, String> {
+        let curl = crate::mods::app_dir().join("bin").join("curl");
+        fake_exe(&curl, &format!("case \"$*\" in *.minisig*)\n{sig}\n;;\n*)\n{list}\n;;\nesac"));
+        // SAFETY: the child process runs this test alone.
+        unsafe { std::env::set_var("PATH", format!("{}:/usr/bin:/bin", curl.parent().unwrap().display())) };
+        curl_text("https://github.com/hyper-0x/x/releases/latest/download/latest.json")
+    }
+
+    /// The shell line for a curl that got `body` (no quotes in it) from GitHub.
+    #[cfg(unix)]
+    fn got(body: &str) -> String {
+        format!("printf '%s\\nhttps://github.com/x' '{body}'")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_list_that_did_not_come_from_our_server_is_unreached_and_a_wrong_one_is_not() {
+        if !in_own_home("a_release_list_that_did_not_come_from_our_server_is_unreached_and_a_wrong_one_is_not") {
+            return;
+        }
+        let fails = |code: u32, said: &str| format!("echo 'curl: ({code}) {said}' >&2; exit {code}");
+        let (offline, missing) = (fails(6, "Could not resolve host: github.com"), fails(22, "The requested URL returned error: 404"));
+        let page = got("<!DOCTYPE html><title>Sign in to the Wi-Fi</title>");
+        let list = got("{\"version\":\"9.9.9\"}");
+        for (name, list, sig, want) in [
+            ("no network", &offline, &offline, true),
+            ("cut before the signature", &list, &offline, true),
+            ("a portal answers everything", &page, &page, true),
+            ("a portal page, no signature", &page, &missing, true),
+            ("no list there", &missing, &missing, false),
+            ("no signature there", &list, &missing, false),
+            ("an unreadable signature", &list, &got("nonsense"), false),
+            ("an empty list", &got(""), &missing, false),
+        ] {
+            let err = curl_text_with(list, sig).unwrap_err();
+            assert_eq!(unreached(&err), want, "{name}: {err}");
+            assert_eq!(err.contains("not signed by"), list != &offline && list != &missing, "{name}: a refusal still says so: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_web_page_is_one_with_space_or_a_byte_order_mark_before_it_too() {
+        if !in_own_home("a_web_page_is_one_with_space_or_a_byte_order_mark_before_it_too") {
+            return;
+        }
+        for before in ["\n", "\r\n  ", "\u{feff}"] {
+            let page = got(&format!("{before}<html><body>Sign in</body></html>"));
+            let err = curl_text_with(&page, &page).unwrap_err();
+            assert!(unreached(&err), "{before:?}: {err}");
+        }
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    #[test]
+    fn the_same_failure_is_due_once_a_day_and_another_at_once() {
+        let mut state = State::default();
+        let now = 2_000 * DAY;
+        assert!(state.report_due("update_failed", "check", "app.download-4242: no space after 1200 ms", now));
+        // The same one with other numbers of four digits or more, until a whole day after the first.
+        for later in [0, 1, DAY - 1] {
+            assert!(!state.report_due("update_failed", "check", "app.download-31337: no space after 987654321 ms", now + later), "{later}");
+        }
+        for (kind, step, error) in [
+            ("core_update_failed", "check", "app.download-4242: no space after 1200 ms"),
+            ("update_failed", "swap", "app.download-4242: no space after 1200 ms"),
+            // Up to three digits are part of what failed, at the end of the text too.
+            ("update_failed", "check", "app.download-999: no space after 1200 ms"),
+            ("update_failed", "check", "app.download-998: no space after 1200 ms"),
+            ("update_failed", "check", "app.download-4242: no space after 1200 ms, code 5"),
+            ("update_failed", "check", "app.download-4242: no space after 1200 ms, code 32"),
+            ("update_failed", "check", "the download is damaged (checksum mismatch)"),
+            ("update_failed", "check", ""),
+        ] {
+            assert!(state.report_due(kind, step, error, now + 1), "{kind} {step} {error}");
+            assert!(!state.report_due(kind, step, error, now + 1), "{kind} {step} {error}");
+        }
+        assert!(state.report_due("update_failed", "check", "app.download-5555: no space after 6666 ms", now + DAY));
+        assert!(!state.report_due("update_failed", "check", "app.download-7777: no space after 8888 ms", now + DAY + 1));
+        // What is over a day old is forgotten.
+        assert!(state.report_due("update_failed", "check", "new", now + 9 * DAY));
+        assert_eq!(state.reported.len(), 1);
+    }
+
+    #[test]
+    fn another_error_code_is_another_failure() {
+        for (one, other) in [
+            ("https://github.com/x: curl: (22) The requested URL returned error: 404", "https://github.com/x: curl: (22) The requested URL returned error: 500"),
+            ("cannot put the new version in place: failed (os error 5)", "cannot put the new version in place: failed (os error 32)"),
+        ] {
+            let mut state = State::default();
+            assert!(state.report_due("update_failed", "check", one, DAY));
+            assert!(state.report_due("update_failed", "check", other, DAY), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_report_noted_in_the_future_does_not_hold_the_next_ones_back_for_good() {
+        // The clock was years ahead, then set right: a day later at most the failure is due again.
+        for noted in [2_001 * DAY + 1, 20_000 * DAY, u64::MAX] {
+            let mut state = State::default();
+            assert!(state.report_due("update_failed", "check", "no space", noted));
+            let now = 2_000 * DAY;
+            let first = state.report_due("update_failed", "check", "no space", now);
+            let next = state.report_due("update_failed", "check", "no space", now + DAY);
+            assert!(first || next, "{noted}");
+        }
+        // A clock that says 1970.
+        let mut state = State::default();
+        assert!(state.report_due("update_failed", "check", "no space", 0));
+        assert!(state.report_due("update_failed", "check", "no space", DAY));
+    }
+
+    #[test]
+    fn the_noted_reports_stay_small_however_many_and_long_they_are() {
+        let mut state = State::default();
+        // 1,500 failures in one day, each with its own words of 2,000 characters.
+        for n in 0..1_500_u32 {
+            let word: String = n.to_string().chars().map(|c| (b'a' + c as u8 - b'0') as char).collect();
+            state.report_due("update_failed", "check", &format!("{word} {}", "x".repeat(2_000)), 2_000 * DAY);
+        }
+        let size = serde_json::to_string(&state).unwrap().len();
+        assert!(size < 256 * 1024, "{size} bytes, {} reports", state.reported.len());
+    }
+
+    #[test]
+    fn a_failure_is_noted_in_the_state_file_once_and_an_unreached_server_never() {
+        if !in_own_home("a_failure_is_noted_in_the_state_file_once_and_an_unreached_server_never") {
+            return;
+        }
+        let file = crate::mods::app_dir().join("update-state.json");
+        let offline = "https://github.com/x: curl: (6) Could not resolve host: github.com";
+        let fail = |error: &str| report_failure("update_failed", "check", error);
+        fail(offline);
+        assert!(!file.exists(), "nothing sent, nothing noted");
+        // Missing, damaged, and written before reports were noted: each loads and keeps what it had.
+        for (text, bad) in [(None, None), (Some("{ half"), None), (Some(""), None), (Some(r#"{"current":"0.2.0","ok":2,"trying":"0.2.1","bad":"0.2.2"}"#), Some("0.2.2"))] {
+            let _ = std::fs::remove_file(&file);
+            if let Some(text) = text {
+                std::fs::write(&file, text).unwrap();
+            }
+            let before = State::load();
+            assert_eq!(before.bad.as_deref(), bad, "{text:?}");
+            fail(offline);
+            assert_eq!(State::load(), before, "{text:?}: unreached");
+            fail("no space");
+            let mut after = State::load();
+            assert_eq!(after.reported.len(), 1, "{text:?}");
+            after.reported.clear();
+            assert_eq!(after, before, "{text:?}: the rest is as it was");
+        }
+        // The next start reads the file: an hour old is not sent again and keeps its time, a day old is.
+        let noted = || State::load().reported.into_values().collect::<Vec<_>>();
+        for (age, again) in [(DAY / 24, false), (DAY, true)] {
+            let mut state = State::load();
+            let at = unix_now() - age;
+            state.reported.values_mut().for_each(|t| *t = at);
+            state.save();
+            fail("no space");
+            assert_eq!(noted().len(), 1);
+            assert_eq!(noted()[0] != at, again, "{age} seconds old");
+        }
+        fail("the download is damaged (checksum mismatch)");
+        assert_eq!(noted().len(), 2, "a different failure at once");
+    }
+
+    #[test]
+    fn the_state_file_names_no_folder_person_or_secret_of_a_failure() {
+        if !in_own_home("the_state_file_names_no_folder_person_or_secret_of_a_failure") {
+            return;
+        }
+        let home = crate::mods::home().display().to_string();
+        for error in [
+            format!("{}: Permission denied", Path::new(&home).join("apps").join("h0x-ade").display()),
+            "/home/janedoe/apps/h0x-ade.download: No space left on device".to_owned(),
+            r"C:\Users\janedoe\Apps\h0x-ade.download: Access is denied.".to_owned(),
+            "https://github.com/x?token=topsecret: not signed by the Hyper-0x ADE release key: it has no signature".to_owned(),
+        ] {
+            report_failure("update_failed", "check", &error);
+        }
+        let noted: Vec<String> = State::load().reported.into_keys().collect();
+        assert!(!noted.is_empty());
+        for private in [home.as_str(), "janedoe", "topsecret"] {
+            assert!(!noted.iter().any(|n| n.contains(private)), "{private} in {noted:?}");
+        }
+    }
+
+    /// Two windows, or two threads of one, note failures while another reads what the updater knows.
+    #[test]
+    fn failures_noted_at_the_same_time_never_lose_the_rest_of_the_state() {
+        if !in_own_home("failures_noted_at_the_same_time_never_lose_the_rest_of_the_state") {
+            return;
+        }
+        let known = State { bad: Some("9.9.9".into()), failures: 2, ..State::default() };
+        known.save();
+        std::thread::scope(|s| {
+            for thread in ["a", "b", "c", "d"] {
+                s.spawn(move || {
+                    for n in 1..=100 {
+                        report_failure("update_failed", "check", &format!("{thread} {}", "x".repeat(n)));
+                        let state = State::load();
+                        assert_eq!((state.bad.as_deref(), state.failures), (Some("9.9.9"), 2), "{thread} {n}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn changes_made_to_the_state_at_the_same_time_are_all_kept() {
+        if !in_own_home("changes_made_to_the_state_at_the_same_time_are_all_kept") {
+            return;
+        }
+        std::thread::scope(|s| {
+            for thread in ["a", "b"] {
+                s.spawn(move || {
+                    for n in 1..=20 {
+                        State::change(|state| state.failures += 1);
+                        assert!(report_failure("update_failed", "check", &format!("{thread} {}", "x".repeat(n))));
+                    }
+                });
+            }
+        });
+        let state = State::load();
+        assert_eq!((state.failures, state.reported.len()), (40, 40));
+    }
+
+    #[test]
+    fn a_rollback_notice_says_a_report_was_sent_only_when_one_was() {
+        if !in_own_home("a_rollback_notice_says_a_report_was_sent_only_when_one_was") {
+            return;
+        }
+        for (from, reason, sent) in [
+            ("99.0.0", "it did not start", true),
+            ("99.0.0", "it did not start", false),
+            ("99.0.0", "it crashed", true),
+            ("99.0.1", "it crashed", true),
+        ] {
+            write_pending(&pending_path(), from, "98.0.0", reason);
+            after_start();
+            let said: Vec<_> = take_notices().into_iter().map(|n| n.text).collect();
+            let end = if sent { " A report was sent." } else { "" };
+            assert_eq!(said, [format!("App update to {from} failed, Hyper-0x ADE went back to 98.0.0.{end}")], "{reason}");
+        }
+    }
+
+    /// The core says in its own words why it failed; its release list on a loopback server tells whether that was the network.
+    #[test]
+    fn a_failed_core_update_is_reported_unless_its_release_list_cannot_be_reached() {
+        if !in_own_home("a_failed_core_update_is_reported_unless_its_release_list_cannot_be_reached") {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // SAFETY: this child process runs only this test, and no other thread reads the environment yet.
+        unsafe { std::env::set_var("H0X_CORE_RELEASES_URL", format!("http://{}/core", listener.local_addr().unwrap())) };
+        let routes = Routes::default();
+        let asked = release_server(listener, routes.clone());
+        let list = "/core/latest/download/latest.json";
+        let dir = crate::mods::app_dir().join("cores");
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_update = |name: &str, reply: &str| {
+            #[cfg(unix)]
+            let bin = {
+                let bin = dir.join(name);
+                fake_exe(&bin, &format!("echo '{reply}' >&2\nexit 1"));
+                bin
+            };
+            #[cfg(windows)]
+            let bin = {
+                let bin = dir.join(format!("{name}.cmd"));
+                std::fs::write(&bin, format!("@echo off\r\n>&2 echo {reply}\r\nexit /b 1\r\n")).unwrap();
+                bin
+            };
+            crate::core_bin::use_core(bin);
+            update_core();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while core().updating {
+                assert!(std::time::Instant::now() < deadline, "the core update never finished");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let asked = std::mem::take(&mut *asked.lock().unwrap()).iter().filter(|p| *p == list).count();
+            (State::load().reported.len(), asked, take_notices().into_iter().map(|n| n.text).collect::<Vec<_>>())
+        };
+        set_core(Some("0.1.0".into()), None);
+        CORE.lock().unwrap().ready = Some("0.2.0".into());
+        let failed = r#"{"error":{"message":"cannot download it","hint":"check your connection"}}"#;
+        // The connection is cut, the list is not there (the server answered), the list is there.
+        for (answer, reports) in [(Some(None), 0), (None, 1), (Some(Some(b"{}".to_vec())), 1)] {
+            let _ = std::fs::remove_file(dir.with_file_name("update-state.json"));
+            match answer.clone() {
+                Some(answer) => routes.lock().unwrap().insert(list.into(), answer),
+                None => routes.lock().unwrap().remove(list),
+            };
+            assert_eq!(run_update("failed", failed), (reports, 1, vec![]), "{answer:?}");
+            assert_eq!(core().error.as_deref(), Some("cannot download it (check your connection)"), "{answer:?}: the page says it either way");
+        }
+        // A core that was put back had its download: reported without asking for the list, and once a day.
+        let _ = std::fs::remove_file(dir.with_file_name("update-state.json"));
+        routes.lock().unwrap().insert(list.into(), None);
+        let back = "Core update to 0.2.0 failed, Hyper-0x ADE went back to 0.1.0.";
+        for text in [format!("{back} A report was sent."), back.to_owned()] {
+            assert_eq!(run_update("back", r#"{"rolled_back":true,"error":"smoke test failed"}"#), (1, 0, vec![text]));
+        }
+    }
+
+    #[test]
     fn state_written_by_a_newer_version_still_loads_and_wrong_types_do_not() {
         let state: State = serde_json::from_str(r#"{"current":"0.2.0","ok":2,"trying":null,"bad":"0.2.1","schema":3,"history":[1]}"#).unwrap();
         assert_eq!((state.current.as_str(), state.ok, state.trying, state.bad.as_deref()), ("0.2.0", 2, None, Some("0.2.1")));
@@ -5217,7 +5695,8 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             let _ = take_notices();
             after_start();
             let notices: Vec<_> = take_notices().into_iter().map(|n| (n.level, n.text)).collect();
-            assert_eq!(notices, [("error", rolled_back_text("App", "99.0.0", old))], "round {round}");
+            // The same failure on the same day: only the first is sent, and only its notice says so.
+            assert_eq!(notices, [("error", told(rolled_back_text("App", "99.0.0", old), round == 1))], "round {round}");
             assert!(!pending_path().exists(), "round {round}: the note is read once");
             let state = State::load();
             assert_eq!((state.failed.as_deref(), state.failures, state.trying.as_deref()), (Some("99.0.0"), round, None), "round {round}");
@@ -6034,6 +6513,42 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         #[cfg(unix)]
         fn texts() -> Vec<(&'static str, String)> {
             take_notices().into_iter().map(|n| (n.level, n.text)).collect()
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_failed_runtime_update_is_reported_unless_its_release_list_cannot_be_reached() {
+            if !own_home("a_failed_runtime_update_is_reported_unless_its_release_list_cannot_be_reached") {
+                return;
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            // SAFETY: a child process of its own, set before any update thread runs.
+            unsafe { std::env::set_var("H0X_RUNTIME_RELEASES_URL", format!("http://{}/rt", listener.local_addr().unwrap())) };
+            let routes = Routes::default();
+            let list = "/rt/latest/download/latest.json";
+            let _asked = release_server(listener, routes.clone());
+            let (dir, bin) = installed_runtime("own e2e unreached", false, r#"{"updated":false,"error":"failed to fetch update manifest"}"#);
+            let (plain, sent) = ("Runtime update failed.", "Runtime update failed. A report was sent.");
+            // The connection is cut; the list is not there (the server answered), twice in a day; a day later it is there.
+            for (answer, fresh, reports, text) in [(Some(None), true, 0, plain), (None, true, 1, sent), (None, false, 1, plain), (Some(Some(b"{}".to_vec())), true, 1, sent)] {
+                if fresh {
+                    State::change(|state| state.reported.clear());
+                }
+                match answer.clone() {
+                    Some(answer) => routes.lock().unwrap().insert(list.into(), answer),
+                    None => routes.lock().unwrap().remove(list),
+                };
+                {
+                    let mut r = RUNTIME.lock().unwrap();
+                    (r.ready, r.bin) = (Some(NEW.to_owned()), Some(bin.clone()));
+                }
+                update_runtime();
+                settle();
+                assert!(bin.with_file_name("h0x.asked").exists(), "it was asked to update itself");
+                assert_eq!(texts(), vec![("error", text.to_owned())], "{answer:?}");
+                assert_eq!(State::load().reported.len(), reports, "{answer:?}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         // A `.previous` that cannot be removed (a read-only folder) is a real failure, not "in
