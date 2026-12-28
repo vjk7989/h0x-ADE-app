@@ -680,8 +680,20 @@ mod runtime {
     }
 
     pub fn run(bin: &Path) -> Result<Update, String> {
-        let out = crate::spawn::command(bin).args(["update", "--yes", "--json"]).stdin(Stdio::null()).output().map_err(|e| format!("cannot run h0x update: {e}"))?;
-        parse(&out.stdout).map_err(|e| format!("{e} {}", String::from_utf8_lossy(&out.stderr).trim()).trim().to_owned())
+        let mut command = crate::spawn::command(bin);
+        // Started from an h0x pane, the app inherits H0X_ENV and h0x would refuse the update.
+        command.args(["update", "--yes", "--json"]).env_remove("H0X_ENV").stdin(Stdio::null());
+        let out = command.output().map_err(|e| format!("cannot run h0x update: {e}"))?;
+        // A failure keeps the end of what h0x said, as one line.
+        let said = crate::analytics::one_line(&String::from_utf8_lossy(&out.stderr), usize::MAX);
+        let tail: String = said.chars().skip(said.chars().count().saturating_sub(300)).collect();
+        let mut update = parse(&out.stdout).map_err(|e| format!("{e} {tail}").trim().to_owned())?;
+        if let Some((_, error)) = update.failure()
+            && !tail.is_empty()
+        {
+            update.error = Some(format!("{error}: {tail}").into());
+        }
+        Ok(update)
     }
 
     pub fn program() -> &'static str {
@@ -757,7 +769,17 @@ mod runtime {
     pub fn find() -> Option<PathBuf> {
         let installs = installs();
         let installs: Vec<&Path> = installs.iter().map(PathBuf::as_path).collect();
-        candidates(&std::env::var_os("PATH").unwrap_or_default(), &installs).into_iter().find(|bin| version(bin).is_some())
+        let mut path = std::env::var_os("PATH").unwrap_or_default();
+        // Windows: the installer keeps `h0x` at one stable place; an old PATH may still name a release's own folder.
+        if cfg!(windows)
+            && let Some(local) = std::env::var_os("LOCALAPPDATA")
+        {
+            let stable = PathBuf::from(local).join("Programs").join("HyperOx").join("bin");
+            if let Ok(joined) = std::env::join_paths(std::iter::once(stable).chain(std::env::split_paths(&path))) {
+                path = joined;
+            }
+        }
+        candidates(&path, &installs).into_iter().find(|bin| version(bin).is_some())
     }
 
     /// A nix profile or store path: nix owns that runtime.

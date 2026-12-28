@@ -5,6 +5,8 @@
 ; PATH, as install.ps1 does, so the app works at once and offline. A core that is
 ; already there or on the PATH is left alone (the app updates it, running
 ; terminals kept), so a running core is never touched.
+; Uninstalling runs install.ps1 -Uninstall (kept beside the app folder, where an
+; app update leaves it), so it removes what that one removes.
 ; Built by CI: iscc /DAppVersion=.. /DSourceDir=.. /DCoreDir=.. h0x-ade.iss
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -48,6 +50,7 @@ Source: "{#SourceDir}\h0x-ade.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\h0x-ade-notify.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD-PARTY-NOTICES"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\install.ps1"; DestDir: "{app}\.."; DestName: "h0x-ade.uninstall.ps1"; Flags: ignoreversion
 Source: "{#CoreDir}\h0x-core.exe"; DestDir: "{localappdata}\Programs\h0x-core"; Flags: ignoreversion; Check: InstallCore
 Source: "{#CoreDir}\conpty\*"; DestDir: "{localappdata}\Programs\h0x-core\conpty"; Flags: ignoreversion recursesubdirs; Check: InstallCore
 Source: "{#CoreDir}\THIRD-PARTY-NOTICES\*"; DestDir: "{localappdata}\Programs\h0x-core\THIRD-PARTY-NOTICES"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist; Check: InstallCore
@@ -127,10 +130,39 @@ begin
   if NewCore then AddToPath(CoreDirPath);
 end;
 
+// Before any file goes: end what runs and remove what Setup itself did not
+// put there. Raising here stops the uninstall with everything still in place.
+procedure RunUninstallScript;
+var
+  Args: string;
+  Code, Show: Integer;
+begin
+  Args := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\..\h0x-ade.uninstall.ps1') + '" -Uninstall -FromSetup';
+  Show := SW_SHOWNORMAL;
+  // Silent: nobody to ask, so running terminals stop the uninstall.
+  if UninstallSilent then
+  begin
+    Args := '-NonInteractive ' + Args;
+    Show := SW_HIDE;
+  end;
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args, '', Show, ewWaitUntilTerminated, Code) then
+    RaiseException('Nothing was removed: PowerShell did not start.');
+  if Code = 2 then
+    RaiseException('Nothing was removed. Quit Hyper-0x ADE, close the programs in its terminals (or answer yes when asked), then uninstall again.');
+  if Code <> 0 then
+    SuppressibleMsgBox('Some things could not be removed: close what uses them, then remove them by hand.', mbInformation, MB_OK, IDOK);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then RunUninstallScript;
   if CurUninstallStep <> usPostUninstall then Exit;
   RemoveFromPath(ExpandConstant('{app}'));
   // Only if the uninstall took the core away (one that was already there stays).
   if not FileExists(CoreDirPath + '\h0x-core.exe') then RemoveFromPath(CoreDirPath);
+  if not UninstallSilent then
+    SuppressibleMsgBox('Your settings and sessions were kept, so a new install finds them:' + #13#10 +
+      ExpandConstant('{%USERPROFILE}\.config\h0x-ade') + #13#10 +
+      ExpandConstant('{userappdata}\h0x-core') + #13#10 + ExpandConstant('{localappdata}\h0x-core') + #13#10 +
+      ExpandConstant('{userappdata}\h0x') + #13#10 + ExpandConstant('{localappdata}\h0x'), mbInformation, MB_OK, IDOK);
 end;
