@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- After an app update that needs a newer h0x-core, the app now updates h0x-core itself (your terminals keep running) instead of waiting for a click and then going back to the old version.
+
 ## [0.1.53] - 2026-12-28
 
 Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.31, which asks before a remote answer goes to a program it does not know.
