@@ -1383,7 +1383,8 @@ const fn is_generated_osr_retry(pc: u32, exit_kind: u32, validation_retry: bool)
         && !validation_retry
 }
 
-#[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+// HyperOx: called with `test-support` only (and by this crate's tests).
+#[cfg(all(feature = "compiler", not(target_family = "wasm"), any(test, feature = "test-support")))]
 fn apply_stress_gc_after_validation(
     frame: &mut rquickjs_core::qjs::JSJitExecFrame,
     stress_gc: bool,

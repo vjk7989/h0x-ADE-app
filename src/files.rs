@@ -580,12 +580,14 @@ mod tests {
     #[test]
     fn unattributed_events_revalidate_code_without_reloading_mods() {
         let base = Path::new("/home/probe");
-        let mut paths = vec![base.to_path_buf(), base.join("mods"), base.parent().unwrap().to_path_buf()];
+        let paths = vec![base.to_path_buf(), base.join("mods"), base.parent().unwrap().to_path_buf()];
         #[cfg(unix)]
-        {
+        let paths = {
             use std::os::unix::ffi::OsStringExt;
+            let mut paths = paths;
             paths.push(base.join("mods").join(std::ffi::OsString::from_vec(vec![0xff])));
-        }
+            paths
+        };
         let mut events: Vec<notify::Result<notify::Event>> = paths.into_iter()
             .map(|path| Ok(notify::Event::new(notify::EventKind::Any).add_path(path))).collect();
         events.push(Err(notify::Error::generic("missed events")));

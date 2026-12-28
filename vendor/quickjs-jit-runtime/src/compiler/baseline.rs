@@ -1249,7 +1249,8 @@ impl BaselineCompiler {
             target: self.isa.triple().clone(),
             host_publishable: self.host_publishable,
             clif: clif_text,
-            machine_disassembly: compiled.vcode.clone(),
+            #[cfg(feature = "test-support")]
+            machine_disassembly: compiled.vcode.clone(), // HyperOx: see the field
             osr_codes: Vec::new(),
         };
         #[cfg(feature = "test-support")]
@@ -1611,7 +1612,8 @@ pub(crate) fn finalize_optimized_machine_with_lowered_text(
         target: isa.triple().clone(),
         host_publishable: isa_is_host_compatible(&**isa),
         clif: clif_text,
-        machine_disassembly: compiled.vcode.clone(),
+        #[cfg(feature = "test-support")]
+        machine_disassembly: compiled.vcode.clone(), // HyperOx: see the field
         osr_codes: Vec::new(),
     })
 }
@@ -1982,6 +1984,8 @@ pub struct RelocatableCode {
     target: Triple,
     host_publishable: bool,
     clif: String,
+    // HyperOx: only the `test-support` getter reads it, and `set_disasm` is off without it.
+    #[cfg(feature = "test-support")]
     machine_disassembly: Option<String>,
     osr_codes: Vec<(crate::runtime::OsrMap, RelocatableCode)>,
 }
