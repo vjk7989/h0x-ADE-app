@@ -404,7 +404,9 @@ fn is_shipped(dir: &Path, shipped: &[(&str, &[u8])]) -> bool {
     if files.is_empty() {
         return false;
     }
-    let mut found = mod_files(dir, false);
+    let mut found = mod_files(dir, true);
+    // Finder writes these on a Mac; they are no part of a mod.
+    found.retain(|f| f.rsplit('/').next() != Some(".DS_Store"));
     // gpui-shell writes these editor helpers when it loads a mod.
     found.retain(|f| !matches!(f.as_str(), "gpui-kit.d.ts" | "jsconfig.json") || files.contains_key(f.as_str()));
     found.len() == files.len() && found.iter().all(|f| files.get(f.as_str()).is_some_and(|want| std::fs::read(dir.join(f)).is_ok_and(|b| b == *want)))
@@ -3297,6 +3299,39 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&staged).unwrap();
+    }
+
+    #[test]
+    fn a_dot_file_counts_in_a_shipped_mod_and_only_finders_own_file_does_not() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-builtin-dots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let shipped: &[(&str, &[u8])] = &[("tool/main.js", b"export default 1;\n"), ("tool/icons/x.svg", b"<svg/>")];
+        let dir = root.join("tool");
+        std::fs::create_dir_all(dir.join("icons/deep")).unwrap();
+        std::fs::write(dir.join("main.js"), b"export default 1;\n").unwrap();
+        std::fs::write(dir.join("icons/x.svg"), b"<svg/>").unwrap();
+        // One at a time: some disks do not tell `.ds_store` from `.DS_Store`.
+        for file in [".hidden.js", ".env", "icons/.x.svg", ".git/config", ".ds_store", "x.DS_Store", ".DS_Store.js", ".DS_Store/main.js", "icons/.DS_Store/x"] {
+            let path = dir.join(file);
+            let folder = path.parent().unwrap();
+            let made = !folder.exists();
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(&path, "").unwrap();
+            assert!(!is_shipped(&dir, shipped), "{file}");
+            std::fs::remove_file(&path).unwrap();
+            if made {
+                std::fs::remove_dir(folder).unwrap();
+            }
+            assert!(is_shipped(&dir, shipped), "without {file}");
+        }
+        for file in [".DS_Store", "icons/.DS_Store", "icons/deep/.DS_Store"] {
+            std::fs::write(dir.join(file), "finder").unwrap();
+            assert!(is_shipped(&dir, shipped), "{file}");
+        }
+        // It stands in for no file of the mod.
+        std::fs::remove_file(dir.join("icons/x.svg")).unwrap();
+        assert!(!is_shipped(&dir, shipped));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

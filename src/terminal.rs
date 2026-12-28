@@ -1841,8 +1841,17 @@ fn hint_text(target: &LinkTarget, mac: bool) -> String {
             None => format!("{key}+click to open"),
         },
         LinkTarget::Terminal(_) => format!("{key}+click to peek"),
-        _ => format!("{key}+click to open"),
+        LinkTarget::External(links::Target::Url(url)) => format!("{key}+click to open {}", shown_address(url)),
     }
+}
+
+/// A link's address for the hint: nothing invisible, and a long one cut in the middle.
+fn shown_address(url: &str) -> String {
+    let all: Vec<char> = url.chars().filter(|&c| !c.is_control() && !links::hidden(c)).collect();
+    if all.len() <= 80 {
+        return all.into_iter().collect();
+    }
+    all[..50].iter().chain(&['…']).chain(&all[all.len() - 29..]).collect()
 }
 
 fn mouse_mods(m: Modifiers) -> GhosttyMods {
@@ -3220,8 +3229,8 @@ mod tests {
     #[test]
     fn link_hint_names_the_key_and_the_file() {
         let url = LinkTarget::External(crate::links::Target::Url("https://example.com".into()));
-        assert_eq!(hint_text(&url, false), "Ctrl+click to open");
-        assert_eq!(hint_text(&url, true), "⌘+click to open");
+        assert_eq!(hint_text(&url, false), "Ctrl+click to open https://example.com");
+        assert_eq!(hint_text(&url, true), "⌘+click to open https://example.com");
         let file = LinkTarget::External(crate::links::Target::File(std::path::PathBuf::from("src").join("main.rs")));
         assert_eq!(hint_text(&file, false), "Ctrl+click to open main.rs");
         assert_eq!(hint_text(&file, true), "⌘+click to open main.rs");
@@ -3229,6 +3238,39 @@ mod tests {
         assert_eq!(hint_text(&root, false), "Ctrl+click to open");
         assert_eq!(hint_text(&LinkTarget::Terminal("t1".into()), false), "Ctrl+click to peek");
         assert_eq!(hint_text(&LinkTarget::Terminal("t1".into()), true), "⌘+click to peek");
+    }
+
+    #[test]
+    fn a_link_hint_shows_the_address_without_what_cannot_be_seen_and_a_long_one_cut() {
+        assert_eq!(shown_address(""), "");
+        assert_eq!(shown_address("mailto:me@example.com?subject=a%20b"), "mailto:me@example.com?subject=a%20b");
+        assert_eq!(shown_address("https://b\u{fc}cher.example/\u{65e5}\u{1f600}"), "https://b\u{fc}cher.example/\u{65e5}\u{1f600}");
+        for c in [
+            '\0', '\t', '\n', '\r', '\u{1b}', '\u{7f}', '\u{85}', '\u{200b}', '\u{200d}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}', '\u{2060}',
+            '\u{2064}', '\u{2065}', '\u{2066}', '\u{2069}', '\u{206a}', '\u{206f}', '\u{feff}', '\u{ad}', '\u{34f}', '\u{61c}', '\u{180e}', '\u{e0000}', '\u{e0001}', '\u{e007f}',
+        ] {
+            assert_eq!(shown_address(&format!("{c}https://a{c}{c}.com/x{c}")), "https://a.com/x", "U+{:04X}", c as u32);
+            assert_eq!(shown_address(&c.to_string()), "", "U+{:04X}", c as u32);
+        }
+        // Characters are counted, not bytes: 80 are shown whole, of 81 the first 50 and the last 29.
+        for wide in ['a', '\u{e9}', '\u{65e5}', '\u{1f600}'] {
+            let long = |n: usize| format!("https://{}{}", "0123456789".repeat(4), wide.to_string().repeat(n - 48));
+            for whole in [79, 80] {
+                assert_eq!(shown_address(&long(whole)), long(whole), "{wide} {whole}");
+            }
+            for cut in [81, 5000] {
+                let end = "z".repeat(28);
+                let url = format!("{}/{end}", long(cut - 29));
+                assert_eq!(url.chars().count(), cut);
+                let shown = shown_address(&url);
+                assert_eq!(shown, format!("https://{}{wide}{wide}\u{2026}/{end}", "0123456789".repeat(4)), "{cut}");
+                assert_eq!(shown.chars().count(), 80);
+            }
+            // What is not shown is not counted.
+            assert_eq!(shown_address(&format!("{}\u{200b}\n", long(80))), long(80), "{wide}");
+        }
+        let url = LinkTarget::External(crate::links::Target::Url(format!("https://example.com/{}", "x".repeat(100))));
+        assert_eq!(hint_text(&url, false), format!("Ctrl+click to open https://example.com/{}\u{2026}{}", "x".repeat(30), "x".repeat(29)));
     }
 
     /// "see plan.md gone.md ./plan.md" on the first row: `plan.md` exists in the pane's folder, `gone.md` not.

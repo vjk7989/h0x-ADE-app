@@ -13,6 +13,7 @@
 - The Windows 98 start screen goes away if you change the layout while it is starting.
 - The update note no longer covers buttons: it waits while a window is open and sits above the Commit button in Changes.
 - The Install and How to use buttons in Settings have their normal width, and the Profile page fits a small window at large zoom.
+- Pointing at a web link now shows its address.
 
 ## [0.1.53] - 2026-12-28
 

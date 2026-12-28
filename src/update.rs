@@ -1182,8 +1182,8 @@ fn download_update(root: &Path, releases: &str, manifest: &serde_json::Value) ->
 }
 
 /// What a download needs on its volume when the release doesn't say how big it is. The packed
-/// app is a few hundred MB at most, and it exists three times at once: the tarball, the sealed
-/// copy of its checked bytes, and the unpacked app; 600 MB covers that with room to spare.
+/// app is a few hundred MB at most, and the tarball and the unpacked app are on disk
+/// at once; 600 MB covers that with room to spare.
 const SPACE_FLOOR: u64 = 600 * 1024 * 1024;
 
 /// Free bytes for this user on the volume holding `dir` (an existing folder); None if unknown.
@@ -1257,11 +1257,8 @@ fn unpack(url: &str, sha: &str, work: &Path) -> Result<PathBuf, String> {
     if sha256(&bytes) != sha.to_ascii_lowercase() {
         return Err("the download is damaged (checksum mismatch)".into());
     }
-    let home = crate::mods::ensure_app_dir().map_err(|e| format!("{}: {e}", crate::mods::app_dir().display()))?;
-    let (sealed_dir, sealed) = seal(&home, &bytes, "app.tar.gz")?;
-    let extracted = run(crate::spawn::command(system("tar")).arg("-xzf").arg(&sealed).arg("-C").arg(work));
-    let _ = std::fs::remove_dir_all(&sealed_dir);
-    extracted?;
+    // The checked bytes themselves go to tar, not a file it would open again.
+    run_fed(crate::spawn::command(system("tar")).arg("-xzf").arg("-").arg("-C").arg(work), &bytes)?;
     let app = work.join(PACKED);
     if cfg!(target_os = "macos") {
         // Authority is absent at -dv, even for a Developer ID release.
@@ -1343,6 +1340,27 @@ fn run(cmd: &mut Command) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{:?}: {}", cmd.get_program(), String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// `run`, with `input` as the program's standard input.
+fn run_fed(cmd: &mut Command, input: &[u8]) -> Result<(), String> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    let mut stdin = child.stdin.take();
+    // Written beside the wait, so a program that says a lot cannot block the writer.
+    let (fed, out) = std::thread::scope(|s| {
+        let fed = s.spawn(move || stdin.as_mut().map_or(Ok(()), |pipe| std::io::Write::write_all(pipe, input)));
+        let out = child.wait_with_output();
+        (fed.join(), out)
+    });
+    let out = out.map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    if !out.status.success() {
+        return Err(format!("{:?}: {}", cmd.get_program(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    // tar stops reading at the archive's end: a pipe it closed early is no fault of a run that succeeded.
+    match fed {
+        Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(format!("{:?}: {e}", cmd.get_program())),
+        _ => Ok(()),
     }
 }
 
@@ -3932,6 +3950,149 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         std::fs::write(&not_dir, b"").unwrap();
         assert!(seal(&not_dir, b"x", "x").is_err());
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// `run_fed` on a thread of its own, so one that never ends fails the test.
+    fn fed_in_time(mut cmd: Command, input: Vec<u8>) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(run_fed(&mut cmd, &input)));
+        rx.recv_timeout(Duration::from_secs(60)).expect("the program and its input end")
+    }
+
+    /// 4 MB that do not compress, far more than a pipe holds; each `seed` (not 0) gives others.
+    fn noise(mut seed: u64) -> Vec<u8> {
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()
+        };
+        (0..512 * 1024).flat_map(|_| next()).collect()
+    }
+
+    /// A release archive (built in `dir`) whose only file, `data`, holds `body`.
+    fn packed(dir: &Path, body: &[u8]) -> Vec<u8> {
+        std::fs::create_dir_all(dir.join(PACKED)).unwrap();
+        std::fs::write(dir.join(PACKED).join("data"), body).unwrap();
+        let archive = dir.join("packed.tar.gz");
+        run(crate::spawn::command(system("tar")).arg("-czf").arg(&archive).arg("-C").arg(dir).arg(PACKED)).unwrap();
+        std::fs::read(&archive).unwrap()
+    }
+
+    #[test]
+    fn a_program_gets_its_whole_input_and_its_failure_is_told_in_its_own_words() {
+        let name = if cfg!(windows) { "cmd" } else { "sh" };
+        let shell = |script: &str| {
+            let flags: &[&str] = if cfg!(windows) { &["/D", "/C"] } else { &["-c"] };
+            let mut cmd = crate::spawn::command(name);
+            cmd.args(flags).arg(script);
+            cmd
+        };
+        // It ends well without reading: no fault, however much was left.
+        assert_eq!(fed_in_time(shell("exit 0"), noise(1)), Ok(()));
+        // It fails without reading: what it said, not the closed pipe.
+        for input in [Vec::new(), noise(1)] {
+            assert_eq!(fed_in_time(shell("echo no room 1>&2 & exit 3"), input), Err(format!("{name:?}: no room")));
+        }
+        // It reads to the end: the end comes, for no input too.
+        for input in [Vec::new(), b"one line\n".to_vec()] {
+            assert_eq!(fed_in_time(shell(if cfg!(windows) { "sort >nul" } else { "cat >/dev/null" }), input), Ok(()));
+        }
+        // It says more than a pipe holds before it reads.
+        #[cfg(unix)]
+        assert_eq!(fed_in_time(shell("head -c 300000 /dev/zero >&2; [ $(wc -c) -eq 4194304 ]"), noise(1)), Ok(()));
+        let err = fed_in_time(crate::spawn::command("h0x-no-such-program"), noise(1)).unwrap_err();
+        assert!(err.starts_with("\"h0x-no-such-program\": "), "{err}");
+    }
+
+    #[test]
+    fn an_archive_given_to_tar_unpacks_or_fails_as_its_file_does() {
+        let dir = std::env::temp_dir().join(format!("h0x-ade fed {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let body = noise(1);
+        let good = packed(&dir.join("source"), &body);
+        assert!(good.len() > 4 * MB as usize, "more than a pipe holds");
+        // Zeros after the end: tar may stop before it read them all.
+        let padded = [good.as_slice(), &vec![0; 4 * MB as usize]].concat();
+        for (name, bytes, unpacks) in [
+            ("good", good.clone(), Some(true)),
+            ("padded", padded, None),
+            ("half", good[..good.len() / 2].to_vec(), Some(false)),
+            ("noise", noise(2), Some(false)),
+            ("one byte", vec![0x1f], Some(false)),
+            // Not every tar minds an empty archive.
+            ("empty", Vec::new(), None),
+        ] {
+            let tar = |from: &Path, to: &str| {
+                let to = dir.join(name).join(to);
+                std::fs::create_dir_all(&to).unwrap();
+                let mut cmd = crate::spawn::command(system("tar"));
+                cmd.arg("-xzf").arg(from).arg("-C").arg(&to);
+                (cmd, to.join(PACKED).join("data"))
+            };
+            let file = dir.join("archive");
+            std::fs::write(&file, &bytes).unwrap();
+            let want = run(&mut tar(&file, "file").0);
+            let (cmd, data) = tar(Path::new("-"), "fed");
+            let got = fed_in_time(cmd, bytes);
+            assert_eq!(got.is_ok(), want.is_ok(), "{name}: {got:?}, from its file {want:?}");
+            assert!(unpacks.is_none_or(|unpacks| got.is_ok() == unpacks), "{name}: {got:?}");
+            if let Err(err) = got {
+                let program = format!("{:?}: ", system("tar"));
+                assert!(err.len() > program.len() && err.starts_with(&program), "{name}: {err}");
+            } else if name != "empty" {
+                assert!(std::fs::read(data).unwrap() == body, "{name}: every byte");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Not on a Mac: there `unpack` also signs the app, which has to be a real bundle.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_update_is_unpacked_from_the_checked_bytes_whatever_the_file_holds_by_then() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("h0x-ade-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let checked = packed(&dir.join("checked"), b"checked");
+        let other = packed(&dir.join("other"), b"other");
+        let broken = b"no archive".to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (served, tarball, swap) = ([checked.clone(), broken.clone()], work.join("app.tar.gz"), other.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                // The signature is asked for once the file is written and read: now the file changes.
+                let (status, body) = if request.contains(".minisig ") {
+                    std::fs::write(&tarball, &swap).unwrap();
+                    ("404 Not Found", b"".as_slice())
+                } else {
+                    ("200 OK", served[usize::from(request.contains("/broken "))].as_slice())
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+            }
+        });
+        let app = unpack(&format!("{base}/checked"), &sha256(&checked), &work).unwrap();
+        assert_eq!(app, work.join(PACKED));
+        assert_eq!(std::fs::read(app.join("data")).unwrap(), b"checked");
+        assert!(std::fs::read(work.join("app.tar.gz")).unwrap() == other, "the file did change");
+        std::fs::remove_dir_all(&app).unwrap();
+        // The wrong checksum, and a checked download that is no archive: nothing is unpacked, though the file holds one by then.
+        assert_eq!(unpack(&format!("{base}/checked"), &sha256(&other), &work), Err("the download is damaged (checksum mismatch)".into()));
+        let err = unpack(&format!("{base}/broken"), &sha256(&broken), &work).unwrap_err();
+        assert!(err.starts_with(&format!("{:?}: ", system("tar"))), "{err}");
+        assert!(!app.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

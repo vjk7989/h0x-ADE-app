@@ -200,6 +200,11 @@ fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
     if let Some(p) = preset(name) {
         return Ok((p.clone(), BTreeMap::new()));
     }
+    let unknown = || format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", "));
+    // Only a plain file name goes into a path.
+    if name.contains(['/', '\\', ':']) || name.contains("..") {
+        return Err(unknown());
+    }
     let path = theme_path(name);
     // A shipped theme is always there: its file is installed at start, and until then (or if
     // it was deleted) the copy built into the app stands in.
@@ -208,7 +213,7 @@ fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            shipped().ok_or_else(|| format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", ")))?
+            shipped().ok_or_else(unknown)?
         }
         Err(e) => return Err(format!("themes/{name}.json: cannot read it: {e}")),
     };
@@ -2464,6 +2469,36 @@ mod tests {
         let person: Person = serde_json::from_str(r#"{"theme":"voltage"}"#).unwrap();
         let s = Settings::compose(&person, &crate::layout::Look::default(), true);
         assert!(s.problems().iter().any(|p| p.contains("voltage")), "{:?}", s.problems());
+    }
+
+    #[test]
+    fn a_theme_name_with_a_path_in_it_is_an_unknown_theme() {
+        if !in_own_theme_home("a_theme_name_with_a_path_in_it_is_an_unknown_theme") {
+            return;
+        }
+        let home = crate::mods::app_dir();
+        let themes = home.join("themes");
+        std::fs::create_dir_all(themes.join("sub")).unwrap();
+        let text = THEMES.iter().find(|(n, _)| *n == "sodium").unwrap().1.replacen("\"#000000\"", "\"#010203\"", 1);
+        // Good theme files everywhere the names below could lead to.
+        for file in ["mine", "my theme.v2", "th\u{e9}me-\u{65e5}", ".dot", "a..b", "..", "sub/x", "../outside"] {
+            std::fs::write(themes.join(format!("{file}.json")), &text).unwrap();
+        }
+        for name in ["mine", "my theme.v2", "th\u{e9}me-\u{65e5}", ".dot"] {
+            assert_eq!(palette(name).unwrap_or_else(|e| panic!("{e}")).0.background, 0x010203, "{name}");
+        }
+        assert!(palette("sodium").is_ok() && palette(PRESETS[0]).is_ok());
+        let absolute = home.join("outside").to_str().unwrap().to_owned();
+        for name in [
+            absolute.as_str(), "../outside", r"..\outside", "sub/x", r"sub\x", "./mine", r".\mine", "mine/", "/mine", r"\mine", "sub/../mine", "a..b", "..",
+            "C:mine", r"C:\mine", r"\\server\share\mine", "mine:stream", ":", "/", r"\",
+        ] {
+            let err = palette(name).err().unwrap_or_else(|| panic!("{name}: loaded"));
+            assert!(err.starts_with(&format!("theme {name:?} is not one of ")), "{name}: {err}");
+        }
+        // The list of themes holds the names that load.
+        let listed: Vec<String> = self::themes().into_iter().map(|(n, _)| n).collect();
+        assert!(listed.iter().any(|n| n == "mine") && !listed.iter().any(|n| n.contains("..")), "{listed:?}");
     }
 
     #[test]

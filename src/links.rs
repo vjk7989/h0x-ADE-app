@@ -362,13 +362,14 @@ pub(crate) fn network(path: &Path) -> bool {
     unc_or_nt
 }
 
+/// Invisible and bidi format characters: they disguise where a link goes.
+pub(crate) fn hidden(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+}
+
 /// Only web and mail links reach the system opener: any other scheme can name
 /// a local program or a protocol handler that starts one.
 fn web_or_mail(url: &str) -> bool {
-    // Invisible and bidi format characters disguise where a link goes.
-    let hidden = |c: char| {
-        matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-    };
     // Explorer splits its argument on commas; a properly encoded URL carries
     // these only percent-encoded.
     let unencoded = |c: char| matches!(c, ',' | '"' | '\\' | '`');
@@ -1168,7 +1169,10 @@ mod tests {
     #[test]
     fn links_with_invisible_or_bidi_characters_never_reach_the_opener() {
         assert!(web_or_mail("https://a.com/gpj.exe"));
-        for c in ['\u{200B}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202E}', '\u{2060}', '\u{2064}', '\u{2066}', '\u{2069}', '\u{FEFF}'] {
+        for c in [
+            '\u{00AD}', '\u{034F}', '\u{061C}', '\u{180E}', '\u{200B}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202E}', '\u{2060}', '\u{2064}', '\u{2065}', '\u{2066}', '\u{2069}', '\u{206A}', '\u{206F}', '\u{FEFF}',
+            '\u{E0000}', '\u{E0001}', '\u{E007F}',
+        ] {
             for url in [format!("https://a.com/{c}gpj.exe"), format!("{c}https://a.com/"), format!("mailto:a{c}@b.c")] {
                 assert!(!web_or_mail(&url), "{url:?}");
                 assert_eq!(opener_args(&Target::Url(url.clone())), None, "{url:?}");
@@ -1177,7 +1181,10 @@ mod tests {
         assert!(!web_or_mail("https://a.com/\u{202E}gpj.exe"));
         assert!(!web_or_mail("https://a\u{200B}.com/"));
         // Just outside the refused ranges.
-        for c in ['\u{200A}', '\u{2010}', '\u{2027}', '\u{202F}', '\u{2065}', '\u{206A}', '\u{FEFE}'] {
+        for c in [
+            '\u{00AC}', '\u{00AE}', '\u{034E}', '\u{0350}', '\u{061B}', '\u{061D}', '\u{180D}', '\u{180F}', '\u{200A}', '\u{2010}', '\u{2027}', '\u{202F}', '\u{205F}', '\u{2070}', '\u{FEFE}',
+            '\u{FF00}', '\u{DFFFF}', '\u{E0080}',
+        ] {
             let url = format!("https://a.com/{c}");
             assert_eq!(web_or_mail(&url), !c.is_whitespace() && !c.is_control(), "{url:?}");
         }

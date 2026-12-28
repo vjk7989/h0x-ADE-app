@@ -20,6 +20,10 @@ fn socket() -> PathBuf {
 /// Serves the socket for this window. A live socket means another window owns this home.
 pub fn listen(tx: async_channel::Sender<Request>) {
     let path = socket();
+    // The folder is this user's alone before the socket is made in it.
+    if let Err(e) = private_home() {
+        return tracing::warn!("cannot serve {}: {e}", path.display());
+    }
     if UnixStream::connect(&path).is_ok() {
         tracing::warn!("another Hyper-0x ADE is serving {}; `h0x-ade do` goes there", path.display());
         return;
@@ -55,6 +59,20 @@ pub fn listen(tx: async_channel::Sender<Request>) {
             });
         }
     });
+}
+
+/// The app folder, made or narrowed to 0700; on Unix an error unless it is this user's.
+fn private_home() -> std::io::Result<()> {
+    let _dir = mods::ensure_app_dir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        if std::fs::metadata(&_dir)?.uid() != unsafe { libc::getuid() } {
+            return Err(std::io::Error::other("the app folder belongs to another user"));
+        }
+    }
+    Ok(())
 }
 
 /// One of the `MAX_CONNECTIONS` places; freed when dropped, even by a panic.
@@ -490,6 +508,67 @@ mod tests {
         client.write_all(b"{}\n").unwrap();
         assert_eq!(read_request_within(&server, Duration::from_millis(500)).unwrap(), "{}\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In a child process with its own app home: `listen` reads `H0X_ADE_HOME`.
+    #[test]
+    fn the_window_is_served_from_a_private_folder_of_this_user() {
+        const CHILD: &str = "H0X_TEST_CONTROL_OWN_HOME";
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = std::env::temp_dir().join(format!("h0x-listen-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "control::tests::the_window_is_served_from_a_private_folder_of_this_user", "--nocapture", "--test-threads=1"])
+                .env(CHILD, &root)
+                .env("H0X_ADE_HOME", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        };
+        let (tx, _rx) = async_channel::unbounded();
+        // The folder is missing (with its parent), private, or open to others.
+        for (name, made) in [("new/home", None), ("private", Some(0o700)), ("open", Some(0o755)), ("wide", Some(0o777))] {
+            let home = root.join(name);
+            if let Some(_mode) = made {
+                std::fs::create_dir(&home).unwrap();
+                #[cfg(unix)]
+                std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(_mode)).unwrap();
+            }
+            // SAFETY: the child runs this test alone, and the socket threads read no variables.
+            unsafe { std::env::set_var("H0X_ADE_HOME", &home) };
+            listen(tx.clone());
+            assert!(UnixStream::connect(socket()).is_ok(), "{name}: served");
+            #[cfg(unix)]
+            {
+                let mode = |path: &std::path::Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777;
+                assert_eq!((mode(&home), mode(&socket())), (0o700, 0o600), "{name}");
+            }
+        }
+        // A file where the folder should be: an error, nothing is served and the file stays.
+        let file = root.join("file");
+        std::fs::write(&file, "mine").unwrap();
+        // SAFETY: as above.
+        unsafe { std::env::set_var("H0X_ADE_HOME", &file) };
+        assert!(private_home().is_err());
+        listen(tx.clone());
+        assert!(UnixStream::connect(socket()).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        // /tmp is root's, and anyone may make a file in it.
+        #[cfg(unix)]
+        {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/tmp").unwrap()) != unsafe { libc::getuid() } {
+                // SAFETY: as above.
+                unsafe { std::env::set_var("H0X_ADE_HOME", "/tmp") };
+                assert_eq!(private_home().unwrap_err().to_string(), "the app folder belongs to another user");
+                listen(tx);
+                assert!(!socket().exists(), "no socket in another user's folder");
+            }
+        }
     }
 
     #[test]
