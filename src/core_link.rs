@@ -182,6 +182,7 @@ impl EventLines {
             }
             "status" => set(&["status", "records", "reported"]),
             "turn" => set(&["turn"]),
+            "report" => set(&["last_report"]),
             "title" => set(&["title"]),
             "labels" => set(&["labels"]),
             "keep" => set(&["keep"]),
@@ -856,6 +857,49 @@ mod tests {
         assert!(got.terminals && got.docs, "missed: everything again");
         assert_eq!(addresses(&lines), ["t9"]);
         assert!(lines.push(format!("{}\n", json!({"method": "event", "params": {"seq": 21, "type": "doc"}})).as_bytes()).docs);
+    }
+
+    #[test]
+    fn a_report_event_sets_the_last_report_at_once_and_nothing_else() {
+        let event = |seq: u64, t: Value, data: Value| {
+            format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "report", "terminal": t, "data": data}}))
+        };
+        let rec = |a: &str| json!({"address": a, "state": "live", "name": "docs", "title": "x", "labels": {"h0x.space": "sp1"}, "status": {"state": "idle"}, "turn": 2, "parent": "t9", "last_report": {"turn": 0, "text": "old"}});
+        let report = json!({"turn": 1, "text": "done \u{2713}\nnext"});
+        let good = json!({"last_report": report});
+        // Before the first listing there is nothing to change; the listing after it has all.
+        let mut early = EventLines::default();
+        assert!(!early.push(event(1, json!("t1"), good.clone()).as_bytes()).terminals);
+        assert_eq!(early.live(), json!({"terminals": []}));
+
+        let before = json!({"terminals": [rec("t1"), rec("m/t1")]});
+        for (at, address) in ["t1", "m/t1"].into_iter().enumerate() {
+            let mut lines = EventLines::new(&json!({"seq": 5, "terminals": before["terminals"]}));
+            for (what, line) in [
+                ("not newer than the listing", event(5, json!(address), good.clone())),
+                ("an unknown terminal", event(6, json!("t7"), good.clone())),
+                ("the same number on an unknown machine", event(7, json!("n/t1"), good.clone())),
+                ("no terminal", event(8, Value::Null, good.clone())),
+                ("no address", event(9, json!(1), good.clone())),
+                ("not JSON", "{\"method\":\"event\",\"params\":{\"type\":\"report\"\n".to_owned()),
+            ] {
+                assert!(!lines.push(line.as_bytes()).terminals, "{what}");
+                assert_eq!(lines.live(), before, "{what}");
+            }
+            let mut want = before.clone();
+            want["terminals"][at]["last_report"] = report.clone();
+            let got = lines.push(event(10, json!(address), good.clone()).as_bytes());
+            assert!(got.terminals && !got.docs, "{address}");
+            assert_eq!(lines.live(), want, "{address}: every other field and terminal as it was");
+            // Data that isn't what the core sends names no finished turn, and harms nothing else.
+            for (seq, data) in [json!({}), Value::Null, json!("done"), json!([]), json!({"last_report": 1})].into_iter().enumerate() {
+                lines.push(event(11 + seq as u64, json!(address), data.clone()).as_bytes());
+                let mut live = lines.live();
+                assert!(live["terminals"][at]["last_report"]["turn"].is_null(), "{data}");
+                live["terminals"][at]["last_report"] = report.clone();
+                assert_eq!(live, want, "{data}");
+            }
+        }
     }
 
     #[test]

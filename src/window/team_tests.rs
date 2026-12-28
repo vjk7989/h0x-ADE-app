@@ -1175,6 +1175,36 @@ fn team_task_done(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
+fn a_childs_pane_closes_10_seconds_after_the_report_event_alone() {
+    in_own_process("team_report_event");
+}
+
+/// The turn has ended; the core then sends the report as an event, with no new listing.
+#[gpui::test]
+fn team_report_event(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_report_event") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let mut late = team_done("t2", Some("t1"));
+    late["last_report"] = json!({"turn": 0});
+    let mut lines = crate::core_link::EventLines::new(&json!({"seq": 1, "terminals": [team_rec("t1", None), late]}));
+    let list = |lines: &crate::core_link::EventLines, cx: &mut gpui::VisualTestContext| {
+        team_list(&view, &team, lines.live()["terminals"].as_array().unwrap(), cx);
+    };
+    list(&lines, cx);
+    team_ticks(&view, 2, cx);
+    for _ in 0..2 { team_pass(&view, 60, cx); }
+    assert_eq!(team_shown(&view, cx), ["t2"], "not reported yet");
+    let event = json!({"method": "event", "params": {"seq": 2, "type": "report", "terminal": "t2", "data": {"last_report": {"turn": 1, "text": "done"}}}});
+    assert!(lines.push(format!("{event}\n").as_bytes()).terminals, "the window lists again");
+    list(&lines, cx);
+    team_pass(&view, 9, cx);
+    assert_eq!(team_shown(&view, cx), ["t2"], "9 s after the event");
+    team_pass(&view, 1, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"], "10 s after the event");
+}
+
+#[test]
 fn only_a_done_and_reported_task_with_nothing_running_below_it_closes_the_pane() {
     in_own_process("team_task_states");
 }
