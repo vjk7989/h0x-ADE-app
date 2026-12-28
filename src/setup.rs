@@ -604,6 +604,11 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
     };
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
     cx.open_window(options, |window, cx| {
+        // macOS does not quit with the last window, and nothing else would end the app.
+        window.on_window_should_close(cx, |_, cx| {
+            cx.quit();
+            true
+        });
         cx.new(|cx| {
             let mut setup = Setup { need, state: State::Ready, requests: Some(requests), icon };
             setup.update_ours(window, cx);
