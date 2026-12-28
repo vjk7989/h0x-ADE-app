@@ -1699,9 +1699,13 @@ fn image_file(item: &ClipboardItem) -> Option<std::path::PathBuf> {
 fn private_dir(parent: &std::path::Path) -> Option<std::path::PathBuf> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let dir = parent.join(format!("h0x-paste-{}-{stamp}", std::process::id()));
-    let mut make = std::fs::DirBuilder::new();
+    let make = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    let make = {
+        let mut make = make;
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        make
+    };
     make.create(&dir).ok()?;
     Some(dir)
 }
