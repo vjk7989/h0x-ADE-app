@@ -3223,7 +3223,7 @@ impl Focusable for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{LinkTarget, ScrollTarget, hint_text, pages_to_lines, scroll_target};
+    use super::{LinkTarget, ScrollTarget, hint_text, pages_to_lines, scroll_target, shown_address};
     use serde_json::{Value, json};
 
     #[test]
