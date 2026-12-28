@@ -11,21 +11,18 @@ import { Buffer } from "buffer";
 import path from "path";
 import { URL } from "url";
 import { deflateSync, inflateSync } from "zlib";
-import { createHash } from "crypto";
 
 export default class Probe extends View {
   render(cx) {
     const input = Buffer.from("shell", "utf8");
     const compressed = deflateSync(input);
     const inflated = inflateSync(compressed).toString("utf8");
-    const digest = createHash("sha256").update(input).digest("hex");
     const url = new URL("https://example.com/a?b=1");
     return v_flex().child([
       input.toString("hex"),
       path.join("a", "b"),
       url.hostname,
       inflated,
-      digest,
     ].join("|"));
   }
 }
@@ -60,8 +57,7 @@ fn llrt_pure_modules_execute_inside_the_shell_runtime(cx: &mut TestAppContext) {
     });
     let joined_path = format!("a{}b", std::path::MAIN_SEPARATOR);
     let expected = format!(
-        "7368656c6c|{joined_path}|example.com|shell|\
-         ce635c4eabff5e4f56dba8fb1e39ca235530aa2b6b18533eef1af3862016c577"
+        "7368656c6c|{joined_path}|example.com|shell"
     );
     assert!(
         rendered.contains(&expected),
@@ -79,6 +75,24 @@ fn node_prefixed_modules_are_not_part_of_the_shell_contract() {
         )
         .expect_err("the shell must not advertise Node.js module names");
     assert!(error.to_string().contains("node:buffer"), "{error:#}");
+}
+
+#[test]
+fn the_removed_crypto_module_is_refused_with_a_reason() {
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    for name in ["crypto", "node:crypto"] {
+        let error = runtime
+            .load_source(
+                "crypto.js",
+                &format!(r#"import crypto from "{name}"; export default crypto;"#),
+            )
+            .expect_err("mods have no crypto module");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(name) && message.contains("the crypto module was removed"),
+            "{message}"
+        );
+    }
 }
 
 #[test]

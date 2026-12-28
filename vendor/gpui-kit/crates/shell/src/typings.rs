@@ -12,7 +12,7 @@
 //!
 //! The declarations include `"gpui-kit"` for GPUI's own
 //! elements and what this runtime adds, `"gpui-base"` for gpui-base's layout
-//! helpers, components and theme, and `"gpui-fps"` for its performance overlay.
+//! helpers, components and theme.
 //! `"gpui"` is a compatibility alias for `"gpui-kit"`.
 //!
 //! That is a contract about provenance rather than a filing convenience. An
@@ -343,10 +343,6 @@ pub(crate) fn declarations_with_components(components: &crate::FrozenComponentRe
     out.push_str("declare module \"gpui-shell\" {\n");
     out.push_str(&shell_types());
     out.push_str("}\n\n");
-    out.push_str("declare module \"gpui-fps\" {\n");
-    out.push_str(FPS_IMPORTS);
-    out.push_str(FPS);
-    out.push_str("}\n");
     out.push_str(STANDARD_RUNTIME);
     out.push_str(&host_modules());
     out.push_str(WINDOW_GLOBAL);
@@ -619,13 +615,12 @@ fn directories_importing_builtins(root: &Path) -> Vec<PathBuf> {
 
 /// The specifiers one `gpui-kit.d.ts` declares. A script importing any of them
 /// wants the file beside it.
-const BUILTIN_SPECIFIERS: [&str; 6] = [
+const BUILTIN_SPECIFIERS: [&str; 5] = [
     "gpui-kit",
     "gpui",
     "gpui-base",
     crate::DEFAULT_COMPONENT_MODULE,
     "gpui-shell",
-    "gpui-fps",
 ];
 
 /// Whether a script imports one of the built-in modules.
@@ -902,7 +897,6 @@ const PREAMBLE: &str = "\
 //                the style surface, the window, storage, scheduling.
 //   \"gpui\"       Compatibility alias for \"gpui-kit\".
 //   \"gpui-base\"  gpui-base's layout helpers, components and theme.
-//   \"gpui-fps\"   gpui-fps's performance overlay.
 //
 // Except for the explicit \"gpui\" compatibility alias, a name belongs to
 // exactly one module and is not re-exported for convenience.
@@ -1847,17 +1841,14 @@ const ELEMENT_METHODS: &str = r#"    /**
      */
     overlay_closable<Self extends Element>(this: Self, value: boolean): Self;
     /**
-     * Which corner of a `Popover` or `HoverCard` is pinned to its trigger, or
-     * where an `fps_monitor()` is pinned inside its relative parent. Omitted,
-     * each keeps its own default: `Popover` is `top_left`, `HoverCard` is
-     * `top_center`, and `fps_monitor()` is `top_right`.
+     * Which corner of a `Popover` or `HoverCard` is pinned to its trigger.
+     * Omitted, each keeps its own default: `Popover` is `top_left` and
+     * `HoverCard` is `top_center`.
      *
      * The surface is clamped into the window either way, so an anchor near an
      * edge is a preference rather than a promise.
      */
     anchor<Self extends Element>(this: Self, value: Anchor): Self;
-    /** Frame budget, in milliseconds, used by an fps_monitor's FRAME grading. */
-    frame_budget<Self extends Element>(this: Self, milliseconds: number): Self;
     /** Which pointer button opens a `Popover`. Default `left`. */
     mouse_button<Self extends Element>(this: Self, value: MouseButton): Self;
     /**
@@ -3674,45 +3665,6 @@ const BASE_IMPORTS: &str = r#"  import {
 
 "#;
 
-/// The `gpui-fps` performance overlay: the element form, and the HUD the
-/// window root draws on a script's behalf.
-const FPS: &str = r#"  /**
-   * The native `gpui-fps` performance HUD, shared once per window and pinned
-   * to the top-right by default. Its parent must be `relative()`.
-   *
-   * Prefer `show_fps_monitor()`: a HUD placed inside the script's own tree is
-   * rebuilt with it, and what the tree does then counts against the reading.
-   */
-  export function fps_monitor(): NativeElement;
-
-  /** Where the root-owned HUD sits and how it behaves. Every key is optional. */
-  export interface FpsMonitorOptions {
-    /** Corner or edge of the window. Default `top_right`. */
-    anchor?: Anchor;
-    /** Frame budget in milliseconds, for the FRAME grading and the chart's scale. */
-    frame_budget?: number;
-  }
-
-  /**
-   * Draws the performance HUD over the whole window, above every overlay,
-   * until `hide_fps_monitor()`. The window root owns it: the script says
-   * whether and where, and nothing the script renders can move it, rebuild
-   * it, or count against it. Calling it again moves or reconfigures the HUD
-   * that is already up; the monitor behind it keeps its history across a hide
-   * and a show. Needs a live host call: `init()`, an event handler or a task.
-   */
-  export function show_fps_monitor(options?: FpsMonitorOptions): void;
-  /** Takes the HUD down. `true` if one was up. */
-  export function hide_fps_monitor(): boolean;
-  /** Whether the root-owned HUD is up. */
-  export function fps_monitor_visible(): boolean;
-"#;
-
-/// What `gpui-fps`'s declarations borrow from `"gpui-kit"`.
-const FPS_IMPORTS: &str = r#"  import { Anchor, Element, NativeElement } from "gpui-kit";
-
-"#;
-
 const CAPABILITIES: &str = r#"
   /** Key-value storage that survives a restart. Persisted on every write. */
   /**
@@ -3778,13 +3730,6 @@ declare module "path" {
 declare module "url" {
   export const URL: typeof globalThis.URL;
   export const URLSearchParams: typeof globalThis.URLSearchParams;
-}
-declare module "crypto" {
-  export interface Hash { update(data: string | Uint8Array): Hash; digest(encoding?: string): string | import("buffer").Buffer; }
-  export function createHash(algorithm: string): Hash;
-  export function randomBytes(size: number): import("buffer").Buffer;
-  export function randomUUID(): string;
-  export const webcrypto: Crypto;
 }
 declare module "zlib" {
   export function deflateSync(data: string | Uint8Array): import("buffer").Buffer;
@@ -4075,7 +4020,6 @@ mod tests {
         "default_open",
         "overlay_closable",
         "anchor",
-        "frame_budget",
         "mouse_button",
         "open_delay",
         "close_delay",
@@ -4441,7 +4385,6 @@ mod tests {
                 "`{name}` is also declared in gpui-base"
             );
         }
-        assert!(module("gpui-fps").contains("export function fps_monitor(): NativeElement;"));
 
         // The dependency runs upward only: a layer names what it borrows from
         // `"gpui-kit"`, and `"gpui-kit"` imports nothing back.
@@ -4466,7 +4409,6 @@ mod tests {
             ("gpui-kit", exports::GPUI),
             ("gpui-base", exports::GPUI_BASE),
             ("gpui-shell", exports::GPUI_SHELL),
-            ("gpui-fps", exports::GPUI_FPS),
         ] {
             let start = declarations
                 .find(&format!("declare module \"{specifier}\" {{"))
@@ -4528,7 +4470,6 @@ mod tests {
             "buffer",
             "path",
             "url",
-            "crypto",
             "zlib",
             "console",
             "process",

@@ -44,17 +44,6 @@ export default class Toggle extends View {
 
 const ENTRY: &str = "toggle.js";
 
-const FPS_MONITOR: &str = r#"
-import { View, div } from "gpui-kit";
-import { fps_monitor } from "gpui-fps";
-
-export default class Monitor extends View {
-  render() {
-    return div().relative().size_full().child(fps_monitor());
-  }
-}
-"#;
-
 const PATH: &str = r##"
 import { div, View, PathBuilder, Background } from "gpui-kit";
 
@@ -251,24 +240,6 @@ fn shell_root_reuses_a_clean_views_materialized_subtree(cx: &mut TestAppContext)
         refreshed.materializations(),
         1,
         "refreshing the script view must invalidate and replace the cached subtree once"
-    );
-}
-
-#[gpui::test]
-fn shell_fps_monitor_never_requests_a_frame(cx: &mut TestAppContext) {
-    let (_runtime, mut context, view) = script_view(cx, FPS_MONITOR);
-    context.update(|window, cx| {
-        window.replace_root(cx, |window, cx| {
-            crate::root::ShellRoot::new(view.clone().into(), window, cx)
-        })
-    });
-
-    context.update(|window, cx| window.draw(cx).clear(cx));
-    let requested = context.update(|window, cx| window.simulate_next_frame(cx));
-
-    assert_eq!(
-        requested, 0,
-        "a HUD that asked for frames would be reporting a cost it was causing:          one dirty view redraws the whole window"
     );
 }
 

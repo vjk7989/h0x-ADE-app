@@ -171,7 +171,6 @@ Each module carries what its own crate provides:
 ```js
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, Button, Link, Checkbox, Switch } from "gpui-base";
-import { fps_monitor } from "gpui-fps";
 ```
 
 | API | Form | Description |
@@ -180,7 +179,6 @@ import { fps_monitor } from "gpui-fps";
 | `h_flex()` / `v_flex()` | function | A row / column flex element |
 | `value` | function | A text element |
 | `svg(path)` / `image(path)` | functions | A theme-tinted vector icon / full-colour application asset |
-| `fps_monitor()` | function | The native `gpui-fps` performance HUD; passive by default, with `.continuous(true)` for a sustained-frame test |
 | `Button.new(id)` | type | A base `Button`: activation, focus, disabled and selected state, no styling |
 | `Link.new(id)` | type | A base external link; pair it with `.href("https://…")` |
 | `Checkbox.new(id)` / `Switch.new(id)` | type | A base controlled toggle, no styling |
@@ -488,9 +486,8 @@ cargo run -p gpui-shell -- types path/to/app     # writes them and nothing else
 ```
 
 One file, built-in modules for each runtime layer: `"gpui-kit"` for GPUI's own elements and what the runtime
-adds, `"gpui-base"` for gpui-base's layout helpers, components and theme, and
-`"gpui-fps"` for its performance overlay. `"gpui"` is a compatibility alias for
-`"gpui-kit"`, so `import { div } from "gpui"` uses the same binding.
+adds, and `"gpui-base"` for gpui-base's layout helpers, components and theme.
+`"gpui"` is a compatibility alias for `"gpui-kit"`, so `import { div } from "gpui"` uses the same binding.
 
 Add `gpui-kit.d.ts` to `.gitignore`; the file's own first line says so.
 

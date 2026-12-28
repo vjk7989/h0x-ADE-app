@@ -20,7 +20,7 @@ path = "src/bin/gpui-shell.rs"
 [features]
 # HyperOx: retained, description-only checks for embedded applications.
 render-test-support = []
-gpui-fast = ["dep:gpui-fast", "dep:gpui-fast-platform", "gpui-base/gpui-fast", "gpui-fps/gpui-fast"]
+gpui-fast = ["dep:gpui-fast", "dep:gpui-fast-platform", "gpui-base/gpui-fast"]
 default = ["quickjs"]
 # The scripting engine. See `src/engine/mod.rs` for the surface an engine has
 # to provide; QuickJS is the only implementation today, and the feature exists
@@ -39,7 +39,6 @@ gpui-fast = { workspace = true, optional = true }
 gpui_platform.workspace = true
 gpui-fast-platform = { workspace = true, optional = true }
 gpui-base = { workspace = true, features = ["inspector"] }
-gpui-fps.workspace = true
 
 # Keep the bindings, runtime, and LLRT compatibility facade on the same release.
 rquickjs = { package = "quickjs-jit", version = "0.14.1", git = "https://github.com/longbridge/quickjs-jit", rev = "de5d9bd16977b0d830a1328dfa4efd7feeed8b5e", features = [
@@ -49,7 +48,13 @@ rquickjs = { package = "quickjs-jit", version = "0.14.1", git = "https://github.
 ], optional = true }
 rquickjs-jit = { package = "quickjs-jit-runtime", version = "0.14.1", git = "https://github.com/longbridge/quickjs-jit", rev = "de5d9bd16977b0d830a1328dfa4efd7feeed8b5e", features = ["compiler"], optional = true }
 # The stdlib facade pins LLRT modules and shares our VM through rquickjs-compat.
-quickjs-jit-stdlib = { version = "0.14.1", git = "https://github.com/longbridge/quickjs-jit", rev = "de5d9bd16977b0d830a1328dfa4efd7feeed8b5e", optional = true }
+quickjs-jit-stdlib = { version = "0.14.1", git = "https://github.com/longbridge/quickjs-jit", rev = "de5d9bd16977b0d830a1328dfa4efd7feeed8b5e", default-features = false, features = [
+    # HyperOx: no `crypto` module for mods (ADR-199).
+    "buffer",
+    "path",
+    "url",
+    "zlib",
+], optional = true }
 # The date type `gpui_base::Date` is built from, for the calendar binding. Same
 # version as `gpui-base`'s, because the two exchange `NaiveDate` values.
 chrono = "0.4.38"

@@ -4945,45 +4945,6 @@ export default class Download extends View {
     draw(&mut context, &view);
 }
 
-#[gpui::test]
-fn fps_monitor_is_available_as_a_native_overlay(cx: &mut TestAppContext) {
-    cx.update(|cx| crate::init(cx));
-
-    let runtime = ShellRuntime::new_isolated().expect("runtime");
-    cx.update(|cx| runtime.set_global(cx));
-    let source = r#"
-import { View, div } from "gpui-kit";
-import { fps_monitor } from "gpui-fps";
-
-export default class Monitor extends View {
-  render(cx) {
-    return div().relative().size_full().child(
-      fps_monitor()
-        .anchor("bottom_left")
-        .frame_budget(8.33)
-    );
-  }
-}
-"#;
-    let view_type = runtime.load_source("fps-monitor.js", source).expect("load");
-    let window = cx.add_window(|_, _| Empty);
-    let mut context = VisualTestContext::from_window(*window.deref(), cx);
-    let object = context
-        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
-        .expect("instantiate");
-
-    let spec = context
-        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
-        .expect("render spec");
-    assert!(
-        spec.contains("FpsMonitor :anchor") && spec.contains(":frame_budget[Number(8.33)]"),
-        "the snapshot must retain the native monitor and its performance options: {spec}"
-    );
-
-    let view = context.update(|_, cx| cx.new(|_| ScriptView::new(runtime, object)));
-    draw(&mut context, &view);
-}
-
 /// `Radio` and `Toggle` are controlled in the same one-directional way, and
 /// asymmetrically: the radio reports only *becoming* chosen, while the toggle
 /// reports the value the script would otherwise flip itself. Both directions
@@ -6372,7 +6333,7 @@ fn an_unknown_built_in_module_names_the_ones_that_exist(cx: &mut TestAppContext)
     for expected in [
         "`gpui-kit`",
         "`gpui-base`",
-        "`gpui-fps`",
+        "`gpui-shell`",
         "different versions",
     ] {
         assert!(

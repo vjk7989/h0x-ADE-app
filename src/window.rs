@@ -9569,6 +9569,121 @@ export default class Probe extends View { render() { return div().child("probe")
         assert!(matches!(terminals.find("main").and_then(|n| n.content()), Some(super::Content::Context { .. })));
     }
 
+    /// The six formats whose decoders were removed, as small files the old app could tell apart
+    /// (the farbfeld, QOI, Radiance and TGA ones are complete 1x1 pictures).
+    fn removed_image_formats() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("ff", [&b"farbfeld"[..], &[0, 0, 0, 1, 0, 0, 0, 1], &[0xff; 8]].concat()),
+            ("qoi", [&b"qoif"[..], &[0, 0, 0, 1, 0, 0, 0, 1, 4, 0], &[0xfe, 1, 2, 3], &[0, 0, 0, 0, 0, 0, 0, 1]].concat()),
+            ("hdr", [&b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n"[..], &[128, 128, 128, 129]].concat()),
+            ("exr", [&[0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0][..], &[0; 64]].concat()),
+            ("dds", [&b"DDS "[..], &[124, 0, 0, 0], &[0; 128]].concat()),
+            ("tga", [&[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0][..], &[1, 2, 3]].concat()),
+        ]
+    }
+
+    #[gpui::test]
+    fn common_images_decode_and_the_six_removed_formats_are_neither_offered_nor_decoded(cx: &mut TestAppContext) {
+        use gpui::{ImgResourceLoader, Resource};
+        use image::ImageFormat;
+        let offered = gpui::Img::extensions();
+        assert_eq!(
+            offered,
+            ["avif", "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "bmp", "ico", "pbm", "pam", "ppm", "pgm", "svg"]
+        );
+        // The features are shared by every crate of the build, so a dependency can switch a decoder back on.
+        for ext in ["tga", "dds", "hdr", "exr", "ff", "qoi"] {
+            assert!(!ImageFormat::from_extension(ext).unwrap().reading_enabled(), "{ext} is decoded again");
+        }
+        let temp = if cfg!(target_os = "linux") { std::path::PathBuf::from("/var/tmp") } else { std::env::temp_dir() };
+        let dir = temp.join(format!("h0x-ade-image-formats-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut load = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let resource = Resource::Path(path.into());
+            cx.update(|cx| { cx.fetch_asset::<ImgResourceLoader>(&resource); });
+            cx.background_executor.run_until_parked();
+            cx.update(|cx| cx.cached_asset::<ImgResourceLoader>(&resource)).unwrap_or_else(|| panic!("{name} never finished"))
+        };
+
+        let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(3, 2, image::Rgba([200, 10, 10, 255])));
+        for (ext, format) in [
+            ("png", ImageFormat::Png), ("jpg", ImageFormat::Jpeg), ("gif", ImageFormat::Gif), ("webp", ImageFormat::WebP),
+            ("bmp", ImageFormat::Bmp), ("ico", ImageFormat::Ico), ("tiff", ImageFormat::Tiff), ("ppm", ImageFormat::Pnm),
+        ] {
+            assert!(offered.contains(&ext), "{ext}");
+            // JPEG and PPM have no alpha channel.
+            let source = if matches!(format, ImageFormat::Jpeg | ImageFormat::Pnm) { image::DynamicImage::ImageRgb8(picture.to_rgb8()) } else { picture.clone() };
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            source.write_to(&mut bytes, format).unwrap_or_else(|error| panic!("{ext}: {error}"));
+            let image = load(&format!("good.{ext}"), &bytes.into_inner()).unwrap_or_else(|error| panic!("{ext}: {error}"));
+            assert_eq!(image.size(0), size(gpui::DevicePixels(3), gpui::DevicePixels(2)), "{ext}");
+        }
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2"><rect width="3" height="2" fill="red"/></svg>"#;
+        assert!(load("good.svg", svg).is_ok());
+
+        for (ext, bytes) in removed_image_formats() {
+            let error = load(&format!("removed.{ext}"), &bytes).err().unwrap_or_else(|| panic!("{ext} was decoded"));
+            // TGA has no signature: it always fell through to the SVG reader.
+            if ext != "tga" {
+                let gpui::ImageCacheError::Other(cause) = &error else { panic!("{ext}: {error}") };
+                assert!(
+                    cause.chain().any(|cause| matches!(cause.downcast_ref::<image::ImageError>(), Some(image::ImageError::Unsupported(_)))),
+                    "{ext} must be refused as a format, not as a broken file: {cause:#}"
+                );
+            }
+            assert_eq!(crate::feedback::attach(&bytes), Err("That isn't an image Hyper-0x ADE can read.".to_owned()), "{ext}");
+        }
+        // The content decides, not the name; an empty or cut-off file is an error, not a crash.
+        assert!(load("empty.png", b"").is_err());
+        assert!(load("cut.png", b"\x89PNG\r\n\x1a\n").is_err());
+        assert!(load("renamed.png", &removed_image_formats()[0].1).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn an_image_in_a_removed_format_draws_the_fallback_and_leaves_its_neighbours_alone(cx: &mut TestAppContext) {
+        use gpui::{ImgResourceLoader, Resource, img};
+        struct Gallery { removed: Vec<Resource>, good: Resource }
+        impl Render for Gallery {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex()
+                    .children(self.removed.iter().enumerate().map(|(id, source)| {
+                        img(gpui::ImageSource::Resource(source.clone())).id(id).size_4()
+                            .with_fallback(move || div().size_4().debug_selector(move || format!("fallback-{id}")).into_any_element())
+                    }))
+                    // Mods and window backgrounds set no fallback: the space stays empty.
+                    .children(self.removed.iter().map(|source| img(gpui::ImageSource::Resource(source.clone())).size_4()))
+                    .child(
+                        img(gpui::ImageSource::Resource(self.good.clone())).size_4()
+                            .with_fallback(|| div().debug_selector(|| "good-fallback".to_owned()).into_any_element()),
+                    )
+            }
+        }
+        let temp = if cfg!(target_os = "linux") { std::path::PathBuf::from("/var/tmp") } else { std::env::temp_dir() };
+        let dir = temp.join(format!("h0x-ade-image-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let removed: Vec<Resource> = removed_image_formats().into_iter().map(|(ext, bytes)| {
+            let path = dir.join(format!("picture.{ext}"));
+            std::fs::write(&path, bytes).unwrap();
+            Resource::Path(path.into())
+        }).collect();
+        let good = dir.join("good.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).save(&good).unwrap();
+        let good = Resource::Path(good.into());
+        let (_, cx) = cx.add_window_view(|_, _| Gallery { removed, good: good.clone() });
+        cx.run_until_parked();
+        cx.update(|window, cx| { window.draw(cx).clear(cx); });
+        for selector in ["fallback-0", "fallback-1", "fallback-2", "fallback-3", "fallback-4", "fallback-5"] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        assert!(cx.debug_bounds("good-fallback").is_none());
+        let image = cx.update(|_, cx| cx.cached_asset::<ImgResourceLoader>(&good)).unwrap().unwrap();
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&image)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn background_images_stay_inside_the_app_home() {
         let tmp = std::env::temp_dir().join(format!("h0x-ade-bg-{}", std::process::id()));

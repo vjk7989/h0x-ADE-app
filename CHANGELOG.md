@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Mods can no longer import `crypto`. The mods' FPS overlay (`gpui-fps`) and six rare image formats (EXR, DDS, QOI, farbfeld, HDR, TGA) are gone too, so the app uses fewer third-party libraries.
+
 ## [0.1.53] - 2026-12-28
 
 Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.31, which asks before a remote answer goes to a program it does not know.

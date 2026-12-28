@@ -7,7 +7,7 @@
 //! not dependencies at all. Registering one directly would grant ambient
 //! filesystem, process or network authority — the thing [`crate::Capabilities`]
 //! exists to prevent — so Shell writes those five itself and depends only on
-//! the ones it actually serves: `buffer`, `crypto`, `path`, `url` and `zlib`.
+//! the ones it actually serves: `buffer`, `path`, `url` and `zlib`.
 
 use rquickjs::{Ctx, Result, loader::BuiltinResolver, loader::ModuleLoader};
 
@@ -29,7 +29,6 @@ pub(super) fn direct_test_http_client()
 pub(super) const NAMES: &[&str] = &[
     "buffer",
     "console",
-    "crypto",
     "fs/promises",
     "net",
     "os",
@@ -52,7 +51,6 @@ pub(super) fn loader() -> ModuleLoader {
     ModuleLoader::default()
         .with_module("buffer", quickjs_jit_stdlib::buffer::BufferModule)
         .with_module("console", console::ConsoleModule)
-        .with_module("crypto", quickjs_jit_stdlib::crypto::CryptoModule)
         .with_module("fs/promises", fs::FsModule)
         .with_module("net", net::NetModule)
         .with_module("os", os::OsModule)
@@ -64,9 +62,10 @@ pub(super) fn loader() -> ModuleLoader {
 }
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
-    // Order is significant: URL and Crypto consume Buffer-compatible byte
-    // classes installed by the first initializer.
-    quickjs_jit_stdlib::init(ctx)?;
+    // Order is significant: URL consumes Buffer-compatible byte classes
+    // installed by the first initializer.
+    quickjs_jit_stdlib::buffer::init(ctx)?;
+    quickjs_jit_stdlib::url::init(ctx)?;
     console::install(ctx)?;
     super::sandbox::install_process(ctx)?;
     fetch::install(ctx)?;

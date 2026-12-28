@@ -337,8 +337,6 @@ pub(crate) enum Component {
     /// The filled part of a progress bar, sized by the script from the same
     /// number it gave [`Component::Progress`].
     ProgressIndicator,
-    /// The native per-window performance HUD supplied by `gpui-fps`.
-    FpsMonitor,
     /// A slider's behavior root, addressed by its entity handle for the same
     /// reason [`Component::Input`] is: the state is what identifies it, and it
     /// outlives the description. It draws nothing at all — the three parts
@@ -708,7 +706,6 @@ impl Component {
             Component::Progress(_) => "Progress",
             Component::ProgressTrack => "ProgressTrack",
             Component::ProgressIndicator => "ProgressIndicator",
-            Component::FpsMonitor => "FpsMonitor",
             Component::Slider(_) => "Slider",
             Component::SliderTrack(_) => "SliderTrack",
             Component::SliderIndicator(_) => "SliderIndicator",
