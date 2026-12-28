@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+## [0.1.54] - 2026-12-29
+
+A small update that makes updating reliable. Bundles h0x-core 0.1.31, like 0.1.53.
+
 ### Fixed
 
-- After an app update that needs a newer h0x-core, the app now updates h0x-core itself (your terminals keep running) instead of waiting for a click and then going back to the old version.
+- Updating the app now also updates an older h0x-core by itself, and your terminals keep running. Before, the update could go back to the old version after a minute.
 
 ## [0.1.53] - 2026-12-28
 
