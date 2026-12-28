@@ -3410,7 +3410,8 @@ fn lower_optimized_machine(
                                         call.result()
                                             != crate::runtime::FeedbackRepresentation::HeapRef
                                     }),
-                                    specialization.key,
+                                    #[cfg(feature = "test-support")]
+                                    specialization.key, // HyperOx: see the parameter
                                 );
                                 depth = if let Some(key) = specialization.key {
                                     tier2_stage(key, Tier2CompileStage::GenericCallEmit, emitted)?
@@ -8792,7 +8793,8 @@ fn emit_opt_specialized_call(
     native: Option<&NativeCallSite>,
     guard: u32,
     scalar_result: bool,
-    diagnostic_key: Option<crate::runtime::FunctionKey>,
+    // HyperOx: only the `test-support` stage records read it.
+    #[cfg(feature = "test-support")] diagnostic_key: Option<crate::runtime::FunctionKey>,
 ) -> Result<usize, CompileFailure> {
     use cranelift_codegen::ir::{types, InstBuilder, MemFlags};
     use rquickjs_core::qjs;

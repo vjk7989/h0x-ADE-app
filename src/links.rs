@@ -50,6 +50,7 @@ pub fn word(text: &str, at: usize) -> Option<Range<usize>> {
 
 /// A bare file name under the pointer (`plan.md`, `docs\plan.md` on Windows) that
 /// is a file in the terminal's folder; the text detector only sees names with a slash.
+#[cfg(test)]
 pub fn bare_file(text: &str, at: usize, cwd: Option<&Path>) -> Option<(Range<usize>, Target)> {
     bare_file_inner(text, at, cwd).map(|(range, target, _)| (range, target))
 }
