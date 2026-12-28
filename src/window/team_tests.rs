@@ -1351,7 +1351,7 @@ fn team_task_touched(cx: &mut gpui::TestAppContext) {
         assert_eq!(view.update(cx, |this, _| this.model.focused_pane()).as_deref(), Some("p1"), "{case}");
     }
     // A tab with only t5 in it: shown, renamed or moved it stays; t6's tab closes.
-    for case in ["tab.select", "tab.rename", "tab.move"] {
+    for (case, extra) in [("tab.select", None), ("tab.rename", Some(("name", json!("mine")))), ("tab.move", Some(("index", json!(1))))] {
         team_reset(&view, &team, cx);
         let children = ["t2", "t3", "t4", "t5", "t6"];
         team_list(&view, &team, &recs(&children), cx);
@@ -1359,7 +1359,10 @@ fn team_task_touched(cx: &mut gpui::TestAppContext) {
         assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5", "sp1: t6"]);
         let t5 = pane("t5", cx);
         let tab = view.update(cx, |this, _| this.model.tab_of(&t5).unwrap().id.clone());
-        team_run(&view, case, json!({"id": tab, "name": "mine", "index": 1}), cx);
+        let mut args = json!({"id": tab});
+        if let Some((key, value)) = extra { args[key] = value; }
+        let reply = team_run(&view, case, args, cx);
+        assert!(reply.get("error").is_none(), "{case}: {reply}");
         team_run(&view, "tab.select", json!({"id": "tb1"}), cx);
         for _ in 0..2 { team_pass(&view, 60, cx); }
         assert_eq!(team_shown(&view, cx), ["t5"], "{case}");
