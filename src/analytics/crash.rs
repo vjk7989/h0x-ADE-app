@@ -84,10 +84,19 @@ pub(super) fn exception(mut event: Value) -> Value {
     let Some(props) = event["properties"].as_object_mut() else { return event };
     // Scrubbed again: a report saved by an older version goes out clean too.
     let home = crate::mods::home().to_string_lossy().into_owned();
-    for key in ["message", "error"] {
-        if let Some(Value::String(s)) = props.get_mut(key) {
-            *s = scrub_failure(s, &home);
+    let clean = |v: &mut Value, home: &str| {
+        if let Value::String(s) = v {
+            *s = scrub_failure(s, home);
         }
+    };
+    // File and function names are ours: a user called "update" must not change them.
+    for (key, home) in [("message", home.as_str()), ("error", home.as_str()), ("location", "")] {
+        if let Some(v) = props.get_mut(key) {
+            clean(v, home);
+        }
+    }
+    if let Some(names) = props.get_mut("backtrace").and_then(Value::as_array_mut) {
+        names.iter_mut().for_each(|v| clean(v, ""));
     }
     let text = |key: &str| props.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let crash = kind == "crash";
