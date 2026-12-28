@@ -6,7 +6,7 @@
 use crate::layout::{Axis, Content, Node, Size};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A named piece of work in a space: its terminals and how they're split.
 #[derive(Clone, Debug)]
@@ -19,6 +19,9 @@ pub struct Tab {
     /// Panes focused before, most recent last: closing the focused pane goes back.
     pub before: Vec<String>,
     pub zoomed: Option<String>,
+    /// "Only the main session" (`team.only`): zoomed on its pane, and the tabs of
+    /// the sessions it started are left out. Ends with that zoom.
+    pub only: bool,
     /// Put away (ms since the epoch): out of the lists, still running. Comes
     /// back when it's shown or one of its agents needs the person.
     pub settled: Option<u64>,
@@ -92,6 +95,8 @@ pub struct Model {
     /// The selected space.
     pub active: Option<String>,
     pub recent: Vec<Recent>,
+    /// Tabs `team.only` leaves out; the window knows who started whom.
+    pub hidden: HashSet<String>,
     /// Each pane's live folder, for its display name.
     pub pane_folders: BTreeMap<String, String>,
     pub agents: HashMap<String, Agent>,
@@ -126,6 +131,7 @@ impl Tab {
             before: Vec::new(),
             root: Node::container(id, Axis::Row, vec![pane]),
             zoomed: None,
+            only: false,
             settled: None,
             rest: Default::default(),
         }
@@ -134,7 +140,10 @@ impl Tab {
     /// Focuses a pane and remembers the one it leaves. A zoomed tab shows the
     /// pane it focuses, never a hidden one.
     pub fn focus(&mut self, pane: &str) {
-        if self.zoomed.is_some() {
+        if self.only && self.zoomed.as_deref() != Some(pane) {
+            // Another pane than the main session's: everything is shown again.
+            (self.only, self.zoomed) = (false, None);
+        } else if self.zoomed.is_some() {
             self.zoomed = Some(pane.to_owned());
         }
         if let Some(old) = self.focused.take().filter(|o| o != pane) {
@@ -313,7 +322,7 @@ impl Model {
         if !c.root.split(target, axis, block, container) {
             return false;
         }
-        c.zoomed = None;
+        (c.zoomed, c.only) = (None, false);
         c.focus(&new_pane);
         true
     }
@@ -321,12 +330,12 @@ impl Model {
     /// `split`, leaving the tab's focus and zoom where the person has them.
     pub fn split_behind(&mut self, target: &str, axis: Axis, new_pane: &str, address: &str) -> bool {
         let Some(c) = self.tab_of(target) else { return false };
-        let (id, focused, before, zoomed) = (c.id.clone(), c.focused.clone(), c.before.clone(), c.zoomed.clone());
+        let (id, focused, before, zoomed, only) = (c.id.clone(), c.focused.clone(), c.before.clone(), c.zoomed.clone(), c.only);
         if !self.split(target, axis, new_pane, address) {
             return false;
         }
         let Some(c) = self.tab_mut(&id) else { return false };
-        (c.focused, c.before, c.zoomed) = (focused, before, zoomed);
+        (c.focused, c.before, c.zoomed, c.only) = (focused, before, zoomed, only);
         true
     }
 
@@ -399,7 +408,7 @@ impl Model {
         let Some(c) = self.tab_of_mut(pane_id) else { return (false, false) };
         c.root.remove(pane_id);
         if c.zoomed.as_deref() == Some(pane_id) {
-            c.zoomed = None;
+            (c.zoomed, c.only) = (None, false);
         }
         if !c.root.panes().is_empty() {
             c.before.retain(|p| p != pane_id);
@@ -423,8 +432,9 @@ impl Model {
         let ci = p.tabs.iter().position(|c| c.id == ctx).unwrap();
         let removed = p.tabs.remove(ci);
         if p.active.as_deref() == Some(ctx) {
-            // The tab that slides into the slot, or the last one.
-            p.active = p.tabs.get(ci).or(p.tabs.last()).map(|c| c.id.clone());
+            // The tab that slides into the slot, or the last one; not one that's left out.
+            p.active = p.tabs.iter().skip(ci).chain(p.tabs.iter().take(ci).rev()).find(|c| !self.hidden.contains(&c.id))
+                .or(p.tabs.last()).map(|c| c.id.clone());
         }
         let closed = p.tabs.is_empty();
         if closed {
@@ -471,7 +481,7 @@ impl Model {
         if p.active_tab().is_some_and(|c| c.id == ctx) {
             let i = p.tabs.iter().position(|c| c.id == ctx).unwrap_or(0);
             let n = p.tabs.len();
-            if let Some(next) = (1..n).map(|k| &p.tabs[(i + k) % n]).find(|c| c.settled.is_none()) {
+            if let Some(next) = (1..n).map(|k| &p.tabs[(i + k) % n]).find(|c| c.settled.is_none() && !self.hidden.contains(&c.id)) {
                 p.active = Some(next.id.clone());
             }
         }
@@ -487,6 +497,11 @@ impl Model {
     /// the pane that has the keyboard. Returns whether the pane is now zoomed.
     pub fn toggle_zoom(&mut self, pane_id: &str) -> bool {
         let Some(c) = self.tab_of_mut(pane_id) else { return false };
+        // `team.only` zooms a lone pane too, so this comes before the count.
+        if std::mem::take(&mut c.only) && c.zoomed.as_deref() == Some(pane_id) {
+            c.zoomed = None;
+            return false;
+        }
         if c.root.panes().len() < 2 {
             return false;
         }
@@ -717,6 +732,7 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
                 "zoomed": c.zoomed.is_some(),
                 "settled": c.settled.is_some(),
                 "settled_at": c.settled,
+                "hidden": m.hidden.contains(&c.id),
                 "changed_at": m.changed_at(c),
                 "working_since": m.working_since(c),
             })

@@ -55,6 +55,8 @@ struct TabView {
     focused: Option<String>,
     before: Vec<String>,
     zoomed: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    only: bool,
     settled: Option<u64>,
 }
 
@@ -197,7 +199,7 @@ impl Document {
                 .map(|t| {
                     let mut root = t.root.clone();
                     map_node(&mut root, &map);
-                    Tab { id: map(&t.id), name: t.name.clone(), root, focused: None, before: vec![], zoomed: None, settled: None, rest: t.rest.clone() }
+                    Tab { id: map(&t.id), name: t.name.clone(), root, focused: None, before: vec![], zoomed: None, only: false, settled: None, rest: t.rest.clone() }
                 })
                 .collect(),
             rest: s.rest.clone(),
@@ -214,7 +216,7 @@ impl View {
             active: model.active.clone(),
             recent: model.recent.clone(),
             spaces: model.spaces.iter().map(|s| (s.id.clone(), s.active.clone())).collect(),
-            tabs: model.tabs().map(|t| (t.id.clone(), TabView { focused: t.focused.clone(), before: t.before.clone(), zoomed: t.zoomed.clone(), settled: t.settled })).collect(),
+            tabs: model.tabs().map(|t| (t.id.clone(), TabView { focused: t.focused.clone(), before: t.before.clone(), zoomed: t.zoomed.clone(), only: t.only, settled: t.settled })).collect(),
             attention: model.agents.iter().map(|(a, s)| (a.clone(), Seen { word: s.word.clone(), seen: s.seen })).collect(),
         }
     }
@@ -269,6 +271,7 @@ impl View {
                 if let Some(v) = self.tabs.get(&t.id) {
                     t.focused = v.focused.clone().filter(|id| t.root.find(id).is_some());
                     t.zoomed = v.zoomed.clone().filter(|id| t.root.find(id).is_some());
+                    t.only = v.only && t.zoomed.is_some();
                     t.before = v.before.iter().filter(|id| t.root.find(id).is_some()).cloned().collect();
                     t.settled = v.settled;
                 }

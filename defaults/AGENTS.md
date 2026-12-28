@@ -609,6 +609,8 @@ The main ones:
   `pane.swap {pane?, direction | target}`.
   `pane.zoom` also makes the pane its tab's focused one (the tab isn't
   selected); on the zoomed pane it unzooms and focus stays.
+  `team.only {pane?}` (Ctrl+Shift+S, Cmd+Shift+S on a Mac) shows only the main
+  session: what it started is hidden, panes and tabs, until the next one.
   `pane.go` prefers the most recently focused pane along the nearest edge in that
   direction; unvisited panes fall back to overlap, then top/left layout order.
   `pane.go` also reaches visible mods whose `mod.json` says `"focusable": true`, and

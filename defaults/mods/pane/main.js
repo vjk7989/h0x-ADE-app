@@ -6,7 +6,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, spaces, props, run, theme, home, layout, busyVerb, windowVisible } from "h0x";
+import { panes, spaces, props, run, keys, theme, home, layout, busyVerb, windowVisible } from "h0x";
 
 // Match the first visible tab frame, including the active child of a stack.
 function paneFrame(node) {
@@ -87,6 +87,33 @@ export default class Pane extends View {
       .child(svg("mods/pane/copy.svg").size(14));
   }
 
+  // While only the main session shows: how many are hidden; a click brings them back.
+  hiddenButton(t, p) {
+    const key = keys().find((k) => k.action === "team.only")?.keys;
+    const needs = p.needs_you ? ` \u00b7 ${p.needs_you} needs you` : "";
+    return div()
+      .id(`ph-team-${p.pane}`)
+      .flex_none()
+      .px(6)
+      .h(18)
+      .flex()
+      .items_center()
+      .rounded(5)
+      .border(1)
+      .border_color(t.border)
+      .text_size(10.5)
+      .font_semibold()
+      .text_color(p.needs_you ? t.blocked : t.foreground)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`Show the hidden sessions${key ? ` (${key})` : ""}`)
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        run("team.only", { pane: p.pane });
+      })
+      .child(`${p.hidden} hidden${needs} \u00b7 Show`);
+  }
+
   render(cx) {
     const t = theme();
     const p = this.me();
@@ -116,6 +143,7 @@ export default class Pane extends View {
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
+      .when(p.hidden != null, el => el.child(this.hiddenButton(t, p)))
       .when(this.hovered, el => el
         .child(this.copyButton(t, pane))
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))

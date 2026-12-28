@@ -33,7 +33,8 @@ pub const DEFAULTS: &str = include_str!("../defaults/keys.json");
 pub const DEFAULTS: &str = include_str!("../defaults/keys.macos.json");
 
 // Exact originals from release tags, one per distinct file (named for the first release that
-// shipped it; v0.1.28's keys.json is what 0.1.28 to 0.1.30 shipped).
+// shipped it; v0.1.28's keys.json is what 0.1.28 to 0.1.30 shipped, v0.1.40's both what 0.1.40
+// to 0.1.53 did).
 // Keep these when defaults change: only untouched shipped files may migrate.
 #[cfg(any(not(target_os = "macos"), test))]
 const SHIPPED_KEYS: &[&str] = &[
@@ -42,12 +43,14 @@ const SHIPPED_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.8-keys.json"),
     include_str!("keys/shipped/v0.1.19-keys.json"),
     include_str!("keys/shipped/v0.1.28-keys.json"),
+    include_str!("keys/shipped/v0.1.40-keys.json"),
 ];
 #[cfg(any(target_os = "macos", test))]
 const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.0-keys.macos.json"),
     include_str!("keys/shipped/v0.1.5-keys.macos.json"),
     include_str!("keys/shipped/v0.1.19-keys.macos.json"),
+    include_str!("keys/shipped/v0.1.40-keys.macos.json"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -344,6 +347,9 @@ fn title(action: &str) -> String {
         return "Give the key to the terminal".into();
     }
     let action = command_of(action);
+    if action == "team.only" {
+        return "Only the main session".into();
+    }
     let (name, value) = action.split_once(':').map_or((action.as_str(), None), |(n, v)| (n, Some(v)));
     let (noun, verb) = name.split_once('.').unwrap_or(("", name));
     let noun = Some(noun).filter(|n| !matches!(*n, "" | "app"));
@@ -615,10 +621,10 @@ mod tests {
             for original in originals {
                 assert!(super::parse(original).is_ok());
             }
-            // The defaults add the agent slots to what 0.1.30 shipped: that file migrates, the newer one is not its own original.
+            // The defaults add `team.only` to what 0.1.53 shipped: that file migrates, the newer one is not its own original.
             assert!(!originals.contains(&defaults));
             let last = originals.last().unwrap();
-            assert!(defaults.contains("agent.new:1") && !last.contains("agent.new"));
+            assert!(defaults.contains("team.only") && !last.contains("team.only"));
         }
     }
 

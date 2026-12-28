@@ -255,6 +255,14 @@ Show only this pane of its tab, or all again.
 |---|---|
 | `pane` | no |
 
+## `team.only`
+
+Show only the main session (default: of the focused pane): the panes and tabs of the sessions it started are hidden and keep running. Again: all of them back.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
 ## `pane.focus`
 
 Focus a pane (or the pane showing a terminal).

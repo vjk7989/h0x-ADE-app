@@ -81,7 +81,8 @@ export function busyVerb(id: string, workingSince: number | null, now: number): 
  *   tab.close {id?}, tab.rename {id?, name}, tab.move {id, index}, tab.select {index | id},
  *   tab.next, tab.prev.
  * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?}, pane.zoom {pane?},
- *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {pane?, direction | target}.
+ *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {pane?, direction | target},
+ *   team.only {pane?} (only the main session; again: the sessions it started too).
  *   Pane menus get target { pane, terminal }.
  * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down"}, terminal.kill {terminal},
  *   terminal.keep {terminal, place?} (a running one without a pane, e.g. a sub-agent, gets one),
@@ -129,6 +130,8 @@ export interface TabInfo {
   settled: boolean;
   /** ms since the epoch, or null. */
   settled_at: number | null;
+  /** Left out of tab bars by `team.only`; still open. */
+  hidden: boolean;
   /** When something in it last changed state (null: nothing since the app started). */
   changed_at: number | null;
   /** Since when an agent in it has been working, or null. */
@@ -233,6 +236,10 @@ export interface PaneInfo {
   program: Program;
   focused: boolean;
   zoomed: boolean;
+  /** Only on the main session's pane while `team.only` hides what it started:
+   *  how many sessions, and how many of them wait for the person. */
+  hidden?: number;
+  needs_you?: number;
   /** The app's top-center grip can rearrange this pane. False when zoomed or alone. */
   movable: boolean;
 }

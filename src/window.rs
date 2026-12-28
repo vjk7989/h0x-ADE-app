@@ -295,11 +295,14 @@ enum TerminalChange {
     Beside { parent: String, space: String, tab: String, pane: String, name: String },
     /// `quiet`: HyperOx's own (taking back a `Beside`, closing a pane whose task is done).
     Park { quiet: bool },
+    /// Puts a shown pane's labels and keep back after closing it by itself didn't go through.
+    Restore { space: String, tab: String },
 }
 
 struct PendingTerminalChange {
     change: TerminalChange,
-    reply: std::sync::mpsc::Receiver<Result<(), String>>,
+    /// An error, and whether the labels were already written.
+    reply: std::sync::mpsc::Receiver<Result<(), (String, bool)>>,
 }
 
 /// How long a child not yet known as an agent may still get a pane.
@@ -474,6 +477,8 @@ pub struct AppWindow {
     away: HashMap<String, Instant>,
     /// Children whose placement was taken back: a label the core still holds places nothing.
     unplaced: HashSet<String>,
+    /// Tabs under `team.only` that have had a session hidden in this run.
+    team_hid: HashSet<String>,
     /// Children in a pane HyperOx made that the person hasn't touched, and since when their task is done.
     auto_panes: HashMap<String, Option<Instant>>,
     /// Live folders by address (from the shell process).
@@ -608,6 +613,7 @@ impl AppWindow {
             away: HashMap::new(),
             unplaced: HashSet::new(),
             auto_panes: HashMap::new(),
+            team_hid: HashSet::new(),
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
             born: RefCell::new(HashMap::new()),
@@ -1884,6 +1890,7 @@ impl AppWindow {
 
     /// Tells mods what changed (they re-render only if something did).
     fn publish(&mut self, cx: &mut Context<Self>) {
+        self.hide_team(cx);
         if let Some(addr) = self.model.focused_pane().and_then(|p| self.model.address_of(&p)) {
             self.auto_panes.remove(&addr);
         }
@@ -1921,12 +1928,20 @@ impl AppWindow {
                     let title = self.terms.get(&p.id).map(|t| t.view.read(cx).title.clone()).or_else(|| {
                         self.live.get(addr).and_then(|r| r.get("title")).and_then(Value::as_str).map(str::to_owned)
                     });
-                    panes.push(json!({
+                    let mut info = json!({
                         "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(),
                         "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
                         "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": self.program(addr),
                         "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
-                    }));
+                    });
+                    // The main session's pane, while its sessions are hidden: how many, and how many wait for the person.
+                    if ctx.only && zoomed {
+                        info["hidden"] = json!(self.hidden_sessions(addr, &ctx.id));
+                        info["needs_you"] = json!(self.live.iter()
+                            .filter(|(a, r)| matches!(r["status"].as_str(), Some("blocked" | "error")) && self.descends(a, addr))
+                            .count());
+                    }
+                    panes.push(info);
                     let Some(status) = m.status(addr) else { continue };
                     agents.push(json!({
                         "address": addr, "pane": p.id, "space": pr.id, "space_name": m.space_name(pr, &home),
@@ -2085,7 +2100,7 @@ impl AppWindow {
         while let Some(address) = self.pending_terminals.keys().next().cloned() {
             let pending = self.pending_terminals.remove(&address).unwrap();
             let timeout = Duration::from_secs(if address.contains('/') { 2 } else { 10 });
-            let result = pending.reply.recv_timeout(timeout).unwrap_or_else(|e| Err(format!("terminal change did not finish before quit: {e}")));
+            let result = pending.reply.recv_timeout(timeout).unwrap_or_else(|e| Err((format!("terminal change did not finish before quit: {e}"), false)));
             self.apply_terminal_change(address, pending.change, result, window, cx);
         }
         let machines = self.documents.keys().cloned().collect::<Vec<_>>();
@@ -2602,14 +2617,14 @@ impl AppWindow {
         watched.retain(|addr, since| {
             let Some(pane) = self.model.pane_of(addr) else { return false };
             // The person's from now on: it has the keyboard, or they typed into it.
-            if self.model.focused_pane() == Some(pane) || self.terms.values().any(|t| t.address == *addr && t.view.read(cx).was_typed_into()) {
+            if self.model.focused_pane() == Some(pane) || self.typed_into(addr, cx) {
                 return false;
             }
             if !self.task_done(addr) {
                 *since = None;
             } else if since.get_or_insert_with(Instant::now).elapsed() >= CLOSE_AFTER {
+                // Watched until the core answers: the person may still take it.
                 due.push(addr.clone());
-                return false;
             }
             true
         });
@@ -2617,6 +2632,11 @@ impl AppWindow {
         for addr in due {
             self.start_terminal_change(addr, TerminalChange::Park { quiet: true }, window, cx);
         }
+    }
+
+    /// Whether the person put anything into a view of this terminal.
+    fn typed_into(&self, addr: &str, cx: &App) -> bool {
+        self.terms.values().any(|t| t.address == addr && t.view.read(cx).was_typed_into())
     }
 
     /// Whether `addr` finished a turn and reported it, nothing it started still
@@ -2638,6 +2658,98 @@ impl AppWindow {
         let node = self.model.tabs().find_map(|t| if t.id == id { Some(&t.root) } else { t.root.find(id) });
         for addr in node.map(model::addresses).unwrap_or_default() {
             self.auto_panes.remove(&addr);
+        }
+    }
+
+    /// `team.only`: shows only the main session of the terminal in `pane` (the top
+    /// one that started it and has a pane), or everything again.
+    fn only_main(&mut self, pane: &str) {
+        let Some(mut main) = self.model.address_of(pane) else { return };
+        let mut at = main.clone();
+        for _ in 0..32 {
+            let Some(up) = self.started_by(&at) else { break };
+            at = up.to_owned();
+            if self.model.pane_of(&at).is_some() {
+                main = at.clone();
+            }
+        }
+        let Some(pane) = self.model.pane_of(&main) else { return };
+        let Some(tab) = self.model.tab_of(&pane) else { return };
+        let (id, on) = (tab.id.clone(), tab.only && tab.zoomed.as_deref() == Some(pane.as_str()));
+        if !on && !self.live.keys().any(|a| self.descends(a, &main)) {
+            return;
+        }
+        // The keyboard goes to (or stays in) the main session.
+        self.model.focus_pane(&pane);
+        if let Some(t) = self.model.tab_mut(&id) {
+            (t.only, t.zoomed) = (!on, (!on).then(|| pane.clone()));
+        }
+        self.focused_block = None;
+        self.focused_pane = None;
+        self.swapped.remove(&pane);
+    }
+
+    /// The sessions `main` started that `team.only` keeps off the screen: their
+    /// pane is in its tab or in a tab left out.
+    fn hidden_sessions(&self, main: &str, tab: &str) -> usize {
+        self.live.keys()
+            .filter(|a| self.descends(a, main))
+            .filter_map(|a| self.model.pane_of(a))
+            .filter(|p| self.model.tab_of(p).is_some_and(|t| t.id == tab || self.model.hidden.contains(&t.id)))
+            .count()
+    }
+
+    /// Which tabs `team.only` leaves out: those that hold only sessions its main
+    /// one started. One of them shown (the person went there) ends it, and so
+    /// does the last hidden session ending.
+    fn hide_team(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let shown = self.model.active_tab().map(|t| t.id.as_str());
+            let mut hidden = HashSet::new();
+            let mut left = None;
+            for of in self.model.tabs().filter(|t| t.only) {
+                let Some(main) = of.zoomed.as_deref().and_then(|p| of.root.find(p)).and_then(Node::terminal) else { continue };
+                for tab in self.model.tabs() {
+                    if tab.root.panes().iter().all(|n| n.terminal().is_some_and(|a| self.descends(a, main))) {
+                        if shown == Some(tab.id.as_str()) {
+                            left = Some(of.id.clone());
+                        }
+                        hidden.insert(tab.id.clone());
+                    }
+                }
+            }
+            let ended = match left {
+                Some(id) => vec![id],
+                None => {
+                    self.model.hidden = hidden;
+                    let counts: Vec<(String, usize)> = self.model.tabs().filter(|t| t.only)
+                        .filter_map(|t| {
+                            let main = t.zoomed.as_deref().and_then(|p| t.root.find(p)).and_then(Node::terminal)?;
+                            Some((t.id.clone(), self.hidden_sessions(main, &t.id)))
+                        })
+                        .collect();
+                    self.team_hid.retain(|id| counts.iter().any(|(tab, _)| tab == id));
+                    let mut ended = Vec::new();
+                    for (id, count) in counts {
+                        if count > 0 {
+                            self.team_hid.insert(id);
+                        } else if self.team_hid.remove(&id) {
+                            // Never before one was seen: a restart keeps the mode.
+                            ended.push(id);
+                        }
+                    }
+                    if ended.is_empty() {
+                        return;
+                    }
+                    ended
+                }
+            };
+            for id in ended {
+                if let Some(t) = self.model.tab_mut(&id) {
+                    (t.only, t.zoomed) = (false, None);
+                }
+            }
+            cx.notify();
         }
     }
 
@@ -3131,7 +3243,7 @@ impl AppWindow {
     fn start_terminal_change(&mut self, address: String, change: TerminalChange, window: &mut Window, cx: &mut Context<Self>) {
         let machine = address.split_once('/').map(|(m, _)| m);
         let (keep, labels) = match &change {
-            TerminalChange::Keep { space, tab, .. } | TerminalChange::Beside { space, tab, .. } => (true, json!({
+            TerminalChange::Keep { space, tab, .. } | TerminalChange::Beside { space, tab, .. } | TerminalChange::Restore { space, tab } => (true, json!({
                 "h0x.space":crate::mirror::local(space, machine), "h0x.tab":crate::mirror::local(tab, machine),
             })),
             TerminalChange::Park { .. } => (false, json!({"h0x.space":"","h0x.tab":""})),
@@ -3143,11 +3255,11 @@ impl AppWindow {
         let addr = address.clone();
         // The drain must not need the foreground continuation to start this work.
         let job = cx.background_executor().spawn(async move {
-            let result = (|| {
-                core.call("terminal.label", json!({"terminal":addr,"labels":labels}))?;
-                core.call("terminal.keep", json!({"terminal":addr,"keep":keep}))?;
-                anyhow::Ok(())
-            })().map_err(|e| format!("{e:#}"));
+            let result = (|| -> Result<(), (String, bool)> {
+                core.call("terminal.label", json!({"terminal":addr,"labels":labels})).map_err(|e| (format!("{e:#}"), false))?;
+                core.call("terminal.keep", json!({"terminal":addr,"keep":keep})).map_err(|e| (format!("{e:#}"), true))?;
+                Ok(())
+            })();
             let _ = tx.send(result);
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -3155,21 +3267,37 @@ impl AppWindow {
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.draining { return; }
                 let Some(pending) = this.pending_terminals.remove(&address) else { return };
-                let result = pending.reply.try_recv().unwrap_or_else(|e| Err(format!("terminal change reply missing: {e}")));
+                let result = pending.reply.try_recv().unwrap_or_else(|e| Err((format!("terminal change reply missing: {e}"), false)));
                 this.apply_terminal_change(address, pending.change, result, window, cx);
             });
         }).detach();
     }
 
-    fn apply_terminal_change(&mut self, address: String, change: TerminalChange, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_terminal_change(&mut self, address: String, change: TerminalChange, result: Result<(), (String, bool)>, window: &mut Window, cx: &mut Context<Self>) {
         self.changing_terminals.remove(&address);
-        if let Err(error) = result {
+        // A pane closing by itself (a `Beside` taken back has none).
+        if matches!(change, TerminalChange::Park { quiet: true }) && let Some(pane) = self.model.pane_of(&address) {
+            // Since the core was asked, the person may have taken the pane.
+            let used = self.auto_panes.remove(&address).is_none()
+                || self.model.focused_pane().as_ref() == Some(&pane)
+                || self.typed_into(&address, cx);
+            let put_back = result.as_ref().map_or_else(|(_, labelled)| *labelled, |()| used);
+            if put_back && let (Some(space), Some(tab)) = (self.model.space_of(&pane), self.model.tab_of(&pane)) {
+                let (space, tab) = (space.id.clone(), tab.id.clone());
+                if let Err((error, _)) = &result {
+                    tracing::error!("terminal change for {address} failed: {error}");
+                }
+                self.start_terminal_change(address, TerminalChange::Restore { space, tab }, window, cx);
+                return;
+            }
+        }
+        if let Err((error, _)) = result {
             tracing::error!("terminal change for {address} failed: {error}");
             if matches!(change, TerminalChange::Beside { .. }) {
                 // The list only: nothing tries again.
                 self.unplaced.insert(address.clone());
                 self.start_terminal_change(address, TerminalChange::Park { quiet: true }, window, cx);
-            } else if !self.draining && !matches!(change, TerminalChange::Park { quiet: true }) {
+            } else if !self.draining && !matches!(change, TerminalChange::Park { quiet: true } | TerminalChange::Restore { .. }) {
                 self.layout_notice("Could not change terminal pane", &error, window, cx);
             }
             return;
@@ -3234,6 +3362,7 @@ impl AppWindow {
             TerminalChange::Park { .. } => {
                 if let Some(pane) = self.model.pane_of(&address) { self.model.remove_pane(&pane); }
             }
+            TerminalChange::Restore { .. } => {}
         }
         if !self.draining {
             self.sync(window, cx);
@@ -3556,7 +3685,7 @@ impl AppWindow {
                 // By position among the tabs the lists show (settled ones are put away).
                 let id = Self::owned(a, "id").or_else(|| {
                     let i = a.get("index").and_then(Value::as_u64)? as usize;
-                    self.model.active_space()?.tabs.iter().filter(|c| c.settled.is_none()).nth(i.checked_sub(1)?).map(|c| c.id.clone())
+                    self.model.active_space()?.tabs.iter().filter(|c| c.settled.is_none() && !self.model.hidden.contains(&c.id)).nth(i.checked_sub(1)?).map(|c| c.id.clone())
                 });
                 if !id.is_some_and(|id| self.model.select_tab(&id)) {
                     return self.fail("no such tab");
@@ -3568,7 +3697,7 @@ impl AppWindow {
                 {
                     let n = p.tabs.len();
                     let step = |k: usize| if name == "tab.next" { (i + k) % n } else { (i + n * k - k) % n };
-                    if let Some(id) = (1..n).map(|k| &p.tabs[step(k)]).find(|c| c.settled.is_none()).map(|c| c.id.clone()) {
+                    if let Some(id) = (1..n).map(|k| &p.tabs[step(k)]).find(|c| c.settled.is_none() && !self.model.hidden.contains(&c.id)).map(|c| c.id.clone()) {
                         self.model.select_tab(&id);
                     }
                 }
@@ -3604,6 +3733,11 @@ impl AppWindow {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
                     self.stays(&pane);
                     self.model.toggle_zoom(&pane);
+                }
+            }
+            "team.only" => {
+                if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
+                    self.only_main(&pane);
                 }
             }
             "pane.focus" => {

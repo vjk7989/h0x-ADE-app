@@ -9,7 +9,7 @@ const GROUPS = [
   ["spaces", /^space\./],
   ["tabs", /^tab\./],
   ["panes", /^pane\./],
-  ["agents", /^agent\./],
+  ["agents", /^agent\.|^team\./],
   ["terminal", /^terminal\.|^send:/],
   ["window", /./],
 ];
@@ -18,6 +18,7 @@ function label(action) {
   if (action.startsWith("send:")) return "type " + JSON.stringify(action.slice(5));
   const [name, arg] = action.split(":");
   if (name === "agent.new") return `new session of agent ${arg}`;
+  if (name === "team.only") return "only the main session";
   const words = name.replace(/[._]/g, " ");
   return arg ? `${words} ${arg}` : words;
 }

@@ -167,7 +167,7 @@ export default class TerminalsBar extends View {
           .gap(3)
           .rounded(16)
           .bg(C.tray)
-          .children(space.tabs.map(tab)),
+          .children(space.tabs.filter((c) => !c.hidden).map(tab)),
       )
       .child(div().flex_1())
       .child(iconButton("tm-keys", "command", () => run("app.palette")))
