@@ -1214,8 +1214,8 @@ fn team_task_states(cx: &mut gpui::TestAppContext) {
     }
     for (case, recs, closes) in cases {
         team_reset(&view, &team, cx);
-        team_list(&view, &team, &recs, cx);
-        team_ticks(&view, recs.len(), cx);
+        // A session is placed when its parent was listed before it.
+        for n in 2..=recs.len() { team_list(&view, &team, &recs[..n], cx); team_ticks(&view, 2, cx); }
         assert_eq!(team_shown(&view, cx).len(), recs.len() - 1, "all placed: {case}");
         for _ in 0..2 { team_pass(&view, 60, cx); }
         assert_eq!(!team_shown(&view, cx).contains(&"t2".to_owned()), closes, "{case}: {recs:?}");
@@ -1245,8 +1245,8 @@ fn team_task_again(cx: &mut gpui::TestAppContext) {
         ("an empty listing", vec![]),
     ] {
         team_reset(&view, &team, cx);
-        team_list(&view, &team, &done, cx);
-        team_ticks(&view, 2, cx);
+        // t3 is placed when its parent was listed before it.
+        for n in 2..=3 { team_list(&view, &team, &done[..n], cx); team_ticks(&view, 2, cx); }
         team_pass(&view, 9, cx);
         team_list(&view, &team, &between, cx);
         for _ in 0..2 { team_pass(&view, 60, cx); }
@@ -1334,7 +1334,8 @@ fn team_task_touched(cx: &mut gpui::TestAppContext) {
             }
             _ => {
                 let was = team_grid(&view, "t1", cx);
-                let divider = point((main.right() + child.left()) / 2.0, main.center().y);
+                // Without a gap the pane after it covers the other half of the handle.
+                let divider = point(main.right() - px(2.0), main.center().y);
                 cx.simulate_mouse_move(divider, None, gpui::Modifiers::default());
                 cx.simulate_mouse_down(divider, MouseButton::Left, gpui::Modifiers::default());
                 release(divider - point(px(100.0), px(0.0)), cx);
@@ -1728,7 +1729,8 @@ fn hiding_lasts_over_a_restart_and_is_apart_for_each_main_session_and_machine() 
 fn team_only_kept(cx: &mut gpui::TestAppContext) {
     use serde_json::json;
     if !running_alone("team_only_kept") { return; }
-    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    // Room for a third column.
+    let (view, cx, team) = open_team(cx, 3600.0, 900.0);
     let check = |want: &str, hides: &str, case: &str, cx: &mut gpui::VisualTestContext| {
         assert_eq!(team_on_screen(&view, cx), want, "{case}");
         assert_eq!(team_hides(&view, cx), hides, "{case}");
@@ -1756,6 +1758,7 @@ fn team_only_kept(cx: &mut gpui::TestAppContext) {
     assert_eq!(team_screen(&view, &["tb1"], cx), screen);
 
     // Hidden panes close when their task is done (TEAM-8): hiding them was no use of them.
+    team_size(1800.0, 900.0, cx);
     team_reset(&view, &team, cx);
     let all = ["t2", "t3", "t4", "t5"];
     team_children(&view, &team, &all, cx);

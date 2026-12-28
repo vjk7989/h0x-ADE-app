@@ -913,18 +913,23 @@ mod tests {
     }
 
     #[test]
-    fn a_0_1_30_file_with_one_personal_binding_added_keeps_it_and_gets_no_slot_keys() {
+    fn a_shipped_file_with_one_personal_binding_added_keeps_it_and_gets_no_new_keys() {
         let dir = std::env::temp_dir().join(format!("h0x-ade-keys-0130-edited-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keys.json");
-        let last = super::SHIPPED_KEYS.last().unwrap();
-        let edited = last.replacen("\"global\": {", "\"global\": {\n    \"ctrl-shift-1\": \"pane.zoom\",", 1);
-        assert_ne!(edited.as_str(), *last);
-        std::fs::write(&path, &edited).unwrap();
-        let kept = super::load_text(&path, include_str!("../defaults/keys.json"), super::SHIPPED_KEYS).unwrap();
-        assert_eq!(kept, edited);
-        assert!(!kept.contains("agent.new"), "their own binding of ctrl-shift-1 wins");
-        assert!(super::parse(&kept).is_ok());
+        // The file 0.1.40 shipped, too: it has no `team.only` yet.
+        for (shipped, key, added) in [
+            (include_str!("keys/shipped/v0.1.28-keys.json"), "ctrl-shift-1", "agent.new"),
+            (include_str!("keys/shipped/v0.1.40-keys.json"), "ctrl-shift-s", "team.only"),
+        ] {
+            let edited = shipped.replacen("\"global\": {", &format!("\"global\": {{\n    \"{key}\": \"pane.zoom\","), 1);
+            assert_ne!(edited, shipped);
+            std::fs::write(&path, &edited).unwrap();
+            let kept = super::load_text(&path, include_str!("../defaults/keys.json"), super::SHIPPED_KEYS).unwrap();
+            assert_eq!(kept, edited);
+            assert!(!kept.contains(added), "their own binding of {key} wins");
+            assert!(super::parse(&kept).is_ok());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

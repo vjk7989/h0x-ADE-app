@@ -116,7 +116,7 @@ impl Staged {
     pub(super) fn wrapper(&self, entry: &str, setup: &str) -> PathBuf {
         let dir = self.0.clone();
         std::fs::write(dir.join("main.js"), format!(
-            "import Real from './{entry}/main.js'; export default class Scenario extends Real {{ init(props, cx) {{ super.init(props, cx); {setup} }} }}"
+            "import Real from './{entry}/main.js'; export default class Scenario extends Real {{ init(props, cx) {{ super.init?.(props, cx); {setup} }} }}"
         )).unwrap();
         dir
     }
