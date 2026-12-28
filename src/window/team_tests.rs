@@ -10,6 +10,8 @@ struct TeamCore {
     /// `(terminal, call)` it answers with an error, or not at all.
     refuses: Vec<(&'static str, &'static str)>,
     silent: Option<&'static str>,
+    /// Whose program has ended.
+    ended: Option<&'static str>,
 }
 
 type Team = std::sync::Arc<std::sync::Mutex<TeamCore>>;
@@ -27,6 +29,7 @@ fn team_core(team: &Team) -> std::sync::Arc<crate::core_link::Core> {
             "terminal.label" => return Some(Ok(Value::Null)),
             "terminal.keep" => format!("keep {addr} {}", params["keep"]),
             "terminal.kill" => format!("kill {addr}"),
+            "terminal.get" if team.ended == Some(addr.as_str()) => return Some(Ok(json!({"state": "finished", "reason": "exited"}))),
             _ => return Some(Err(json!({"message": "not here"}))),
         };
         team.calls.push(call);
@@ -76,6 +79,7 @@ fn team_reset(view: &TeamView, team: &Team, cx: &mut gpui::VisualTestContext) {
         this.model.add_space("sp1", "", "/tmp", super::Tab::new("tb1", "", "p1", "t1"));
         this.live.clear();
         this.new_children.clear();
+        this.auto_panes.clear();
         this.sync(window, cx);
     });
     team_open_machine(view, "", cx);
@@ -1054,4 +1058,432 @@ fn team_names(cx: &mut gpui::TestAppContext) {
     let tabs: Vec<String> = view.update(cx, |this, _| this.model.space("sp1").unwrap().tabs.iter().map(|t| t.name.clone()).collect());
     assert!(tabs.len() == 5 && names[..3].iter().all(|n| tabs.contains(n)), "{tabs:?}");
     assert!(tabs[1..].iter().all(|t| !t.is_empty()), "a child without a name still has a tab to click: {tabs:?}");
+}
+
+// The pane of a child closes when its task is done (TEAM-8).
+
+/// `team_rec` after its second turn, which it reported.
+fn team_done(addr: &str, parent: Option<&str>) -> serde_json::Value {
+    let mut rec = team_rec(addr, parent);
+    rec["status"] = "idle".into();
+    rec["turn"] = serde_json::json!(2);
+    rec["last_report"] = serde_json::json!({"turn": 1});
+    rec
+}
+
+fn team_with_status(addr: &str, parent: Option<&str>, status: &str) -> serde_json::Value {
+    let mut rec = team_rec(addr, parent);
+    rec["status"] = status.into();
+    rec
+}
+
+/// `secs` go by for every child whose task is done, then one tick.
+fn team_pass(view: &TeamView, secs: u64, cx: &mut gpui::VisualTestContext) {
+    view.update(cx, |this, _| {
+        for since in this.auto_panes.values_mut().flatten() {
+            *since = since.checked_sub(std::time::Duration::from_secs(secs)).unwrap();
+        }
+    });
+    team_ticks(view, 1, cx);
+}
+
+/// The children that have a pane.
+fn team_shown(view: &TeamView, cx: &mut gpui::VisualTestContext) -> Vec<String> {
+    let mut shown = view.update(cx, |this, _| this.model.all_addresses());
+    shown.retain(|a| a != "t1");
+    shown.sort();
+    shown
+}
+
+#[test]
+fn a_childs_pane_closes_10_seconds_after_its_reported_task_and_the_session_runs_on() {
+    in_own_process("team_task_done");
+}
+
+/// Cases 1, 5 and 6: one with its own tab, one of the column, then the last two together.
+#[gpui::test]
+fn team_task_done(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_task_done") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let (full, screen, toasts) = (team_grid(&view, "t1", cx), team_screen(&view, &["tb1"], cx), team_toasts(&view, cx));
+    let all = ["t2", "t3", "t4", "t5"];
+    team_children(&view, &team, &all, cx);
+    let placed = team_calls(&team).len();
+    let recs = |done: &[&str]| -> Vec<serde_json::Value> {
+        [team_rec("t1", None)].into_iter().chain(all.iter().map(|a| if done.contains(a) { team_done(a, Some("t1")) } else { team_with_status(a, Some("t1"), "working") })).collect()
+    };
+    let steps: [(&[&str], &[&str]); 3] = [
+        (&["t5"], &["sp1: (t1 | (t2 / t3 / t4))"]),
+        (&["t5", "t3"], &["sp1: (t1 | (t2 / t4))"]),
+        (&all, &["sp1: t1"]),
+    ];
+    for (done, want) in steps {
+        let before = team_tabs(&view, cx);
+        team_list(&view, &team, &recs(done), cx);
+        team_pass(&view, 9, cx);
+        assert_eq!(team_tabs(&view, cx), before, "9 s after {done:?}");
+        team_pass(&view, 1, cx);
+        assert_eq!(team_tabs(&view, cx), want, "10 s after {done:?}");
+        assert_eq!(team_screen(&view, &["tb1"], cx), screen, "{done:?}");
+    }
+    assert_eq!(team_grid(&view, "t1", cx), full, "the main session has the full width again");
+    // Parked, not ended; and listed again and again it stays that way.
+    for _ in 0..3 { team_list(&view, &team, &recs(&all), cx); team_pass(&view, 60, cx); }
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1"]);
+    let mut calls = team_calls(&team).split_off(placed);
+    calls.sort();
+    let mut parked: Vec<String> = all.iter().flat_map(|a| [format!("label {a}  "), format!("keep {a} false")]).collect();
+    parked.sort();
+    assert_eq!(calls, parked, "each parked once");
+    assert!(view.update(cx, |this, _| all.iter().all(|a| this.live.contains_key(*a))), "still in the list");
+    assert_eq!(team_toasts(&view, cx), toasts);
+
+    // Opened again by the person: it stays, without the keyboard too.
+    team_run(&view, "terminal.keep", json!({"terminal": "t2", "place": "tab"}), cx);
+    team_run(&view, "pane.focus", json!({"pane": "p1"}), cx);
+    for _ in 0..3 { team_list(&view, &team, &recs(&all), cx); team_pass(&view, 60, cx); }
+    assert_eq!(team_tabs(&view, cx), ["sp1: t1", "sp1: t2"]);
+
+    // The main session and the panes the person made, all done and reported: only t2 closes.
+    team_reset(&view, &team, cx);
+    view.update_in(cx, |this, window, cx| {
+        this.model.split("p1", super::Axis::Row, "q1", "u1");
+        this.model.split("q1", super::Axis::Column, "q2", "u2");
+        this.model.tab_mut("tb1").unwrap().focus("q1");
+        this.sync(window, cx);
+    });
+    let own = [team_done("t1", None), team_done("u1", None), team_done("u2", Some("t1"))];
+    team_list(&view, &team, &own, cx);
+    team_ticks(&view, 1, cx);
+    let before = team_tabs(&view, cx);
+    team_list(&view, &team, &[&own[..], &[team_done("t2", Some("t1"))]].concat(), cx);
+    team_ticks(&view, 1, cx);
+    assert_eq!(team_shown(&view, cx), ["t2", "u1", "u2"]);
+    for _ in 0..2 { team_pass(&view, 60, cx); }
+    assert_eq!(team_tabs(&view, cx), before);
+}
+
+#[test]
+fn only_a_done_and_reported_task_with_nothing_running_below_it_closes_the_pane() {
+    in_own_process("team_task_states");
+}
+
+/// Cases 2 and 7, and an older core.
+#[gpui::test]
+fn team_task_states(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_task_states") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let t2 = |patch: serde_json::Value| {
+        let mut rec = team_done("t2", Some("t1"));
+        rec.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        vec![team_rec("t1", None), rec]
+    };
+    let with = |others: &[serde_json::Value]| [&t2(json!({}))[..], others].concat();
+    let mut cases = vec![
+        ("done", t2(json!({})), true),
+        ("no status", t2(json!({"status": null})), true),
+        ("the first turn", t2(json!({"turn": 1, "last_report": {"turn": 0}})), true),
+        ("needs an answer, as a report", t2(json!({"status": {"state": "blocked", "app": "claude"}})), false),
+        ("an older core", t2(json!({"last_report": null})), false),
+        ("a report without a turn", t2(json!({"last_report": {}})), false),
+        ("a report with a broken turn", t2(json!({"last_report": {"turn": "1"}})), false),
+        ("no turn", t2(json!({"turn": null})), false),
+        ("reported an earlier turn", t2(json!({"turn": 3})), false),
+        ("reported a turn that hasn't ended", t2(json!({"last_report": {"turn": 2}})), false),
+        ("the last number there is", t2(json!({"turn": 0, "last_report": {"turn": u64::MAX}})), false),
+        ("the main session works", vec![team_with_status("t1", None, "working"), team_done("t2", Some("t1"))], true),
+        ("another child works", with(&[team_with_status("t3", Some("t1"), "working")]), true),
+        ("its own child is idle", with(&[team_with_status("t3", Some("t2"), "idle")]), true),
+    ];
+    for status in ["working", "blocked", "error"] {
+        cases.push((status, t2(json!({"status": status})), false));
+        cases.push((status, with(&[team_with_status("t3", Some("t2"), status)]), false));
+        cases.push((status, with(&[team_with_status("t3", Some("t2"), "idle"), team_with_status("t4", Some("t3"), status)]), false));
+    }
+    for (case, recs, closes) in cases {
+        team_reset(&view, &team, cx);
+        team_list(&view, &team, &recs, cx);
+        team_ticks(&view, recs.len(), cx);
+        assert_eq!(team_shown(&view, cx).len(), recs.len() - 1, "all placed: {case}");
+        for _ in 0..2 { team_pass(&view, 60, cx); }
+        assert_eq!(!team_shown(&view, cx).contains(&"t2".to_owned()), closes, "{case}: {recs:?}");
+    }
+}
+
+#[test]
+fn the_10_seconds_start_again_when_the_task_was_not_done_in_between() {
+    in_own_process("team_task_again");
+}
+
+/// Case 4. Its own child t3 never reports, so only t2 is about to close.
+#[gpui::test]
+fn team_task_again(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_task_again") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let recs = |t2: serde_json::Value, t3: &str| vec![team_rec("t1", None), t2, team_with_status("t3", Some("t2"), t3)];
+    let mut late = team_done("t2", Some("t1"));
+    late["last_report"] = json!({"turn": 0});
+    let done = recs(team_done("t2", Some("t1")), "idle");
+    for (case, between) in [
+        ("works again", recs(team_with_status("t2", Some("t1"), "working"), "idle")),
+        ("needs an answer", recs(team_with_status("t2", Some("t1"), "blocked"), "idle")),
+        ("the report comes after the turn's end", recs(late, "idle")),
+        ("its own child works", recs(team_done("t2", Some("t1")), "working")),
+        ("an empty listing", vec![]),
+    ] {
+        team_reset(&view, &team, cx);
+        team_list(&view, &team, &done, cx);
+        team_ticks(&view, 2, cx);
+        team_pass(&view, 9, cx);
+        team_list(&view, &team, &between, cx);
+        for _ in 0..2 { team_pass(&view, 60, cx); }
+        assert_eq!(team_shown(&view, cx), ["t2", "t3"], "{case}");
+        team_list(&view, &team, &done, cx);
+        team_pass(&view, 9, cx);
+        assert_eq!(team_shown(&view, cx), ["t2", "t3"], "9 s after: {case}");
+        team_pass(&view, 1, cx);
+        assert_eq!(team_shown(&view, cx), ["t3"], "10 s after: {case}");
+    }
+}
+
+#[test]
+fn a_childs_pane_the_person_used_stays_when_its_task_is_done() {
+    in_own_process("team_task_touched");
+}
+
+/// Case 3: t2 and t3 are done for 5 s, the person does something and goes back to the main
+/// session. What they didn't touch closes.
+#[gpui::test]
+fn team_task_touched(cx: &mut gpui::TestAppContext) {
+    use gpui::{MouseButton, point, px};
+    use serde_json::json;
+    if !running_alone("team_task_touched") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let recs = |children: &[&str]| -> Vec<_> { [team_rec("t1", None)].into_iter().chain(children.iter().map(|c| team_done(c, Some("t1")))).collect() };
+    let pane = |addr: &str, cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.model.pane_of(addr).unwrap());
+    let cases: [(&str, &[&str]); 14] = [
+        ("nothing", &[]),
+        ("the main pane zoomed", &[]),
+        ("the shared tab renamed", &[]),
+        ("focused", &["t2"]),
+        ("typed into", &["t2"]),
+        ("Keep", &["t2"]),
+        ("zoomed", &["t2"]),
+        ("swapped to the left", &["t2"]),
+        ("the main pane swapped with it", &["t2"]),
+        ("dragged", &["t2"]),
+        ("the main pane dropped on it", &["t2"]),
+        ("resized", &["t2"]),
+        ("the column resized", &["t2", "t3"]),
+        ("the column's divider dragged", &["t2", "t3"]),
+    ];
+    for (case, stay) in cases {
+        team_reset(&view, &team, cx);
+        team_list(&view, &team, &recs(&["t2", "t3"]), cx);
+        team_ticks(&view, 2, cx);
+        team_pass(&view, 5, cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let t2 = pane("t2", cx);
+        let (main, child) = view.update(cx, |this, _| { let b = this.bounds.borrow(); (b["p1"], b[&t2]) });
+        // From one point to another with the button held.
+        let release = |to: gpui::Point<gpui::Pixels>, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_mouse_move(to, MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        let run = |name: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| { team_run(&view, name, args, cx); };
+        match case {
+            "nothing" => {}
+            "the main pane zoomed" => run("pane.zoom", json!({"pane": "p1"}), cx),
+            "the shared tab renamed" => run("tab.rename", json!({"id": "tb1", "name": "mine"}), cx),
+            "focused" => run("pane.focus", json!({"pane": t2}), cx),
+            // Dictation or a drop: it never had the keyboard.
+            "typed into" => view.update(cx, |this, cx| this.terms[&t2].view.update(cx, |v, _| {
+                v.plug_in();
+                assert!(v.type_text("x"));
+            })),
+            "Keep" => run("terminal.keep", json!({"terminal": "t2", "place": "tab"}), cx),
+            "zoomed" => for _ in 0..2 { run("pane.zoom", json!({"pane": t2}), cx) },
+            "swapped to the left" => run("pane.swap", json!({"pane": t2, "direction": "left"}), cx),
+            "the main pane swapped with it" => run("pane.swap", json!({"pane": "p1", "target": t2}), cx),
+            "dragged" => {
+                view.update(cx, |this, cx| this.pane_press(&t2, child.center(), cx));
+                release(point(main.left() + px(5.0), main.center().y), cx);
+            }
+            "the main pane dropped on it" => {
+                view.update(cx, |this, cx| this.pane_press("p1", main.center(), cx));
+                release(point(child.center().x, child.bottom() - px(5.0)), cx);
+            }
+            "resized" => run("layout.resize", json!({"id": t2, "weight": 1.5}), cx),
+            "the column resized" => {
+                let column = view.update(cx, |this, _| this.model.tab("tb1").unwrap().root.parent_of(&t2).unwrap().id.clone());
+                run("layout.resize", json!({"id": column, "weight": 1.5}), cx);
+            }
+            _ => {
+                let was = team_grid(&view, "t1", cx);
+                let divider = point((main.right() + child.left()) / 2.0, main.center().y);
+                cx.simulate_mouse_move(divider, None, gpui::Modifiers::default());
+                cx.simulate_mouse_down(divider, MouseButton::Left, gpui::Modifiers::default());
+                release(divider - point(px(100.0), px(0.0)), cx);
+                assert!(team_grid(&view, "t1", cx).0 < was.0, "the divider moved");
+            }
+        }
+        if matches!(case, "swapped to the left" | "the main pane swapped with it" | "dragged" | "the main pane dropped on it") {
+            assert_ne!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3))"], "{case}: it moved");
+        }
+        run("pane.focus", json!({"pane": "p1"}), cx);
+        for _ in 0..2 { team_pass(&view, 60, cx); }
+        assert_eq!(team_shown(&view, cx), stay, "{case}");
+        assert_eq!(view.update(cx, |this, _| this.model.focused_pane()).as_deref(), Some("p1"), "{case}");
+    }
+    // A tab with only t5 in it: shown, renamed or moved it stays; t6's tab closes.
+    for case in ["tab.select", "tab.rename", "tab.move"] {
+        team_reset(&view, &team, cx);
+        let children = ["t2", "t3", "t4", "t5", "t6"];
+        team_list(&view, &team, &recs(&children), cx);
+        team_ticks(&view, 5, cx);
+        assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t3 / t4))", "sp1: t5", "sp1: t6"]);
+        let t5 = pane("t5", cx);
+        let tab = view.update(cx, |this, _| this.model.tab_of(&t5).unwrap().id.clone());
+        team_run(&view, case, json!({"id": tab, "name": "mine", "index": 1}), cx);
+        team_run(&view, "tab.select", json!({"id": "tb1"}), cx);
+        for _ in 0..2 { team_pass(&view, 60, cx); }
+        assert_eq!(team_shown(&view, cx), ["t5"], "{case}");
+    }
+}
+
+#[test]
+fn a_childs_pane_stays_when_the_core_refuses_or_after_a_restart_and_goes_once_when_the_child_ends() {
+    in_own_process("team_task_lost");
+}
+
+#[gpui::test]
+fn team_task_lost(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_task_lost") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    let toasts = team_toasts(&view, cx);
+    let done = [team_rec("t1", None), team_done("t2", Some("t1"))];
+    for case in ["label", "keep", "restart", "ended"] {
+        team_reset(&view, &team, cx);
+        team_list(&view, &team, &done, cx);
+        team_ticks(&view, 1, cx);
+        team_pass(&view, 5, cx);
+        let placed = team_calls(&team).len();
+        match case {
+            "restart" => {
+                let kept = view.update(cx, |this, _| serde_json::to_string(&crate::mirror::Document::capture(&this.model, None)).unwrap());
+                view.update_in(cx, |this, window, cx| {
+                    this.model = crate::model::Model::default();
+                    this.live.clear();
+                    this.listed_once = false;
+                    // As a new window starts.
+                    this.auto_panes.clear();
+                    serde_json::from_str::<crate::mirror::Document>(&kept).unwrap().replace(&mut this.model, None);
+                    this.sync(window, cx);
+                });
+                team_list(&view, &team, &done, cx);
+            }
+            "ended" => {
+                team.lock().unwrap().ended = Some("t2");
+                team_list(&view, &team, &done[..1], cx);
+            }
+            refused => team.lock().unwrap().refuses = vec![("t2", refused)],
+        }
+        team_pass(&view, 60, cx);
+        let calls = team_calls(&team).split_off(placed);
+        let asked: &[&str] = match case { "label" => &["label t2  "], "keep" => &["label t2  ", "keep t2 false"], _ => &[] };
+        assert_eq!(calls, asked, "{case}");
+        for _ in 0..3 {
+            team_list(&view, &team, if case == "ended" { &done[..1] } else { &done }, cx);
+            team_pass(&view, 60, cx);
+        }
+        assert_eq!(team_tabs(&view, cx), [if case == "ended" { "sp1: t1" } else { "sp1: (t1 | t2)" }], "{case}");
+        assert_eq!(team_calls(&team).len(), placed + asked.len(), "{case}: not asked again");
+        assert_eq!(team_toasts(&view, cx), toasts, "{case}: no message");
+        assert!(view.update(cx, |this, _| this.pending_terminals.is_empty() && this.changing_terminals.is_empty()), "{case}");
+    }
+}
+
+#[test]
+fn a_remote_childs_pane_stays_while_its_machine_is_away_and_the_wait_starts_again() {
+    in_own_process("team_task_remote");
+}
+
+/// Case 8. t2 here has the same number as m/t2 and still works.
+#[gpui::test]
+fn team_task_remote(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_task_remote") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    team_with_remote(&view, &team, cx);
+    let machine = |state: &str, cx: &mut gpui::VisualTestContext| {
+        let list = serde_json::json!({"machines": [{"name": "m", "state": state, "since_ms": 1}]});
+        view.update_in(cx, |this, window, cx| { this.documents_updated(Some(list), vec![], window, cx); });
+    };
+    machine("connected", cx);
+    team_open_machine(&view, "m", cx);
+    view.update(cx, |this, _| this.away.clear());
+    let recs = [team_rec("t1", None), team_rec("m/t1", None), team_with_status("t2", Some("t1"), "working"), team_done("m/t2", Some("m/t1"))];
+    team_list(&view, &team, &recs, cx);
+    team_ticks(&view, 1, cx);
+    let both = ["sp1: (t1 | t2)", "m/sp1: (m/t1 | m/t2)"];
+    assert_eq!(team_tabs(&view, cx), both);
+    let screen = team_screen(&view, &["tb1", "m/tb1"], cx);
+    team_pass(&view, 9, cx);
+    machine("connecting", cx);
+    for _ in 0..2 {
+        team_list(&view, &team, &recs, cx);
+        team_pass(&view, 60, cx);
+    }
+    assert_eq!(team_tabs(&view, cx), both, "away");
+    machine("connected", cx);
+    team_open_machine(&view, "m", cx);
+    team_list(&view, &team, &recs, cx);
+    team_pass(&view, 9, cx);
+    assert_eq!(team_tabs(&view, cx), both, "9 s after it came back");
+    team_pass(&view, 1, cx);
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)", "m/sp1: m/t1"]);
+    assert_eq!(team_calls(&team)[4..], ["label m/t2  ", "keep m/t2 false"]);
+    assert_eq!(team_screen(&view, &["tb1", "m/tb1"], cx), screen);
+}
+
+#[test]
+fn a_childs_pane_the_person_uses_while_the_core_is_asked_to_close_it_stays() {
+    in_own_process("team_task_used_late");
+}
+
+/// A slow core or machine: the 10 s are over, the answer is not there yet.
+#[gpui::test]
+fn team_task_used_late(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("team_task_used_late") { return; }
+    let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+    for case in ["nothing", "focused", "typed into", "Keep"] {
+        team_reset(&view, &team, cx);
+        team_list(&view, &team, &[team_rec("t1", None), team_done("t2", Some("t1"))], cx);
+        team_ticks(&view, 1, cx);
+        let pane = view.update(cx, |this, _| this.model.pane_of("t2").unwrap());
+        let held = view.update_in(cx, |this, window, cx| {
+            let since = this.auto_panes.get_mut("t2").and_then(Option::as_mut).expect("t2 is done");
+            *since = since.checked_sub(std::time::Duration::from_secs(10)).unwrap();
+            this.tend_terminals(false, window, cx);
+            this.pending_terminals.remove("t2").expect("the core is asked")
+        });
+        cx.run_until_parked();
+        view.update(cx, |this, _| this.pending_terminals.insert("t2".into(), held));
+        match case {
+            "nothing" => {}
+            "focused" => { team_run(&view, "pane.focus", json!({"pane": pane}), cx); }
+            "typed into" => view.update(cx, |this, cx| this.terms[&pane].view.update(cx, |v, _| {
+                v.plug_in();
+                assert!(v.type_text("x"));
+            })),
+            _ => { team_run(&view, "terminal.keep", json!({"terminal": "t2", "place": "tab"}), cx); }
+        }
+        team_answer(&view, "t2", cx);
+        team_ticks(&view, 1, cx);
+        assert_eq!(team_tabs(&view, cx), [if case == "nothing" { "sp1: t1" } else { "sp1: (t1 | t2)" }], "{case}");
+    }
 }
