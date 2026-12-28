@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Crash and failure reports are sent in the form PostHog's error tracking reads, so the same error is counted together. They carry the same content as before, and their error text now also loses e-mail addresses, the private parts of links, and your user name.
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
 
 ### Fixed
