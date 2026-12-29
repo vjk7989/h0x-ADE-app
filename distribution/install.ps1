@@ -61,6 +61,41 @@ function Get-File($url, $out, $protocol, $check) {
 }
 $dir = Join-Path $env:LOCALAPPDATA "Programs\h0x-ade"
 
+# Before an app folder is replaced or removed, what we did not put there (the
+# files of h0x-ade.iss) moves to a free APP.your-files (-2, -3 ...). $false when
+# something can't be moved.
+function Keep-Yours($folder, $app) {
+    $item = Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not $item.PSIsContainer -or $item.LinkType -in "Junction", "SymbolicLink") { return $true }
+    $yours = $null
+    try {
+        $foreign = @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction Stop | Where-Object {
+            $ours = -not $_.PSIsContainer -and $_.LinkType -ne "SymbolicLink" -and
+                ($_.Name -in "h0x-ade.exe", "h0x-voice.exe", "h0x-ade.svg", "h0x-ade.ico", "h0x-ade-notify.png", "LICENSE", "THIRD-PARTY-NOTICES" -or
+                $_.Name -match '^unins\d{3}\.(exe|dat|msg)(\.tmp)?$' -or $_.Name -match '^is-[a-z0-9]{5}\.tmp$')
+            -not $ours -and $_.Name -notin "desktop.ini", "Thumbs.db", ".directory"
+        })
+        if (-not $foreign) { return $true }
+        $n = 1
+        $yours = "$app.your-files"
+        while (Test-Path -LiteralPath $yours) { $n++; $yours = "$app.your-files-$n" }
+        New-Item -ItemType Directory -Path $yours -ErrorAction Stop | Out-Null
+        # A rename: a link moves as a link.
+        foreach ($f in $foreign) {
+            if ($f.PSIsContainer) { [IO.Directory]::Move($f.FullName, "$yours\$($f.Name)") }
+            else { [IO.File]::Move($f.FullName, "$yours\$($f.Name)") }
+        }
+    } catch {
+        if ($yours -and (Test-Path -LiteralPath $yours)) {
+            if (Get-ChildItem -LiteralPath $yours -Force) { Write-Host "h0x-ade: some of your files are in $yours." }
+            else { Remove-Item -LiteralPath $yours -Force }
+        }
+        return $false
+    }
+    Write-Host "h0x-ade: files that are not Hyper-0x ADE's were in $folder; they are now in $yours."
+    return $true
+}
+
 if (-not $Uninstall -and ($RemoveData -or $Yes -or $FromSetup)) { Fail "-RemoveData, -Yes and -FromSetup only go with -Uninstall; nothing was done." }
 
 # Uninstall. Only what is ours is removed, by what it is and not only its name;
@@ -193,7 +228,10 @@ if ($Uninstall) {
 
     # The background services end first.
     $h0xStopped = $true
-    if ($h0xUnknown) { & $h0x server stop 2>$null | Out-Null }
+    if ($h0xUnknown) {
+        & $h0x server stop 2>$null | Out-Null
+        if ($LASTEXITCODE) { $h0xStopped = $false }
+    }
     foreach ($s in $h0xSessions) {
         & $h0x session stop $s | Out-Null
         if ($LASTEXITCODE) { $h0xStopped = $false }
@@ -208,20 +246,70 @@ if ($Uninstall) {
     }
     $env:H0X_CORE_SESSION = $wasSession
 
+    # Asked before the app's files go: which folders are this app's (or gone).
+    $appHomes = @($appDirs | Where-Object { -not (Test-Path -LiteralPath $_) -or (App-Ours $_) })
+
+    # <folder>.failed-<number>, where a version that did not start is kept.
+    function Failed-Copies($folder) {
+        $name = "^" + [regex]::Escape("$(Split-Path $folder -Leaf).failed-") + "\d+$"
+        Get-ChildItem -LiteralPath (Split-Path $folder) -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match $name } | ForEach-Object { $_.FullName }
+    }
+
+    # What is someone's own leaves our folder, and the old copies that go whole
+    # (Setup's [UninstallDelete] takes some of them), before anything is removed.
+    foreach ($d in $appDirs) {
+        $whole = $d -eq $dir
+        $old = @()
+        if ($whole -and -not $FromSetup -and (App-Ours $d)) { $old += $d }
+        if ($whole -or $FromSetup) {
+            $old += "$d.previous", "$d.old"
+            $old += @(Failed-Copies $d)
+        }
+        foreach ($folder in $old) {
+            if (-not (Keep-Yours $folder $d)) { Stop-Here "a file that is not Hyper-0x ADE's could not be moved out of ${folder}: close what uses it and run this again. Nothing was removed." }
+        }
+    }
+
+    # A folder Setup was told to use may hold other things (D:\Tools): only the
+    # files h0x-ade.iss puts there go, then the folder if that left it empty.
+    function Remove-Listed($folder, $unins) {
+        $names = @("h0x-ade.exe", "h0x-voice.exe", "h0x-ade.svg", "h0x-ade.ico", "h0x-ade-notify.png", "LICENSE", "THIRD-PARTY-NOTICES")
+        if ($unins) { $names += "$unins.exe", "$unins.dat", "$unins.msg" }
+        foreach ($name in $names) {
+            if (Test-Path -LiteralPath "$folder\$name" -PathType Leaf) { Remove-Ours "$folder\$name" }
+        }
+        Remove-IfEmpty $folder
+        if (Test-Path -LiteralPath $folder) { Write-Host "h0x-ade: left $folder there: it holds files that are not the app's." }
+    }
+    # Setup's own uninstaller, by the name Setup recorded: another program's unins
+    # files can be in the same folder.
+    $unins = if ("$((Get-ItemProperty -LiteralPath $setupKey -ErrorAction SilentlyContinue).UninstallString)" -match '(unins\d{3})\.exe"?$') { $Matches[1] }
+
     # The app, with what its updates keep beside it (Setup removes its own).
     if (-not $FromSetup) {
         foreach ($d in $appDirs) {
-            if (App-Ours $d) { Remove-Ours $d }
-            elseif (Test-Path -LiteralPath $d) { Write-Host "h0x-ade: left $d alone: it is a link or not this app's folder."; continue }
-            foreach ($suffix in ".previous", ".new", ".new.json", ".download", ".old") { Remove-Ours "$d$suffix" }
-            Get-Item -Path "$([Management.Automation.WildcardPattern]::Escape($d)).failed-*" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Ours $_.FullName }
+            # Only our own default folder goes as a whole.
+            $whole = $d -eq $dir
+            if (App-Ours $d) {
+                if ($whole) { Remove-Ours $d } else { Remove-Listed $d $(if ($d -eq $setupDir) { $unins }) }
+            } elseif (Test-Path -LiteralPath $d) { Write-Host "h0x-ade: left $d alone: it is a link or not this app's folder."; continue }
+            $beside = @(".previous", ".new", ".download", ".old" | ForEach-Object { "$d$_" })
+            $beside += @(Failed-Copies $d)
+            foreach ($b in $beside) {
+                if (-not (Test-Path -LiteralPath $b)) { continue }
+                if ((Is-Link $b) -or -not (Test-Path -LiteralPath $b -PathType Container)) { Write-Host "h0x-ade: left $b alone: it is a link or a file." }
+                elseif ($whole) { Remove-Ours $b }
+                elseif (App-Ours $b) { Remove-Listed $b }
+                else { Write-Host "h0x-ade: left $b alone: nothing shows it is the app's." }
+            }
+            Remove-Ours "$d.new.json"
             Remove-Ours (Join-Path (Split-Path $d) "h0x-ade.uninstall.ps1")
         }
-        if ($setupDir -and -not (Test-Path -LiteralPath $setupDir)) { Remove-Ours $setupKey }
+        if ($setupDir -and -not (Test-Path -LiteralPath "$setupDir\h0x-ade.exe")) { Remove-Ours $setupKey }
     }
 
     # Start at login, the Start menu and the notification name, if they are this app's.
-    $appHomes = @($appDirs | Where-Object { -not (Test-Path -LiteralPath $_) -or (App-Ours $_) })
     function In-App($path) { [bool]($appHomes | Where-Object { Under $path $_ }) }
     $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     if (In-App (Get-ItemProperty -LiteralPath $runKey -Name HyperOx -ErrorAction SilentlyContinue).HyperOx) {
@@ -245,7 +333,11 @@ if ($Uninstall) {
                     try { [IO.Directory]::Delete($link); Write-Host "removed $link" } catch { Complain "could not remove $link." }
                 } elseif ($item) { Write-Host "h0x-ade: left $link alone: it is not h0x's link." }
             }
-            Remove-Ours $standalone
+            if (Test-Path -Path "$([Management.Automation.WildcardPattern]::Escape($standalone))\releases\*\h0x.exe") {
+                Remove-Ours "$standalone\releases"
+                Remove-Ours "$standalone\install.lock"
+            } else { Write-Host "h0x-ade: left $standalone alone: nothing shows it is h0x's." }
+            Remove-IfEmpty $standalone
             Remove-IfEmpty (Split-Path $standalone)
             Remove-IfEmpty $h0xHome
             Remove-IfEmpty (Split-Path $h0xLink)
@@ -256,9 +348,30 @@ if ($Uninstall) {
         if (-not $coreStopped -or (Running @("h0x-core", "h0x-wt") @($d))) { Complain "h0x-core is still running, so $d stays (see above)."; continue }
         $earlier = $did.failed
         $did.failed = $false
-        foreach ($name in "h0x-core-tools", "conpty", "THIRD-PARTY-NOTICES", "last-good.json") { Remove-Ours "$d\$name" }
-        if (Test-Path -LiteralPath "$d\previous\h0x-core.exe") { Remove-Ours "$d\previous" }
-        Get-ChildItem -LiteralPath $d -Filter "h0x-core.*" -Force | Where-Object { $_.Name -ne "h0x-core.exe" } | ForEach-Object { Remove-Ours $_.FullName }
+        # The folder the core's installer makes is its own; another one
+        # (H0X_CORE_INSTALL_DIR) may be shared: there only the files by name.
+        $default = $d -eq (Join-Path $env:LOCALAPPDATA "Programs\h0x-core")
+        $folders = @($d)
+        if (Test-Path -LiteralPath "$d\previous\h0x-core.exe") {
+            Remove-Ours "$d\previous\h0x-core.exe"
+            $folders += "$d\previous"
+        }
+        foreach ($folder in $folders) {
+            foreach ($name in "conpty\conpty.dll", "conpty\x64\OpenConsole.exe", "h0x-core-tools\h0x-wt.exe") { Remove-Ours "$folder\$name" }
+        }
+        # What an update moved aside or staged.
+        foreach ($folder in $d, "$d\conpty", "$d\conpty\x64", "$d\h0x-core-tools") {
+            Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match "^(h0x-core\.exe|conpty\.dll|OpenConsole\.exe|h0x-wt\.exe)\.(old|new|failed)-\d+-[0-9a-f]{32}$" } |
+                ForEach-Object { Remove-Ours $_.FullName }
+        }
+        Remove-Ours "$d\.update.lock"
+        if ($default -or "$(Get-Content -LiteralPath "$d\last-good.json" -Raw -ErrorAction SilentlyContinue)" -match '^\{"version":') { Remove-Ours "$d\last-good.json" }
+        if ($default) { Remove-Ours "$d\THIRD-PARTY-NOTICES" }
+        foreach ($folder in $folders) {
+            foreach ($name in "conpty\x64", "conpty", "h0x-core-tools") { Remove-IfEmpty "$folder\$name" }
+        }
+        Remove-IfEmpty "$d\previous"
         # Only once the rest is gone: the next run knows the folder by it.
         if (-not $did.failed) { Remove-Ours "$d\h0x-core.exe"; Remove-IfEmpty $d }
         $did.failed = $did.failed -or $earlier
@@ -283,7 +396,13 @@ if ($Uninstall) {
 
     # Settings, sessions and state: kept, unless asked for and confirmed. Those
     # of an h0x-core or h0x that stays are its own.
-    $data = @(if ($env:H0X_ADE_HOME) { $env:H0X_ADE_HOME } elseif ($env:XDG_CONFIG_HOME) { "$env:XDG_CONFIG_HOME\h0x-ade" } else { "$env:USERPROFILE\.config\h0x-ade" })
+    # A data folder a variable names outright is never removed.
+    $data = @()
+    if (-not $env:H0X_ADE_HOME) {
+        $data += if ($env:XDG_CONFIG_HOME) { "$env:XDG_CONFIG_HOME\h0x-ade" } else { "$env:USERPROFILE\.config\h0x-ade" }
+    } elseif (Test-Path -LiteralPath $env:H0X_ADE_HOME -PathType Container) {
+        Write-Host "h0x-ade: left $env:H0X_ADE_HOME alone: you chose this folder, delete it yourself."
+    }
     if (($coreDirs | Where-Object { Test-Path -LiteralPath "$_\h0x-core.exe" }) -or (Get-Command h0x-core -ErrorAction SilentlyContinue)) {
         Write-Host "h0x-core's settings and state stay: there is still an h0x-core here."
     } else {
@@ -295,6 +414,16 @@ if ($Uninstall) {
         $data += "$configHome\h0x", "$stateHome\h0x"
     }
     $data = @($data | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    # Why a data folder stays, or nothing. Never through a link, never a path that
+    # isn't full, a drive, the home folder or one that holds it.
+    function Why-Keep($folder) {
+        $at = $folder -replace "/", "\"
+        if ($at -notmatch '^([A-Za-z]:\\|\\\\)') { return "it is not a full path" }
+        $full = [IO.Path]::GetFullPath($at).TrimEnd("\")
+        if ($full -eq [IO.Path]::GetPathRoot("$full\").TrimEnd("\")) { return "it is a whole drive" }
+        if (Under ([IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd("\") + "\") $full) { return "it is your home folder or holds it" }
+        if (Is-Link $full) { return "it is a link" }
+    }
     if ($data) {
         Write-Host "Your data:"
         foreach ($d in $data) {
@@ -302,7 +431,10 @@ if ($Uninstall) {
             Write-Host ("  {0} ({1:N1} MB)" -f $d, ($bytes / 1MB))
         }
         if ($RemoveData -and (Ask "Type yes to remove these folders too") -ceq "yes") {
-            foreach ($d in $data) { Remove-Ours $d }
+            foreach ($d in $data) {
+                $why = Why-Keep $d
+                if ($why) { Write-Host "h0x-ade: left $d alone: $why." } else { Remove-Ours $d }
+            }
         } else {
             Write-Host "Kept, so a new install finds your settings and sessions."
         }
@@ -385,6 +517,9 @@ try {
     # A running app's folder can be renamed, not deleted: the old one goes
     # now if it can, else on the next install.
     New-Item -ItemType Directory -Force (Split-Path $dir) | Out-Null
+    foreach ($folder in "$dir.old", $dir) {
+        if (-not (Keep-Yours $folder $dir)) { Fail "a file that is not Hyper-0x ADE's could not be moved out of ${folder}: close what uses it and run this again. Nothing was replaced." }
+    }
     Remove-Item -Recurse -Force "$dir.old" -ErrorAction SilentlyContinue
     if (Test-Path $dir) { Rename-Item $dir "$dir.old" }
     Move-Item "$tmp\h0x-ade" $dir

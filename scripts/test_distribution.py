@@ -40,7 +40,7 @@ class DistributionTests(unittest.TestCase):
             folder = env.get("H0X_ADE_APPLICATIONS_DIR")
             if not folder or self.bin.resolve() not in Path(folder).resolve().parents:
                 raise RuntimeError("a Mac test must set H0X_ADE_APPLICATIONS_DIR to a folder in its temp folder")
-        return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, check=False, **options)
+        return subprocess.run(command, env=env, capture_output=True, text=True, check=False, **{"cwd": ROOT, **options})
 
     def run_script(self, script, os_name, arch, *args, **extra):
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS=os_name, TEST_ARCH=arch,
@@ -902,6 +902,12 @@ esac''')
 
     SWITCHES = ("events", "open", "app-stuck", "core-stuck", "unreachable", "h0x-sessions", "live-default", "live-work", "asked")
 
+    def old_copy(self, folder, *names):
+        """What an update keeps beside the app: the files of an earlier version."""
+        for name in names:
+            self.text(folder / name, "<key>CFBundleIdentifier</key><string>tech.pavii.h0xade</string>" if name.endswith(".plist") else "an earlier version")
+        return folder
+
     def installed_everything(self, os_name):
         """A home with all that is ours, its data, and other people's things beside it.
         Returns the home, the /Applications, what is ours, and the five data folders."""
@@ -914,7 +920,7 @@ esac''')
             for app in apps:
                 self.write_app(app, "")
                 self.fake_app(app / "Contents/MacOS/HyperOx")
-            ours = apps + [self.text(app.with_name(app.name + suffix) / "file").parent for app in apps
+            ours = apps + [self.old_copy(app.with_name(app.name + suffix), "Contents/Info.plist", "Contents/MacOS/HyperOx") for app in apps
                            for suffix in (".previous.noindex", ".download.noindex", ".install-old.noindex")]
             ours.append(self.text(home / "Library/LaunchAgents/tech.pavii.h0xade.plist",
                                   "<key>Label</key><string>tech.pavii.h0xade</string>"))
@@ -924,7 +930,7 @@ esac''')
         else:
             app = self.write_app(share / "h0x-ade", "")
             self.fake_app(app / "h0x-ade")
-            ours = [app] + [self.text(share / f"h0x-ade{suffix}/file").parent
+            ours = [app] + [self.old_copy(share / f"h0x-ade{suffix}", "h0x-ade", "h0x-voice", "h0x-ade.svg", "LICENSE", "THIRD-PARTY-NOTICES")
                             for suffix in (".previous", ".download", ".install-old", ".failed-1")]
             ours += [
                 self.text(share / "h0x-ade.new.json"),
@@ -955,7 +961,7 @@ esac''')
             self.text(home / other)
         return home, system, ours, data
 
-    def uninstall(self, os_name, home, system, *options, answer=None, option="--uninstall", path="", **extra):
+    def uninstall(self, os_name, home, system, *options, answer=None, option="--uninstall", path="", cwd=ROOT, **extra):
         """Runs install.sh --uninstall as `curl | sh -s --` does: the script is its stdin.
         `answer` is what is typed at each question; None: there is no terminal. Returns
         the result, the questions, and what the programs were told, in order."""
@@ -974,7 +980,7 @@ esac''')
         env.update(PATH=f"{self.bin}:{path}{os.environ['PATH']}", TEST_OS=os_name, TEST_ARCH="arm64" if os_name == "Darwin" else "x86_64",
                    HOME=str(home), H0X_ADE_APPLICATIONS_DIR=str(system), **extra)
         arguments = [option] if option else []
-        result = self.run_installer(["sh", "-s", "--", *arguments, *options], env, input=script)
+        result = self.run_installer(["sh", "-s", "--", *arguments, *options], env, input=script, cwd=cwd)
         read = lambda p: p.read_text() if p.exists() else ""
         return result, read(self.bin / "asked"), read(self.bin / "events").splitlines()
 
@@ -1188,6 +1194,275 @@ esac''')
         for path in ("h0x-core", "h0x-core-tools/h0x-wt", "previous/h0x-core"):
             self.assertEqual(after.get(str(home / ".local/bin" / path)), before[str(home / ".local/bin" / path)])
         self.assertTrue((data[2] / "work/history").exists(), "a running core's state stays")
+
+    # A person's own things in an app folder: a name like an option, a hidden one, a
+    # folder with one of our file names, and one beside our programs' names.
+    YOURS = {"notes.txt": "mine", ".hidden": "mine too", "..odd": "odd", "-rf": "not an option", "h0x-ade.conf": "a = 1",
+             "h0x-voice/take 1.wav": "la", "my folder/deep/a b.txt": "deep\r\n\0"}
+
+    def put_yours(self, folder, tag=""):
+        """Puts them in `folder`; `tag` tells one folder's from another's."""
+        for name, content in self.YOURS.items():
+            if (folder / name.split("/")[0]).is_file():
+                (folder / name.split("/")[0]).unlink()
+            self.text(folder / name, content + tag)
+
+    def yours_in(self, folder):
+        return {p.relative_to(folder).as_posix(): p.read_bytes().decode() for p in folder.rglob("*") if p.is_file()}
+
+    def test_a_reinstall_moves_your_files_out_of_the_app_folder_and_names_the_place(self):
+        home, system, app = self.old_app("linux")
+        self.put_yours(app)
+        self.text(app / ".directory", "a file manager's")
+        # Two names are taken, one by a link to nothing.
+        taken = self.text(app.with_name("h0x-ade.your-files") / "notes.txt", "from before")
+        app.with_name("h0x-ade.your-files-2").symlink_to(home / "nothing")
+        result, *_ = self.install("Linux", home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.app_marker(app), "new")
+        self.assertEqual(sorted(p.name for p in app.iterdir()), ["h0x-ade", "h0x-ade.svg"])
+        place = app.with_name("h0x-ade.your-files-3")
+        self.assertEqual(self.yours_in(place), self.YOURS)
+        self.assertIn(str(place), result.stdout)
+        self.assertEqual(taken.read_text(), "from before")
+        self.assertEqual(self.leftovers(app.parent), [])
+
+    def test_a_reinstall_makes_no_folder_for_a_file_managers_own_files(self):
+        home, system, app = self.old_app("linux")
+        for name in ("desktop.ini", "Thumbs.db", ".directory"):
+            self.text(app / name)
+        result, *_ = self.install("Linux", home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.app_marker(app), "new")
+        self.assertEqual([p.name for p in app.parent.iterdir() if "your-files" in p.name], [])
+
+    def test_a_reinstall_stops_before_it_replaces_anything_when_your_file_cannot_move(self):
+        real = shutil.which("mv", path=os.environ["PATH"])
+        # The first one that moves (nothing is moved yet) and the last.
+        for locked in ("h0x-voice", "..odd"):
+            with self.subTest(locked=locked):
+                home, system, app = self.old_app("linux")
+                self.put_yours(app)
+                self.stub("mv", f'case "$1" in */{locked}) echo "mv: denied" >&2; exit 1 ;; esac\n"{real}" "$@"')
+                result, *_ = self.install("Linux", home)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("nothing was replaced", result.stderr)
+                self.assertEqual(self.app_marker(app), "old")
+                self.assertTrue((app / "h0x-ade.svg").exists())
+                self.assertEqual(self.leftovers(app.parent), [])
+                places = [p for p in app.parent.iterdir() if "your-files" in p.name]
+                found = {k: v for folder in [app, *places] for k, v in self.yours_in(folder).items()}
+                self.assertEqual({k: found.get(k) for k in self.YOURS}, self.YOURS, "nothing is lost")
+                for place in places:
+                    self.assertIn(str(place), result.stdout + result.stderr, "files that moved are named")
+                # Once it can move, the next run finishes.
+                (self.bin / "mv").unlink()
+                result, *_ = self.install("Linux", home)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.app_marker(app), "new")
+                found = {k: v for p in app.parent.iterdir() if "your-files" in p.name for k, v in self.yours_in(p).items()}
+                self.assertEqual(found, self.YOURS)
+
+    def test_a_mac_reinstall_takes_nothing_out_of_the_signed_bundle(self):
+        for place in ("own", "shared"):
+            with self.subTest(place=place):
+                home, system, app = self.old_app(place)
+                result, *_ = self.install("Darwin", home, H0X_ADE_APPLICATIONS_DIR=str(system))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.app_marker(app), "new")
+                self.assertEqual([p.name for p in app.parent.iterdir()], ["HyperOx.app"])
+
+    def test_uninstall_moves_your_files_out_of_the_app_and_its_old_copies(self):
+        # An old copy without its icon is one too: a removal can have stopped half way.
+        for icon in (True, False):
+            with self.subTest(icon=icon):
+                home, system, ours, _ = self.installed_everything("Linux")
+                share = home / ".local/share"
+                before = self.tree(home, system)
+                copies = ["h0x-ade", "h0x-ade.previous", "h0x-ade.install-old", "h0x-ade.failed-1"]
+                for copy in copies:
+                    self.put_yours(share / copy, copy)
+                    if not icon and copy != "h0x-ade":
+                        (share / copy / "h0x-ade.svg").unlink()
+                result, *_ = self.uninstall("Linux", home, system)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                places = [p for p in share.iterdir() if "your-files" in p.name]
+                self.assertEqual(sorted(sorted(self.yours_in(p).items()) for p in places),
+                                 sorted(sorted((k, v + copy) for k, v in self.YOURS.items()) for copy in copies))
+                for place in places:
+                    self.assertIn(str(place), result.stdout)
+                self.assertEqual(self.without(self.tree(home, system), places), self.without(before, ours))
+
+    def test_uninstall_leaves_a_folder_your_file_cannot_move_out_of(self):
+        real = shutil.which("mv", path=os.environ["PATH"])
+        for copy in ("h0x-ade", "h0x-ade.previous", "h0x-ade.failed-1"):
+            with self.subTest(copy=copy):
+                home, system, *_ = self.installed_everything("Linux")
+                folder = home / ".local/share" / copy
+                mine = self.text(folder / "notes.txt")
+                self.stub("mv", f'case "$1" in */notes.txt) exit 1 ;; esac\n"{real}" "$@"')
+                result, *_ = self.uninstall("Linux", home, system)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Hyper-0x is uninstalled", result.stdout)
+                self.assertTrue(mine.exists(), "your file was removed")
+                self.assertIn(f"left {folder} alone", result.stdout)
+                self.assertEqual([p.name for p in folder.parent.iterdir() if "your-files" in p.name], [], "an empty folder stays")
+
+    def test_uninstall_leaves_what_only_has_a_name_like_our_old_copies(self):
+        for os_name, name in (("Darwin", "HyperOx.app.previous notes"), ("Darwin", "HyperOx.app.new-ideas"), ("Darwin", "HyperOx.app.install-guide"),
+                              ("Linux", "h0x-ade.previous notes"), ("Linux", "h0x-ade.new-ideas"), ("Linux", "h0x-ade.your-files")):
+            with self.subTest(os=os_name, name=name):
+                home, system, *_ = self.installed_everything(os_name)
+                mine = self.text((home / "Applications" if os_name == "Darwin" else home / ".local/share") / name / "mine")
+                result, *_ = self.uninstall(os_name, home, system)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(mine.exists(), "a folder that is not ours was removed")
+
+    def test_uninstall_leaves_a_link_or_a_file_where_an_old_copy_would_be(self):
+        for kind in ("link", "file"):
+            with self.subTest(kind=kind):
+                home, system, *_ = self.installed_everything("Linux")
+                copy = home / ".local/share/h0x-ade.previous"
+                shutil.rmtree(copy)
+                if kind == "link":
+                    copy.symlink_to(self.text(home / "elsewhere/mine").parent, target_is_directory=True)
+                else:
+                    self.text(copy)
+                self.uninstall("Linux", home, system)
+                self.assertTrue(copy.exists(), "it was removed")
+                self.assertTrue(kind == "file" or (home / "elsewhere/mine").exists())
+
+    def remove_data_guarded(self, home, system, options=(), cwd=None, **extra):
+        """uninstall --remove-data, answered yes, where a wrong removal must not happen
+        for real: `rm` only deletes in the test's folder and logs anything else."""
+        log = self.bin / "outside"
+        log.unlink(missing_ok=True)
+        real = shutil.which("rm", path=os.environ["PATH"])
+        self.stub("rm", f'''for a; do case $a in -rf | -f | "{self.bin}"/*) ;; *) echo "$a" >> "{log}"; exit 1 ;; esac; done
+"{real}" "$@"''')
+        self.stub("du", 'printf "4.0K\\t%s\\n" "$2"')
+        result, *_ = self.uninstall("Linux", home, system, "--remove-data", *options, answer="yes", cwd=cwd or self.bin, **extra)
+        self.assertFalse(log.exists(), f"tried to remove {log.read_text() if log.exists() else ''}")
+        return result
+
+    def test_uninstall_leaves_a_data_folder_that_cannot_be_ours(self):
+        # The folder's name is told by a function: (home) -> what H0X_ADE_HOME says, the folder it is.
+        cases = {
+            "the root": lambda h: ("/", None),
+            "the root, twice": lambda h: ("//", None),
+            "the home folder": lambda h: (str(h), h),
+            "the home folder, a slash after it": lambda h: (f"{h}/", h),
+            "the home folder, the long way": lambda h: (str(h / "sub" / ".."), h),
+            "a parent of the home folder": lambda h: (str(h.parent), h.parent),
+            "a relative path": lambda h: ("data", h.parent / "data"),
+            "a relative path with dots": lambda h: ("./data", h.parent / "data"),
+            "a link": lambda h: (str(h.parent / "link"), h.parent / "data"),
+        }
+        for name, where in cases.items():
+            with self.subTest(name=name):
+                home, system, *_ = self.installed_everything("Linux")
+                (home / "sub").mkdir()
+                # All have our file in them: that is not enough.
+                self.text(home.parent / "data/signin-done")
+                self.text(home / "signin-done")
+                self.text(home.parent / "signin-done")
+                (home.parent / "link").symlink_to(home.parent / "data", target_is_directory=True)
+                value, folder = where(home)
+                before = self.tree(folder) if folder and folder.name == "data" else {}
+                result = self.remove_data_guarded(home, system, cwd=home.parent, H0X_ADE_HOME=value)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                said = [line for line in result.stdout.splitlines() if line.startswith("h0x-ade: left ") and " alone: " in line]
+                self.assertEqual(len(said), 1, result.stdout)
+                if folder and folder.name != "data":
+                    self.assertIn(str(folder), said[0])
+                elif value.startswith("/") and not folder:
+                    self.assertIn(f"left {value} alone", said[0])
+                for kept in (home / "signin-done", home.parent / "signin-done", home / ".claude/settings.json", home.parent / "link/signin-done"):
+                    self.assertTrue(kept.exists(), kept)
+                if before:
+                    self.assertEqual(self.tree(folder), before)
+
+    def test_uninstall_never_removes_the_data_folder_a_variable_names(self):
+        # Our files in it prove nothing about the others: H0X_ADE_HOME can be ~/Documents.
+        for content in ((), ("config.toml", "notes.txt"), ("signin-done", "accounts.json", "update-state.json"), ("signin-done", "notes.txt")):
+            with self.subTest(content=content):
+                home, system, _, data = self.installed_everything("Linux")
+                chosen = home.parent / "chosen"
+                chosen.mkdir()
+                for name in content:
+                    self.text(chosen / name)
+                before = self.tree(chosen)
+                result = self.remove_data_guarded(home, system, H0X_ADE_HOME=str(chosen))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(chosen.is_dir(), "it was removed")
+                self.assertEqual(self.tree(chosen), before)
+                self.assertIn(f"left {chosen} alone: you chose this folder", result.stdout)
+                self.assertTrue(data[0].exists(), "the default folder is not the one in use")
+                self.assertFalse(data[2].exists(), "the others go as before")
+
+    def test_uninstall_removes_only_our_own_folders_under_an_xdg_variable(self):
+        ours = ("config/h0x-ade", "config/h0x-core", "state/h0x-core", "config/h0x", "state/h0x")
+        for relative in (False, True):
+            with self.subTest(relative=relative):
+                home, system, *_ = self.installed_everything("Linux")
+                xdg = home.parent / "xdg"
+                for folder in ours:
+                    self.text(xdg / folder / "notes")
+                for other in ("config/notes", "config/h0x-notes/notes", "state/other/notes"):
+                    self.text(xdg / other)
+                before = self.tree(xdg)
+                at = Path("xdg") if relative else xdg
+                result = self.remove_data_guarded(home, system, cwd=home.parent, XDG_CONFIG_HOME=str(at / "config"), XDG_STATE_HOME=str(at / "state"))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.tree(xdg), before if relative else self.without(before, [xdg / f for f in ours]))
+                self.assertEqual(result.stdout.count("alone: it is not a full path"), len(ours) if relative else 0)
+
+    def test_uninstall_never_removes_a_folder_that_holds_the_home_folder(self):
+        # The home folder is <places>/h0x/me and XDG_CONFIG_HOME is <places>: its h0x is not ours.
+        home, system, *_ = self.installed_everything("Linux")
+        moved = home.parent / "h0x/me"
+        moved.parent.mkdir()
+        home.rename(moved)
+        self.text(moved / "notes")
+        result = self.remove_data_guarded(moved, system, XDG_CONFIG_HOME=str(home.parent))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((moved / "notes").exists(), "the home folder was removed")
+        self.assertIn(f"left {moved.parent} alone: it is your home folder or holds it", result.stdout)
+
+    def test_uninstall_leaves_a_default_data_folder_that_is_a_link(self):
+        for n in range(5):
+            home, system, _, data = self.installed_everything("Linux")
+            with self.subTest(folder=str(data[n].relative_to(home))):
+                real = home.parent / "elsewhere"
+                data[n].rename(real)
+                data[n].symlink_to(real, target_is_directory=True)
+                before = self.tree(real)
+                # An empty variable is one that is not set.
+                result = self.remove_data_guarded(home, system, H0X_ADE_HOME="", XDG_CONFIG_HOME="", XDG_STATE_HOME="")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(data[n].is_symlink(), "the link was removed")
+                self.assertEqual(self.tree(real), before)
+                self.assertIn(f"left {data[n]} alone", result.stdout)
+                self.assertEqual([d for i, d in enumerate(data) if i != n and d.exists()], [], "the others go as before")
+
+    def test_uninstall_keeps_an_h0x_that_does_not_answer_or_stop_and_its_data(self):
+        for case, body in {
+            "does not answer": "exit 1",
+            "does not stop": f'''case "$1 $2" in "session list") cat "{self.bin}/h0x-sessions" ;; *) exit 1 ;; esac''',
+        }.items():
+            with self.subTest(case=case):
+                home, system, _, data = self.installed_everything("Linux")
+                self.text(self.bin / "h0x-sessions", self.H0X_LIVE)
+                h0x = self.program(home / ".local/bin/h0x", f'[ "$1" != --version ] || {{ echo "h0x 0.9.9"; exit 0; }}\n{body}')
+                previous = self.text(home / ".local/bin/h0x.previous")
+                kept = h0x, previous, data[3] / "config.toml", data[4] / "session.json"
+                before = [p.read_bytes() for p in kept]
+                result = self.remove_data_guarded(home, system, ("--yes",))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual([p.read_bytes() if p.exists() else "removed" for p in kept], before)
+                self.assertIn("h0x didn't stop, so it is kept", result.stderr)
+                self.assertIn("h0x's settings and state stay", result.stdout)
+                self.assertFalse(data[0].exists(), "the app's own data goes as asked")
 
     def test_uninstall_from_inside_our_own_terminal_does_nothing(self):
         for name in ("H0X_TERMINAL_ID", "H0X_ENV"):

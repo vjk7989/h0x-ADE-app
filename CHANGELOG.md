@@ -8,7 +8,9 @@
 
 ### Fixed
 
-- Installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.
+- Linux and Windows: installing or uninstalling no longer deletes files you put in the app's folder. They are kept, in a `.your-files` folder beside it when the folder goes.
+- Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.
+- Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
 
 ## [0.1.54] - 2026-12-29
 
@@ -29,7 +31,6 @@ Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.
 
 ### Fixed
 
-- Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
 - Settings → Info now says correctly what stays on your computer and what is sent. Sharing works as before: it is on by default and you can turn it off there.
 - The app uses 24 fewer third-party libraries, and four withdrawn library versions are replaced. On Linux, a system message with parts the app does not know no longer ends its connection to the desktop.
 

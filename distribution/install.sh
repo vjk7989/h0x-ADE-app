@@ -74,6 +74,32 @@ ours() {
       grep -q '<key>CFBundleIdentifier</key><string>tech\.pavii\.h0xade</string>'
 }
 
+# keep_yours DIR APP: before an app folder is replaced or removed, what we did
+# not put there (scripts/package packs our names) moves to a free
+# APP.your-files (-2, -3 ...). 1 when something can't be moved.
+keep_yours() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 0
+  [ -r "$1" ] && [ -x "$1" ] || return 1
+  yours=
+  for f in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    case ${f##*/} in
+      h0x-ade | h0x-voice | h0x-ade.svg | LICENSE | THIRD-PARTY-NOTICES)
+        if [ -f "$f" ] && [ ! -L "$f" ]; then continue; fi ;;
+      desktop.ini | Desktop.ini | Thumbs.db | .directory) continue ;;
+    esac
+    if [ -z "$yours" ]; then
+      yours=$2.your-files n=1
+      while [ -e "$yours" ] || [ -L "$yours" ]; do
+        n=$((n + 1))
+        yours=$2.your-files-$n
+      done
+      mkdir "$yours" || return 1
+    fi
+    mv "$f" "$yours/" || { rmdir "$yours" 2>/dev/null || say "h0x-ade: some of your files are in $yours."; return 1; }
+  done
+  [ -z "$yours" ] || say "h0x-ade: files that are not Hyper-0x ADE's were in $1; they are now in $yours."
+}
 case "$(uname -s)" in
   Linux) os=linux ;;
   Darwin) os=macos ;;
@@ -189,7 +215,7 @@ if [ -n "$uninstall" ]; then
 
   # The background services end first.
   h0x_stopped=1 core_stopped=1
-  [ -z "$h0x_unknown" ] || "$h0x" server stop </dev/null >/dev/null 2>&1 || true
+  [ -z "$h0x_unknown" ] || "$h0x" server stop </dev/null >/dev/null 2>&1 || h0x_stopped=
   for session in $h0x_sessions; do
     "$h0x" session stop "$session" </dev/null >/dev/null || h0x_stopped=
   done
@@ -201,14 +227,43 @@ if [ -n "$uninstall" ]; then
     done
   fi
 
+  # number PREFIX PATH SUFFIX: PATH is exactly PREFIX<number>SUFFIX.
+  number() {
+    n=${2#"$1"}
+    n=${n%"$3"}
+    case $n in '' | *[!0-9]*) return 1 ;; esac
+    [ "$2" = "$1$n$3" ]
+  }
+  # old_copy PATH: a folder an install or update left beside the app goes; a link
+  # or a file with that name stays.
+  old_copy() {
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then left "$1" "it is a link or a file"; else gone "$1"; fi
+  }
+
   # The app.
   if [ "$os" = linux ]; then
     home="$data/h0x-ade"
     # Not the old Electron h0x-ADE: it has resources/app.asar.
     app_ours() { [ -d "$home" ] && [ ! -L "$home" ] && [ -f "$home/h0x-ade.svg" ] && [ ! -e "$home/resources/app.asar" ]; }
     if app_ours || { [ ! -e "$home" ] && [ ! -L "$home" ]; }; then
-      gone "$home" "$home.previous" "$home.new" "$home.new.json" "$home.download" \
-        "$home.install-new" "$home".install-old* "$home".failed-*
+      for d in "$home" "$home.previous" "$home.new" "$home.download" "$home.install-new" \
+        "$home.install-old" "$home".install-old.* "$home".failed-*; do
+        case $d in
+          "$home".install-old.*) number "$home.install-old." "$d" "" || continue ;;
+          "$home".failed-*) number "$home.failed-" "$d" "" || continue ;;
+        esac
+        # Only the updater fills .new and .download: they go whole.
+        case $d in
+          "$home") ;;
+          "$home.new" | "$home.download" | "$home.install-new") old_copy "$d"; continue ;;
+          *) if [ -L "$d" ] || [ ! -d "$d" ]; then old_copy "$d"; continue; fi ;;
+        esac
+        if keep_yours "$d" "$home"; then gone "$d"; else
+          left "$d" "a file that is not ours could not be moved out of it"
+          failed=1
+        fi
+      done
+      gone "$home.new.json"
     else
       left "$home" "it is a link or not this app's folder"
     fi
@@ -239,7 +294,16 @@ if [ -n "$uninstall" ]; then
         continue
       fi
       if [ -w "${app%/*}" ]; then
-        gone "$app".previous* "$app".new* "$app".download* "$app".failed-* "$app".install-*
+        for d in "$app.previous.noindex" "$app.new.noindex" "$app.download.noindex" "$app.install-new.noindex" \
+          "$app.install-old.noindex" "$app".install-old.*.noindex "$app".failed-*; do
+          case $d in
+            "$app".install-old.noindex) ;;
+            "$app".install-old.*) number "$app.install-old." "$d" .noindex || continue ;;
+            "$app".failed-*) number "$app.failed-" "$d" "" || continue ;;
+          esac
+          old_copy "$d"
+        done
+        gone "$app.new.json.noindex"
       fi
     done
     agent="$HOME/Library/LaunchAgents/tech.pavii.h0xade.plist"
@@ -293,7 +357,13 @@ if [ -n "$uninstall" ]; then
 
   # Settings, sessions and state: kept, unless asked for and confirmed. Those
   # of an h0x-core or h0x that stays are its own.
-  set -- "${H0X_ADE_HOME:-$config/h0x-ade}"
+  set --
+  # A data folder a variable names outright is never removed.
+  if [ -z "${H0X_ADE_HOME:-}" ]; then
+    set -- "$config/h0x-ade"
+  elif [ -d "$H0X_ADE_HOME" ]; then
+    left "$H0X_ADE_HOME" "you chose this folder, delete it yourself"
+  fi
   if [ -e "$core_dir/h0x-core" ] || [ -e "$bin/h0x-core" ] || command -v h0x-core >/dev/null 2>&1; then
     say "h0x-core's settings and state stay: there is still an h0x-core here."
   else
@@ -310,6 +380,16 @@ if [ -n "$uninstall" ]; then
     accounts=$(grep -o '"uid": *"[^"]*"' "${H0X_ADE_HOME:-$config/h0x-ade}/accounts.json" 2>/dev/null | sed 's/.*: *"/account./; s/"$//') || accounts=
     if [ -d "$config/h0x-core/bridge" ]; then bridge=$config/h0x-core/bridge/; fi
   fi
+  # may_remove DIR: never through a link, never a path that isn't full, /, the
+  # home folder or one that holds it.
+  may_remove() {
+    dir=$1
+    case $dir in /*) ;; *) why="it is not a full path"; return 1 ;; esac
+    while :; do case $dir in ?*/) dir=${dir%/} ;; *) break ;; esac; done
+    [ ! -L "$dir" ] || { why="it is a link"; return 1; }
+    real=$(cd -P -- "$dir" && pwd -P) && mine=$(cd -P -- "$HOME" && pwd -P) || { why="it can't be read"; return 1; }
+    case $mine/ in "${real%/}"/*) why="it is your home folder or holds it"; return 1 ;; esac
+  }
   found=
   for d; do
     if [ -d "$d" ]; then
@@ -322,7 +402,10 @@ if [ -n "$uninstall" ]; then
     reply=
     if [ -n "$remove_data" ]; then ask "Type yes to remove these folders too:"; fi
     if [ "$reply" = yes ]; then
-      for d; do if [ -d "$d" ]; then gone "$d"; fi; done
+      for d; do
+        [ -d "$d" ] || continue
+        if may_remove "$d"; then gone "$d"; else left "$d" "$why"; fi
+      done
     else
       say "Kept, so a new install finds your settings and sessions."
     fi
@@ -530,6 +613,7 @@ if [ "$os" = linux ]; then
   home="$data/h0x-ade"
   mkdir -p "$data"
   restore "$home"
+  keep_yours "$home" "$home" || fail "a file that is not Hyper-0x ADE's could not be moved out of $home: nothing was replaced"
   swap_in "$tmp/h0x-ade" "$home" || fail "could not put the app in $home"
   ln -sfn "$home/h0x-ade" "$bin/h0x-ade"
   mkdir -p "$data/applications" "$data/icons/hicolor/scalable/apps"

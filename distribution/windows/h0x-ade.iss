@@ -131,7 +131,9 @@ begin
 end;
 
 // Before any file goes: end what runs and remove what Setup itself did not
-// put there. Raising here stops the uninstall with everything still in place.
+// put there. Raising here stops the uninstall with everything still in place:
+// at usUninstall Inno re-raises it before it removes anything (issrc,
+// Setup.Uninstall.pas). InitializeUninstall runs before the person confirms.
 procedure RunUninstallScript;
 var
   Args: string;
