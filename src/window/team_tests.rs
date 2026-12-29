@@ -363,7 +363,7 @@ fn team_side(want: u16, cx: &mut gpui::VisualTestContext, measure: &dyn Fn(f32, 
 }
 
 #[test]
-fn a_pane_needs_55_columns_and_10_rows_else_the_child_opens_as_a_tab() {
+fn a_pane_needs_50_columns_and_10_rows_else_the_child_opens_as_a_tab() {
     in_own_process("team_room");
 }
 
@@ -372,7 +372,7 @@ fn team_room(cx: &mut gpui::TestAppContext) {
     if !running_alone("team_room") { return; }
     let (view, cx, team) = open_team(cx, 1800.0, 900.0);
     team_children(&view, &team, &["t2"], cx);
-    let wide = team_side(55, cx, &|w, cx| {
+    let wide = team_side(50, cx, &|w, cx| {
         team_size(w, 900.0, cx);
         team_grid(&view, "t2", cx).0
     });
@@ -442,7 +442,7 @@ fn team_usual_window(cx: &mut gpui::TestAppContext) {
         assert_eq!(team_tabs(&view, cx), [want], "alone the parent has {alone:?} cells of {cell:?}");
         for child in children {
             let (cols, rows) = team_grid(&view, child, cx);
-            assert!(cols >= 55 && rows >= 10, "{child}: {cols} x {rows}");
+            assert!(cols >= super::MIN_SESSION_COLS && rows >= 10, "{child}: {cols} x {rows}");
         }
     }
     assert_eq!(team_screen(&view, &["tb1"], cx), screen);
@@ -1954,7 +1954,7 @@ fn team_layouts(cx: &mut gpui::TestAppContext) {
             let high = team_side(10, cx, &|h, cx| { team_size(3600.0, h, cx); four(cx).iter().map(|s| s.1).min().unwrap() });
             ((3600.0, high), (3600.0, high - 1.0), vec!["sp1: (t1 | t2)", "sp1: t3", "sp1: t4"])
         } else {
-            let wide = team_side(55, cx, &|w, cx| { team_size(w, 900.0, cx); four(cx).iter().map(|s| s.0).min().unwrap() });
+            let wide = team_side(super::MIN_SESSION_COLS, cx, &|w, cx| { team_size(w, 900.0, cx); four(cx).iter().map(|s| s.0).min().unwrap() });
             ((wide, 900.0), (wide - 1.0, 900.0), vec!["sp1: (t1 | t2 | t3)", "sp1: t4"])
         };
         let fits = format!("sp1: {}", wants[2]);

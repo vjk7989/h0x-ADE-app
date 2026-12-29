@@ -308,8 +308,8 @@ struct PendingTerminalChange {
 /// How long a child not yet known as an agent may still get a pane.
 const NEW_CHILD_FOR: Duration = Duration::from_secs(30);
 
-/// Narrowest pane a new session gets: each half of the default 1280 px window, list open, has about 58.
-const MIN_SESSION_COLS: u16 = 55;
+/// Narrowest pane a new session gets: in the default 1280 px window, list open, each half has about 51 to 58, by font.
+const MIN_SESSION_COLS: u16 = 50;
 
 /// How long a child's task has been done before its pane closes.
 const CLOSE_AFTER: Duration = Duration::from_secs(10);
