@@ -1567,6 +1567,7 @@ fn pane_menu_split_zoom_right_click_and_close_run_on_that_pane(cx: &mut TestAppC
             ("pane.zoom", json!({"pane":"p1"})),
             ("terminal.right_click", json!({"terminal":"t1","to":to})),
             ("terminal.resume", json!({"terminal":"t1","on":false})),
+            ("openOverlay", json!({"mod":"session","kind":"dialog","width":460,"height":500,"props":{"terminal":"t1"}})),
             ("pane.close", json!({"pane":"p1"})),
         ]
     };
@@ -1594,12 +1595,25 @@ fn pane_menu_of_a_kept_helper_sends_it_back_to_its_parent_with_a_long_name_on_on
         ("terminal.paste", json!({})),
         ("terminal.right_click", json!({"terminal":"t3","to":"program"})),
         ("terminal.resume", json!({"terminal":"t3","on":false})),
+        ("openOverlay", json!({"mod":"session","kind":"dialog","width":460,"height":500,"props":{"terminal":"t3"}})),
         ("terminal.park", json!({"terminal":"t3"})),
     ]);
     // Outside a tab there is no pane to split, zoom or close.
     assert!(!p.trees[0].contains("Split right") && !p.trees[0].contains("Close pane"), "{}", p.trees[0]);
     let label = format!("Send back to {parent}");
     assert!(holder(&p.trees[0], &label).contains(".truncate"), "a long parent name stays on one line beside its key: {}", p.trees[0]);
+}
+
+#[gpui::test]
+fn the_menu_of_an_agents_row_renames_it_and_starts_a_session_from_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for terminal in ["t1", "remote/t5"] {
+        press_menu(cx, &staged, terminal, with_props(json!({"tab":"agent","target":{"terminal":terminal}})), &[], &[
+            ("terminal.rename", json!({"terminal":terminal})),
+            ("openOverlay", json!({"mod":"session","kind":"dialog","width":460,"height":500,"props":{"terminal":terminal}})),
+        ]);
+    }
 }
 
 #[gpui::test]

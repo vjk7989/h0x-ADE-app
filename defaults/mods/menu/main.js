@@ -1,7 +1,7 @@
 // Context menus (HyperOx's items). Opened as a popup with
-// props { tab: "pane" | "tab" | "space" | "session" | "global", target }.
+// props { tab: "pane" | "tab" | "space" | "session" | "agent" | "global", target }.
 // ↑/↓ move, Enter runs, Esc closes. An item is [label, command, args];
-// a command "worktree" opens the worktree dialog instead.
+// a command "worktree" or "session" opens that dialog instead.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -61,10 +61,14 @@ function items(p, git) {
         ...(term ? [["Auto-resume", "terminal.resume", { terminal: term.address, on: !resumeOn }, resumeOn]] : []),
         // Only for an agent that is idle: not mid-turn, not waiting on the person.
         ...(term?.program?.agent && term.status !== "working" && term.status !== "blocked" ? [["Restart agent", "terminal.restart_agent", { terminal: term.address }]] : []),
+        ...(term ? [["New session from here\u2026", "session", { terminal: term.address }]] : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
         ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
       ];
     }
+    // A row of the agents list.
+    case "agent":
+      return [["Rename", "terminal.rename", { terminal: tg.terminal }], ["New session from here\u2026", "session", { terminal: tg.terminal }]];
     case "tab":
       return [
         ["Rename", "tab.rename", { id: tg.id }],
@@ -102,7 +106,7 @@ function items(p, git) {
 }
 
 function menuIcon(command, args) {
-  const name = command.endsWith(".close") || command === "sessions.delete" ? "x" : command === "sessions.pin" ? "pin" : command === "sessions.unpin" ? "pin-off" : command === "sessions.reveal" ? "folder" : command === "sessions.copy" ? "file-text" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : command === "terminal.copy_screen" ? "copy" : "terminal";
+  const name = command.endsWith(".close") || command === "sessions.delete" ? "x" : command === "sessions.pin" ? "pin" : command === "sessions.unpin" ? "pin-off" : command === "sessions.reveal" ? "folder" : command === "sessions.copy" ? "file-text" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") || command === "session" ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : command === "terminal.copy_screen" ? "copy" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
 
@@ -135,6 +139,7 @@ export default class Menu extends View {
     if (!it) return;
     closeOverlay(props()?.overlay);
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
+    else if (it[1] === "session") openOverlay({ mod: "session", kind: "dialog", width: 460, height: 500, props: it[2] });
     else run(it[1], it[2]);
   }
 

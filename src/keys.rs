@@ -33,7 +33,8 @@ pub const DEFAULTS: &str = include_str!("../defaults/keys.json");
 pub const DEFAULTS: &str = include_str!("../defaults/keys.macos.json");
 
 // Exact originals from release tags, one per distinct file (named for the first release that
-// shipped it; v0.1.28's keys.json is what 0.1.28 to 0.1.30 shipped).
+// shipped it; v0.1.28's keys.json is what 0.1.28 to 0.1.30 shipped, v0.1.40's both what 0.1.40
+// to 0.1.53 did).
 // Keep these when defaults change: only untouched shipped files may migrate.
 #[cfg(any(not(target_os = "macos"), test))]
 const SHIPPED_KEYS: &[&str] = &[
@@ -42,12 +43,14 @@ const SHIPPED_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.8-keys.json"),
     include_str!("keys/shipped/v0.1.19-keys.json"),
     include_str!("keys/shipped/v0.1.28-keys.json"),
+    include_str!("keys/shipped/v0.1.40-keys.json"),
 ];
 #[cfg(any(target_os = "macos", test))]
 const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.0-keys.macos.json"),
     include_str!("keys/shipped/v0.1.5-keys.macos.json"),
     include_str!("keys/shipped/v0.1.19-keys.macos.json"),
+    include_str!("keys/shipped/v0.1.40-keys.macos.json"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -344,6 +347,9 @@ fn title(action: &str) -> String {
         return "Give the key to the terminal".into();
     }
     let action = command_of(action);
+    if action == "team.only" {
+        return "Only the main session".into();
+    }
     let (name, value) = action.split_once(':').map_or((action.as_str(), None), |(n, v)| (n, Some(v)));
     let (noun, verb) = name.split_once('.').unwrap_or(("", name));
     let noun = Some(noun).filter(|n| !matches!(*n, "" | "app"));
@@ -615,10 +621,10 @@ mod tests {
             for original in originals {
                 assert!(super::parse(original).is_ok());
             }
-            // The defaults add the agent slots to what 0.1.30 shipped: that file migrates, the newer one is not its own original.
+            // The defaults add `team.only` to what 0.1.53 shipped: that file migrates, the newer one is not its own original.
             assert!(!originals.contains(&defaults));
             let last = originals.last().unwrap();
-            assert!(defaults.contains("agent.new:1") && !last.contains("agent.new"));
+            assert!(defaults.contains("team.only") && !last.contains("team.only"));
         }
     }
 
@@ -907,18 +913,23 @@ mod tests {
     }
 
     #[test]
-    fn a_0_1_30_file_with_one_personal_binding_added_keeps_it_and_gets_no_slot_keys() {
+    fn a_shipped_file_with_one_personal_binding_added_keeps_it_and_gets_no_new_keys() {
         let dir = std::env::temp_dir().join(format!("h0x-ade-keys-0130-edited-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keys.json");
-        let last = super::SHIPPED_KEYS.last().unwrap();
-        let edited = last.replacen("\"global\": {", "\"global\": {\n    \"ctrl-shift-1\": \"pane.zoom\",", 1);
-        assert_ne!(edited.as_str(), *last);
-        std::fs::write(&path, &edited).unwrap();
-        let kept = super::load_text(&path, include_str!("../defaults/keys.json"), super::SHIPPED_KEYS).unwrap();
-        assert_eq!(kept, edited);
-        assert!(!kept.contains("agent.new"), "their own binding of ctrl-shift-1 wins");
-        assert!(super::parse(&kept).is_ok());
+        // The file 0.1.40 shipped, too: it has no `team.only` yet.
+        for (shipped, key, added) in [
+            (include_str!("keys/shipped/v0.1.28-keys.json"), "ctrl-shift-1", "agent.new"),
+            (include_str!("keys/shipped/v0.1.40-keys.json"), "ctrl-shift-s", "team.only"),
+        ] {
+            let edited = shipped.replacen("\"global\": {", &format!("\"global\": {{\n    \"{key}\": \"pane.zoom\","), 1);
+            assert_ne!(edited, shipped);
+            std::fs::write(&path, &edited).unwrap();
+            let kept = super::load_text(&path, include_str!("../defaults/keys.json"), super::SHIPPED_KEYS).unwrap();
+            assert_eq!(kept, edited);
+            assert!(!kept.contains(added), "their own binding of {key} wins");
+            assert!(super::parse(&kept).is_ok());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

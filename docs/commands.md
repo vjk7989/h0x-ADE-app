@@ -129,6 +129,18 @@ Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the 
 | `place` | no |
 | `name` | no |
 
+## `session.new`
+
+Start a session from a terminal (it is its parent), on its machine, in folder (default: the parent's): the agent's argv, a name (1-32 of a-z 0-9 - _ .) and its first message (task, added after argv). It gets a pane like a session an agent starts.
+
+| Argument | Required |
+|---|---|
+| `terminal` | yes |
+| `argv` | yes |
+| `name` | no |
+| `task` | no |
+| `folder` | no |
+
 ## `terminal.keep`
 
 Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down".
@@ -163,6 +175,15 @@ Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pi
 |---|---|
 | `terminal` | yes |
 | `pinned` | yes |
+
+## `terminal.rename`
+
+Name a session, with or without a pane (asks the person when no name; an empty name: its own again). One line, at most 64 characters. Kept with the terminal, so every Hyper-0x ADE client shows it.
+
+| Argument | Required |
+|---|---|
+| `terminal` | yes |
+| `name` | no |
 
 ## `terminal.resume`
 
@@ -250,6 +271,14 @@ No arguments.
 ## `pane.zoom`
 
 Show only this pane of its tab, or all again.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `team.only`
+
+Show only the main session (default: of the focused pane): the panes and tabs of the sessions it started are hidden and keep running. Again: all of them back.
 
 | Argument | Required |
 |---|---|

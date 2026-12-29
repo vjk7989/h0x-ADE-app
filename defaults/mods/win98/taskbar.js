@@ -456,7 +456,7 @@ export default class Taskbar {
     const s = this.space();
     const all = panes();
     const startOpen = Boolean(shared("win98.start"));
-    const tabs = (s?.tabs ?? []).map((t) => this.tabButton(u, t, all));
+    const tabs = (s?.tabs ?? []).filter((t) => !t.hidden).map((t) => this.tabButton(u, t, all));
     const games = Object.entries(apps())
       .filter(([k]) => GAMES[k])
       .map(([k, v]) => this.gameButton(u, k, v));

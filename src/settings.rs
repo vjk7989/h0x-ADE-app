@@ -470,6 +470,15 @@ pub struct Person {
     /// 0x Modes > Smart routing (needs Token Saver): pick the tools and model for a task started with a prompt. Off unless set.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "bool_or_false")]
     pub smart_routing: bool,
+    /// New sessions started by an agent get a pane beside it. On unless turned off.
+    #[serde(skip_serializing_if = "is_true", deserialize_with = "bool_or_true")]
+    pub sessions_beside: bool,
+    /// How the next such pane is placed.
+    #[serde(skip_serializing_if = "SessionsLayout::is_main_left", deserialize_with = "layout_or_main_left")]
+    pub sessions_layout: SessionsLayout,
+    /// Such a pane closes when its session's task is done. On unless turned off.
+    #[serde(skip_serializing_if = "is_true", deserialize_with = "bool_or_true")]
+    pub sessions_close_when_done: bool,
     /// Open the HyperOx window when the person logs in to the computer. Off unless set.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "bool_or_false")]
     pub start_at_login: bool,
@@ -542,6 +551,34 @@ impl OptionAsAlt {
     fn is_auto(&self) -> bool {
         *self == Self::Auto
     }
+}
+
+/// Where the panes of sessions an agent starts go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionsLayout {
+    /// The agent on the left, its sessions below each other on the right.
+    #[default]
+    MainLeft,
+    /// Two by two.
+    Grid,
+    /// Each next to the others.
+    Columns,
+}
+
+impl SessionsLayout {
+    fn is_main_left(&self) -> bool {
+        *self == Self::MainLeft
+    }
+}
+
+/// A layout's name; anything else is the default, so one bad value can't discard the file.
+fn layout_or_main_left<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SessionsLayout, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)?.as_str() {
+        Some("grid") => SessionsLayout::Grid,
+        Some("columns") => SessionsLayout::Columns,
+        _ => SessionsLayout::MainLeft,
+    })
 }
 
 /// Scrollback per terminal pane. The default keeps the long-standing 10,000
@@ -662,6 +699,9 @@ impl Default for Person {
             share_analytics: true,
             token_saver: true,
             smart_routing: false,
+            sessions_beside: true,
+            sessions_layout: SessionsLayout::MainLeft,
+            sessions_close_when_done: true,
             start_at_login: false,
             found_via: None,
             consent: None,
@@ -709,6 +749,9 @@ pub struct Settings {
     pub share_analytics: bool,
     pub token_saver: bool,
     pub smart_routing: bool,
+    pub sessions_beside: bool,
+    pub sessions_layout: SessionsLayout,
+    pub sessions_close_when_done: bool,
     pub start_at_login: bool,
     pub minimum_contrast: f32,
     /// Scrollback lines per new terminal pane.
@@ -808,6 +851,9 @@ impl Default for Settings {
             share_analytics: true,
             token_saver: true,
             smart_routing: false,
+            sessions_beside: true,
+            sessions_layout: SessionsLayout::MainLeft,
+            sessions_close_when_done: true,
             start_at_login: false,
             minimum_contrast: 1.0,
             scrollback_lines: SCROLLBACK_DEFAULT,
@@ -857,6 +903,9 @@ impl Settings {
             share_analytics: person.share_analytics,
             token_saver: person.token_saver,
             smart_routing: person.smart_routing,
+            sessions_beside: person.sessions_beside,
+            sessions_layout: person.sessions_layout,
+            sessions_close_when_done: person.sessions_close_when_done,
             start_at_login: person.start_at_login,
             minimum_contrast: person.minimum_contrast,
             scrollback_lines: person.scrollback_lines,
@@ -1944,6 +1993,39 @@ mod tests {
         assert!(default.token_saver && !default.smart_routing);
         let inert = Settings::compose(&parse_person(r#"{"token_saver":false,"smart_routing":true}"#).unwrap(), &look, true);
         assert!(!inert.token_saver && inert.smart_routing);
+    }
+
+    #[test]
+    fn new_sessions_settings_default_round_trip_and_a_bad_value_harms_no_other() {
+        let read = |p: &Person| {
+            let s = Settings::compose(p, &crate::layout::Look::default(), true);
+            assert_eq!((s.sessions_beside, s.sessions_layout, s.sessions_close_when_done), (p.sessions_beside, p.sessions_layout, p.sessions_close_when_done));
+            (p.sessions_beside, p.sessions_layout, p.sessions_close_when_done, p.zoom)
+        };
+        use SessionsLayout::{Columns, Grid, MainLeft};
+        let s = Settings::default();
+        assert_eq!((s.sessions_beside, s.sessions_layout, s.sessions_close_when_done), (true, MainLeft, true));
+        // What is read, and what is written back: a default isn't.
+        for (text, want, kept) in [
+            (r#"{"zoom":1.5}"#, (true, MainLeft, true, 1.5), r#"{}"#),
+            (r#"{"zoom":1.5,"sessions_beside":true,"sessions_layout":"main-left","sessions_close_when_done":true}"#, (true, MainLeft, true, 1.5), r#"{}"#),
+            (r#"{"zoom":1.5,"sessions_beside":false}"#, (false, MainLeft, true, 1.5), r#"{"sessions_beside":false}"#),
+            (r#"{"zoom":1.5,"sessions_layout":"grid"}"#, (true, Grid, true, 1.5), r#"{"sessions_layout":"grid"}"#),
+            (r#"{"zoom":1.5,"sessions_layout":"columns","sessions_close_when_done":false}"#, (true, Columns, false, 1.5), r#"{"sessions_layout":"columns","sessions_close_when_done":false}"#),
+            // One wrong value: the default for it alone.
+            (r#"{"zoom":1.5,"sessions_beside":"no","sessions_layout":"grid","sessions_close_when_done":false}"#, (true, Grid, false, 1.5), r#"{"sessions_layout":"grid","sessions_close_when_done":false}"#),
+            (r#"{"zoom":1.5,"sessions_beside":false,"sessions_layout":"rows","sessions_close_when_done":0}"#, (false, MainLeft, true, 1.5), r#"{"sessions_beside":false}"#),
+        ] {
+            let person = parse_person(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(read(&person), want, "{text}");
+            let mut saved = serde_json::to_value(&person).unwrap();
+            saved.as_object_mut().unwrap().retain(|k, _| k.starts_with("sessions_"));
+            assert_eq!(saved, serde_json::from_str::<serde_json::Value>(kept).unwrap(), "{text}");
+        }
+        for bad in ["null", "\"\"", "\"Grid\"", "\"main_left\"", "1", "true", "[]", "[\"grid\"]", "{}"] {
+            let person = parse_person(&format!("{{\"sessions_layout\":{bad},\"zoom\":1.5}}")).unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert_eq!(read(&person), (true, MainLeft, true, 1.5), "{bad}");
+        }
     }
 
     #[test]

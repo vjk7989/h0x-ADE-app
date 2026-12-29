@@ -609,6 +609,8 @@ The main ones:
   `pane.swap {pane?, direction | target}`.
   `pane.zoom` also makes the pane its tab's focused one (the tab isn't
   selected); on the zoomed pane it unzooms and focus stays.
+  `team.only {pane?}` (Ctrl+Shift+S, Cmd+Shift+S on a Mac) shows only the main
+  session: what it started is hidden, panes and tabs, until the next one.
   `pane.go` prefers the most recently focused pane along the nearest edge in that
   direction; unvisited panes fall back to overlap, then top/left layout order.
   `pane.go` also reaches visible mods whose `mod.json` says `"focusable": true`, and
@@ -643,6 +645,8 @@ The main ones:
   history, not the program: negative lines or pages go up, toward history; pages may be
   fractional, one page is the terminal's rows; on the alternate screen, such as vim or less,
   there is no history, so nothing moves),
+  `terminal.rename {terminal, name?}` (a session's name in the lists, with or
+  without a pane; no name asks the person, an empty one: its own again),
   `terminal.pin {terminal, pinned}` (pins an agent to the top of the agent lists;
   kept on the terminal as `h0x.pinned`, so every Hyper-0x ADE client shows it, and
   gone when the terminal ends; read it as `agents()` `pinned`),
@@ -827,6 +831,13 @@ What's about the user, never a look:
 - `smart_routing`: `true` lets the core pick a tool set and, for read-only work, a
   cheaper model for a Claude Code launch that has a task (default `false`); it
   needs `token_saver` on, and any failure leaves the plain Token Saver launch.
+- `sessions_beside`: `false` stops giving a session that an agent starts a pane
+  beside it (default `true`); it is still in the list on the left.
+  `sessions_layout`: where the next such pane goes, `"main-left"` (default: the
+  agent on the left, its sessions below each other on the right), `"grid"` (two
+  by two) or `"columns"` (next to each other). `sessions_close_when_done`:
+  `false` keeps such a pane when its session's task is done (default `true`).
+  All three are in Settings → Look; any other value reads as the default.
 - `pane_scrollbars`: `false` hides the scroll position thumb at a terminal
   pane's right edge (default `true`). It shows only when the pane has
   scrollback — never on the alternate screen (editors, pagers) — and
@@ -907,6 +918,7 @@ has 120 programs (agents, editors, runtimes, tools, databases, infra);
   mod showing it, including images that were missing or invalid on first load.
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
+  `session` (New session from here, on `session.new`),
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts),
   and `worktree` (Hyper-0x Worktrees, git worktrees as spaces, done by
