@@ -580,6 +580,8 @@ function Rename-Item($Path, $NewName) {
         Assert ($code -ne 0 -and (Everything) -ceq $before) "$name is set, and something changed"
     }
     Write-Host "Uninstall checks passed."
+# A stand-in that failed on purpose may have been the last program.
+exit 0
 } finally {
     Clear-World
     if ($wasKind) { $key.SetValue("Path", $wasPath, $wasKind) } else { $key.DeleteValue("Path", $false) }
