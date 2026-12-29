@@ -3298,9 +3298,11 @@ dependencies = [
 name = "h0x-voice"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "handy-recorder",
  "serde",
  "serde_json",
+ "tinyasr",
  "transcribe-cpp",
 ]
 
@@ -7411,6 +7413,10 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

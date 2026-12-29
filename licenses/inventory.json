@@ -28,6 +28,7 @@
     "vendor/quickjs-jit-runtime/Cargo.toml",
     "vendor/quickjs-jit-runtime/LICENSE",
     "vendor/taffy/Cargo.toml",
+    "vendor/tinyasr/Cargo.toml",
     "vendor/zbus/Cargo.toml",
     "about.toml",
     "scripts/notices.ts",
@@ -110,10 +111,17 @@
       ]
     },
     {
-      "name": "Silero VAD 6.2.3 (segmentation translated in transcribe.cpp)",
+      "name": "Silero VAD (6.2.3 segmentation translated in transcribe.cpp; the model file in the voice helper)",
       "source": "https://github.com/snakers4/silero-vad/tree/v6.2.3",
       "files": [
         "licenses/silero-vad.txt"
+      ]
+    },
+    {
+      "name": "tinylid language detection model (TinyASR; trained primarily on YODAS v3 by ESPnet, CC BY 3.0, https://huggingface.co/datasets/espnet/yodas3)",
+      "source": "https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84",
+      "files": [
+        "vendor/tinyasr/LICENSE"
       ]
     },
     {
