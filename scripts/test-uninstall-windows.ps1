@@ -409,7 +409,7 @@ function Rename-Item($Path, $NewName) {
     Uninstall @("-Uninstall")
     Assert-Removed
     Assert (@(Your-Places).Count -eq 1) "$(Your-Places)"
-    $names = (Get-ChildItem -LiteralPath (Your-Places)[0] -Force | ForEach-Object { $_.Name } | Sort-Object) -join ", "
+    $names = (Get-ChildItem -LiteralPath @(Your-Places)[0] -Force | ForEach-Object { $_.Name } | Sort-Object) -join ", "
     Assert ($names -eq "is-notes.tmp, is-notes.tmp.txt, uninspiring.dat") "your files are: $names"
     foreach ($copy in $copies) {
         New-World "an uninstall stops when your file in $copy cannot move"
