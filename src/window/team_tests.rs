@@ -363,7 +363,7 @@ fn team_side(want: u16, cx: &mut gpui::VisualTestContext, measure: &dyn Fn(f32, 
 }
 
 #[test]
-fn a_pane_needs_60_columns_and_10_rows_else_the_child_opens_as_a_tab() {
+fn a_pane_needs_55_columns_and_10_rows_else_the_child_opens_as_a_tab() {
     in_own_process("team_room");
 }
 
@@ -372,7 +372,7 @@ fn team_room(cx: &mut gpui::TestAppContext) {
     if !running_alone("team_room") { return; }
     let (view, cx, team) = open_team(cx, 1800.0, 900.0);
     team_children(&view, &team, &["t2"], cx);
-    let wide = team_side(60, cx, &|w, cx| {
+    let wide = team_side(55, cx, &|w, cx| {
         team_size(w, 900.0, cx);
         team_grid(&view, "t2", cx).0
     });
@@ -413,9 +413,7 @@ fn a_1440_by_900_window_with_the_left_list_open_splits_for_three_children() {
 }
 
 /// The shipped layout, its mods replaced by an empty one.
-#[gpui::test]
-fn team_usual_window(cx: &mut gpui::TestAppContext) {
-    if !running_alone("team_usual_window") { return; }
+fn team_shipped_layout() -> serde_json::Value {
     fn empty_mods(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(map) => for (key, value) in map {
@@ -427,7 +425,13 @@ fn team_usual_window(cx: &mut gpui::TestAppContext) {
     }
     let mut layout = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
     empty_mods(&mut layout);
-    let (view, cx, team) = open_team_in(cx, layout, 1440.0, 900.0);
+    layout
+}
+
+#[gpui::test]
+fn team_usual_window(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_usual_window") { return; }
+    let (view, cx, team) = open_team_in(cx, team_shipped_layout(), 1440.0, 900.0);
     let list = view.update(cx, |this, _| this.bounds.borrow()["sidebar"].size.width);
     assert!((f32::from(list) - 268.0 * super::settings::zoom()).abs() <= 1.0, "the left list is open: {list:?}");
     let alone = team_grid(&view, "t1", cx);
@@ -438,10 +442,29 @@ fn team_usual_window(cx: &mut gpui::TestAppContext) {
         assert_eq!(team_tabs(&view, cx), [want], "alone the parent has {alone:?} cells of {cell:?}");
         for child in children {
             let (cols, rows) = team_grid(&view, child, cx);
-            assert!(cols >= 60 && rows >= 10, "{child}: {cols} x {rows}");
+            assert!(cols >= 55 && rows >= 10, "{child}: {cols} x {rows}");
         }
     }
     assert_eq!(team_screen(&view, &["tb1"], cx), screen);
+}
+
+#[test]
+fn in_the_window_of_a_first_start_the_first_child_opens_beside_its_parent() {
+    in_own_process("team_first_window");
+}
+
+#[gpui::test]
+fn team_first_window(cx: &mut gpui::TestAppContext) {
+    if !running_alone("team_first_window") { return; }
+    // No window was saved in this home: the size the app opens with.
+    let first = cx.update(|cx| crate::place::initial(cx).0.get_bounds().size);
+    let (view, cx, team) = open_team_in(cx, team_shipped_layout(), first.width.into(), first.height.into());
+    let list = view.update(cx, |this, _| this.bounds.borrow()["sidebar"].size.width);
+    assert!((f32::from(list) - 268.0 * super::settings::zoom()).abs() <= 1.0, "the left list is open: {list:?}");
+    let alone = team_grid(&view, "t1", cx);
+    team_children(&view, &team, &["t2"], cx);
+    let cell = cx.update(|window, _| crate::terminal::cell_size(window));
+    assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)"], "{first:?}: alone the parent has {alone:?} cells of {cell:?}");
 }
 
 #[test]
@@ -1931,7 +1954,7 @@ fn team_layouts(cx: &mut gpui::TestAppContext) {
             let high = team_side(10, cx, &|h, cx| { team_size(3600.0, h, cx); four(cx).iter().map(|s| s.1).min().unwrap() });
             ((3600.0, high), (3600.0, high - 1.0), vec!["sp1: (t1 | t2)", "sp1: t3", "sp1: t4"])
         } else {
-            let wide = team_side(60, cx, &|w, cx| { team_size(w, 900.0, cx); four(cx).iter().map(|s| s.0).min().unwrap() });
+            let wide = team_side(55, cx, &|w, cx| { team_size(w, 900.0, cx); four(cx).iter().map(|s| s.0).min().unwrap() });
             ((wide, 900.0), (wide - 1.0, 900.0), vec!["sp1: (t1 | t2 | t3)", "sp1: t4"])
         };
         let fits = format!("sp1: {}", wants[2]);
