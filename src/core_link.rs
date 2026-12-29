@@ -182,6 +182,7 @@ impl EventLines {
             }
             "status" => set(&["status", "records", "reported"]),
             "turn" => set(&["turn"]),
+            "report" => set(&["last_report"]),
             "title" => set(&["title"]),
             "labels" => set(&["labels"]),
             "keep" => set(&["keep"]),
@@ -497,12 +498,35 @@ impl Core {
         display: Value,
         token_saver: Option<&str>,
     ) -> Result<String> {
+        self.run_with(json!({}), argv, cwd, labels, on, size, display, token_saver)
+    }
+
+    /// `run` with more `terminal.run` parameters (`parent`, `name`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with(
+        &self,
+        more: Value,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        labels: Value,
+        on: Option<&str>,
+        size: Option<(u16, u16)>,
+        display: Value,
+        token_saver: Option<&str>,
+    ) -> Result<String> {
         let mut env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
         // Claude launches only: the core's shim reads it to choose its HyperOx settings.
         if let Some(v) = token_saver {
             env["H0X_TOKEN_SAVER"] = v.into();
         }
+        // No pane for new sessions: the core then tells an agent nothing about them.
+        if !crate::settings::get().sessions_beside {
+            env["H0X_SESSIONS_HINT"] = "0".into();
+        }
         let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display});
+        for (key, value) in more.as_object().into_iter().flatten() {
+            params[key.as_str()] = value.clone();
+        }
         // Released cores ignore unknown parameters, including when forwarding to another machine.
         if let Some((cols, rows)) = size {
             params["size"] = json!({"cols": cols, "rows": rows});
@@ -615,6 +639,29 @@ pub fn offline() -> Arc<Core> {
         child: Mutex::new(child),
         lost,
     })
+}
+
+/// A core for tests that answers each call with what `answer` gives for its method
+/// and parameters, at once; `None`: it never answers.
+#[cfg(test)]
+pub fn answering(answer: impl Fn(&str, &Value) -> Option<Result<Value, Value>> + Send + 'static) -> Arc<Core> {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let mut core = Arc::into_inner(offline()).unwrap();
+    core.writer = writer;
+    core.routes = Arc::default();
+    let routes = core.routes.clone();
+    std::thread::spawn(move || {
+        for frame in frames {
+            // Only calls have an id: terminal input and credits don't.
+            let Ok(request) = serde_json::from_slice::<Value>(&frame[HEADER..]) else { continue };
+            let (Some(id), Some(method)) = (request["id"].as_u64(), request["method"].as_str()) else { continue };
+            let Some(reply) = answer(method, &request["params"]) else { continue };
+            if let Some(waiting) = routes.lock().unwrap().replies.remove(&id) {
+                let _ = waiting.send(reply);
+            }
+        }
+    });
+    Arc::new(core)
 }
 
 #[cfg(test)]
@@ -832,6 +879,49 @@ mod tests {
     }
 
     #[test]
+    fn a_report_event_sets_the_last_report_at_once_and_nothing_else() {
+        let event = |seq: u64, t: Value, data: Value| {
+            format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "report", "terminal": t, "data": data}}))
+        };
+        let rec = |a: &str| json!({"address": a, "state": "live", "name": "docs", "title": "x", "labels": {"h0x.space": "sp1"}, "status": {"state": "idle"}, "turn": 2, "parent": "t9", "last_report": {"turn": 0, "text": "old"}});
+        let report = json!({"turn": 1, "text": "done \u{2713}\nnext"});
+        let good = json!({"last_report": report});
+        // Before the first listing there is nothing to change; the listing after it has all.
+        let mut early = EventLines::default();
+        assert!(!early.push(event(1, json!("t1"), good.clone()).as_bytes()).terminals);
+        assert_eq!(early.live(), json!({"terminals": []}));
+
+        let before = json!({"terminals": [rec("t1"), rec("m/t1")]});
+        for (at, address) in ["t1", "m/t1"].into_iter().enumerate() {
+            let mut lines = EventLines::new(&json!({"seq": 5, "terminals": before["terminals"]}));
+            for (what, line) in [
+                ("not newer than the listing", event(5, json!(address), good.clone())),
+                ("an unknown terminal", event(6, json!("t7"), good.clone())),
+                ("the same number on an unknown machine", event(7, json!("n/t1"), good.clone())),
+                ("no terminal", event(8, Value::Null, good.clone())),
+                ("no address", event(9, json!(1), good.clone())),
+                ("not JSON", "{\"method\":\"event\",\"params\":{\"type\":\"report\"\n".to_owned()),
+            ] {
+                assert!(!lines.push(line.as_bytes()).terminals, "{what}");
+                assert_eq!(lines.live(), before, "{what}");
+            }
+            let mut want = before.clone();
+            want["terminals"][at]["last_report"] = report.clone();
+            let got = lines.push(event(10, json!(address), good.clone()).as_bytes());
+            assert!(got.terminals && !got.docs, "{address}");
+            assert_eq!(lines.live(), want, "{address}: every other field and terminal as it was");
+            // Data that isn't what the core sends names no finished turn, and harms nothing else.
+            for (seq, data) in [json!({}), Value::Null, json!("done"), json!([]), json!({"last_report": 1})].into_iter().enumerate() {
+                lines.push(event(11 + seq as u64, json!(address), data.clone()).as_bytes());
+                let mut live = lines.live();
+                assert!(live["terminals"][at]["last_report"]["turn"].is_null(), "{data}");
+                live["terminals"][at]["last_report"] = report.clone();
+                assert_eq!(live, want, "{data}");
+            }
+        }
+    }
+
+    #[test]
     fn a_seen_write_stays_known_under_a_later_lower_one() {
         let labels = |seq: u64, seen: &str| {
             format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "labels", "terminal": "t1", "data": {"labels": {"h0x.seen": seen}}}}))
@@ -1019,6 +1109,24 @@ mod tests {
                 assert_eq!(params["keep"], true);
                 assert_eq!(params["argv"], json!(["claude", "go"]), "argv untouched: no --settings of the app's");
             }
+        }
+    }
+
+    #[test]
+    fn run_tells_the_core_of_sessions_beside_only_when_that_is_off_here_and_on_another_machine() {
+        let cases = [(None, None), (Some("box"), None), (None, Some("1")), (Some("box"), Some("0"))];
+        let launch = |beside| {
+            crate::settings::set(crate::settings::Settings { sessions_beside: beside, ..Default::default() });
+            cases.map(|(on, saver)| run_params(&["claude"], on, saver))
+        };
+        let (off, on) = (launch(false), launch(true));
+        for ((machine, saver), (off, on)) in cases.into_iter().zip(off.into_iter().zip(on)) {
+            let mut want = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
+            if let Some(v) = saver { want["H0X_TOKEN_SAVER"] = v.into(); }
+            assert_eq!(on["env"], want, "{machine:?} {saver:?}");
+            want["H0X_SESSIONS_HINT"] = "0".into();
+            assert_eq!(off["env"], want, "{machine:?} {saver:?}");
+            assert_eq!(off["on"], json!(machine));
         }
     }
 

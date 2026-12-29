@@ -75,6 +75,7 @@
     "ctrl-shift-w": "tab.close",
     "ctrl-shift-x": "pane.close",
     "ctrl-shift-z": "pane.zoom",
+    "ctrl-shift-s": "team.only",
     "ctrl-shift-l": "layout.switch",
     "ctrl-shift-j": "tabs.todo",
     "f2": "tab.rename",

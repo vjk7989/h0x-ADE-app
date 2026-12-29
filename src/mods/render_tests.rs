@@ -116,7 +116,7 @@ impl Staged {
     pub(super) fn wrapper(&self, entry: &str, setup: &str) -> PathBuf {
         let dir = self.0.clone();
         std::fs::write(dir.join("main.js"), format!(
-            "import Real from './{entry}/main.js'; export default class Scenario extends Real {{ init(props, cx) {{ super.init(props, cx); {setup} }} }}"
+            "import Real from './{entry}/main.js'; export default class Scenario extends Real {{ init(props, cx) {{ super.init?.(props, cx); {setup} }} }}"
         )).unwrap();
         dir
     }
@@ -1976,6 +1976,29 @@ fn long_space_names_use_the_sidebar_width(cx: &mut TestAppContext) {
     assert!(empty.contains(".min_w[Number(0.0)]"), "an empty git tail must not take room from the name: {empty}");
     let icon = lines.iter().find(|l| l.contains("branch.svg")).expect("the worktree space is nested");
     assert!(icon.contains(".flex_none"), "a worktree's icon keeps its size while the name gives way: {icon}");
+}
+
+/// A child agent's name in the left list and on its tab: any name is shown, cut to the room there.
+#[gpui::test]
+fn child_agent_names_of_any_kind_are_cut_in_the_list_and_on_the_tab(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let names = ["n".repeat(200), "\u{1f600}\u{1f469}\u{200d}\u{1f4bb} fix".into(), "\u{5ea}\u{5d9}\u{5e7}\u{5d5}\u{5df} \u{627}\u{644}\u{627}\u{62e}\u{62a}\u{628}\u{627}\u{631}".into(), String::new()];
+    for name in names {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        let program = values["agents"][0]["program"].clone();
+        values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"t3","name":name,"title":"","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","report":{"app":"pi"},"program":program,"cwd":"/fixture/project"}));
+        values.get_mut("spaces").unwrap()[0]["tabs"][0].as_object_mut().unwrap().extend([("name".into(), json!(name)), ("named".into(), json!(true))]);
+        // A child without a name goes by its program.
+        for (entry, row, shown) in [("mods/agents", "sub-t3", if name.is_empty() { "Pi" } else { &name }), ("mods/tabs", "tab-tab1", name.as_str())] {
+            let tree = describe_with_values(cx, &staged, entry, values.clone(), None).unwrap();
+            let lines: Vec<&str> = tree.lines().collect();
+            let at = lines.iter().position(|l| l.contains(row)).unwrap_or_else(|| panic!("{entry}: no {row}: {tree}"));
+            if shown.is_empty() { continue; }
+            let text = lines[at..].iter().position(|l| l.contains(&format!("text {shown:?}"))).unwrap_or_else(|| panic!("{entry}: {shown:?} is not shown: {tree}"));
+            assert!(lines[at + text - 1].contains(".truncate"), "{entry}: {}", lines[at + text - 1]);
+        }
+    }
 }
 
 #[gpui::test]
@@ -6808,6 +6831,8 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
         ("mods/menu", json!({"tab":"pane","target":{"pane":"p1","terminal":"t1"}})),
         ("mods/menu", json!({"tab":"tab","target":{"id":"tab1","space":"s1"}})),
         ("mods/menu", json!({"tab":"space","target":{"id":"s1"}})),
+        ("mods/menu", json!({"tab":"agent","target":{"terminal":"t1"}})),
+        ("mods/session", json!({"terminal":"missing"})),
         ("mods/prompt", json!({"machines":true})),
         (
             "mods/confirm",
@@ -6829,7 +6854,7 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
         p.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
         describe(cx, &staged, entry, true, p, updates("current", "current"), None).unwrap();
     }
-    eprintln!("18 local-state/overlay cases, each twice: {:?}", start.elapsed());
+    eprintln!("20 local-state/overlay cases, each twice: {:?}", start.elapsed());
 }
 
 #[gpui::test]
@@ -7028,7 +7053,7 @@ fn busy_verb_shows_only_while_working(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_kept_working_sub_agent_is_listed_once_under_its_parent_with_one_busy_verb(cx: &mut TestAppContext) {
+fn a_kept_working_sub_agent_is_listed_once_under_its_parent_and_only_a_row_of_its_own_has_a_busy_verb(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let verbs = |tree: &str| BUSY_VERBS.iter().map(|v| tree.matches(&format!("{v}\u{2026}")).count()).sum::<usize>();
@@ -7042,19 +7067,19 @@ fn a_kept_working_sub_agent_is_listed_once_under_its_parent_with_one_busy_verb(c
         let tree = describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
         assert!(tree.contains(":id[Str(\"ag-t1\")]") && tree.contains(":id[Str(\"sub-t3\")]"), "pinned {pinned}: {tree}");
         if pinned {
-            // A pinned one keeps its own row too, and that row says it is busy.
+            // A pinned one keeps its own row too, and only that row says it is busy.
             assert!(tree.contains(":id[Str(\"ag-t3\")]"), "{tree}");
-            assert_eq!(verbs(&tree), 2, "one verb per working row: {tree}");
+            assert_eq!(verbs(&tree), 1, "only the row without sub-agents has a verb: {tree}");
         } else {
             assert!(!tree.contains(":id[Str(\"ag-t3\")]"), "no second row for the sub-agent: {tree}");
-            assert_eq!(verbs(&tree), 2, "the parent's row and the sub-agent's sub-row carry one verb each: {tree}");
+            assert_eq!(verbs(&tree), 0, "neither the parent's row nor the sub-row has a verb: {tree}");
         }
         assert!(!tree.to_lowercase().contains("herding"), "{tree}");
     }
 }
 
 #[gpui::test]
-fn a_working_kept_sub_agent_under_an_idle_parent_shows_one_busy_verb_on_its_sub_row(cx: &mut TestAppContext) {
+fn a_working_kept_sub_agent_under_an_idle_parent_shows_a_spinner_and_no_busy_verb(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let verbs = |tree: &str| BUSY_VERBS.iter().map(|v| tree.matches(&format!("{v}\u{2026}")).count()).sum::<usize>();
@@ -7066,7 +7091,9 @@ fn a_working_kept_sub_agent_under_an_idle_parent_shows_one_busy_verb_on_its_sub_
     values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"t3","name":"Helper","title":"Helper","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","report":{"app":"pi"},"program":program,"cwd":"/fixture/project"}));
     let tree = describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
     assert!(tree.contains(":id[Str(\"sub-t3\")]") && !tree.contains(":id[Str(\"ag-t3\")]"), "{tree}");
-    assert_eq!(verbs(&tree), 1, "only the working sub-agent has a verb: {tree}");
+    assert_eq!(verbs(&tree), 0, "a sub-row has no verb: {tree}");
+    let sub = &tree[tree.find(":id[Str(\"sub-t3\")]").unwrap()..];
+    assert!(sub.contains("spinner.svg"), "its spinner says it works: {tree}");
 }
 
 // The files panel's editing: the real mod under a wrapper that takes commands from the test,
@@ -11294,7 +11321,7 @@ fn terminal_menu_offers_pane_items_only_for_a_pane_in_a_tab_and_never_on_a_sessi
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let pane_items = ["Split right", "Split down", "Zoom", "Close pane"];
-    let items = |tree: &str| (0..10).filter(|i| tree.contains(&format!(":id[Str(\"mi-{i}\")]"))).count();
+    let items = |tree: &str| (0..20).filter(|i| tree.contains(&format!(":id[Str(\"mi-{i}\")]"))).count();
     let menu = |cx: &mut TestAppContext, populated: bool, target: Value, kept: bool| {
         let mut p = props();
         p["tab"] = json!("pane");
@@ -11316,7 +11343,7 @@ fn terminal_menu_offers_pane_items_only_for_a_pane_in_a_tab_and_never_on_a_sessi
         // Copy and Paste (0.1.29) come first on every terminal.
         assert!(tree.contains("Copy") && tree.contains("Paste"), "{pane}: {tree}");
         // t2's agent is idle (done), so it also offers a restart; t1's is working.
-        assert_eq!(items(&tree), if terminal == "t2" { 9 } else { 8 }, "{pane}: {tree}");
+        assert_eq!(items(&tree), if terminal == "t2" { 10 } else { 9 }, "{pane}: {tree}");
         assert_eq!(tree.contains("Restart agent"), terminal == "t2", "{pane}: {tree}");
         assert!(tree.contains("Auto-resume") && tree.contains("✓"), "{pane}: on by default: {tree}");
     }
@@ -11327,12 +11354,12 @@ fn terminal_menu_offers_pane_items_only_for_a_pane_in_a_tab_and_never_on_a_sessi
         assert!(!tree.contains(label), "{label}: {tree}");
     }
     assert!(tree.contains("Send right-clicks to pane"), "the terminal's own item stays: {tree}");
-    assert_eq!(items(&tree), 4, "{tree}");
+    assert_eq!(items(&tree), 5, "{tree}");
 
     // A kept sub-agent in a window still goes back under its parent.
     let tree = menu(cx, true, json!({"pane":"w1:term", "terminal":"t3"}), true);
     assert!(tree.contains("Send back to Build") && !tree.contains("Close pane") && !tree.contains("Zoom"), "{tree}");
-    assert_eq!(items(&tree), 5, "{tree}");
+    assert_eq!(items(&tree), 6, "{tree}");
 
     // Auto-resume off: the item stays, unchecked.
     let mut values = fixture(true, { let mut p = props(); p["tab"] = json!("pane"); p["target"] = json!({"pane":"p1", "terminal":"t1"}); p }, updates("current", "current"));
@@ -19078,4 +19105,84 @@ fn the_narrow_agent_row_shows_a_shield_glyph_only_while_calls_were_blocked(cx: &
     assert!(on.contains(":id[Str(\"guard-t1\")]") && on.contains("\u{26e8}"), "{on}");
     assert!(!on.contains("\u{26e8} 5"), "the narrow row has no number: {on}");
     assert!(!tree_for(0).contains("\u{26e8}"));
+}
+
+// TEAM-9: while only the main session shows, its header says how many sessions are hidden.
+#[gpui::test]
+fn the_pane_headers_count_hidden_sessions_and_a_press_shows_them(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // The button is made twice; the first one gives access to the handler of the second.
+    let setup = "const real = this.hiddenButton.bind(this); this.hiddenButton = (...a) => { \
+        const proto = Object.getPrototypeOf(real(...a)), click = proto.on_click; let press; \
+        proto.on_click = function (f) { press = f; return click.call(this, f); }; \
+        const el = real(...a); proto.on_click = click; \
+        if (!this.once) { this.once = true; this.press = () => press(null, { stop_propagation() {} }); } \
+        return el; };";
+    let win98 = " - ";
+    for (entry, id, dot, setup) in [("mods/pane", "ph-team-p1", " \u{b7} ", setup), ("mods/terminals-pane", "th-team-p1", " \u{b7} ", setup), ("mods/win98", "pw-team-p1", win98, "")] {
+        for (hidden, needs_you) in [(None, 0), (Some(1), 0), (Some(12), 2)] {
+            let mut p = props();
+            p["role"] = json!("window");
+            let mut values = fixture(true, p, updates("current", "current"));
+            if let Some(hidden) = hidden {
+                let pane = &mut values.get_mut("panes").unwrap()[0];
+                (pane["hidden"], pane["needs_you"]) = (json!(hidden), json!(needs_you));
+            }
+            let (trees, calls) = describe_pressing(cx, &staged, entry, values, None, setup, 1);
+            let tree = &trees[0];
+            let Some(hidden) = hidden else {
+                assert!(!tree.contains(id), "{entry}: {tree}");
+                continue;
+            };
+            let needs = if needs_you > 0 { format!("{dot}{needs_you} needs you") } else { String::new() };
+            let want = format!("{hidden} hidden{needs}{dot}Show");
+            assert!(tree.contains(id) && tree.contains(&format!("\"{want}\"")), "{entry}: no {want}: {tree}");
+            if !setup.is_empty() {
+                let c = calls.borrow();
+                let runs: Vec<&Vec<Value>> = c.effects.iter().filter(|(n, _)| n == "run").map(|(_, a)| a).collect();
+                assert_eq!(runs, [&vec![json!("team.only"), json!({"pane":"p1"})]], "{entry}");
+            }
+        }
+    }
+}
+
+// TEAM-9: the three tab bars leave the hidden tabs out; a drag counts them in the new place.
+#[gpui::test]
+fn the_tab_bars_leave_hidden_tabs_out_and_a_drag_lands_at_the_real_place(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Drags the first tab onto the third with the handlers of the second draw.
+    let drag = "const view = this, render = this.render; Object.getPrototypeOf(this).render = function (...a) { \
+        const root = render.apply(this, a); if (this.once) return root; this.once = true; \
+        const proto = Object.getPrototypeOf(root), { id, on_mouse_down, on_mouse_up } = proto, got = {}; \
+        proto.id = function (name) { this.__name = name; return id.call(this, name); }; \
+        proto.on_mouse_down = function (b, f) { if (b === 'left') got[`${this.__name} down`] = f; return on_mouse_down.call(this, b, f); }; \
+        proto.on_mouse_up = function (b, f) { if (b === 'left') got[`${this.__name} up`] = f; return on_mouse_up.call(this, b, f); }; \
+        const drawn = render.apply(this, a); Object.assign(proto, { id, on_mouse_down, on_mouse_up }); \
+        view.press = () => { got['tab-tab1 down']({ click_count: 1 }, { stop_propagation() {} }); got['tab-tab3 up'](); }; \
+        return drawn; };";
+    for (entry, prefix, setup) in [("mods/tabs", "tab-", drag), ("mods/terminals-bar", "tm-", ""), ("mods/win98", "tb-", "")] {
+        let mut p = props();
+        p["role"] = json!("taskbar");
+        let mut values = fixture(true, p, updates("current", "current"));
+        let tabs = &mut values.get_mut("spaces").unwrap()[0]["tabs"];
+        // The first as an app without this field publishes it.
+        let tab = |n: usize, hidden: bool| {
+            let mut tab = tabs[0].clone();
+            (tab["id"], tab["index"], tab["active"], tab["hidden"]) = (json!(format!("tab{n}")), json!(n), json!(false), json!(hidden));
+            tab
+        };
+        let more = [tab(2, true), tab(3, false)];
+        tabs.as_array_mut().unwrap().extend(more);
+        let replies = [("sh", json!({"code":0, "stdout":"", "stderr":""}))];
+        let (trees, calls) = describe_pressing_replying(cx, &staged, entry, values, None, &[], &replies, setup, 1);
+        let shown = [1, 2, 3].map(|n| trees[0].contains(&format!("{prefix}tab{n}")));
+        assert_eq!(shown, [true, false, true], "{entry}: {}", trees[0]);
+        if !setup.is_empty() {
+            let c = calls.borrow();
+            let moves: Vec<&Vec<Value>> = c.effects.iter().filter(|(n, a)| n == "run" && a[0] == "tab.move").map(|(_, a)| a).collect();
+            assert_eq!(moves, [&vec![json!("tab.move"), json!({"id":"tab1", "index":3})]], "{:?}", c.effects);
+        }
+    }
 }

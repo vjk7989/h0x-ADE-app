@@ -81,9 +81,12 @@ export function busyVerb(id: string, workingSince: number | null, now: number): 
  *   tab.close {id?}, tab.rename {id?, name}, tab.move {id, index}, tab.select {index | id},
  *   tab.next, tab.prev.
  * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?}, pane.zoom {pane?},
- *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {pane?, direction | target}.
+ *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {pane?, direction | target},
+ *   team.only {pane?} (only the main session; again: the sessions it started too).
  *   Pane menus get target { pane, terminal }.
  * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down"}, terminal.kill {terminal},
+ *   terminal.rename {terminal, name?} (a session's name in the lists, pane or not; empty: its own again),
+ *   session.new {terminal, argv, name?, task?, folder?} (a session with this terminal as its parent),
  *   terminal.keep {terminal, place?} (a running one without a pane, e.g. a sub-agent, gets one),
  *   terminal.park {terminal} (its pane goes, it keeps running; the menu's "Send back"),
  *   terminal.peek {terminal} (peek over the tab, with keep-as-tab and close),
@@ -129,6 +132,8 @@ export interface TabInfo {
   settled: boolean;
   /** ms since the epoch, or null. */
   settled_at: number | null;
+  /** Left out of tab bars by `team.only`; still open. */
+  hidden: boolean;
   /** When something in it last changed state (null: nothing since the app started). */
   changed_at: number | null;
   /** Since when an agent in it has been working, or null. */
@@ -233,6 +238,10 @@ export interface PaneInfo {
   program: Program;
   focused: boolean;
   zoomed: boolean;
+  /** Only on the main session's pane while `team.only` hides what it started:
+   *  how many sessions, and how many of them wait for the person. */
+  hidden?: number;
+  needs_you?: number;
   /** The app's top-center grip can rearrange this pane. False when zoomed or alone. */
   movable: boolean;
 }
@@ -247,8 +256,8 @@ export function panes(): PaneInfo[];
 export function setAgentOrder(addresses: string[]): null;
 
 /** Every core terminal as `h0x-core ls --json` describes it (address, argv, name, template, parent,
- *  labels, state, ...), with `status` as a plain word, the agent's report in `report`, and
- *  `program` (see Program). Parent addresses use the same machine names as `address`;
+ *  labels, state, ...), with `status` as a plain word, the agent's report in `report`,
+ *  `program` (see Program) and the git `branch` of its folder (null: none, or not read yet). Parent addresses use the same machine names as `address`;
  *  parents on this computer use bare terminal IDs. Parents that cannot be mapped
  *  stay as the core reported them. Live. */
 export function terminals(): any[];

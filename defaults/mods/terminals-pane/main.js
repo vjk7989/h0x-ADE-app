@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, home } from "h0x";
+import { panes, props, run, keys, home } from "h0x";
 
 
 function folder(cwd) {
@@ -31,6 +31,28 @@ export default class TerminalsPane extends View {
       .child(svg(`mods/pane/${icon}.svg`).size(15));
   }
 
+  // While only the main session shows: how many are hidden; a click brings them back.
+  hiddenButton(p) {
+    const key = keys().find((k) => k.action === "team.only")?.keys;
+    const needs = p.needs_you ? ` \u00b7 ${p.needs_you} needs you` : "";
+    return div()
+      .id(`th-team-${p.pane}`)
+      .flex_none()
+      .px(8)
+      .py(2)
+      .rounded(5)
+      .text_size(12)
+      .text_color("#d6d8db")
+      .cursor_pointer()
+      .bg("#ffffff0d")
+      .tooltip(`Show the hidden sessions${key ? ` (${key})` : ""}`)
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        run("team.only", { pane: p.pane });
+      })
+      .child(`${p.hidden} hidden${needs} \u00b7 Show`);
+  }
+
   render() {
     const p = this.me();
     if (!p) return div();
@@ -54,6 +76,7 @@ export default class TerminalsPane extends View {
       )
       .child(div().flex_none().max_w(320).truncate().font_semibold().text_color(p.focused ? "#e8e9eb" : "#a9adb3").child(title))
       .child(div().flex_1().truncate().text_color("#8b8f95").child(dir))
+      .when(p.hidden != null, (el) => el.child(this.hiddenButton(p)))
       .child(this.button(`th-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
       .child(this.button(`th-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
       .child(this.button(`th-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))

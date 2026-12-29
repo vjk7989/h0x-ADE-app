@@ -137,6 +137,8 @@ impl AppWindow {
             && let Some((target, edge)) = target
             && self.model.move_pane(&d.pane, &target, edge)
         {
+            self.stays(&d.pane);
+            self.stays(&target);
             self.sync(window, cx);
         }
         cx.defer_in(window, |this, window, cx| this.restore_focus(window, cx));

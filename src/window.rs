@@ -17,7 +17,7 @@ mod click_tests;
 use crate::layout::{Axis, Background as Paint, Content, Fit, HeaderContent, Kind, Line, Node, PaneFrame, Size as Span};
 use crate::model::{self, Tab, Model};
 use crate::mods::{self, Found, Instance, Request};
-use crate::settings;
+use crate::settings::{self, SessionsLayout};
 use crate::layout_sync;
 use crate::terminal::{TerminalEvent, TerminalView, scroll_target};
 use gpui::prelude::FluentBuilder as _;
@@ -291,13 +291,32 @@ struct Term {
 
 enum TerminalChange {
     Keep { space: String, tab: String, pane: String, name: String, target: Option<String>, axis: Axis },
-    Park,
+    /// A new child of `parent` gets its pane; where is worked out again with the reply.
+    Beside { parent: String, space: String, tab: String, pane: String, name: String },
+    /// `quiet`: HyperOx's own (taking back a `Beside`, closing a pane whose task is done).
+    Park { quiet: bool },
+    /// Puts a shown pane's labels and keep back after closing it by itself didn't go through.
+    Restore { space: String, tab: String },
 }
 
 struct PendingTerminalChange {
     change: TerminalChange,
-    reply: std::sync::mpsc::Receiver<Result<(), String>>,
+    /// An error, and whether the labels were already written.
+    reply: std::sync::mpsc::Receiver<Result<(), (String, bool)>>,
 }
+
+/// How long a child not yet known as an agent may still get a pane.
+const NEW_CHILD_FOR: Duration = Duration::from_secs(30);
+
+/// Narrowest pane a new session gets: in the default 1280 px window, list open, each half has about 51 to 58, by font.
+const MIN_SESSION_COLS: u16 = 50;
+
+/// How long a child's task has been done before its pane closes.
+const CLOSE_AFTER: Duration = Duration::from_secs(10);
+
+/// A core lists a remote machine's cached terminals while its line is down and
+/// replaces them after it is back: what appears this soon was already running.
+const SETTLE: Duration = Duration::from_secs(10);
 
 /// The slot of a terminal shown in a pane in place of its own (`<pane>#swap`).
 const SWAP: &str = "#swap";
@@ -453,6 +472,18 @@ pub struct AppWindow {
     /// Core's terminal records by address.
     live: HashMap<String, Value>,
     listed_once: bool,
+    /// Children started since the listing before, waiting for a pane, and since when.
+    new_children: HashMap<String, Instant>,
+    /// The core reconnected: what its next listing holds was already running.
+    rebaseline: bool,
+    /// Remote machines seen not connected, and when last.
+    away: HashMap<String, Instant>,
+    /// Children whose placement was taken back: a label the core still holds places nothing.
+    unplaced: HashSet<String>,
+    /// Tabs under `team.only` that have had a session hidden in this run.
+    team_hid: HashSet<String>,
+    /// Children in a pane HyperOx made that the person hasn't touched, and since when their task is done.
+    auto_panes: HashMap<String, Option<Instant>>,
     /// Live folders by address (from the shell process).
     cwds: HashMap<String, String>,
     /// When each terminal's repo and branch were last read, and what it was doing.
@@ -580,6 +611,12 @@ impl AppWindow {
             watched: Watched::default(),
             live: HashMap::new(),
             listed_once: false,
+            new_children: HashMap::new(),
+            rebaseline: false,
+            away: HashMap::new(),
+            unplaced: HashSet::new(),
+            auto_panes: HashMap::new(),
+            team_hid: HashSet::new(),
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
             born: RefCell::new(HashMap::new()),
@@ -904,6 +941,8 @@ impl AppWindow {
     fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         tracing::info!("reconnected to the core");
         self.core_generation += 1;
+        self.rebaseline = true;
+        self.new_children.clear();
         self.documents_watching = false;
         for (machine, slot) in &mut self.documents {
             slot.available = false;
@@ -1861,6 +1900,10 @@ impl AppWindow {
 
     /// Tells mods what changed (they re-render only if something did).
     fn publish(&mut self, cx: &mut Context<Self>) {
+        self.hide_team(cx);
+        if let Some(addr) = self.model.focused_pane().and_then(|p| self.model.address_of(&p)) {
+            self.auto_panes.remove(&addr);
+        }
         let m = &self.model;
         let home = home();
         let spaces: Vec<Value> = m
@@ -1895,12 +1938,20 @@ impl AppWindow {
                     let title = self.terms.get(&p.id).map(|t| t.view.read(cx).title.clone()).or_else(|| {
                         self.live.get(addr).and_then(|r| r.get("title")).and_then(Value::as_str).map(str::to_owned)
                     });
-                    panes.push(json!({
+                    let mut info = json!({
                         "pane": p.id, "terminal": addr, "tab": ctx.id, "title": title.clone().unwrap_or_default(),
                         "cwd": self.cwds.get(addr), "branch": m.folder_info.get(addr).and_then(|f| f.branch.clone()),
                         "status": m.status(addr), "app": a.and_then(|a| a.app.clone()), "program": self.program(addr),
                         "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
-                    }));
+                    });
+                    // The main session's pane, while its sessions are hidden: how many, and how many wait for the person.
+                    if ctx.only && zoomed {
+                        info["hidden"] = json!(self.hidden_sessions(addr, &ctx.id));
+                        info["needs_you"] = json!(self.live.iter()
+                            .filter(|(a, r)| matches!(r["status"].as_str(), Some("blocked" | "error")) && self.descends(a, addr))
+                            .count());
+                    }
+                    panes.push(info);
                     let Some(status) = m.status(addr) else { continue };
                     agents.push(json!({
                         "address": addr, "pane": p.id, "space": pr.id, "space_name": m.space_name(pr, &home),
@@ -2059,7 +2110,7 @@ impl AppWindow {
         while let Some(address) = self.pending_terminals.keys().next().cloned() {
             let pending = self.pending_terminals.remove(&address).unwrap();
             let timeout = Duration::from_secs(if address.contains('/') { 2 } else { 10 });
-            let result = pending.reply.recv_timeout(timeout).unwrap_or_else(|e| Err(format!("terminal change did not finish before quit: {e}")));
+            let result = pending.reply.recv_timeout(timeout).unwrap_or_else(|e| Err((format!("terminal change did not finish before quit: {e}"), false)));
             self.apply_terminal_change(address, pending.change, result, window, cx);
         }
         let machines = self.documents.keys().cloned().collect::<Vec<_>>();
@@ -2158,7 +2209,12 @@ impl AppWindow {
                     "needs_login" => format!("{name} needs login; run h0x-core machine login {name}"),
                     _ => format!("{name} is {state}"),
                 }));
-                self.documents.entry(name.to_owned()).or_default().connection(state == "connected", machine["since_ms"].as_u64(), reason);
+                let slot = self.documents.entry(name.to_owned()).or_default();
+                // Stamped while it is away, and once more when it is seen back.
+                if state != "connected" || (!slot.connected && self.away.contains_key(name)) {
+                    self.away.insert(name.to_owned(), Instant::now());
+                }
+                slot.connection(state == "connected", machine["since_ms"].as_u64(), reason);
             }
             if self.model.spaces.iter().any(|s| s.machine.as_deref().is_some_and(|m| !states.contains_key(m))) {
                 let mut view = crate::mirror::View::capture(&self.model);
@@ -2211,8 +2267,21 @@ impl AppWindow {
                 live.insert(a.to_owned(), Value::Object(obj.clone()));
             }
         }
+        // Judged by what was known until now, not by what this listing says.
+        self.drop_expired_children();
+        // Its parent was listed before: it started while HyperOx was looking.
+        if !std::mem::take(&mut self.rebaseline) {
+            let now = Instant::now();
+            for (addr, rec) in &live {
+                let back = addr.split_once('/').and_then(|(m, _)| self.away.get(m)).is_some_and(|t| t.elapsed() < SETTLE);
+                if !back && !self.live.contains_key(addr) && rec["parent"].as_str().is_some_and(|p| self.live.contains_key(p)) {
+                    self.new_children.insert(addr.clone(), now);
+                }
+            }
+        }
         self.live = live;
         self.closing_terminals.retain(|addr, completed| !*completed || self.live.contains_key(addr));
+        mods::add_branches(&mut list, &self.model.folder_info);
         // A new sub-agent changes only this list; mods that show teams need to redraw.
         let terminals_changed = mods::publish_terminals(list);
         self.tend_terminals(true, window, cx);
@@ -2266,6 +2335,8 @@ impl AppWindow {
         // Place newly labeled terminals first: one that is blocked on its first
         // listing is ours, and must ring.
         let mut changed = self.reconcile(window, cx);
+        self.place_new_children(window, cx);
+        self.close_done_panes(window, cx);
         let visible: HashSet<String> = self.visible_addresses().into_iter().collect();
         let mut alerts = Vec::new();
         let mut running = Vec::new();
@@ -2429,7 +2500,7 @@ impl AppWindow {
             self.check_closed(missing, window, cx);
         }
         let mut orphans = self.live.iter()
-            .filter(|(a, _)| self.model.pane_of(a).is_none() && !self.changing_terminals.contains(*a) && !self.closing_terminals.contains_key(*a))
+            .filter(|(a, _)| self.model.pane_of(a).is_none() && !self.changing_terminals.contains(*a) && !self.closing_terminals.contains_key(*a) && !self.unplaced.contains(*a))
             .filter_map(|(a, r)| {
                 let machine = a.split_once('/').map(|(m, _)| m);
                 if !self.documents.get(machine.unwrap_or("")).is_some_and(|s| s.available) { return None; }
@@ -2500,23 +2571,285 @@ impl AppWindow {
         }
         let target = self.model.tab(&ctx_id).and_then(|c| c.root.panes().last().map(|p| p.id.clone()));
         if let Some(target) = target {
-            let tab = self.model.tab_of(&target).unwrap();
-            let focused = tab.focused.clone();
-            let before = tab.before.clone();
-            let zoomed = tab.zoomed.clone();
-            let id = tab.id.clone();
-            self.model.split(&target, Axis::Row, &pane, addr);
-            let tab = self.model.tab_mut(&id).unwrap();
-            tab.focused = focused;
-            tab.before = before;
-            tab.zoomed = zoomed;
+            self.model.split_behind(&target, Axis::Row, &pane, addr);
             return;
         }
-        let keep = self.model.space(space).and_then(|p| p.active.clone());
-        self.model.add_tab(space, new_ctx);
-        if let Some(p) = self.model.space_mut(space) {
-            p.active = keep;
+        self.model.add_tab_behind(space, new_ctx);
+    }
+
+    /// Forgets the new children that are no longer waiting for a pane.
+    fn drop_expired_children(&mut self) {
+        let (model, live) = (&self.model, &self.live);
+        self.new_children.retain(|a, since| {
+            model.pane_of(a).is_none() && live.get(a).is_some_and(|r| {
+                // A known agent whose parent is shown only waits its turn.
+                r.pointer("/labels/h0x.space").is_none()
+                    && (since.elapsed() < NEW_CHILD_FOR || is_agent(r) && r["parent"].as_str().is_some_and(|p| model.pane_of(p).is_some()))
+            })
+        });
+    }
+
+    /// A new agent that another one started gets a pane by it. One at a time for
+    /// each parent: where the next goes depends on where the last went.
+    fn place_new_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Off: nothing waits, so switching it on places only sessions started after.
+        if !settings::get().sessions_beside {
+            self.new_children.clear();
+            return;
         }
+        self.drop_expired_children();
+        if self.draining || QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut waiting: Vec<_> = self.new_children.iter().map(|(a, since)| (*since, a.len(), a.clone())).collect();
+        waiting.sort();
+        for (_, _, addr) in waiting {
+            if self.changing_terminals.contains(&addr) || self.closing_terminals.contains_key(&addr) { continue; }
+            let Some(rec) = self.live.get(&addr).filter(|r| is_agent(r)) else { continue };
+            let Some(parent) = rec["parent"].as_str().map(str::to_owned) else { continue };
+            if self.pending_terminals.values().any(|p| matches!(&p.change, TerminalChange::Beside { parent: of, .. } if *of == parent)) { continue; }
+            let machine = addr.split_once('/').map(|(m, _)| m);
+            if parent.split_once('/').map(|(m, _)| m) != machine || self.require_document(machine).is_err() { continue; }
+            let pane = self.model.fresh_id_on("p", machine);
+            let Some((space, _, split)) = self.beside_place(&parent, &addr, &pane, window) else { continue };
+            let tab = split.and_then(|(target, ..)| self.model.tab_of(&target).map(|t| t.id.clone()))
+                .unwrap_or_else(|| self.model.fresh_id_on("tb", machine));
+            let name = self.kept_name(&addr);
+            self.new_children.remove(&addr);
+            self.start_terminal_change(addr, TerminalChange::Beside { parent, space, tab, pane, name }, window, cx);
+        }
+    }
+
+    /// Parks each pane HyperOx made for a child, `CLOSE_AFTER` its task is done:
+    /// the session runs on and stays in the list.
+    fn close_done_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !settings::get().sessions_close_when_done || self.draining || QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+            // Switched on again, the wait starts again.
+            self.auto_panes.values_mut().for_each(|since| *since = None);
+            return;
+        }
+        let mut watched = std::mem::take(&mut self.auto_panes);
+        let mut due = Vec::new();
+        watched.retain(|addr, since| {
+            let Some(pane) = self.model.pane_of(addr) else { return false };
+            // The person's from now on: it has the keyboard, or they typed into it.
+            if self.model.focused_pane() == Some(pane) || self.typed_into(addr, cx) {
+                return false;
+            }
+            if !self.task_done(addr) {
+                *since = None;
+            } else if since.get_or_insert_with(Instant::now).elapsed() >= CLOSE_AFTER {
+                // Watched until the core answers: the person may still take it.
+                due.push(addr.clone());
+            }
+            true
+        });
+        self.auto_panes = watched;
+        for addr in due {
+            self.start_terminal_change(addr, TerminalChange::Park { quiet: true }, window, cx);
+        }
+    }
+
+    /// Whether the person put anything into a view of this terminal.
+    fn typed_into(&self, addr: &str, cx: &App) -> bool {
+        self.terms.values().any(|t| t.address == addr && t.view.read(cx).was_typed_into())
+    }
+
+    /// Whether `addr` finished a turn and reported it, nothing it started still
+    /// works or needs the person, and its pane can be changed now.
+    fn task_done(&self, addr: &str) -> bool {
+        let busy = |r: &Value| matches!(r["status"].as_str(), Some("working" | "blocked" | "error"));
+        let Some(rec) = self.live.get(addr) else { return false };
+        // An older core sends no `last_report`: never done.
+        !busy(rec)
+            && rec["last_report"]["turn"].as_u64().is_some_and(|t| t.checked_add(1) == rec["turn"].as_u64())
+            && !self.live.iter().any(|(a, r)| busy(r) && self.descends(a, addr))
+            && self.require_document(addr.split_once('/').map(|(m, _)| m)).is_ok()
+            && !self.changing_terminals.contains(addr)
+            && !self.closing_terminals.contains_key(addr)
+    }
+
+    /// The person took a hand in this pane, split or tab: the panes in it stay.
+    fn stays(&mut self, id: &str) {
+        let node = self.model.tabs().find_map(|t| if t.id == id { Some(&t.root) } else { t.root.find(id) });
+        for addr in node.map(model::addresses).unwrap_or_default() {
+            self.auto_panes.remove(&addr);
+        }
+    }
+
+    /// `team.only`: shows only the main session of the terminal in `pane` (the top
+    /// one that started it and has a pane), or everything again.
+    fn only_main(&mut self, pane: &str) {
+        let Some(mut main) = self.model.address_of(pane) else { return };
+        let mut at = main.clone();
+        for _ in 0..32 {
+            let Some(up) = self.started_by(&at) else { break };
+            at = up.to_owned();
+            if self.model.pane_of(&at).is_some() {
+                main = at.clone();
+            }
+        }
+        let Some(pane) = self.model.pane_of(&main) else { return };
+        let Some(tab) = self.model.tab_of(&pane) else { return };
+        let (id, on) = (tab.id.clone(), tab.only && tab.zoomed.as_deref() == Some(pane.as_str()));
+        if !on && !self.has_paned_session(&main) {
+            return;
+        }
+        // The keyboard goes to (or stays in) the main session.
+        self.model.focus_pane(&pane);
+        if let Some(t) = self.model.tab_mut(&id) {
+            (t.only, t.zoomed) = (!on, (!on).then(|| pane.clone()));
+        }
+        self.focused_block = None;
+        self.focused_pane = None;
+        self.swapped.remove(&pane);
+    }
+
+    /// Whether a session `main` started, itself or through others, has a pane.
+    fn has_paned_session(&self, main: &str) -> bool {
+        self.live.keys().any(|a| self.descends(a, main) && self.model.pane_of(a).is_some())
+    }
+
+    /// The sessions `main` started that `team.only` keeps off the screen: their
+    /// pane is in its tab or in a tab left out.
+    fn hidden_sessions(&self, main: &str, tab: &str) -> usize {
+        self.live.keys()
+            .filter(|a| self.descends(a, main))
+            .filter_map(|a| self.model.pane_of(a))
+            .filter(|p| self.model.tab_of(p).is_some_and(|t| t.id == tab || self.model.hidden.contains(&t.id)))
+            .count()
+    }
+
+    /// Which tabs `team.only` leaves out: those that hold only sessions its main
+    /// one started. One of them shown (the person went there) ends it, and so
+    /// does the last hidden session ending.
+    fn hide_team(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let shown = self.model.active_tab().map(|t| t.id.as_str());
+            let mut hidden = HashSet::new();
+            let mut left = None;
+            for of in self.model.tabs().filter(|t| t.only) {
+                let Some(main) = of.zoomed.as_deref().and_then(|p| of.root.find(p)).and_then(Node::terminal) else { continue };
+                for tab in self.model.tabs() {
+                    if tab.root.panes().iter().all(|n| n.terminal().is_some_and(|a| self.descends(a, main))) {
+                        if shown == Some(tab.id.as_str()) {
+                            left = Some(of.id.clone());
+                        }
+                        hidden.insert(tab.id.clone());
+                    }
+                }
+            }
+            let ended = match left {
+                Some(id) => vec![id],
+                None => {
+                    self.model.hidden = hidden;
+                    let counts: Vec<(String, usize, bool, bool)> = self.model.tabs().filter(|t| t.only)
+                        .filter_map(|t| {
+                            let main = t.zoomed.as_deref().and_then(|p| t.root.find(p)).and_then(Node::terminal)?;
+                            // Its machine has been listed (its record is here): nothing ends before that.
+                            let listed = self.live.contains_key(main);
+                            Some((t.id.clone(), self.hidden_sessions(main, &t.id), listed, !self.has_paned_session(main)))
+                        })
+                        .collect();
+                    self.team_hid.retain(|id| counts.iter().any(|(tab, ..)| tab == id));
+                    let mut ended = Vec::new();
+                    for (id, count, listed, none) in counts {
+                        if count > 0 {
+                            self.team_hid.insert(id);
+                        } else if listed && (self.team_hid.remove(&id) || none) {
+                            ended.push(id);
+                        }
+                    }
+                    if ended.is_empty() {
+                        return;
+                    }
+                    ended
+                }
+            };
+            for id in ended {
+                if let Some(t) = self.model.tab_mut(&id) {
+                    (t.only, t.zoomed) = (false, None);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// The live terminal that started `addr`.
+    fn started_by(&self, addr: &str) -> Option<&str> {
+        self.live.get(addr)?["parent"].as_str().filter(|p| self.live.contains_key(*p))
+    }
+
+    /// Whether `from` started `addr`, itself or through others.
+    fn descends(&self, addr: &str, from: &str) -> bool {
+        let mut at = Some(addr);
+        (0..32).any(|_| {
+            at = at.and_then(|a| self.started_by(a));
+            at == Some(from)
+        })
+    }
+
+    /// Where a child of `parent` goes: the space, the agent whose column it is,
+    /// and the pane to split with the panes of that column (no split: a new tab).
+    /// The first child goes right of its parent, the next ones where the person's
+    /// `sessions_layout` says (default: below it). A child's children join their
+    /// parent's; one with a tab of its own starts its own there.
+    /// None: the list only.
+    fn beside_place(&self, parent: &str, child: &str, pane: &str, window: &Window) -> Option<(String, String, Option<(String, Axis, Vec<String>)>)> {
+        if !self.live.contains_key(parent) { return None; }
+        let parent_pane = self.model.pane_of(parent)?;
+        let (mut anchor, mut anchor_pane) = (parent.to_owned(), parent_pane.clone());
+        for _ in 0..32 {
+            let Some((up, up_pane)) = self.started_by(&anchor).and_then(|p| Some((p.to_owned(), self.model.pane_of(p)?))) else { break };
+            if self.model.tab_of(&up_pane)?.root.find(&parent_pane).is_none() { break; }
+            (anchor, anchor_pane) = (up, up_pane);
+        }
+        let space = self.model.space_of(&anchor_pane)?.id.clone();
+        let tab = self.model.tab_of(&anchor_pane)?;
+        let below: Vec<&Node> = tab.root.panes().into_iter()
+            .filter(|n| n.terminal().is_some_and(|a| self.descends(a, &anchor)))
+            .collect();
+        if below.len() >= 3 {
+            return Some((space, anchor, None));
+        }
+        let layout = settings::get().sessions_layout;
+        // The agent's pane and its sessions' panes.
+        let team: Vec<&str> = std::iter::once(anchor_pane.as_str()).chain(below.iter().map(|n| n.id.as_str())).collect();
+        let (target, axis) = match below.last() {
+            None => (anchor_pane.as_str(), Axis::Row),
+            Some(last) => match layout {
+                SessionsLayout::MainLeft => (last.id.as_str(), Axis::Column),
+                SessionsLayout::Columns => (last.id.as_str(), Axis::Row),
+                // The last one that isn't stacked with another yet: two by two with four.
+                SessionsLayout::Grid => {
+                    let stacked = |p: &str| tab.root.parent_of(p).is_some_and(|n| n.axis() == Some(Axis::Column)
+                        && n.children().iter().any(|c| c.id != p && team.contains(&c.id.as_str())));
+                    (team.iter().rev().copied().find(|p| !stacked(p)).unwrap_or(last.id.as_str()), Axis::Column)
+                }
+            },
+        };
+        // The panes that share the room equally with the new one.
+        let shared = if layout == SessionsLayout::MainLeft { &team[1..] } else { &team[..] };
+        let even: Vec<String> = shared.iter().map(|p| (*p).to_owned()).chain([pane.to_owned()]).collect();
+        let target = target.to_owned();
+        let mut trial = tab.clone();
+        trial.zoomed = None;
+        trial.root.split(&target, axis, model::pane(pane, child), "trial".into());
+        model::even(&mut trial.root, &even, axis);
+        if self.shown_size(&trial, pane, window).is_some_and(|(cols, _)| cols < MIN_SESSION_COLS)
+            || even.iter().any(|p| self.shown_size(&trial, p, window)
+                // Columns narrow them all.
+                .is_some_and(|(cols, rows)| rows < 10 || (layout == SessionsLayout::Columns && cols < MIN_SESSION_COLS)))
+        {
+            return Some((space, anchor, None));
+        }
+        Some((space, anchor, Some((target, axis, even))))
+    }
+
+    /// The name of a tab made for a terminal that's already running.
+    fn kept_name(&self, addr: &str) -> String {
+        self.live.get(addr).and_then(given_name).map(str::to_owned)
+            .or_else(|| self.model.agents.get(addr).and_then(|a| a.app.as_deref()).map(crate::programs::name)).unwrap_or_else(|| addr.to_owned())
     }
 
     /// Reads each terminal's live folder, and its repo and branch for mods.
@@ -2572,6 +2905,9 @@ impl AppWindow {
                         }
                     }
                     if changed {
+                        if mods::publish_branches(&this.model.folder_info) {
+                            this.refresh_snapshot_mods(cx);
+                        }
                         this.publish(cx);
                         cx.notify();
                     }
@@ -2809,6 +3145,54 @@ impl AppWindow {
         Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
     }
 
+    /// A terminal `parent` started, on its machine, in `folder` (default: the parent's).
+    /// It gets its pane like one an agent started; with `sessions_beside` off, a tab in
+    /// the space of the parent's pane.
+    fn new_session(&mut self, parent: &str, name: Option<&str>, folder: Option<String>, argv: Vec<String>, task: Option<&str>, window: &Window) -> Result<Value, String> {
+        if !self.live.contains_key(parent) {
+            return Err(format!("no terminal {parent:?}"));
+        }
+        let (on, local) = match parent.split_once('/') {
+            Some((m, id)) => (Some(m), id),
+            None => (None, parent),
+        };
+        self.require_document(on)?;
+        let folder = folder.or_else(|| self.cwds.get(parent).cloned()).unwrap_or_default();
+        let space = self.model.pane_of(parent)
+            .filter(|_| !settings::get().sessions_beside)
+            .and_then(|p| self.model.space_of(&p).map(|s| s.id.clone()));
+        let (ctx, pane) = (self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
+        let argv = session_argv(Some(argv), on).unwrap_or_default();
+        let route = Self::route_for(|p| self.core.call_timeout("route", p, std::time::Duration::from_millis(300)), &argv, &folder, task, on);
+        let mut labels = spawn_labels(space.as_deref().unwrap_or_default(), &ctx, on, &argv);
+        if space.is_none()
+            && let Some(l) = labels.as_object_mut()
+        {
+            l.remove("h0x.space");
+            l.remove("h0x.tab");
+        }
+        let mut more = json!({ "parent": local });
+        if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+            more["name"] = name.into();
+        }
+        let token_saver = token_saver_flag(&argv);
+        let run = Self::agent_argv(Some(argv), task, on, route.as_ref()).ok_or("session.new needs argv")?;
+        let cwd = Some(folder).filter(|f| !f.is_empty());
+        let start = |run: Vec<String>| self.core.run_with(more.clone(), run, cwd.clone(), labels.clone(), on, None, crate::terminal::initial_display(window), token_saver);
+        let addr = match start(run.clone()) {
+            // An agent on a machine without `sh` (Windows): in its PowerShell instead.
+            Err(e) if on.is_some() && run.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => start(Self::powershell_argv(&run)),
+            r => r,
+        }
+        .map_err(|e| format!("cannot start a terminal: {e:#}"))?;
+        if let Some(space) = space {
+            self.born.borrow_mut().insert(addr.clone(), Instant::now());
+            self.model.add_tab(&space, Tab::new(&ctx, "", &pane, &addr));
+            self.model.active = Some(space);
+        }
+        Ok(json!({ "terminal": addr }))
+    }
+
     /// A tab whose only pane is a mod (a file, a board), shown at once.
     fn new_mod_tab(&mut self, space: Option<String>, name: &str, m: String, props: Value) -> Result<Value, String> {
         let space = space.or_else(|| self.model.active_space().map(|p| p.id.clone())).ok_or("no space yet: make one first (space.new)")?;
@@ -2915,6 +3299,7 @@ impl AppWindow {
     /// Gives a running terminal without a pane (a sub-agent, say) one in the
     /// shown space and focuses it; already in a pane: focuses that.
     fn keep_terminal(&mut self, addr: &str, place: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
+        self.auto_panes.remove(addr);
         if let Some(p) = self.model.pane_of(addr) {
             self.model.focus_pane(&p);
             return Ok(json!({ "pane": p }));
@@ -2931,8 +3316,7 @@ impl AppWindow {
         let ctx = target.as_deref().and_then(|p| self.model.tab_of(p)).map(|t| t.id.clone())
             .unwrap_or_else(|| self.model.fresh_id_on("tb", machine.as_deref()));
         let pane = self.model.fresh_id_on("p", machine.as_deref());
-        let name = self.live.get(addr).and_then(|r| r["name"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
-            .or_else(|| self.model.agents.get(addr).and_then(|a| a.app.as_deref()).map(crate::programs::name)).unwrap_or_else(|| addr.to_owned());
+        let name = self.kept_name(addr);
         let (address, place) = (addr.to_owned(), place.to_owned());
         let reply = json!({"pending":true,"terminal":addr,"pane":pane,"tab":ctx});
         self.start_terminal_change(address, TerminalChange::Keep {
@@ -2945,17 +3329,18 @@ impl AppWindow {
     fn park_terminal(&mut self, addr: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
         self.require_document(addr.split_once('/').map(|(m, _)| m))?;
         if self.changing_terminals.contains(addr) { return Err("This terminal already has a pane change in progress.".into()); }
-        self.start_terminal_change(addr.to_owned(), TerminalChange::Park, window, cx);
+        self.auto_panes.remove(addr);
+        self.start_terminal_change(addr.to_owned(), TerminalChange::Park { quiet: false }, window, cx);
         Ok(json!({"pending":true,"terminal":addr}))
     }
 
     fn start_terminal_change(&mut self, address: String, change: TerminalChange, window: &mut Window, cx: &mut Context<Self>) {
         let machine = address.split_once('/').map(|(m, _)| m);
         let (keep, labels) = match &change {
-            TerminalChange::Keep { space, tab, .. } => (true, json!({
+            TerminalChange::Keep { space, tab, .. } | TerminalChange::Beside { space, tab, .. } | TerminalChange::Restore { space, tab } => (true, json!({
                 "h0x.space":crate::mirror::local(space, machine), "h0x.tab":crate::mirror::local(tab, machine),
             })),
-            TerminalChange::Park => (false, json!({"h0x.space":"","h0x.tab":""})),
+            TerminalChange::Park { .. } => (false, json!({"h0x.space":"","h0x.tab":""})),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.changing_terminals.insert(address.clone());
@@ -2964,11 +3349,11 @@ impl AppWindow {
         let addr = address.clone();
         // The drain must not need the foreground continuation to start this work.
         let job = cx.background_executor().spawn(async move {
-            let result = (|| {
-                core.call("terminal.label", json!({"terminal":addr,"labels":labels}))?;
-                core.call("terminal.keep", json!({"terminal":addr,"keep":keep}))?;
-                anyhow::Ok(())
-            })().map_err(|e| format!("{e:#}"));
+            let result = (|| -> Result<(), (String, bool)> {
+                core.call("terminal.label", json!({"terminal":addr,"labels":labels})).map_err(|e| (format!("{e:#}"), false))?;
+                core.call("terminal.keep", json!({"terminal":addr,"keep":keep})).map_err(|e| (format!("{e:#}"), true))?;
+                Ok(())
+            })();
             let _ = tx.send(result);
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -2976,17 +3361,39 @@ impl AppWindow {
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.draining { return; }
                 let Some(pending) = this.pending_terminals.remove(&address) else { return };
-                let result = pending.reply.try_recv().unwrap_or_else(|e| Err(format!("terminal change reply missing: {e}")));
+                let result = pending.reply.try_recv().unwrap_or_else(|e| Err((format!("terminal change reply missing: {e}"), false)));
                 this.apply_terminal_change(address, pending.change, result, window, cx);
             });
         }).detach();
     }
 
-    fn apply_terminal_change(&mut self, address: String, change: TerminalChange, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_terminal_change(&mut self, address: String, change: TerminalChange, result: Result<(), (String, bool)>, window: &mut Window, cx: &mut Context<Self>) {
         self.changing_terminals.remove(&address);
-        if let Err(error) = result {
+        // A pane closing by itself (a `Beside` taken back has none).
+        if matches!(change, TerminalChange::Park { quiet: true }) && let Some(pane) = self.model.pane_of(&address) {
+            // Since the core was asked, the person may have taken the pane.
+            let used = self.auto_panes.remove(&address).is_none()
+                || self.model.focused_pane().as_ref() == Some(&pane)
+                || self.typed_into(&address, cx);
+            let put_back = result.as_ref().map_or_else(|(_, labelled)| *labelled, |_| used);
+            if put_back && let (Some(space), Some(tab)) = (self.model.space_of(&pane), self.model.tab_of(&pane)) {
+                let (space, tab) = (space.id.clone(), tab.id.clone());
+                if let Err((error, _)) = &result {
+                    tracing::error!("terminal change for {address} failed: {error}");
+                }
+                self.start_terminal_change(address, TerminalChange::Restore { space, tab }, window, cx);
+                return;
+            }
+        }
+        if let Err((error, _)) = result {
             tracing::error!("terminal change for {address} failed: {error}");
-            if !self.draining { self.layout_notice("Could not change terminal pane", &error, window, cx); }
+            if matches!(change, TerminalChange::Beside { .. }) {
+                // The list only: nothing tries again.
+                self.unplaced.insert(address.clone());
+                self.start_terminal_change(address, TerminalChange::Park { quiet: true }, window, cx);
+            } else if !self.draining && !matches!(change, TerminalChange::Park { quiet: true } | TerminalChange::Restore { .. }) {
+                self.layout_notice("Could not change terminal pane", &error, window, cx);
+            }
             return;
         }
         match change {
@@ -3009,9 +3416,48 @@ impl AppWindow {
                 }
                 if let Some(pane) = self.model.pane_of(&address) { self.model.focus_pane(&pane); }
             }
-            TerminalChange::Park => {
+            TerminalChange::Beside { parent, tab, pane, name, .. } => {
+                let machine = address.split_once('/').map(|(m, _)| m);
+                if self.model.pane_of(&address).is_some() { return; }
+                // Switched off while the core was asked: not placed.
+                let place = if settings::get().sessions_beside && self.live.contains_key(&address) && self.require_document(machine).is_ok() {
+                    self.beside_place(&parent, &address, &pane, window)
+                } else {
+                    None
+                };
+                let Some((space, anchor, split)) = place else {
+                    // The child, its parent's pane or its machine is gone: the list only.
+                    self.unplaced.insert(address.clone());
+                    self.start_terminal_change(address, TerminalChange::Park { quiet: true }, window, cx);
+                    return;
+                };
+                if let Some((target, axis, column)) = split {
+                    self.model.split_behind(&target, axis, &pane, &address);
+                    if let Some(id) = self.model.tab_of(&pane).map(|t| t.id.clone())
+                        && let Some(t) = self.model.tab_mut(&id)
+                    {
+                        model::even(&mut t.root, &column, axis);
+                    }
+                } else {
+                    let tab = if self.model.tab(&tab).is_some() { self.model.fresh_id_on("tb", machine) } else { tab };
+                    self.model.add_tab_behind(&space, Tab::new(&tab, &name, &pane, &address));
+                    // After the agent's tab and the tabs its earlier children got.
+                    let home = self.model.pane_of(&anchor).and_then(|p| self.model.tab_of(&p)).map(|t| t.id.clone());
+                    let others: Vec<&Tab> = self.model.space(&space).into_iter().flat_map(|s| &s.tabs).filter(|t| t.id != tab).collect();
+                    if let Some(at) = others.iter().position(|t| Some(&t.id) == home.as_ref()) {
+                        let earlier = others[at + 1..].iter()
+                            .take_while(|t| t.root.panes().iter().any(|n| n.terminal().is_some_and(|a| self.descends(a, &anchor))))
+                            .count();
+                        // `move_tab` counts from 1.
+                        self.model.move_tab(&tab, at + earlier + 2);
+                    }
+                }
+                self.auto_panes.insert(address, None);
+            }
+            TerminalChange::Park { .. } => {
                 if let Some(pane) = self.model.pane_of(&address) { self.model.remove_pane(&pane); }
             }
+            TerminalChange::Restore { .. } => {}
         }
         if !self.draining {
             self.sync(window, cx);
@@ -3030,7 +3476,10 @@ impl AppWindow {
             for (addr, rec) in &self.live {
                 let child = rec.get("parent").and_then(Value::as_str) == Some(parent.as_str());
                 let kept = rec.get("labels").and_then(|l| l.get("h0x.space")).and_then(Value::as_str).is_some_and(|w| !w.is_empty());
-                if child && !kept && !doomed.contains(addr) {
+                // An agent that is shown, or about to be, is the person's too, before its labels are listed.
+                let shown = is_agent(rec)
+                    && (self.model.pane_of(addr).is_some() || self.pending_terminals.get(addr).is_some_and(|p| matches!(p.change, TerminalChange::Beside { .. })));
+                if child && !kept && !shown && !doomed.contains(addr) {
                     doomed.push(addr.clone());
                 }
             }
@@ -3215,6 +3664,10 @@ impl AppWindow {
                 args["id"] = json!(id);
                 ("rename space", "empty: named after its folder", current)
             }
+            "terminal.rename" => {
+                let current = Self::arg(&args, "terminal").and_then(|t| self.live.get(t)).and_then(given_name).map(str::to_owned);
+                ("rename session", "empty: its own name", current)
+            }
             _ => {
                 let id = Self::owned(&args, "id").or_else(|| self.model.active_tab().map(|c| c.id.clone()));
                 let current = id.as_deref().and_then(|i| self.model.tab(i)).map(|c| c.name.clone());
@@ -3283,6 +3736,14 @@ impl AppWindow {
                     self.model.active = Some(self.model.spaces[j].id.clone());
                 }
             }
+            "session.new" => {
+                let (Some(parent), Some(argv)) = (Self::owned(a, "terminal"), Self::argv(a)) else { return self.fail("session.new needs terminal and argv") };
+                let folder = Self::owned(a, "folder");
+                let r = self.new_session(&parent, Self::arg(a, "name"), folder.clone(), argv, Self::arg(a, "task"), window)
+                    // A folder made for it (a worktree) stays: say where it is.
+                    .map_err(|e| match folder { Some(f) => format!("{e}; folder kept: {f}"), None => e });
+                self.answer(r);
+            }
             // ---- tabs
             "tab.new" => {
                 let name = Self::arg(a, "name").unwrap_or_default();
@@ -3313,10 +3774,12 @@ impl AppWindow {
                 let Some(name) = Self::arg(a, "name") else { return self.fail("tab.rename needs name (empty: its number)") };
                 let Some(c) = self.model.tab_mut(&id) else { return self.fail(format!("no tab {id:?}")) };
                 c.name = name.trim().to_owned();
+                if c.root.panes().len() == 1 { self.stays(&id); }
             }
             "tab.move" => {
                 let (Some(id), Some(i)) = (Self::arg(a, "id"), a.get("index").and_then(Value::as_u64)) else { return self.fail("tab.move needs id and index") };
                 if !self.model.move_tab(id, i as usize) { return self.fail(format!("no tab {id:?}")); }
+                if self.model.tab(id).is_some_and(|t| t.root.panes().len() == 1) { self.stays(id); }
             }
             "tab.settle" | "tab.unsettle" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
@@ -3329,7 +3792,7 @@ impl AppWindow {
                 // By position among the tabs the lists show (settled ones are put away).
                 let id = Self::owned(a, "id").or_else(|| {
                     let i = a.get("index").and_then(Value::as_u64)? as usize;
-                    self.model.active_space()?.tabs.iter().filter(|c| c.settled.is_none()).nth(i.checked_sub(1)?).map(|c| c.id.clone())
+                    self.model.active_space()?.tabs.iter().filter(|c| c.settled.is_none() && !self.model.hidden.contains(&c.id)).nth(i.checked_sub(1)?).map(|c| c.id.clone())
                 });
                 if !id.is_some_and(|id| self.model.select_tab(&id)) {
                     return self.fail("no such tab");
@@ -3341,7 +3804,7 @@ impl AppWindow {
                 {
                     let n = p.tabs.len();
                     let step = |k: usize| if name == "tab.next" { (i + k) % n } else { (i + n * k - k) % n };
-                    if let Some(id) = (1..n).map(|k| &p.tabs[step(k)]).find(|c| c.settled.is_none()).map(|c| c.id.clone()) {
+                    if let Some(id) = (1..n).map(|k| &p.tabs[step(k)]).find(|c| c.settled.is_none() && !self.model.hidden.contains(&c.id)).map(|c| c.id.clone()) {
                         self.model.select_tab(&id);
                     }
                 }
@@ -3375,7 +3838,13 @@ impl AppWindow {
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
+                    self.stays(&pane);
                     self.model.toggle_zoom(&pane);
+                }
+            }
+            "team.only" => {
+                if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
+                    self.only_main(&pane);
                 }
             }
             "pane.focus" => {
@@ -3419,7 +3888,11 @@ impl AppWindow {
                 let r = match (by, pane) {
                     (SwapBy::Direction(dir), Some(pane)) => self.swap_pane(&pane, explicit, dir),
                     (SwapBy::Direction(_), None) => Ok(()),
-                    (SwapBy::Target(target), Some(pane)) => self.model.swap_panes(&pane, target),
+                    (SwapBy::Target(target), Some(pane)) => {
+                        self.stays(&pane);
+                        self.stays(target);
+                        self.model.swap_panes(&pane, target)
+                    }
                     (SwapBy::Target(_), None) => Err("no pane to swap".into()),
                 };
                 if let Err(e) = r {
@@ -3480,6 +3953,22 @@ impl AppWindow {
                     .spawn(async move {
                         if let Err(e) = core.call("terminal.label", params) {
                             tracing::warn!("pin label: {e:#}");
+                        }
+                    })
+                    .detach();
+            }
+            "terminal.rename" => {
+                let Some(name) = Self::arg(a, "name") else { return self.fail("terminal.rename needs name (empty: its own)") };
+                let t = Self::arg(a, "terminal").unwrap_or_default().to_owned();
+                if !self.live.contains_key(&t) {
+                    return self.fail(format!("no running terminal {t:?}"));
+                }
+                let core = self.core.clone();
+                let params = json!({ "terminal": t, "labels": { "h0x.name": one_line_name(name) } });
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(e) = core.call("terminal.label", params) {
+                            tracing::warn!("name label: {e:#}");
                         }
                     })
                     .detach();
@@ -3694,6 +4183,7 @@ impl AppWindow {
             }
             "layout.resize" => {
                 let id = Self::arg(a, "id").unwrap_or_default();
+                self.stays(id);
                 let Some(n) = self.find_node_mut(id) else { return self.fail(format!("no node {id:?}")) };
                 if let Some(px) = a.get("px").and_then(Value::as_f64) {
                     n.size = Some(Span::Px { px: px as f32 });
@@ -3985,6 +4475,8 @@ impl AppWindow {
 
     fn swap_pane(&mut self, from: &str, explicit: bool, dir: &str) -> Result<(), String> {
         let neighbor = self.neighbor(from, dir, false);
+        self.stays(from);
+        if let Some(id) = &neighbor { self.stays(id); }
         swap_with_neighbor(&mut self.model, from, explicit, neighbor)
     }
 
@@ -5020,6 +5512,8 @@ impl AppWindow {
         let new_a = new_a.min(total - 24.0);
         let (a_id, b_id) = (a.id.clone(), b.id.clone());
         let (sa, sb) = (a.size, b.size);
+        self.stays(&a_id);
+        self.stays(&b_id);
         let Some(parent) = self.find_node_mut(&container) else { return };
         let Some(children) = parent.children_mut() else { return };
         let set = |children: &mut Vec<Node>, id: &str, s: Span| {
@@ -5777,6 +6271,20 @@ fn adoptable(record: &Value, space: &str, tab: Option<&str>, machine: Option<&st
         && labeled_tab == tab.map(|t| crate::mirror::local(t, machine))
 }
 
+/// Whether it runs, was started as or reports itself as a program the table
+/// starts as an agent. A status alone isn't one: builds report one too.
+fn is_agent(rec: &Value) -> bool {
+    let app = rec.pointer("/report/app").and_then(Value::as_str).map(|a| json!([a]));
+    [rec.as_object().and_then(running_argv), rec.get("argv"), app.as_ref()].into_iter().flatten().any(|argv| {
+        let mut argv: Vec<String> = argv.as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect();
+        // npm's Windows launcher: `claude.cmd` starts claude.
+        if let Some(first) = argv.first_mut() && first.to_ascii_lowercase().ends_with(".cmd") {
+            first.truncate(first.len() - 4);
+        }
+        crate::programs::agent(&argv).is_some()
+    })
+}
+
 /// A new terminal's labels (docs/labels.md): `h0x.agent` when `program` starts a known agent.
 fn spawn_labels(space: &str, tab: &str, on: Option<&str>, program: &[String]) -> Value {
     let mut labels = json!({ "h0x.space": crate::mirror::local(space, on), "h0x.tab": crate::mirror::local(tab, on), "h0x.seen": "0" });
@@ -5793,6 +6301,18 @@ fn spawn_labels(space: &str, tab: &str, on: Option<&str>, program: &[String]) ->
 /// `H0X_TOKEN_SAVER` (`1` on, `0` off) for a Claude launch of `program`: the core's `claude` shim adds the hooks from it.
 fn token_saver_flag(program: &[String]) -> Option<&'static str> {
     crate::programs::token_saver_env(crate::settings::get().token_saver, program)
+}
+
+/// The name a person gave a terminal (`h0x.name`), else the one it was started with.
+fn given_name(record: &Value) -> Option<&str> {
+    [record.pointer("/labels/h0x.name"), record.get("name")].into_iter().flatten()
+        .filter_map(Value::as_str).find(|s| !s.is_empty())
+}
+
+/// A typed name as kept: one line without control characters, trimmed, at most 64 characters.
+fn one_line_name(name: &str) -> String {
+    let line: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')).collect();
+    line.trim().chars().take(64).collect::<String>().trim_end().to_owned()
 }
 
 /// A local Claude gets its own session id; on another machine it stays as asked (no usage is read there).
@@ -8886,6 +9406,7 @@ export default class Files extends View {
     include!("window/drag_tests.rs");
     include!("window/voice_tests.rs");
     include!("window/voice_talk_tests.rs");
+    include!("window/team_tests.rs");
 
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one
