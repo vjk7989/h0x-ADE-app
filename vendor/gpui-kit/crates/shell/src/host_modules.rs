@@ -762,11 +762,9 @@ pub const RESERVED_SPECIFIERS: &[&str] = &[
     "gpui-base",
     "gpui-component",
     "gpui-shell",
-    "gpui-fps",
     // The Standard Runtime.
     "buffer",
     "console",
-    "crypto",
     "fs/promises",
     "net",
     "os",

@@ -1108,7 +1108,7 @@ mod window_api;
 ///
 /// One module per crate that provides the capability, so an import says which
 /// layer a script depends on: `gpui-base`'s components come from `"gpui-base"`,
-/// `gpui-fps`'s overlay from `"gpui-fps"`, and `"gpui-kit"` carries only what GPUI
+/// and `"gpui-kit"` carries only what GPUI
 /// itself and this runtime provide. `"gpui"` is an explicit compatibility alias
 /// for that module; other names belong to exactly one layer.
 ///
@@ -1210,15 +1210,6 @@ pub(crate) mod exports {
         "set_theme",
     ];
 
-    /// The performance overlay, owned by `gpui-fps`: the element form, and
-    /// the root-owned HUD a script switches on and off.
-    pub(crate) const GPUI_FPS: &[&str] = &[
-        "fps_monitor",
-        "show_fps_monitor",
-        "hide_fps_monitor",
-        "fps_monitor_visible",
-    ];
-
     /// Shell-owned shared types. Module components are exported from their
     /// host modules rather than through a public generic dispatcher.
     pub(crate) const GPUI_SHELL: &[&str] = &[];
@@ -1304,7 +1295,6 @@ builtin_modules![
     (GpuiAliasModule, "gpui", exports::GPUI),
     (GpuiBaseModule, "gpui-base", exports::GPUI_BASE),
     (GpuiShellModule, "gpui-shell", exports::GPUI_SHELL),
-    (GpuiFpsModule, "gpui-fps", exports::GPUI_FPS),
 ];
 
 /// A value a script cannot derive, proving that a retained-state handle came
@@ -5521,6 +5511,13 @@ impl Resolver for AppModules {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> JsResult<String> {
+        // HyperOx: an older mod is told why, not only that the name is unknown.
+        if matches!(name, "crypto" | "node:crypto") {
+            return Err(Exception::throw_message(
+                ctx,
+                &format!("cannot resolve module `{name}`: the crypto module was removed and is not available to mods"),
+            ));
+        }
         let Some(application) = self.application_for_base(base) else {
             return Err(Exception::throw_message(
                 ctx,
@@ -6072,13 +6069,6 @@ globalThis.__gpui = (() => {
       );
     }
     __apply(this.__id, "anchor", [value]);
-    return this;
-  };
-
-  methods.frame_budget = function (milliseconds) {
-    __apply(this.__id, "frame_budget", [
-      finitePositive(milliseconds, "frame_budget"),
-    ]);
     return this;
   };
 
@@ -7061,10 +7051,6 @@ globalThis.__gpui = (() => {
     AvatarFallback: { new: () => element(__avatar_fallback()) },
     ProgressTrack: { new: () => element(__progress_track()) },
     ProgressIndicator: { new: () => element(__progress_indicator()) },
-    fps_monitor: () => element(__fps_monitor()),
-    show_fps_monitor: (options) => __show_fps_monitor(options),
-    hide_fps_monitor: () => __hide_fps_monitor(),
-    fps_monitor_visible: () => __fps_monitor_visible(),
     Radio: { new: (id) => element(__radio(String(id))) },
     Toggle: { new: (id) => element(__toggle(String(id))) },
     RadioGroup: { new: (id) => element(__radio_group(String(id))) },
@@ -7572,9 +7558,6 @@ impl ShellRuntime {
             })?;
             constructor(&globals, "__progress_indicator", runtime.clone(), || {
                 Component::ProgressIndicator
-            })?;
-            constructor(&globals, "__fps_monitor", runtime.clone(), || {
-                Component::FpsMonitor
             })?;
             text_constructor(&globals, "__radio", runtime.clone(), Component::Radio)?;
             text_constructor(&globals, "__toggle", runtime.clone(), Component::Toggle)?;
@@ -8398,7 +8381,6 @@ impl ShellRuntime {
             | "default_open"
             | "overlay_closable"
             | "anchor"
-            | "frame_budget"
             | "mouse_button"
             | "open_delay"
             | "close_delay"
@@ -8453,7 +8435,6 @@ impl ShellRuntime {
                     "default_open" => "default_open",
                     "overlay_closable" => "overlay_closable",
                     "anchor" => "anchor",
-                    "frame_budget" => "frame_budget",
                     "mouse_button" => "mouse_button",
                     "open_delay" => "open_delay",
                     "close_delay" => "close_delay",

@@ -636,7 +636,7 @@ fn a_mod_imports_only_the_runtime_s_own_modules_after_the_engine_bump(cx: &mut T
     assert_eq!(
         gpui_shell::RESERVED_SPECIFIERS,
         &[
-            "gpui-kit", "gpui", "gpui-base", "gpui-component", "gpui-shell", "gpui-fps", "buffer", "console", "crypto",
+            "gpui-kit", "gpui", "gpui-base", "gpui-component", "gpui-shell", "buffer", "console",
             "fs/promises", "net", "os", "path", "process", "url", "websocket", "zlib",
         ][..]
     );
@@ -647,7 +647,7 @@ fn a_mod_imports_only_the_runtime_s_own_modules_after_the_engine_bump(cx: &mut T
     let runtime = ShellRuntime::new_isolated().unwrap();
     let window = cx.add_window(|_, _| Empty);
     window.update(cx, |_, window, cx| {
-        for name in ["buffer", "console", "crypto", "fs/promises", "net", "os", "path", "process", "url", "websocket", "zlib"] {
+        for name in ["buffer", "console", "fs/promises", "net", "os", "path", "process", "url", "websocket", "zlib"] {
             std::fs::write(root.join("main.js"), entry(name)).unwrap();
             let mut session = DescriptionSession::load(runtime.clone(), &root, Policy::new(), window, cx)
                 .unwrap_or_else(|error| panic!("{name}: {error:#}"));
@@ -656,11 +656,116 @@ fn a_mod_imports_only_the_runtime_s_own_modules_after_the_engine_bump(cx: &mut T
         for name in [
             "qjs:std", "qjs:os", "qjs:bjson", "std", "bjson", "timers", "node:timers", "events", "node:events", "stream/web",
             "stream", "abort", "async_hooks", "exceptions", "child_process", "node:child_process", "fs", "node:fs",
-            "node:crypto", "http", "https", "dns", "tls", "dgram", "llrt:timers", "llrt:fs", "test",
+            "crypto", "node:crypto", "gpui-fps", "http", "https", "dns", "tls", "dgram", "llrt:timers", "llrt:fs", "test",
         ] {
             std::fs::write(root.join("main.js"), entry(name)).unwrap();
             assert!(DescriptionSession::load(runtime.clone(), &root, Policy::new(), window, cx).is_err(), "{name} must not resolve");
         }
+        for name in ["crypto", "node:crypto"] {
+            std::fs::write(root.join("main.js"), entry(name)).unwrap();
+            let Err(error) = DescriptionSession::load(runtime.clone(), &root, Policy::new(), window, cx) else { panic!("{name} must not resolve") };
+            assert!(format!("{error:#}").contains("the crypto module was removed"), "{name}: {error:#}");
+        }
+    }).unwrap();
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+// HyperOx (ADR-199): the engine's crypto module also installed the globals `crypto`, `Crypto`,
+// `CryptoKey` and `SubtleCrypto`. All four are gone; the globals the other modules install, and
+// the four modules that came with it (buffer, path, url, zlib), still do their work.
+#[gpui::test]
+fn without_crypto_no_crypto_global_is_left_and_the_other_modules_still_work(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let root = staged.0.join("no-crypto");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.js"), r#"
+import { View, div } from 'gpui-kit';
+import buffer, { Buffer as ModuleBuffer } from 'buffer';
+import path from 'path';
+import * as url from 'url';
+import * as zlib from 'zlib';
+
+function wrong() {
+  const wrong = [];
+  const check = (name, passed) => { if (!passed) wrong.push(name); };
+  check('typeof crypto', typeof crypto === 'undefined');
+  for (const name of ['crypto', 'Crypto', 'CryptoKey', 'SubtleCrypto']) {
+    check(name, !(name in globalThis) && globalThis[name] === undefined);
+  }
+  for (const name of ['Buffer', 'Blob', 'File', 'URL', 'URLSearchParams', 'atob', 'btoa', 'fetch']) {
+    check(name, typeof globalThis[name] === 'function');
+  }
+  check('one Buffer', ModuleBuffer === Buffer && buffer.Buffer === Buffer);
+  check('base64', Buffer.from('aGk=', 'base64').toString() === 'hi' && atob(btoa('hi')) === 'hi');
+  check('empty buffer', Buffer.from('').length === 0 && Buffer.alloc(0).toString('hex') === '');
+  check('path', path.join('a', '..', 'b', 'c.js') === ['b', 'c.js'].join(path.sep)
+    && path.basename(['a', 'c.js'].join(path.sep), '.js') === 'c' && path.extname('') === '');
+  check('url', new url.URL('../b?x=1#y', 'https://example.com/a/c').href === 'https://example.com/b?x=1#y'
+    && new URLSearchParams('q=a%20b').get('q') === 'a b' && url.URL === URL);
+  let refused = false;
+  try { new URL(''); } catch { refused = true; }
+  check('empty url', refused);
+  for (const [pack, unpack] of [['deflateSync', 'inflateSync'], ['deflateRawSync', 'inflateRawSync'],
+    ['gzipSync', 'gunzipSync'], ['brotliCompressSync', 'brotliDecompressSync']]) {
+    for (const text of ['', 'shell '.repeat(500)]) {
+      check(`${pack} ${text.length}`, zlib[unpack](zlib[pack](Buffer.from(text))).toString() === text);
+    }
+  }
+  refused = false;
+  try { zlib.inflateSync(Buffer.from('not compressed')); } catch { refused = true; }
+  check('broken zlib', refused);
+  return wrong;
+}
+
+export default class Panel extends View {
+  render() { return div().child('wrong:[' + wrong().join(',') + ']'); }
+}
+"#).unwrap();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    window.update(cx, |_, window, cx| {
+        let mut session = DescriptionSession::load(runtime.clone(), &root, Policy::new(), window, cx).unwrap_or_else(|error| panic!("{error:#}"));
+        let tree = session.describe(window, cx).unwrap();
+        assert!(tree.contains("wrong:[]"), "{tree}");
+    }).unwrap();
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+// HyperOx (ADR-199): an older mod is told why its import fails, also when a helper file of the mod
+// or a file named crypto.js is what asks. Only those two names are refused: the mod's own
+// `./crypto.js` is still its own.
+#[gpui::test]
+fn a_crypto_import_says_the_module_was_removed_and_a_mods_own_crypto_file_still_loads(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let panel = "import { View, div } from 'gpui-kit'; export default class Panel extends View { render() { return div().child('own:' + String(value)); } }";
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|_, _| Empty);
+    window.update(cx, |_, window, cx| {
+        for (at, name) in ["crypto", "node:crypto"].into_iter().enumerate() {
+            for (folder, main, own) in [
+                ("direct", format!("import value from '{name}'; {panel}"), "export default 1;".to_owned()),
+                ("helper", format!("import value from './crypto.js'; {panel}"), format!("import value from '{name}'; export default value;")),
+            ] {
+                let root = staged.0.join(format!("{folder}-{at}"));
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join("main.js"), main).unwrap();
+                std::fs::write(root.join("crypto.js"), own).unwrap();
+                let Err(error) = DescriptionSession::load(runtime.clone(), &root, Policy::new(), window, cx) else { panic!("{folder} {name} must not resolve") };
+                let error = format!("{error:#}");
+                let want = format!("cannot resolve module `{name}`: the crypto module was removed and is not available to mods");
+                assert!(error.contains(&want), "{folder}: {error}");
+            }
+        }
+        let root = staged.0.join("own");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.js"), format!("import value from './crypto.js'; {panel}")).unwrap();
+        std::fs::write(root.join("crypto.js"), "export default 'mine';").unwrap();
+        let mut session = DescriptionSession::load(runtime.clone(), &root, Policy::new(), window, cx).unwrap_or_else(|error| panic!("{error:#}"));
+        assert!(session.describe(window, cx).unwrap().contains("own:mine"));
     }).unwrap();
     window.update(cx, |_, window, _| window.remove_window()).unwrap();
     cx.run_until_parked();
