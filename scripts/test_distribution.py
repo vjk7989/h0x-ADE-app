@@ -232,7 +232,10 @@ esac''')
         # Besides those only the uninstaller's own files, by name and kind.
         self.assertEqual(remove.count("DeleteFile("), len(ours) + 1)
         self.assertIn("FindFirst(Dir + '\\unins*', Found)", remove)
-        self.assertRegex(remove, r"if \(Ext = '\.exe'\) or \(Ext = '\.dat'\) or \(Ext = '\.msg'\) or \(Ext = '\.tmp'\) then DeleteFile\(Dir \+ '\\' \+ Found\.Name\);")
+        self.assertIn("if UninstallerName(Found.Name) then DeleteFile(Dir + '\\' + Found.Name);", remove)
+        name = self.pascal("UninstallerName")
+        self.assertIn("(Length(Name) = 12) and (Copy(Name, 1, 5) = 'unins') and AllDigits(Copy(Name, 6, 3))", name)
+        self.assertIn("((Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg'))", name)
         # A link is left alone before anything is deleted; the folder goes last, and only when empty.
         self.assertLess(remove.index("if Found.Attributes and $400 <> 0 then Exit;"), remove.index("DeleteFile("))
         self.assertRegex(remove, r"RemoveDir\(Dir\);\nend;$")

@@ -1561,15 +1561,20 @@ pub fn restore_uninstaller() {
     }
 }
 
-/// Copies `unins*.{dat,msg,exe}` from `previous` into an `install` with no
+/// Setup's own uninstaller files: `unins`, three digits, `.exe`, `.dat` or `.msg`.
+fn uninstaller_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("unins").and_then(|rest| rest.split_once('.')).is_some_and(|(number, end)| number.len() == 3 && number.bytes().all(|b| b.is_ascii_digit()) && ["exe", "dat", "msg"].contains(&end))
+}
+
+/// Copies Setup's uninstaller (`unins*.{dat,msg,exe}`) from `previous` into an `install` with no
 /// `unins*.exe`. The exe goes last, so a copy that stops half way is tried again.
 fn copy_uninstaller(previous: &Path, install: &Path) -> std::io::Result<()> {
     fn uninstaller(dir: &Path) -> std::io::Result<Vec<String>> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let Ok(name) = entry?.file_name().into_string() else { continue };
-            let lower = name.to_ascii_lowercase();
-            if lower.starts_with("unins") && [".exe", ".dat", ".msg"].iter().any(|end| lower.ends_with(end)) {
+            if uninstaller_name(&name) {
                 found.push(name);
             }
         }
@@ -1738,8 +1743,8 @@ fn installed(entry: &std::fs::DirEntry) -> bool {
         return LINUX_FILES.contains(&name.as_str());
     }
     let lower = name.to_ascii_lowercase();
-    let uninstaller = lower.starts_with("unins") && [".exe", ".dat", ".msg", ".tmp"].iter().any(|end| lower.ends_with(end));
-    uninstaller || WINDOWS_FILES.iter().any(|ours| ours.eq_ignore_ascii_case(&name))
+    // `.tmp`: a copy `copy_uninstaller` had not finished.
+    uninstaller_name(lower.strip_suffix(".tmp").unwrap_or(&lower)) || WINDOWS_FILES.iter().any(|ours| ours.eq_ignore_ascii_case(&name))
 }
 
 /// What a file manager leaves in any folder.
@@ -3914,7 +3919,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
                 assert!(!home.join("update-state.json").exists() && !marker().exists(), "{what}");
             }
         };
-        for name in ["notes.txt", ".hidden", "\u{65e5}\u{672c} \u{e9}.txt", "LICENSE.txt", "h0x-ade.svg.bak", "h0x-ade.dll", "desktop.ini.txt", "unins000.txt", "my-unins000.exe", " LICENSE"] {
+        for name in ["notes.txt", ".hidden", "\u{65e5}\u{672c} \u{e9}.txt", "LICENSE.txt", "h0x-ade.svg.bak", "h0x-ade.dll", "desktop.ini.txt", "unins000.txt", "uninspiring.dat", "unins00.exe", "unins0000.dat", "unins000.tmp", "my-unins000.exe", " LICENSE"] {
             refuse(name, &|root| std::fs::write(root.join(name), "mine").unwrap());
         }
         refuse("an empty folder", &|root| std::fs::create_dir(root.join("mine")).unwrap());

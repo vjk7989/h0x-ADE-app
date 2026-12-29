@@ -123,11 +123,31 @@ begin
   Result := FolderRefused;
 end;
 
+function AllDigits(S: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := S <> '';
+  for I := 1 to Length(S) do
+    if (S[I] < '0') or (S[I] > '9') then Result := False;
+end;
+
+// Setup's own uninstaller files: unins, three digits, .exe, .dat or .msg (+ .tmp).
+function UninstallerName(Name: string): Boolean;
+var
+  Ext: string;
+begin
+  Name := Lowercase(Name);
+  if ExtractFileExt(Name) = '.tmp' then Name := Copy(Name, 1, Length(Name) - 4);
+  Ext := ExtractFileExt(Name);
+  Result := (Length(Name) = 12) and (Copy(Name, 1, 5) = 'unins') and AllDigits(Copy(Name, 6, 3))
+    and ((Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg'));
+end;
+
 // A folder an update left beside ours: only our files go, then the folder if nothing else is in it.
 procedure RemoveOurFiles(Dir: string);
 var
   Found: TFindRec;
-  Ext: string;
 begin
   if not FindFirst(Dir, Found) then Exit;
   FindClose(Found);
@@ -143,8 +163,7 @@ begin
   if FindFirst(Dir + '\unins*', Found) then
   try
     repeat
-      Ext := Lowercase(ExtractFileExt(Found.Name));
-      if (Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg') or (Ext = '.tmp') then DeleteFile(Dir + '\' + Found.Name);
+      if UninstallerName(Found.Name) then DeleteFile(Dir + '\' + Found.Name);
     until not FindNext(Found);
   finally
     FindClose(Found);
@@ -155,12 +174,16 @@ end;
 procedure RemoveUpdateLeftovers;
 var
   Found: TFindRec;
+  Prefix: string;
 begin
   RemoveOurFiles(ExpandConstant('{app}.previous'));
+  Prefix := ExtractFileName(ExpandConstant('{app}.failed-'));
   if FindFirst(ExpandConstant('{app}.failed-*'), Found) then
   try
     repeat
-      RemoveOurFiles(ExtractFilePath(ExpandConstant('{app}')) + Found.Name);
+      // The updater numbers them: another name is not one of its folders.
+      if AllDigits(Copy(Found.Name, Length(Prefix) + 1, Length(Found.Name))) then
+        RemoveOurFiles(ExtractFilePath(ExpandConstant('{app}')) + Found.Name);
     until not FindNext(Found);
   finally
     FindClose(Found);
