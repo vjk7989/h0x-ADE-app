@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- A sixth speech model for voice typing: Cohere Transcribe 2 Nano (14 languages, 528 MB).
+- If a speech model can't be downloaded from Hugging Face, it is now fetched from our copy on GitHub. It is the same file and passes the same check.
+
 ### Changed
 
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
