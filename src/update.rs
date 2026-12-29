@@ -1745,8 +1745,8 @@ fn installed(entry: &std::fs::DirEntry) -> bool {
         return LINUX_FILES.contains(&name.as_str());
     }
     let lower = name.to_ascii_lowercase();
-    // Setup, killed, leaves `is-XXXXX.tmp`.
-    let setup_left = lower.strip_prefix("is-").and_then(|rest| rest.strip_suffix(".tmp")).is_some_and(|id| id.len() == 5 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    // Setup, killed, leaves `is-XXXXX.tmp`: five of 0-9 and A-V, in upper case.
+    let setup_left = name.strip_prefix("is-").and_then(|rest| rest.strip_suffix(".tmp")).is_some_and(|id| id.len() == 5 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'V')));
     // `.tmp`: a copy `copy_uninstaller` had not finished.
     setup_left || uninstaller_name(lower.strip_suffix(".tmp").unwrap_or(&lower)) || WINDOWS_FILES.iter().any(|ours| ours.eq_ignore_ascii_case(&name))
 }
@@ -3945,7 +3945,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
                 assert!(!home.join("update-state.json").exists() && !marker().exists(), "{what}");
             }
         };
-        for name in ["notes.txt", ".hidden", "\u{65e5}\u{672c} \u{e9}.txt", "LICENSE.txt", "h0x-ade.svg.bak", "h0x-ade.dll", "desktop.ini.txt", "unins000.txt", "uninspiring.dat", "unins00.exe", "unins0000.dat", "unins000.tmp", "is-1234.tmp", "is-123456.tmp", "is-12_45.tmp", "my-unins000.exe", " LICENSE"] {
+        for name in ["notes.txt", ".hidden", "\u{65e5}\u{672c} \u{e9}.txt", "LICENSE.txt", "h0x-ade.svg.bak", "h0x-ade.dll", "desktop.ini.txt", "unins000.txt", "uninspiring.dat", "unins00.exe", "unins0000.dat", "unins000.tmp", "is-1234.tmp", "is-123456.tmp", "is-12_45.tmp", "is-notes.tmp", "is-a1b2c.tmp", "is-ABCDW.tmp", "my-unins000.exe", " LICENSE"] {
             refuse(name, &|root| std::fs::write(root.join(name), "mine").unwrap());
         }
         refuse("an empty folder", &|root| std::fs::create_dir(root.join("mine")).unwrap());
@@ -3987,7 +3987,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         fill(&beside(&root, ".new"), "new");
         fill(&beside(&root, ".previous"), "older");
         #[cfg(windows)]
-        for name in ["UNINS000.EXE", "unins000.dat", "unins001.msg", "unins000.exe.tmp", "is-A1b2C.tmp"] {
+        for name in ["UNINS000.EXE", "unins000.dat", "unins001.msg", "unins000.exe.tmp", "is-A1B2V.tmp"] {
             std::fs::write(root.join(name), "running").unwrap();
         }
         #[cfg(windows)]

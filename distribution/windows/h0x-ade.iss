@@ -109,15 +109,14 @@ begin
     and ((Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg'));
 end;
 
-// Setup's own temporary files, left when it is killed: is-XXXXX.tmp.
+// Setup's own temporary files, left when it is killed: is-XXXXX.tmp, five of 0-9 and A-V in upper case.
 function SetupTempName(Name: string): Boolean;
 var
   I: Integer;
 begin
-  Name := Lowercase(Name);
   Result := (Length(Name) = 12) and (Copy(Name, 1, 3) = 'is-') and (ExtractFileExt(Name) = '.tmp');
   for I := 4 to 8 do
-    if Result and (Pos(Name[I], 'abcdefghijklmnopqrstuvwxyz0123456789') = 0) then Result := False;
+    if Result and (Pos(Name[I], '0123456789ABCDEFGHIJKLMNOPQRSTUV') = 0) then Result := False;
 end;
 
 // A file we installed. A name we stop shipping stays here: older installs still hold it.
@@ -145,7 +144,7 @@ begin
       Name := Lowercase(Found.Name);
       // A folder ($10) under one of our names is not ours.
       if (Name <> '.') and (Name <> '..') and ((Found.Attributes and $10 <> 0)
-        or not (InstalledName(Name) or (Name = 'desktop.ini') or (Name = 'thumbs.db'))) then
+        or not (InstalledName(Found.Name) or (Name = 'desktop.ini') or (Name = 'thumbs.db'))) then
         Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' has other files in it: choose an empty or new folder.';
     until not FindNext(Found);
   finally
