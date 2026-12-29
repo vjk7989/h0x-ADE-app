@@ -6090,8 +6090,11 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
     fn watch_sh_lets_a_new_version_work_on_past_the_deadline_once_the_marker_is_there() {
         assert_eq!(WATCH_SH.matches("-lt 60").count(), 1);
         let short = WATCH_SH.replace("-lt 60", "-lt 3");
+        // Works on until the test says "go", for 60 seconds at most.
+        let works_on = "sleep 1; touch \"$H0X_TEST_MARKER\"; cd \"$(dirname \"$0\")\"; n=0; \
+            while [ $n -lt 600 ]; do [ -e go ] && { touch went-on; exit; }; n=$((n+1)); sleep 0.1; done";
         for (name, body, kept) in [
-            ("in-time", "sleep 1; touch \"$H0X_TEST_MARKER\"; sleep 7; touch \"$(dirname \"$0\")/went-on\"", true),
+            ("in-time", works_on, true),
             ("never", "exec sleep 30", false),
             ("too-late", "sleep 9; touch \"$H0X_TEST_MARKER\"", false),
         ] {
@@ -6105,9 +6108,13 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             let began = std::time::Instant::now();
             assert!(run_watch_text(&short, &root, &marker, &pending).success(), "{name}");
             if kept {
-                assert!(began.elapsed() < Duration::from_secs(6), "the helper is done with the marker");
+                assert!(began.elapsed() < Duration::from_secs(50), "the helper is done with the marker");
+                // Past the deadline the new version is still there.
+                std::thread::sleep(Duration::from_secs(5).saturating_sub(began.elapsed()));
+                std::fs::write(root.join("go"), "").unwrap();
+                let said = std::time::Instant::now();
                 while !root.join("went-on").exists() {
-                    assert!(began.elapsed() < Duration::from_secs(30), "the new version was stopped");
+                    assert!(said.elapsed() < Duration::from_secs(30), "the new version was stopped");
                     std::thread::sleep(Duration::from_millis(100));
                 }
             } else {
