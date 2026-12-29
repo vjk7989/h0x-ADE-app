@@ -129,6 +129,22 @@ On macOS, if the system blocks the app, sign it locally once:
 xattr -dr com.apple.quarantine ~/Applications/HyperOx.app && codesign --force --deep --sign - ~/Applications/HyperOx.app
 ```
 
+## Uninstall
+
+macOS and Linux:
+
+```sh
+curl -fsSL https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.sh | sh -s -- --uninstall
+```
+
+Windows (or uninstall "Hyper-0x ADE" in Settings, if you used the Setup program):
+
+```powershell
+powershell -c "& ([scriptblock]::Create((irm https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.ps1))) -Uninstall"
+```
+
+This removes the app, `h0x-core`, `h0x` (if its own installer put it there), start at login, menu entries and the `PATH` entries the installers added. It asks before ending running terminals (`--yes` / `-Yes` does not ask). Your settings and sessions are kept and listed; `--remove-data` / `-RemoveData` removes them too, after you type `yes`.
+
 ## Verify your download
 
 Every release file has a [minisign](https://jedisct1.github.io/minisign/) signature next to it (`<file>.minisig`). The public key is:
@@ -159,7 +175,7 @@ minisign -Vm h0x-ade-linux-x86_64.tar.gz -P RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXs
 curl -fsSL https://github.com/hyper-0x/h0x-ADE-Releases/releases/latest/download/install.sh | sh
 ```
 
-Linux needs a desktop session and a Vulkan-capable GPU driver; `h0x-ade` goes into `~/.local/bin`, so make sure that is on your PATH. macOS builds are for Apple Silicon; the installer puts `HyperOx.app` in `~/Applications`.
+Linux needs a desktop session and a Vulkan-capable GPU driver; `h0x-ade` goes into `~/.local/bin`, so make sure that is on your PATH. macOS builds are for Apple Silicon; the installer puts `HyperOx.app` in `~/Applications`, or updates the copy in `/Applications` (from the `.dmg`) if you can write it. It also installs `h0x-core`, or updates an older one in `~/.local/bin`; running terminals keep running.
 
 ### Windows
 
