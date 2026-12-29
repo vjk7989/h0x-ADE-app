@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows and Linux, an update no longer moves or deletes files that are not Hyper-0x ADE's: the app updates only in a folder of its own and says so otherwise, and the Windows installer asks for an empty folder.
+
 ## [0.1.54] - 2026-12-29
 
 A small update that makes updating reliable. Bundles h0x-core 0.1.31, like 0.1.53.

@@ -60,10 +60,8 @@ Filename: "{app}\h0x-ade.exe"; Description: "Launch Hyper-0x ADE"; Flags: nowait
 
 ; What the app's own updates keep beside the install folder.
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}.previous"
 Type: filesandordirs; Name: "{app}.new"
 Type: filesandordirs; Name: "{app}.download"
-Type: filesandordirs; Name: "{app}.failed-*"
 Type: files; Name: "{app}.new.json"
 
 [Code]
@@ -88,6 +86,85 @@ end;
 function InstallCore: Boolean;
 begin
   Result := NewCore;
+end;
+
+// The app's updates move and delete its whole folder, so it gets a folder of its own.
+function FolderRefused: string;
+var
+  Dir: string;
+  Found: TFindRec;
+begin
+  Result := '';
+  Dir := WizardDirValue;
+  if FileExists(Dir + '\h0x-ade.exe') then Exit;
+  // A folder that is there and cannot be listed is refused too.
+  if DirExists(Dir) then Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' cannot be listed: choose an empty or new folder.';
+  if not FindFirst(Dir + '\*', Found) then Exit;
+  Result := '';
+  try
+    repeat
+      if (Found.Name <> '.') and (Found.Name <> '..') then
+        Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' has other files in it: choose an empty or new folder.';
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := (CurPageID <> wpSelectDir) or (FolderRefused = '');
+  if not Result then SuppressibleMsgBox(FolderRefused, mbError, MB_OK, IDOK);
+end;
+
+// Also reached in silent mode, and when the folder page is not shown.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := FolderRefused;
+end;
+
+// A folder an update left beside ours: only our files go, then the folder if nothing else is in it.
+procedure RemoveOurFiles(Dir: string);
+var
+  Found: TFindRec;
+  Ext: string;
+begin
+  if not FindFirst(Dir, Found) then Exit;
+  FindClose(Found);
+  // A link is not followed.
+  if Found.Attributes and $400 <> 0 then Exit;
+  DeleteFile(Dir + '\h0x-ade.exe');
+  DeleteFile(Dir + '\h0x-voice.exe');
+  DeleteFile(Dir + '\h0x-ade.svg');
+  DeleteFile(Dir + '\h0x-ade.ico');
+  DeleteFile(Dir + '\h0x-ade-notify.png');
+  DeleteFile(Dir + '\LICENSE');
+  DeleteFile(Dir + '\THIRD-PARTY-NOTICES');
+  if FindFirst(Dir + '\unins*', Found) then
+  try
+    repeat
+      Ext := Lowercase(ExtractFileExt(Found.Name));
+      if (Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg') or (Ext = '.tmp') then DeleteFile(Dir + '\' + Found.Name);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+  RemoveDir(Dir);
+end;
+
+procedure RemoveUpdateLeftovers;
+var
+  Found: TFindRec;
+begin
+  RemoveOurFiles(ExpandConstant('{app}.previous'));
+  if FindFirst(ExpandConstant('{app}.failed-*'), Found) then
+  try
+    repeat
+      RemoveOurFiles(ExtractFilePath(ExpandConstant('{app}')) + Found.Name);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
 end;
 
 function Listed(Raw, Dir: string): Boolean;
@@ -130,6 +207,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep <> usPostUninstall then Exit;
+  RemoveUpdateLeftovers;
   RemoveFromPath(ExpandConstant('{app}'));
   // Only if the uninstall took the core away (one that was already there stays).
   if not FileExists(CoreDirPath + '\h0x-core.exe') then RemoveFromPath(CoreDirPath);
