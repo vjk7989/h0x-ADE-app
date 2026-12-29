@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.55] - 2026-12-29
+
+Sessions side by side: what an agent starts opens beside it. More speech models, and a clean uninstall. Bundles h0x-core 0.1.32.
+
 ### Added
 
 - A session that an agent starts opens beside it: the main session on the left, the others in a column on the right, from the fourth on as tabs. The keyboard, the zoom and the tab on screen stay as they are, and a session opens as a tab if a pane would be narrower than 50 columns or lower than 10 rows. Such a pane closes 10 seconds after its session has finished and reported, unless you have used it; the session keeps running and stays in the list. Ctrl+Shift+S (Cmd+Shift+S on a Mac) shows only the main session and brings the others back. Settings has switches for the split and for closing, and a choice of layout: main on the left, equal grid or columns.
