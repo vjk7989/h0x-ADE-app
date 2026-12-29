@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Voice typing now hears very quiet speech with the Moonshine and Cohere models.
 - On Windows and Linux, an update no longer moves or deletes files that are not Hyper-0x ADE's: the app updates only in a folder of its own and says so otherwise, and the Windows installer asks for an empty folder.
 - Linux and Windows: installing or uninstalling no longer deletes files you put in the app's folder. They are kept, in a `.your-files` folder beside it when the folder goes.
 - Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.

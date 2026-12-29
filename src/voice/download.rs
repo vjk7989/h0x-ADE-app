@@ -43,7 +43,8 @@ pub fn state(model: &Model) -> State {
 
 /// Downloads `model`, resuming an earlier `.part`. Blocks until it ends: call it on a background thread.
 pub fn download(model: &Model) -> Result<(), String> {
-    download_from(&dir(), model, BACKUP)
+    // A test whose download fails must not fetch the real copy.
+    download_from(&dir(), model, if cfg!(test) { "http://127.0.0.1:1/" } else { BACKUP })
 }
 
 /// Stops a running download and keeps its `.part` for the next start.
