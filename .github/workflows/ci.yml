@@ -156,6 +156,10 @@ jobs:
       - name: Check release packaging
         if: matrix.platform == 'linux-x86_64'
         run: python3 -m unittest discover -s scripts -p test_distribution.py
+      - name: Check Windows uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/test-uninstall-windows.ps1
       # Pinned by version and the sha256 of the release zip (from the release's SHASUMS256.txt).
       - name: Install Bun
         if: matrix.platform == 'linux-x86_64'
