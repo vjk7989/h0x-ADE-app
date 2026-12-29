@@ -683,8 +683,22 @@ mod runtime {
     }
 
     pub fn run(bin: &Path) -> Result<Update, String> {
-        let out = crate::spawn::command(bin).args(["update", "--yes", "--json"]).stdin(Stdio::null()).output().map_err(|e| format!("cannot run h0x update: {e}"))?;
-        parse(&out.stdout).map_err(|e| format!("{e} {}", String::from_utf8_lossy(&out.stderr).trim()).trim().to_owned())
+        let mut command = crate::spawn::command(bin);
+        // Started from an h0x pane, the app inherits H0X_ENV and h0x would refuse the update.
+        command.args(["update", "--yes", "--json"]).env_remove("H0X_ENV").stdin(Stdio::null());
+        let out = command.output().map_err(|e| format!("cannot run h0x update: {e}"))?;
+        // A failure keeps the end of what h0x said, as one line.
+        let said = crate::analytics::one_line(&String::from_utf8_lossy(&out.stderr), usize::MAX);
+        // unmanaged() reads this text, so that refusal is kept whole.
+        let kept = if unmanaged(&said) { usize::MAX } else { 300 };
+        let tail: String = said.chars().skip(said.chars().count().saturating_sub(kept)).collect();
+        let mut update = parse(&out.stdout).map_err(|e| format!("{e} {tail}").trim().to_owned())?;
+        if let Some((_, error)) = update.failure()
+            && !tail.is_empty()
+        {
+            update.error = Some(format!("{error}: {tail}").into());
+        }
+        Ok(update)
     }
 
     pub fn program() -> &'static str {
@@ -4698,6 +4712,61 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let first = found.into_iter().find(|bin| runtime::version(bin).is_some());
         assert_eq!(first, Some(real), "foreign ones are skipped, and the first real one wins");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_h0x_update_ends_with_the_last_of_what_it_said_as_one_scrubbed_line() {
+        if !in_own_home("a_failed_h0x_update_ends_with_the_last_of_what_it_said_as_one_scrubbed_line") {
+            return;
+        }
+        // As in an app started from an h0x pane. SAFETY: the child process runs this test alone.
+        unsafe { std::env::set_var("H0X_ENV", "1") };
+        let dir = crate::mods::app_dir().join("fake h0x");
+        std::fs::create_dir_all(&dir).unwrap();
+        // It notes how it was called, then prints `<itself>.out` and `<itself>.err`.
+        let bin = dir.join(if cfg!(windows) { "h0x.cmd" } else { "h0x" });
+        #[cfg(unix)]
+        fake_exe(&bin, "echo \"[$H0X_ENV] $*\" > \"$0.ran\"; cat \"$0.out\"; cat \"$0.err\" >&2");
+        #[cfg(windows)]
+        std::fs::write(&bin, "@echo [%H0X_ENV%] %*>\"%~f0.ran\"\r\n@type \"%~f0.out\"\r\n@type \"%~f0.err\" 1>&2\r\n").unwrap();
+        let file = |end: &str| dir.join(format!("{}{end}", bin.file_name().unwrap().to_str().unwrap()));
+        let update = |out: &str, err: &str| {
+            std::fs::write(file(".out"), out).unwrap();
+            std::fs::write(file(".err"), err).unwrap();
+            ended(runtime::run(&bin))
+        };
+        let failed = |text: &str| Ended::Failed(text.into());
+        let error = r#"{"updated":false,"error":"download failed"}"#;
+
+        assert_eq!(update(error, ""), failed("download failed"), "it said nothing more");
+        assert_eq!(std::fs::read_to_string(file(".ran")).unwrap().trim(), "[] update --yes --json", "H0X_ENV is not passed on");
+        assert_eq!(update(error, " \r\n\t\n"), failed("download failed"));
+        assert_eq!(update(error, "curl: (6) no host\r\n\r\n\tsecond  line\n"), failed("download failed: curl: (6) no host second line"));
+        assert_eq!(update(r#"{"error":{"message":"no space"}}"#, "disk full"), failed(r#"{"message":"no space"}: disk full"#));
+        assert_eq!(update(r#"{"rolled_back":true}"#, "it did not start"), Ended::RolledBack("rolled back: it did not start".into()));
+        assert_eq!(update("", ""), failed("h0x update printed nothing"));
+        assert_eq!(update("", "no such command\n"), failed("h0x update printed nothing no such command"));
+        assert_eq!(update("Segmentation fault", "core\ndumped"), failed("h0x update: unreadable reply core dumped"));
+        // What is no failure stays none, whatever was said.
+        assert_eq!(update(r#"{"updated":true,"to":"0.9.6"}"#, "warning: slow disk"), Ended::Updated(Some("0.9.6".into())));
+        assert_eq!(update(r#"{"updated":false,"deferred":true}"#, "warning: busy"), Ended::Current);
+        assert_eq!(update(r#"{"error":"/x/h0x is not managed by the h0x installer"}"#, "hint"), Ended::Current);
+        assert_eq!(update("", "h0x is not managed by the h0x installer"), Ended::Current);
+
+        // The last 300 characters, however much there was.
+        for (said, tail) in [("b".repeat(300), "b".repeat(300)), (format!("a{}", "b".repeat(300)), "b".repeat(300)), (format!("start {}", "\u{e9}".repeat(500_000)), "\u{e9}".repeat(300))] {
+            assert!(update(error, &said) == failed(&format!("download failed: {tail}")), "{} characters", said.chars().count());
+        }
+        // No folder, user name or key of a link; a link cut by the limit keeps none either.
+        let home = crate::mods::home().join("h0x").display().to_string();
+        let link = "https://files.example/h0x.zip?key=topsecret&user=janedoe";
+        for said in [format!("{home}: denied\n/home/janedoe/h0x: denied\nC:\\Users\\janedoe\\h0x: denied\n{link}"), format!("{link} {}", "z".repeat(280))] {
+            let Ended::Failed(text) = update(error, &said) else { panic!("a failure") };
+            assert!(text.starts_with("download failed: ") && text.contains(".zip") && !text.contains('\n'), "{text}");
+            for private in [home.as_str(), "janedoe", "topsecret"] {
+                assert!(!text.contains(private), "{private} in {text}");
+            }
+        }
     }
 
     #[test]
