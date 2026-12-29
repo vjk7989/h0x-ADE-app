@@ -3156,6 +3156,72 @@ mod tests {
         }
     }
 
+    /// ghostty 1b8b3f55b: made wider without reflow, a page's rows move into the room left in
+    /// the page before it until one's marks, styles or links no longer fit there. The cursor,
+    /// viewport and selection on the rows that did move were left on a freed page. An
+    /// 80-column page holds 573 to 598 rows (by the system's page size); the rows from line
+    /// 611 on are the ones that soon do not fit.
+    #[test]
+    fn widening_without_reflow_keeps_cursor_viewport_and_selection_when_only_some_rows_move() {
+        type Rich = fn(usize) -> String;
+        let kinds: [(&str, Rich); 3] = [
+            ("grapheme clusters", |_| "e\u{301}".repeat(50)),
+            ("styles", |n| (0..12).map(|i| format!("\x1b[38;2;{};{i};1mx", n % 256)).collect::<String>() + "\x1b[0m"),
+            ("links", |n| format!("\x1b]8;;http://a.example/{n}\x1b\\link\x1b]8;;\x1b\\")),
+        ];
+        // The rows around the ones that move.
+        let texts = |vt: &Vt, first: u16| (first..(first + 40).min(vt.rows)).map(|r| vt.row_text(r).unwrap().trim_end().to_owned()).collect::<Vec<_>>();
+        let steps: Vec<u16> = (81..=100).collect();
+        let paths: [&[u16]; 4] = [&[100], &steps, &[60, 100], &[60, 80, 100]];
+        for (kind, rich) in kinds {
+            let lines: Vec<String> = (0..700).map(|n| if n < 611 { format!("line {n}") } else { format!("line {n} {}", rich(n)) }).collect();
+            for widths in paths {
+                // The alternate screen shows every line; the main one, not wrapping, the last 120.
+                for (enter, rows, top) in [("\x1b[?1049h", 700u16, 0u16), ("\x1b[?7l", 120, 580)] {
+                    for line in [599u16, 611, 630] {
+                        let case = format!("{kind}, {rows} rows, cursor on line {line}, widths {widths:?}");
+                        let mut vt = Vt::new(80, rows);
+                        vt.write(enter.as_bytes());
+                        vt.write(lines.join("\r\n").as_bytes());
+                        vt.write(format!("\x1b[{};15H", line - top + 1).as_bytes());
+                        let before = texts(&vt, 598 - top);
+                        assert!(before[usize::from(line - 598)].starts_with(&format!("line {line}")), "{case}");
+                        for &cols in widths {
+                            vt.resize(cols, rows, 8, 16);
+                        }
+                        assert!(texts(&vt, 598 - top) == before, "{case}: the text changed");
+                        assert_eq!(vt.frame().cursor_cell, Some((14, line - top)), "{case}");
+                        vt.write(b"HERE");
+                        assert!(vt.row_text(line - top).unwrap().contains("HERE"), "{case}");
+                    }
+                }
+                // Scrolled back to a line that moves, with that line's text selected.
+                for line in [599u16, 605, 650] {
+                    let case = format!("{kind}, scrolled to line {line}, widths {widths:?}");
+                    let mut vt = Vt::new(80, 24);
+                    vt.write(b"\x1b[?7l");
+                    vt.write(lines.join("\r\n").as_bytes());
+                    vt.scroll_to_row(line.into());
+                    vt.select(Select::Press, 0, 0, 2.0, 5.0, 10.0, 480.0);
+                    vt.select(Select::Drag, 7, 0, 76.0, 5.0, 10.0, 480.0);
+                    vt.select(Select::Release, 7, 0, 76.0, 5.0, 10.0, 480.0);
+                    let (before, selected) = (texts(&vt, 0), format!("line {line}"));
+                    assert!(before[0].starts_with(&selected), "{case}: {:?}", before[0]);
+                    assert_eq!(vt.selection_text().as_ref(), Some(&selected), "{case}");
+                    for &cols in widths {
+                        vt.resize(cols, 24, 8, 16);
+                    }
+                    assert_eq!(vt.scrollbar().offset, u64::from(line), "{case}");
+                    assert!(texts(&vt, 0) == before, "{case}: the text changed");
+                    assert_eq!(vt.selection_text().as_ref(), Some(&selected), "{case}");
+                    vt.scroll_to_bottom();
+                    vt.write(b"\r\nend");
+                    assert_eq!(vt.row_text(23).unwrap().trim_end(), "end", "{case}");
+                }
+            }
+        }
+    }
+
     /// Ghostty refuses terminals with zero rows or columns since 1.4
     /// (GHSA-hp9c-qp4q-cpw3): a zero size from the app never reaches it.
     #[test]
