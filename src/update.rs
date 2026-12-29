@@ -353,6 +353,7 @@ fn app_error_kind() -> Option<&'static str> {
 const NOTE_MAX: usize = 160;
 
 /// "check": the manifest couldn't be fetched or read (nothing downloaded); "download": anything after.
+/// (`may_swap` sets a third, "paused".)
 fn set_app_error_kind(kind: &'static str, result: &Result<Option<String>, String>) {
     *APP_ERROR.lock().unwrap() = result.as_ref().err().map(|e| (kind, crate::analytics::one_line(e, NOTE_MAX)));
 }
@@ -1730,6 +1731,7 @@ pub fn apply() -> std::io::Result<bool> {
 
 /// What a release puts in the install folder: the Windows installer's [Files] (distribution/windows/h0x-ade.iss),
 /// and what scripts/package packs for Linux.
+// A name we stop shipping stays here: older installs still hold it.
 const WINDOWS_FILES: [&str; 7] = ["h0x-ade.exe", "h0x-voice.exe", "h0x-ade.svg", "h0x-ade.ico", "h0x-ade-notify.png", "LICENSE", "THIRD-PARTY-NOTICES"];
 const LINUX_FILES: [&str; 5] = ["h0x-ade", "h0x-voice", "h0x-ade.svg", "LICENSE", "THIRD-PARTY-NOTICES"];
 
@@ -1743,8 +1745,10 @@ fn installed(entry: &std::fs::DirEntry) -> bool {
         return LINUX_FILES.contains(&name.as_str());
     }
     let lower = name.to_ascii_lowercase();
+    // Setup, killed, leaves `is-XXXXX.tmp`.
+    let setup_left = lower.strip_prefix("is-").and_then(|rest| rest.strip_suffix(".tmp")).is_some_and(|id| id.len() == 5 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
     // `.tmp`: a copy `copy_uninstaller` had not finished.
-    uninstaller_name(lower.strip_suffix(".tmp").unwrap_or(&lower)) || WINDOWS_FILES.iter().any(|ours| ours.eq_ignore_ascii_case(&name))
+    setup_left || uninstaller_name(lower.strip_suffix(".tmp").unwrap_or(&lower)) || WINDOWS_FILES.iter().any(|ours| ours.eq_ignore_ascii_case(&name))
 }
 
 /// What a file manager leaves in any folder.
@@ -1752,10 +1756,24 @@ fn harmless(name: &std::ffi::OsStr) -> bool {
     ["desktop.ini", "Thumbs.db", ".directory"].iter().any(|left| name.eq_ignore_ascii_case(left))
 }
 
+/// The first name in `dir` that moving or deleting it would take along though it is neither ours nor
+/// `harmless`; empty when the folder can't be read. A macOS bundle is always ours.
+fn foreign_name(dir: &Path) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Some(String::new()) };
+    entries
+        .filter_map(|entry| match entry {
+            Ok(entry) => (!installed(&entry) && !harmless(&entry.file_name())).then(|| entry.file_name().to_string_lossy().replace(char::is_control, " ")),
+            Err(_) => Some(String::new()),
+        })
+        .min()
+}
+
 /// True when moving or deleting `dir` takes only our files (and `harmless` ones).
-/// A macOS bundle is always ours. A folder that can't be read is not.
 fn only_ours(dir: &Path) -> bool {
-    cfg!(target_os = "macos") || std::fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|entry| entry.is_ok_and(|entry| installed(&entry) || harmless(&entry.file_name()))))
+    foreign_name(dir).is_none()
 }
 
 /// Whether an update may move the install folder aside and make room for `.previous`; if not, the update
@@ -1765,19 +1783,24 @@ fn may_swap(root: &Path) -> bool {
     if std::fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return true;
     }
-    let old = beside(root, ".previous");
-    let text = if !only_ours(root) {
-        let again = if cfg!(windows) { "Uninstall it, then install it again" } else { "Install it again" };
-        format!("Hyper-0x ADE needs a folder of its own to update, and {} has other files in it. {again} into an empty folder.", unverbatim(root).0)
-    } else {
-        set_aside(root);
-        // A link is not followed.
-        if !std::fs::symlink_metadata(&old).is_ok_and(|meta| !meta.is_dir() || !only_ours(&old)) {
-            return true;
+    let held = match foreign_name(root) {
+        Some(name) => Some((root.to_path_buf(), name)),
+        None => {
+            set_aside(root);
+            let old = beside(root, ".previous");
+            // A link is not followed.
+            let name = std::fs::symlink_metadata(&old).ok().and_then(|meta| if meta.is_dir() { foreign_name(&old) } else { Some(String::new()) });
+            name.map(|name| (old, name))
         }
-        format!("Hyper-0x ADE can't update yet: {} holds files that are not its own and could not be moved. Close what is using them, or move them away.", unverbatim(&old).0)
     };
-    *APP_ERROR.lock().unwrap() = Some(("download", text));
+    let Some((folder, name)) = held else { return true };
+    let folder = unverbatim(&folder).0;
+    let text = if name.is_empty() {
+        format!("Updates are paused: {folder} cannot be read as a folder. Once it can, the app updates by itself.")
+    } else {
+        format!("Updates are paused: {folder} also holds other files ({name}). Move them out and the app updates by itself.")
+    };
+    *APP_ERROR.lock().unwrap() = Some(("paused", text));
     *READY.lock().unwrap() = None;
     false
 }
@@ -3840,7 +3863,8 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
                 name.to_owned()
             })
             .collect();
-        assert_eq!(ours, windows);
+        // A name we stopped shipping stays in the list.
+        assert!(ours.is_subset(&windows), "{ours:?}");
         let script = include_str!("../scripts/package");
         let packing = script.split("mkdir -p \"$dir\"").nth(1).unwrap().split("notices_path=").next().unwrap();
         let (both, choice): (Vec<&str>, Vec<&str>) = packing.lines().partition(|line| !line.contains("$os == windows"));
@@ -3848,7 +3872,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let (on_windows, elsewhere) = choice.split_once("; else ").unwrap();
         for (packed, ours) in [(on_windows, windows), (elsewhere, linux)] {
             let names: std::collections::BTreeSet<String> = packed_names(packed).into_iter().chain(packed_names(&both.join("\n"))).collect();
-            assert_eq!(names, ours, "{packed}");
+            assert!(names.is_subset(&ours), "{packed}: {names:?}");
         }
     }
 
@@ -3912,14 +3936,16 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
                 assert!(!may_swap(&root), "{what}");
                 assert_eq!(*READY.lock().unwrap(), None, "{what}: no restart is offered");
                 let text = app_error().unwrap();
-                assert!(text.contains(&root.display().to_string()) && text.contains("has other files in it") && !text.contains('\n'), "{what}: {text}");
+                assert!(text.contains(&root.display().to_string()) && text.contains("also holds other files (") && !text.contains('\n'), "{what}: {text}");
+                assert!(text.starts_with("Updates are paused: ") && text.ends_with("Move them out and the app updates by itself."), "{what}: {text}");
+                assert_eq!(app_error_kind(), Some("paused"), "{what}");
                 assert_eq!(swap(&root, "9.9.9").unwrap_err().to_string(), text, "{what}");
                 assert!(take_notices().is_empty(), "{what}");
                 assert!(tree(&work) == before, "{what}: something moved");
                 assert!(!home.join("update-state.json").exists() && !marker().exists(), "{what}");
             }
         };
-        for name in ["notes.txt", ".hidden", "\u{65e5}\u{672c} \u{e9}.txt", "LICENSE.txt", "h0x-ade.svg.bak", "h0x-ade.dll", "desktop.ini.txt", "unins000.txt", "uninspiring.dat", "unins00.exe", "unins0000.dat", "unins000.tmp", "my-unins000.exe", " LICENSE"] {
+        for name in ["notes.txt", ".hidden", "\u{65e5}\u{672c} \u{e9}.txt", "LICENSE.txt", "h0x-ade.svg.bak", "h0x-ade.dll", "desktop.ini.txt", "unins000.txt", "uninspiring.dat", "unins00.exe", "unins0000.dat", "unins000.tmp", "is-1234.tmp", "is-123456.tmp", "is-12_45.tmp", "my-unins000.exe", " LICENSE"] {
             refuse(name, &|root| std::fs::write(root.join(name), "mine").unwrap());
         }
         refuse("an empty folder", &|root| std::fs::create_dir(root.join("mine")).unwrap());
@@ -3961,7 +3987,7 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         fill(&beside(&root, ".new"), "new");
         fill(&beside(&root, ".previous"), "older");
         #[cfg(windows)]
-        for name in ["UNINS000.EXE", "unins000.dat", "unins001.msg", "unins000.exe.tmp"] {
+        for name in ["UNINS000.EXE", "unins000.dat", "unins001.msg", "unins000.exe.tmp", "is-A1b2C.tmp"] {
             std::fs::write(root.join(name), "running").unwrap();
         }
         #[cfg(windows)]

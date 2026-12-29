@@ -88,41 +88,6 @@ begin
   Result := NewCore;
 end;
 
-// The app's updates move and delete its whole folder, so it gets a folder of its own.
-function FolderRefused: string;
-var
-  Dir: string;
-  Found: TFindRec;
-begin
-  Result := '';
-  Dir := WizardDirValue;
-  if FileExists(Dir + '\h0x-ade.exe') then Exit;
-  // A folder that is there and cannot be listed is refused too.
-  if DirExists(Dir) then Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' cannot be listed: choose an empty or new folder.';
-  if not FindFirst(Dir + '\*', Found) then Exit;
-  Result := '';
-  try
-    repeat
-      if (Found.Name <> '.') and (Found.Name <> '..') then
-        Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' has other files in it: choose an empty or new folder.';
-    until not FindNext(Found);
-  finally
-    FindClose(Found);
-  end;
-end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
-begin
-  Result := (CurPageID <> wpSelectDir) or (FolderRefused = '');
-  if not Result then SuppressibleMsgBox(FolderRefused, mbError, MB_OK, IDOK);
-end;
-
-// Also reached in silent mode, and when the folder page is not shown.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  Result := FolderRefused;
-end;
-
 function AllDigits(S: string): Boolean;
 var
   I: Integer;
@@ -144,6 +109,62 @@ begin
     and ((Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg'));
 end;
 
+// Setup's own temporary files, left when it is killed: is-XXXXX.tmp.
+function SetupTempName(Name: string): Boolean;
+var
+  I: Integer;
+begin
+  Name := Lowercase(Name);
+  Result := (Length(Name) = 12) and (Copy(Name, 1, 3) = 'is-') and (ExtractFileExt(Name) = '.tmp');
+  for I := 4 to 8 do
+    if Result and (Pos(Name[I], 'abcdefghijklmnopqrstuvwxyz0123456789') = 0) then Result := False;
+end;
+
+// A file we installed. A name we stop shipping stays here: older installs still hold it.
+function InstalledName(Name: string): Boolean;
+begin
+  Result := (Pos('|' + Lowercase(Name) + '|', '|h0x-ade.exe|h0x-voice.exe|h0x-ade.svg|h0x-ade.ico|h0x-ade-notify.png|license|third-party-notices|') > 0)
+    or UninstallerName(Name) or SetupTempName(Name);
+end;
+
+// The app's updates move and delete its whole folder, so it gets a folder of its own.
+function FolderRefused: string;
+var
+  Dir, Name: string;
+  Found: TFindRec;
+begin
+  Result := '';
+  Dir := WizardDirValue;
+  if FileExists(Dir + '\h0x-ade.exe') then Exit;
+  // A folder that is there and cannot be listed is refused too.
+  if DirExists(Dir) then Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' cannot be listed: choose an empty or new folder.';
+  if not FindFirst(Dir + '\*', Found) then Exit;
+  Result := '';
+  try
+    repeat
+      Name := Lowercase(Found.Name);
+      // A folder ($10) under one of our names is not ours.
+      if (Name <> '.') and (Name <> '..') and ((Found.Attributes and $10 <> 0)
+        or not (InstalledName(Name) or (Name = 'desktop.ini') or (Name = 'thumbs.db'))) then
+        Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' has other files in it: choose an empty or new folder.';
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := (CurPageID <> wpSelectDir) or (FolderRefused = '');
+  if not Result then SuppressibleMsgBox(FolderRefused, mbError, MB_OK, IDOK);
+end;
+
+// Also reached in silent mode, and when the folder page is not shown.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := FolderRefused;
+end;
+
 // A folder an update left beside ours: only our files go, then the folder if nothing else is in it.
 procedure RemoveOurFiles(Dir: string);
 var
@@ -153,17 +174,10 @@ begin
   FindClose(Found);
   // A link is not followed.
   if Found.Attributes and $400 <> 0 then Exit;
-  DeleteFile(Dir + '\h0x-ade.exe');
-  DeleteFile(Dir + '\h0x-voice.exe');
-  DeleteFile(Dir + '\h0x-ade.svg');
-  DeleteFile(Dir + '\h0x-ade.ico');
-  DeleteFile(Dir + '\h0x-ade-notify.png');
-  DeleteFile(Dir + '\LICENSE');
-  DeleteFile(Dir + '\THIRD-PARTY-NOTICES');
-  if FindFirst(Dir + '\unins*', Found) then
+  if FindFirst(Dir + '\*', Found) then
   try
     repeat
-      if UninstallerName(Found.Name) then DeleteFile(Dir + '\' + Found.Name);
+      if (Found.Attributes and $10 = 0) and InstalledName(Found.Name) then DeleteFile(Dir + '\' + Found.Name);
     until not FindNext(Found);
   finally
     FindClose(Found);
