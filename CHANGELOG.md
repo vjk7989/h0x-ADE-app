@@ -4,6 +4,8 @@
 
 ### Added
 
+- A sixth speech model for voice typing: Cohere Transcribe 2 Nano (14 languages, 528 MB).
+- If a speech model can't be downloaded from Hugging Face, it is now fetched from our copy on GitHub. It is the same file and passes the same check.
 - Uninstall: `install.sh --uninstall`, `install.ps1 -Uninstall` and the Windows Setup uninstaller remove the app, h0x-core and h0x. Your settings and sessions stay unless you ask for them to go.
 
 ### Changed
@@ -12,6 +14,7 @@
 
 ### Fixed
 
+- Voice typing now hears very quiet speech with the Moonshine and Cohere models.
 - On Windows and Linux, an update no longer moves or deletes files that are not Hyper-0x ADE's: the app updates only in a folder of its own and says so otherwise, and the Windows installer asks for an empty folder.
 - Linux and Windows: installing or uninstalling no longer deletes files you put in the app's folder. They are kept, in a `.your-files` folder beside it when the folder goes.
 - Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.

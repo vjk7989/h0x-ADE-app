@@ -202,10 +202,13 @@ fn capture(
     let (recorder, failed) = loop {
         tries += 1;
         let (broke, failed) = mpsc::channel();
+        let mut phrases = Phrases::default();
+        // It only waits for the last word here, a very quiet one too, with any model.
+        phrases.faint = true;
         let sink = Chunks {
             audio: audio.clone(),
             heard: false,
-            phrases: Phrases::default(),
+            phrases,
             quiet: quiet.clone(),
         };
         let opened = open(Box::new(move |_| {
@@ -480,6 +483,28 @@ mod tests {
         let all = samples(rest(&mic, &heard, &[0.0; 160]));
         assert!(stopped.elapsed() < TAIL, "{:?}", stopped.elapsed());
         assert_eq!(all.iter().filter(|&&s| s == 0.25).count(), 1600);
+    }
+
+    #[test]
+    fn a_stop_waits_for_a_very_quiet_last_word_but_not_for_steady_noise() {
+        // The room, then what is heard at the stop.
+        for (room, last, waits) in [(0.00003, 0.001, true), (0.0015, 0.00151, false)] {
+            let mic = FakeMic::new(16000, 1);
+            let (close, heard) = run(&mic);
+            play(&mic, &heard);
+            assert!(mic.push(&[room; 4800]));
+            assert!(mic.push(&[last; 4800]));
+            // Until the recording has looked at it, all but a part of a chunk.
+            let mut seen = 0;
+            while seen < 4000 {
+                let chunk = heard.recv_timeout(WAIT).unwrap().unwrap();
+                seen += chunk.iter().filter(|&&s| s == last).count();
+            }
+            let (took, _) = stop_and_play(&mic, close, &heard, &[last; 160]);
+            assert_eq!(took >= TAIL, waits, "{last} over {room}: {took:?}");
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert!(!mic.is_streaming());
+        }
     }
 
     #[test]
