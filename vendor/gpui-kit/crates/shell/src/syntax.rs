@@ -14,6 +14,10 @@ use syntect::{
 /// one set across every highlighter instance.
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 
+/// How much of one line is parsed. Parsing runs on the UI thread and its time
+/// grows steeply with a line's length: the rest of a longer line stays plain.
+const MAX_LINE_BYTES: usize = 8 * 1024;
+
 /// A small, WASM-compatible example adapter for Base's parser-independent
 /// highlighting API. Syntect identifies scopes; the application-owned resolver
 /// supplies all colors and font styles.
@@ -54,6 +58,34 @@ impl SyntectHighlighter {
             self.highlights.push((range, name));
         }
     }
+
+    fn reparse(&mut self, text: &str) {
+        let syntax = find_syntax(self.language.as_ref())
+            .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+        let mut parser = ParseState::new(syntax);
+        let mut scopes = ScopeStack::new();
+        let mut offset = 0;
+        self.highlights.clear();
+
+        for line in LinesWithEndings::from(text) {
+            let head = &line[..line.floor_char_boundary(MAX_LINE_BYTES)];
+            if let Ok(operations) = parser.parse_line(head, &SYNTAX_SET) {
+                let mut cursor = 0;
+                for (index, operation) in operations {
+                    self.push_highlight(offset + cursor..offset + index, &scopes);
+                    let _ = scopes.apply(&operation);
+                    cursor = index;
+                }
+                self.push_highlight(offset + cursor..offset + head.len(), &scopes);
+            }
+            // A line cut short leaves the parser mid-line: the next one starts fresh.
+            if head.len() < line.len() {
+                parser = ParseState::new(syntax);
+                scopes = ScopeStack::new();
+            }
+            offset += line.len();
+        }
+    }
 }
 
 fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
@@ -78,25 +110,7 @@ impl InputHighlighter for SyntectHighlighter {
         // `syntect` has no incremental mode, so the whole document is reparsed.
         // Read the rope once and reuse that string for folding too.
         let text = text.to_string();
-        let syntax = find_syntax(self.language.as_ref())
-            .unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
-        let mut parser = ParseState::new(syntax);
-        let mut scopes = ScopeStack::new();
-        let mut offset = 0;
-        self.highlights.clear();
-
-        for line in LinesWithEndings::from(&text) {
-            if let Ok(operations) = parser.parse_line(line, &SYNTAX_SET) {
-                let mut cursor = 0;
-                for (index, operation) in operations {
-                    self.push_highlight(offset + cursor..offset + index, &scopes);
-                    let _ = scopes.apply(&operation);
-                    cursor = index;
-                }
-                self.push_highlight(offset + cursor..offset + line.len(), &scopes);
-            }
-            offset += line.len();
-        }
+        self.reparse(&text);
 
         self.fold_ranges = if folding {
             brace_fold_ranges(&text)
@@ -283,5 +297,107 @@ mod tests {
         assert!(find_syntax("rust").is_some());
         assert!(find_syntax("rs").is_some());
         assert!(find_syntax("unknown-language").is_none());
+    }
+
+    fn parsed(language: &str, text: &str) -> SyntectHighlighter {
+        let mut highlighter = SyntectHighlighter::new(language).unwrap();
+        highlighter.reparse(text);
+        highlighter
+    }
+
+    /// The text of every highlight called `name`; panics when an offset is not on a character boundary.
+    fn named<'a>(highlighter: &SyntectHighlighter, text: &'a str, name: &str) -> Vec<&'a str> {
+        let named = highlighter.highlights.iter().filter(|(_, n)| *n == name);
+        named.map(|(range, _)| &text[range.clone()]).collect()
+    }
+
+    #[test]
+    fn only_the_first_8192_bytes_of_a_line_are_coloured_up_to_a_whole_character() {
+        // A comment of the lead and then as many of the character as reach the length; where its colour ends.
+        for (lead, character, len, end) in [
+            ("//", "a", 8191, 8191),
+            ("//", "a", 8192, 8192),
+            ("//", "a", 8193, 8192),
+            ("//", "a", 20_000, 8192),
+            ("//a", "\u{e9}", 9001, 8191),
+            ("//", "\u{1f600}", 9002, 8190),
+        ] {
+            let line = lead.to_owned() + &character.repeat((len - lead.len()) / character.len());
+            assert_eq!(line.len(), len);
+            let highlighter = parsed("rust", &line);
+            assert_eq!(
+                highlighter.highlights.last().unwrap(),
+                &(2..end, "comment"),
+                "{len} bytes of {character}"
+            );
+            // The rest is drawn, in the plain style.
+            let runs = resolve_styles(&highlighter.highlights, &(0..len), &SyntaxStyles::default());
+            assert_eq!(runs.last().unwrap().0.end, len);
+            assert_eq!(
+                runs.last().unwrap().1 == HighlightStyle::default(),
+                end < len
+            );
+        }
+    }
+
+    #[test]
+    fn lines_after_an_over_long_one_keep_their_places_and_do_not_take_its_colour() {
+        // How a line opens, its bytes without the ending, and whether the next line is code. A line
+        // of 8192 bytes with its ending is parsed whole: what it leaves open goes on, as before.
+        for (open, len, fresh) in [
+            ("// ", 9000, true),
+            ("/* ", 9000, true),
+            ("let s = \"", 9000, true),
+            ("/* ", 8192, true),
+            ("/* ", 8190, false),
+            ("/* ", 10, false),
+            ("let s = \"", 20, false),
+        ] {
+            for ending in ["\n", "\r\n"] {
+                let long = open.to_owned() + &"\u{e9}".repeat((len - open.len()) / 2);
+                let long = format!(
+                    "{long:x<len$}",
+                    len = long.chars().count() + len - long.len()
+                );
+                assert_eq!(long.len(), len);
+                let text = format!(
+                    "let a = 41; // \u{e9}\u{1f600}{ending}{long}{ending}let b = 42; // \u{e9}{ending}let c = 43;"
+                );
+                let numbers = named(&parsed("rust", &text), &text, "number");
+                let want: &[&str] = if fresh { &["41", "42", "43"] } else { &["41"] };
+                assert_eq!(numbers, want, "{open:?}, {len} bytes, {ending:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_text_has_no_highlights_and_clears_the_last_ones() {
+        let mut highlighter = parsed("rust", "let a = 41;");
+        assert!(!highlighter.highlights.is_empty());
+        for text in ["", "\n", "\r\n\r\n"] {
+            highlighter.reparse(text);
+            assert!(
+                highlighter.highlights.is_empty(),
+                "{text:?}: {:?}",
+                highlighter.highlights
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_of_two_megabytes_does_not_hold_up_the_highlighter() {
+        let text = "a={b:[1,\"x\"]};".repeat(150_000);
+        // Loading the syntaxes is not part of it.
+        parsed("js", "a");
+        let start = std::time::Instant::now();
+        let highlighter = parsed("js", &text);
+        // Generous on purpose: only parsing the whole line, not a slow machine, takes this long.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(named(&highlighter, &text, "number").len() > 100);
+        assert!(highlighter.highlights.last().unwrap().0.end <= MAX_LINE_BYTES);
     }
 }

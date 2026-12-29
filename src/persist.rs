@@ -38,6 +38,11 @@ pub fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> std::io::Result<()> 
             Err(e) => return Err(e),
         }
         file.write_all(body.as_ref())?;
+        // NTFS can write the rename before the data: a power cut then leaves a file of zeros.
+        // Elsewhere the file system keeps that order, and a flush would hold up the window.
+        if cfg!(windows) {
+            file.sync_all()?;
+        }
         drop(file);
         std::fs::rename(&tmp, path)
     })();
@@ -221,6 +226,38 @@ mod windows_tests {
         let backslashed = PathBuf::from(file.to_string_lossy().replace('/', "\\"));
         write_atomic(&backslashed, "last").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "last");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_flushed_write_creates_and_replaces_the_whole_file_and_leaves_no_temporary_one() {
+        let root = std::env::temp_dir().join(format!("h0x-ade persist \u{e9}t\u{e9} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // No folder yet: an error, and nothing is made.
+        let file = root.join("settings.json");
+        assert_eq!(write_atomic(&file, "x").unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(!root.exists());
+        std::fs::create_dir_all(&root).unwrap();
+        // Created empty, then longer and shorter bodies in turn: nothing of the last one stays.
+        for len in [0, 1, 3_000_001, 4096, 0] {
+            let body: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
+            write_atomic(&file, &body).unwrap();
+            assert!(std::fs::read(&file).unwrap() == body, "{len} bytes");
+            assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
+        }
+        // A folder in the way: the rename fails after the flush.
+        let folder = root.join("folder");
+        std::fs::create_dir_all(folder.join("inside")).unwrap();
+        assert!(write_atomic(&folder, "x").is_err());
+        assert!(folder.join("inside").is_dir());
+        // A link stays a link, its target is written. Making one needs a right not every account has.
+        let link = root.join("link.json");
+        if std::os::windows::fs::symlink_file("settings.json", &link).is_ok() {
+            write_atomic(&link, "linked").unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "linked");
+        }
+        assert!(leftovers(&root).is_empty(), "{:?}", leftovers(&root));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

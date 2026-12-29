@@ -1885,10 +1885,19 @@ fn scroll_delta_steps(scrolled: &mut Point<f32>, delta: ScrollDelta, phase: Touc
     let lines = match delta {
         // As in Ghostty, a sideways notch moves one column; a vertical one, three lines.
         ScrollDelta::Lines(p) if cfg!(target_os = "macos") => return point(macos_wheel_steps(p.x) / 3, macos_wheel_steps(p.y)),
-        ScrollDelta::Lines(p) => p,
+        ScrollDelta::Lines(p) => point(wheel_lines(p.x, cols), wheel_lines(p.y, rows)),
         ScrollDelta::Pixels(p) => point(p.x / cell.width, p.y / cell.height),
     };
     point(scroll_steps(&mut scrolled.x, phase, lines.x, cols as f32), scroll_steps(&mut scrolled.y, phase, lines.y, rows as f32))
+}
+
+/// The most one scroll event moves, so no input makes the step loops run long.
+const MAX_SCROLL: f32 = u16::MAX as f32;
+
+/// Lines of a wheel event. Set to "one screen at a time", Windows reports
+/// u32::MAX lines per notch: such a value counts screens of `screen` lines.
+fn wheel_lines(lines: f32, screen: u16) -> f32 {
+    if lines.abs() > MAX_SCROLL { lines / u32::MAX as f32 * f32::from(screen) } else { lines }
 }
 
 fn scroll_mouse_bytes(vt: &mut Vt, steps: Point<i32>, mods: Modifiers, x: f32, y: f32, size: (u32, u32, f32, f32)) -> Vec<u8> {
@@ -1916,7 +1925,7 @@ fn scroll_steps(scrolled: &mut f32, phase: TouchPhase, lines: f32, rows: f32) ->
         }
         TouchPhase::Moved => {
             let before = scrolled.trunc() as i32;
-            *scrolled += lines;
+            *scrolled += lines.clamp(-MAX_SCROLL, MAX_SCROLL);
             let after = scrolled.trunc() as i32;
             *scrolled %= rows.max(1.0);
             after - before
@@ -1934,7 +1943,7 @@ fn macos_wheel_steps(ticks: f32) -> i32 {
     if ticks == 0.0 {
         return 0;
     }
-    (ticks.signum() * ticks.abs().max(1.0) * 3.0).trunc() as i32
+    (ticks.signum() * ticks.abs().max(1.0) * 3.0).clamp(-MAX_SCROLL, MAX_SCROLL).trunc() as i32
 }
 
 /// A pointer position and the grid for mouse reports, in device pixels
@@ -5290,6 +5299,76 @@ mod tests {
         assert_eq!(steps(-0.1), -3);
         assert_eq!(steps(1.5), 4, "a fast spin's tick, its half line dropped");
         assert_eq!(steps(0.0), 0);
+    }
+
+    /// Windows' "one screen at a time": u32::MAX lines per notch, a precision wheel sends parts of one.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_wheel_set_to_one_screen_at_a_time_scrolls_pages() {
+        use gpui::{point, px, size, ScrollDelta, TouchPhase::Moved};
+        let screen = u32::MAX as f32;
+        // The notches of each event, the screen's columns and rows, the rows (or columns) each event scrolls.
+        let cases: [(&[f32], (u16, u16), &[i32], &[i32]); 6] = [
+            (&[1.0], (80, 24), &[24], &[80]),
+            (&[-1.0, -1.0, 1.0], (80, 24), &[-24, -24, 24], &[-80, -80, 80]),
+            (&[3.0, -5.0], (80, 24), &[72, -120], &[240, -400]),
+            (&[0.25, 0.25, 0.25, 0.25], (80, 10), &[2, 3, 2, 3], &[20, 20, 20, 20]),
+            (&[-0.125; 8], (4, 8), &[-1; 8], &[0, -1, 0, -1, 0, -1, 0, -1]),
+            (&[1.0, -1.0], (1, 1), &[1, -1], &[1, -1]),
+        ];
+        for (notches, (cols, rows), down, across) in cases {
+            for sideways in [false, true] {
+                let mut scrolled = point(0.0, 0.0);
+                let got: Vec<_> = notches
+                    .iter()
+                    .map(|n| {
+                        let lines = if sideways { point(n * screen, 0.0) } else { point(0.0, n * screen) };
+                        super::scroll_delta_steps(&mut scrolled, ScrollDelta::Lines(lines), Moved, size(px(10.0), px(20.0)), cols, rows)
+                    })
+                    .collect();
+                let want: Vec<_> = if sideways { across.iter().map(|x| point(*x, 0)).collect() } else { down.iter().map(|y| point(0, *y)).collect() };
+                assert_eq!(got, want, "{notches:?} notches on {cols} x {rows}, sideways: {sideways}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_scroll_event_makes_more_than_a_bounded_number_of_steps() {
+        use gpui::{point, px, size, ScrollDelta, TouchPhase::Moved};
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        // The furthest one event moves, and what an earlier one left over (under a screen).
+        let most = u32::from(u16::MAX) + 500;
+        for value in [inf, -inf, nan, f32::MAX, f32::MIN, 65_535.0, 65_536.0, -65_536.0, 1e9, 273.0 * u32::MAX as f32] {
+            for (cols, rows) in [(500, 500), (1, 1), (0, 0)] {
+                // A cell of no size divides by zero.
+                for cell in [size(px(10.0), px(20.0)), size(px(0.0), px(0.0))] {
+                    for delta in [ScrollDelta::Lines(point(value, value)), ScrollDelta::Pixels(point(px(value), px(value))), ScrollDelta::Pixels(point(px(0.0), px(0.0)))] {
+                        let mut scrolled = point(0.5, -0.5);
+                        for _ in 0..2 {
+                            let steps = super::scroll_delta_steps(&mut scrolled, delta, Moved, cell, cols, rows);
+                            assert!(steps.x.unsigned_abs() <= most && steps.y.unsigned_abs() <= most, "{delta:?} on {cols} x {rows}: {steps:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // The macOS wheel: the same bound, and nothing for no number.
+        assert_eq!([inf, -inf, f32::MAX, f32::MIN, nan, -0.0].map(super::macos_wheel_steps), [65_535, -65_535, 65_535, -65_535, 0, 0]);
+    }
+
+    #[test]
+    fn ordinary_wheel_and_touchpad_values_are_not_changed_by_the_bounds() {
+        use gpui::TouchPhase::Moved;
+        // The most Windows' own settings can send is 100 lines for each of 273 notches.
+        for lines in [0.0, 0.1, 1.0, 3.0, 7.5, 100.0, 27_300.0, 65_535.0] {
+            for lines in [lines, -lines] {
+                assert_eq!(super::wheel_lines(lines, 24), lines);
+                assert_eq!(super::scroll_steps(&mut 0.0, Moved, lines, 24.0), lines.trunc() as i32, "{lines} lines");
+            }
+        }
+        for (ticks, lines) in [(1.0, 3), (1.4, 4), (2.0, 6), (10.0, 30), (21_845.0, 65_535)] {
+            assert_eq!((super::macos_wheel_steps(ticks), super::macos_wheel_steps(-ticks)), (lines, -lines), "{ticks} ticks");
+        }
     }
 
     #[test]

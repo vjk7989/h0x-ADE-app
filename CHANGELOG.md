@@ -17,6 +17,7 @@ Sessions side by side: what an agent starts opens beside it. More speech models,
 
 ### Changed
 
+- The voice typing bar has a settings gear at its right end, always in sight, in place of the "Change shortcut" button that showed only under the pointer.
 - Mods can no longer import `crypto`. The mods' FPS overlay (`gpui-fps`) and six rare image formats (EXR, DDS, QOI, farbfeld, HDR, TGA) are gone too, so the app uses fewer third-party libraries.
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
 - Crash and failure reports are sent in the form PostHog's error tracking reads, so the same error is counted together. They carry the same content as before, and their error text now also loses e-mail addresses, the private parts of links, and your user name.
@@ -28,6 +29,12 @@ Sessions side by side: what an agent starts opens beside it. More speech models,
 - Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.
 - Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
 - Voice typing now hears very quiet speech with the Moonshine and Cohere models.
+- Fixed a crash when a pane gets wider.
+- Windows: install and update work with user names outside the system's language.
+- Windows: with the mouse wheel set to scroll one screen at a time, scrolling in a terminal no longer freezes the app.
+- A power cut can no longer leave a settings or layout file empty.
+- Double-clicking a tab renames it, instead of sometimes closing it and ending its terminal.
+- A file with a very long line no longer freezes the editor; the end of such a line is shown without colors.
 - One wrong value in settings.json no longer makes the app drop the whole file and ask for the Terms at every start: only that setting is at its default. If the file cannot be read at all, the first screen says so and where it is.
 - Settings → Info → Send feedback opens the feedback form.
 - The Windows 98 start screen goes away if you change the layout while it is starting.
