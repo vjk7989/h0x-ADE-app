@@ -412,6 +412,96 @@ fn updated_pill(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn the_updated_pill_waits_for_windows_and_dialogs_and_clears_the_commit_bar() {
+    in_own_process("updated_pill_place");
+}
+
+/// "Updated to …" (window.rs render_update_pill): gone while a dialog or a framed window is open and back after it;
+/// a bare window or a popup leaves it; with the Changes panel showing it ends above that panel's commit bar.
+#[gpui::test]
+fn updated_pill_place(cx: &mut TestAppContext) {
+    if !running_alone("updated_pill_place") {
+        return;
+    }
+    crate::update::set_for_test(None, None);
+    // The fixture stands in for the Changes panel.
+    let layout = json!({"id": "root", "type": "row", "toast": "changes", "children": [{"id": "main", "type": "block", "content": {"mod": "changes"}}]});
+    let (view, cx) = open_window(cx, "changes", FIXTURE, layout);
+    cx.simulate_resize(size(px(1000.0), px(700.0)));
+    view.update(cx, |this, cx| {
+        this.update_success = true;
+        cx.notify();
+    });
+    frame(cx);
+    let z = zoom();
+    let shown = |cx: &mut VisualTestContext| {
+        frame(cx);
+        quads(cx).into_iter().map(|(b, _)| b).find(|b| (f32::from(b.size.height) - 34.0 * z).abs() < 0.5 && b.right() > px(1000.0 - 64.0 * z))
+    };
+    // The commit bar: 10 of padding, 32 of button, 10 of padding and its line.
+    let pill = shown(cx).expect("the pill is drawn");
+    assert!(pill.bottom() <= px(700.0 - 53.0 * z), "{pill:?} covers the commit bar");
+    for (kind, bare, hidden) in [("dialog", false, true), ("dialog", true, true), ("window", false, true), ("window", true, false), ("popup", false, false)] {
+        let mut spec = json!({"kind": kind, "mod": "changes", "width": 200, "height": 150, "at": {"x": 40, "y": 40}});
+        if bare {
+            spec["frame"] = json!("none");
+        }
+        view.update_in(cx, |this, window, cx| this.open_overlay("over".into(), spec, window, cx));
+        assert_eq!(shown(cx).is_none(), hidden, "{kind}, bare {bare}");
+        view.update_in(cx, |this, window, cx| this.close_overlay("over", window, cx));
+        assert!(shown(cx).is_some(), "back after the {kind}, bare {bare}");
+    }
+}
+
+#[test]
+fn the_98_start_screen_ends_with_its_layout_and_else_runs_to_its_end() {
+    in_own_process("win98_boot");
+}
+
+/// The 98 start screen (mods/win98): left alone it closes after 3.4 s and opens the welcome; a layout change closes
+/// it, also just before its end, and nothing opens later.
+#[gpui::test]
+fn win98_boot(cx: &mut TestAppContext) {
+    if !running_alone("win98_boot") {
+        return;
+    }
+    cx.executor().allow_parking();
+    let (view, cx) = open(cx, plain());
+    crate::mods::set_shared("win98.mute".into(), json!(true));
+    let wait = |cx: &mut VisualTestContext, ms: u64| {
+        for _ in 0..ms / 50 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+    };
+    let boot = |cx: &mut VisualTestContext| {
+        // As taskbar.js opens it.
+        let spec = json!({"kind": "dialog", "mod": "win98", "frame": "none", "modal": true, "width": 1, "height": 1, "props": {"role": "dialog", "kind": "screen", "mode": "boot"}});
+        view.update_in(cx, |this, window, cx| this.open_overlay("boot".into(), spec, window, cx));
+        cx.run_until_parked();
+    };
+    boot(cx);
+    wait(cx, 3300);
+    assert_eq!(overlay_ids(&view, cx), ["boot"], "no layout change: it stays");
+    wait(cx, 300);
+    let welcome = overlay_ids(&view, cx);
+    assert!(welcome.len() == 1 && welcome[0] != "boot", "its end opens the welcome: {welcome:?}");
+    view.update_in(cx, |this, window, cx| this.close_overlay(&welcome[0], window, cx));
+    // 3300 ms falls between the last look at the layout and the screen's own end.
+    for at in [500, 3300] {
+        crate::mods::set_shared("layout".into(), json!("test"));
+        boot(cx);
+        wait(cx, at);
+        assert_eq!(overlay_ids(&view, cx), ["boot"], "{at} ms");
+        crate::mods::set_shared("layout".into(), json!("main"));
+        wait(cx, 300);
+        assert!(overlay_ids(&view, cx).is_empty(), "changed at {at} ms: {:?}", overlay_ids(&view, cx));
+        wait(cx, 4000);
+        assert!(overlay_ids(&view, cx).is_empty(), "a timer outlived the screen changed at {at} ms: {:?}", overlay_ids(&view, cx));
+    }
+}
+
+#[test]
 fn a_pressed_mod_window_comes_to_the_front_and_a_drag_moves_it() {
     in_own_process("window_press");
 }

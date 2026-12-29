@@ -10,7 +10,7 @@
 //   clippy   the Office Assistant (a floating window)
 
 import { View, div } from "gpui-kit";
-import { props } from "h0x";
+import { closeOverlay, props, shared } from "h0x";
 import Taskbar from "./taskbar.js";
 import Desktop from "./desktop.js";
 import PaneWindow from "./window.js";
@@ -28,6 +28,13 @@ export default class Win98 extends View {
     const R = ROLES[pr.role];
     this.role = R ? new R() : null;
     this.role?.init?.(pr, cx);
+    // The boot screen (and the welcome it opens) ends if the layout changes while it is still starting.
+    if (pr.kind === "screen" && pr.mode === "boot") {
+      const layout = shared("layout");
+      cx.timer.every(250, () => {
+        if (shared("layout") !== layout) closeOverlay(pr.overlay);
+      });
+    }
   }
 
   render(cx) {

@@ -276,7 +276,7 @@ function safeAgents(view, t, page) {
       .child(note("st-sec-needs", `Needs uv + Python + safeagents: ${n.total_download_mb ?? "?"} MB to download, ${n.disk_mb ?? "?"} MB on disk${st.uv ? "" : `, including uv (${n.uv_mb ?? "?"} MB)`}.`))
       .when(Array.isArray(st.targets) && st.targets.length > 0, (el) => el.child(note("st-sec-targets", `Installs into: ${st.targets.join(", ")}`)))
       .when(Boolean(s.installError), (el) => el.child(note("st-sec-install-error", s.installError, t.blocked)))
-      .child(div().pt(8).child(s.installing
+      .child(h_flex().pt(8).child(s.installing
         ? note("st-sec-installing", "Installing…", t.working)
         : view.button(t, "st-sec-install", "Install", (_e, cx) => securityInstall(view, cx), null, "primary")));
     return page;
