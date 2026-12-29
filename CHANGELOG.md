@@ -13,6 +13,7 @@
 ### Changed
 
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
+- Crash and failure reports are sent in the form PostHog's error tracking reads, so the same error is counted together. They carry the same content as before, and their error text now also loses e-mail addresses, the private parts of links, and your user name.
 
 ### Fixed
 
@@ -21,6 +22,13 @@
 - Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.
 - Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
 - Voice typing now hears very quiet speech with the Moonshine and Cohere models.
+- One wrong value in settings.json no longer makes the app drop the whole file and ask for the Terms at every start: only that setting is at its default. If the file cannot be read at all, the first screen says so and where it is.
+- Settings → Info → Send feedback opens the feedback form.
+- The Windows 98 start screen goes away if you change the layout while it is starting.
+- The update note no longer covers buttons: it waits while a window is open and sits above the Commit button in Changes.
+- The Install and How to use buttons in Settings have their normal width, and the Profile page fits a small window at large zoom.
+- Pointing at a web link now shows its address.
+- Being offline no longer counts as a failed update in failure reports, and the same update failure is sent at most once a day.
 
 ## [0.1.54] - 2026-12-29
 

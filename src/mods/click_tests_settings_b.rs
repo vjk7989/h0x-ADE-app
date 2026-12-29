@@ -594,6 +594,11 @@ fn security_install_runs_safe_install_once_and_shows_a_failure(cx: &mut TestAppC
     assert_eq!(safe_calls(&calls, "install"), 1, "{:?}", cores(&calls));
     assert!(safe_calls(&calls, "status") >= 2, "the status is read again: {:?}", cores(&calls));
     assert!(trees[0].contains("text \"Install\""), "{}", trees[0]);
+    let lines: Vec<&str> = trees[0].lines().collect();
+    let at = lines.iter().position(|l| l.contains("\"st-sec-install\"")).unwrap();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let parent = lines[..at].iter().rev().find(|&&l| indent(l) < indent(lines[at])).unwrap();
+    assert!(parent.trim_start().starts_with("h_flex"), "in a row it keeps its own width: {parent}");
     let refused = [("safe status", safe_status(false, Value::Null)), ("safe install", failed("downloading uv\nno space left on device\n"))];
     let (trees, _) = security_click(cx, &staged, Some(ENTERPRISE), &refused, &["st-sec-install"]);
     let last = trees.last().unwrap();

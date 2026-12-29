@@ -438,7 +438,7 @@ function agentCostCard(view, t) {
   const line = (r, i) => {
     const name = `${AGENT_NAMES.get(r.agent) ?? (r.agent || "unknown")} · ${r.model || "unknown"}`;
     const nums = `${count(r.requests, "request", "requests")} · ${costText(r.cost)} · ${short(r.tokens)} tokens · ${short(r.cache)} cache`;
-    return h_flex().id(`st-prof-agentcost-row-${i}`).w_full().pl(12).justify_between().gap(8)
+    return h_flex().id(`st-prof-agentcost-row-${i}`).w_full().pl(12).justify_between().gap(8).flex_wrap()
       .child(mono(div().text_size(11).text_color(t.dim)).child(name)).child(mono(div().text_size(12).text_color(t.foreground)).child(nums));
   };
   return v_flex().id("st-prof-agentcost").w_full().mt(14).gap(8)
@@ -516,14 +516,15 @@ export function activityBlock(view, t) {
     .child(h_flex().w_full().items_center().justify_between().pt(20).pb(6)
       .child(div().text_size(13).line_height("18px").font_semibold().text_color(t.foreground).child("Agent activity · this computer"))
       .child(mono(div().text_size(12).text_color(t.dim)).child("last 12 months")))
-    .child(v_flex().w_full().child(monthRow).child(h_flex().id("st-prof-activity-body").w_full().items_start()
+    // The cells have a smallest size: in a narrower page the graph scrolls sideways instead of being cut off.
+    .child(v_flex().id("st-prof-activity-scroll").w_full().overflow_x_scrollbar().child(monthRow).child(h_flex().id("st-prof-activity-body").w_full().items_start()
       .on_size_change((size, cx) => {
         if (!Number.isFinite(size?.width) || Math.abs(size.width - view.activityWidth) < 1) return;
         view.activityWidth = size.width;
         cx.notify();
       })
       .child(dayLabels).child(grid)))
-    .child(h_flex().w_full().mt(10).items_center().justify_between()
+    .child(h_flex().w_full().mt(10).items_center().justify_between().flex_wrap().gap(8)
       .child(empty
         ? mono(h_flex().id("st-prof-activity-empty").text_size(11)).child(note("No agent activity recorded yet")).child(mono(div().text_color(t.dim)).child(" · starts with your first agent session"))
         : mono(h_flex().id("st-prof-activity-summary").gap(6).text_size(11))

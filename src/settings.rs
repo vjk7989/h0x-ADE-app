@@ -200,6 +200,11 @@ fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
     if let Some(p) = preset(name) {
         return Ok((p.clone(), BTreeMap::new()));
     }
+    let unknown = || format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", "));
+    // Only a plain file name goes into a path.
+    if name.contains(['/', '\\', ':']) || name.contains("..") {
+        return Err(unknown());
+    }
     let path = theme_path(name);
     // A shipped theme is always there: its file is installed at start, and until then (or if
     // it was deleted) the copy built into the app stands in.
@@ -208,7 +213,7 @@ fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            shipped().ok_or_else(|| format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", ")))?
+            shipped().ok_or_else(unknown)?
         }
         Err(e) => return Err(format!("themes/{name}.json: cannot read it: {e}")),
     };
@@ -1000,8 +1005,59 @@ pub fn load_person() -> Result<Person, String> {
 }
 
 /// settings.json's text as the person's settings; a leading UTF-8 BOM (some editors add one) is ignored.
+/// A wrong value costs only its own setting (the default); text that is not a JSON object is an error.
 fn parse_person(text: &str) -> Result<Person, String> {
-    let person: Person = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    let text = text.trim_start_matches('\u{feff}');
+    // Asked first: a `Person` would also read from an array.
+    let mut all = match serde_json::from_str(text).map_err(|e| e.to_string())? {
+        serde_json::Value::Object(all) => all,
+        _ => return Err("not a JSON object".into()),
+    };
+    serde_json::from_str(text).map_err(|e| e.to_string()).and_then(checked).or_else(|e| {
+        // A key written twice stays an error: which of the two was meant is unknown.
+        if e.starts_with("duplicate field") || writes_a_key_twice(text) {
+            return Err(e);
+        }
+        all.retain(|key, value| usable(key, value));
+        serde_json::from_value(all.into()).map_err(|e| e.to_string()).and_then(checked)
+    })
+}
+
+/// Whether the JSON object `text` writes one of its own keys twice.
+fn writes_a_key_twice(text: &str) -> bool {
+    struct Keys;
+    impl<'de> serde::de::Visitor<'de> for Keys {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            let (mut seen, mut twice) = (std::collections::BTreeSet::new(), false);
+            while let Some((key, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                twice |= !seen.insert(key);
+            }
+            Ok(twice)
+        }
+    }
+    serde::Deserializer::deserialize_map(&mut serde_json::Deserializer::from_str(text), Keys).unwrap_or(false)
+}
+
+/// The keys of settings.json whose values can't be used: their settings are at their defaults.
+pub fn wrong_values() -> Vec<String> {
+    let text = std::fs::read_to_string(path()).unwrap_or_default();
+    match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(serde_json::Value::Object(all)) => all.into_iter().filter(|(key, value)| !usable(key, value)).map(|(key, _)| key).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether one top-level key of settings.json can be used.
+fn usable(key: &str, value: &serde_json::Value) -> bool {
+    let alone = serde_json::Value::Object([(key.to_owned(), value.clone())].into_iter().collect());
+    serde_json::from_value(alone).map_err(|e| e.to_string()).and_then(checked).is_ok()
+}
+
+fn checked(person: Person) -> Result<Person, String> {
     if !(ZOOM_MIN..=ZOOM_MAX).contains(&person.zoom) {
         return Err(format!("zoom {} is outside {ZOOM_MIN}..{ZOOM_MAX}", person.zoom));
     }
@@ -1009,7 +1065,24 @@ fn parse_person(text: &str) -> Result<Person, String> {
 }
 
 pub fn write_person(person: &Person) -> std::io::Result<()> {
-    crate::persist::write_atomic(&path(), serde_json::to_string_pretty(person).unwrap_or_default() + "\n")
+    let mut text = serde_json::to_string_pretty(person).unwrap_or_default();
+    // A value in the file that can't be used stays there while its setting is still the default.
+    let old = std::fs::read_to_string(path()).unwrap_or_default();
+    if let Ok(serde_json::Value::Object(mut wrong)) = serde_json::from_str(old.trim_start_matches('\u{feff}')) {
+        wrong.retain(|key, value| !usable(key, value));
+        if !wrong.is_empty() {
+            // Read back from the text, so numbers keep the digits they have above.
+            let mut new: serde_json::Value = serde_json::from_str(&text)?;
+            let default: serde_json::Value = serde_json::from_str(&serde_json::to_string(&Person::default())?)?;
+            for (key, value) in wrong {
+                if new.get(&key) == default.get(&key) {
+                    new[key.as_str()] = value;
+                }
+            }
+            text = serde_json::to_string_pretty(&new)?;
+        }
+    }
+    crate::persist::write_atomic(&path(), text + "\n")
 }
 
 /// Installs new settings; returns whether anything changed.
@@ -1216,9 +1289,9 @@ mod tests {
                 assert_eq!(n.zoom, 1.5, "{odd}");
             }
         }
-        // Not a struct, or a flag that is not a bool: the whole file is rejected (the app keeps what it had).
+        // Not a struct, or a flag that is not a bool: that setting alone is its default.
         for odd in ["null", "true", "\"off\"", r#"{"desktop":null}"#, r#"{"desktop":0}"#, r#"{"desktop":"false"}"#] {
-            assert!(parse_person(&format!(r#"{{"notifications":{odd}}}"#)).is_err(), "{odd}");
+            assert!(parse_person(&format!(r#"{{"notifications":{odd}}}"#)).unwrap().notifications.desktop, "{odd}");
         }
         // Unknown keys (and a key in another case) are ignored; the flag keeps its default or its value.
         assert!(parse_person(r#"{"notifications":{"Desktop":false}}"#).unwrap().notifications.desktop);
@@ -1340,7 +1413,7 @@ mod tests {
         assert_eq!((person.scrollback_lines, person.font_ligatures), (2_000, true));
         assert_eq!(parse_person("\u{feff}{}").unwrap(), Person::default());
         assert!(parse_person("\u{feff}").is_err(), "an empty file is still reported");
-        assert!(parse_person("{\"zoom\": 9}").is_err());
+        assert_eq!(parse_person("{\"zoom\": 9}").unwrap().zoom, 1.0);
     }
 
     #[test]
@@ -1402,6 +1475,87 @@ mod tests {
         let person: Person = serde_json::from_str("{}").unwrap();
         assert_eq!(person.scrollback_lines, SCROLLBACK_DEFAULT);
         assert!(!serde_json::to_string_pretty(&person).unwrap().contains("scrollback_lines"));
+    }
+
+    #[test]
+    fn each_wrong_value_costs_only_its_own_setting_alone_and_all_together() {
+        use serde_json::json;
+        let good = json!({"share_analytics": false, "token_saver": false, "ui_font": "Inter", "scrollback_lines": 2000});
+        let want = Person { share_analytics: false, token_saver: false, ui_font: Some("Inter".into()), scrollback_lines: 2_000, ..Person::default() };
+        // Also what must never read as more than the default: a consent, a mod allowed to run, the clipboard, the login start.
+        let wrong = [
+            ("zoom", json!("big")),
+            ("zoom", json!(0.49)),
+            ("zoom", json!(null)),
+            ("sounds", json!("off")),
+            ("notifications", json!({"desktop": "no"})),
+            ("core", json!(["C:\\Tools\\h0x-core.exe"])),
+            ("font", json!(5)),
+            ("font_size", json!("14")),
+            ("font_ligatures", json!("yes")),
+            ("clipboard_write", json!("true")),
+            ("check_updates", json!(0)),
+            ("start_at_login", json!("true")),
+            ("consent", json!({"version": TERMS_VERSION, "at": "now"})),
+            ("pane_scrollbars", json!(1)),
+            ("minimum_contrast", json!("high")),
+            ("option_as_alt", json!("both")),
+            ("appearance", json!("blue")),
+            ("theme", json!(7)),
+            ("colors", json!({"accent": 5})),
+            ("mods", json!({"evil": {"hash": "x", "allow": "yes"}})),
+        ];
+        let mut all = good.clone();
+        for (key, value) in wrong {
+            let mut one = good.clone();
+            one[key] = value.clone();
+            all[key] = value;
+            assert_eq!(parse_person(&one.to_string()).unwrap_or_else(|e| panic!("{one}: {e}")), want, "{one}");
+        }
+        assert_eq!(parse_person(&all.to_string()).unwrap(), want, "{all}");
+        // Sharing itself: a wrong value is the default, and alone it is never an agreement.
+        let odd = parse_person(r#"{"share_analytics":"no","zoom":"big"}"#).unwrap();
+        assert!(odd == Person::default() && !odd.consent_current());
+    }
+
+    #[test]
+    fn a_settings_file_that_is_not_an_object_or_writes_a_key_twice_is_refused() {
+        for text in ["[]", "[1.5]", "null", "true", "5", "\"zoom\"", "{not json", "{\"zoom\":1.5", "{} {}", "\u{feff}[]"] {
+            assert!(parse_person(text).is_err(), "{text:?}");
+        }
+        // Twice stays refused when a wrong value stands before it: sharing turned off must not come back on.
+        for text in [
+            r#"{"zoom":1.5,"zoom":1.25}"#,
+            r#"{"share_analytics":false,"share_analytics":true,"zoom":"big"}"#,
+            r#"{"zoom":"big","share_analytics":false,"share_analytics":true}"#,
+        ] {
+            assert!(parse_person(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_value_stays_in_the_file_until_its_setting_is_changed() {
+        if !in_own_theme_home("a_wrong_value_stays_in_the_file_until_its_setting_is_changed") {
+            return;
+        }
+        let saved = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path()).unwrap()).unwrap();
+        std::fs::write(path(), "\u{feff}{\r\n\"zoom\": \"big\",\r\n\"font_size\": \"huge\",\r\n\"share_analytics\": false\r\n}\r\n").unwrap();
+        let mut person = load_person().unwrap();
+        assert!(person.accept_terms(7));
+        write_person(&person).unwrap();
+        let v = saved();
+        assert!(v["zoom"] == "big" && v["font_size"] == "huge" && v["share_analytics"] == false, "{v}");
+        person = load_person().unwrap();
+        assert!(person.consent_current() && !person.share_analytics && person.zoom == 1.0);
+        // Changing one replaces its value only; the other follows when it is changed.
+        person.zoom = 1.25;
+        write_person(&person).unwrap();
+        let v = saved();
+        assert!(v["zoom"] == 1.25 && v["font_size"] == "huge", "{v}");
+        person.font_size = Some(16.0);
+        write_person(&person).unwrap();
+        assert_eq!(saved()["font_size"], 16.0);
+        assert_eq!(load_person().unwrap(), person);
     }
 
     #[test]
@@ -2397,6 +2551,36 @@ mod tests {
         let person: Person = serde_json::from_str(r#"{"theme":"voltage"}"#).unwrap();
         let s = Settings::compose(&person, &crate::layout::Look::default(), true);
         assert!(s.problems().iter().any(|p| p.contains("voltage")), "{:?}", s.problems());
+    }
+
+    #[test]
+    fn a_theme_name_with_a_path_in_it_is_an_unknown_theme() {
+        if !in_own_theme_home("a_theme_name_with_a_path_in_it_is_an_unknown_theme") {
+            return;
+        }
+        let home = crate::mods::app_dir();
+        let themes = home.join("themes");
+        std::fs::create_dir_all(themes.join("sub")).unwrap();
+        let text = THEMES.iter().find(|(n, _)| *n == "sodium").unwrap().1.replacen("\"#000000\"", "\"#010203\"", 1);
+        // Good theme files everywhere the names below could lead to.
+        for file in ["mine", "my theme.v2", "th\u{e9}me-\u{65e5}", ".dot", "a..b", "..", "sub/x", "../outside"] {
+            std::fs::write(themes.join(format!("{file}.json")), &text).unwrap();
+        }
+        for name in ["mine", "my theme.v2", "th\u{e9}me-\u{65e5}", ".dot"] {
+            assert_eq!(palette(name).unwrap_or_else(|e| panic!("{e}")).0.background, 0x010203, "{name}");
+        }
+        assert!(palette("sodium").is_ok() && palette(PRESETS[0]).is_ok());
+        let absolute = home.join("outside").to_str().unwrap().to_owned();
+        for name in [
+            absolute.as_str(), "../outside", r"..\outside", "sub/x", r"sub\x", "./mine", r".\mine", "mine/", "/mine", r"\mine", "sub/../mine", "a..b", "..",
+            "C:mine", r"C:\mine", r"\\server\share\mine", "mine:stream", ":", "/", r"\",
+        ] {
+            let err = palette(name).err().unwrap_or_else(|| panic!("{name}: loaded"));
+            assert!(err.starts_with(&format!("theme {name:?} is not one of ")), "{name}: {err}");
+        }
+        // The list of themes holds the names that load.
+        let listed: Vec<String> = self::themes().into_iter().map(|(n, _)| n).collect();
+        assert!(listed.iter().any(|n| n == "mine") && !listed.iter().any(|n| n.contains("..")), "{listed:?}");
     }
 
     #[test]
