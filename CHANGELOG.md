@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
+
 ## [0.1.54] - 2026-12-29
 
 A small update that makes updating reliable. Bundles h0x-core 0.1.31, like 0.1.53.
