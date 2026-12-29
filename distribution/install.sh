@@ -388,7 +388,8 @@ if [ -n "$uninstall" ]; then
     while :; do case $dir in ?*/) dir=${dir%/} ;; *) break ;; esac; done
     [ ! -L "$dir" ] || { why="it is a link"; return 1; }
     real=$(cd -P -- "$dir" && pwd -P) && mine=$(cd -P -- "$HOME" && pwd -P) || { why="it can't be read"; return 1; }
-    case $mine/ in "${real%/}"/*) why="it is your home folder or holds it"; return 1 ;; esac
+    r=${real%/}
+    case $mine/ in "$r"/*) why="it is your home folder or holds it"; return 1 ;; esac
   }
   found=
   for d; do

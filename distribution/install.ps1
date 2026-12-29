@@ -72,7 +72,7 @@ function Keep-Yours($folder, $app) {
         $foreign = @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction Stop | Where-Object {
             $ours = -not $_.PSIsContainer -and $_.LinkType -ne "SymbolicLink" -and
                 ($_.Name -in "h0x-ade.exe", "h0x-voice.exe", "h0x-ade.svg", "h0x-ade.ico", "h0x-ade-notify.png", "LICENSE", "THIRD-PARTY-NOTICES" -or
-                $_.Name -match '^unins\d{3}\.(exe|dat|msg)(\.tmp)?$' -or $_.Name -match '^is-[a-z0-9]{5}\.tmp$')
+                $_.Name -match '^unins\d{3}\.(exe|dat|msg)(\.tmp)?$' -or $_.Name -cmatch '^is-[0-9A-V]{5}\.tmp$')
             -not $ours -and $_.Name -notin "desktop.ini", "Thumbs.db", ".directory"
         })
         if (-not $foreign) { return $true }
@@ -459,6 +459,9 @@ if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue) -or -not (Test-Pat
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "h0x-ade-install-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
+    # A swap that stopped half way left the app only in .old: it goes back first.
+    if (-not (Test-Path -LiteralPath $dir) -and (Test-Path -LiteralPath "$dir.old\h0x-ade.exe")) { Rename-Item "$dir.old" $dir }
+
     $manifest = "$releases/latest/download/latest.json"
     Check $manifest
     curl.exe -fsSL --proto $proto --proto-redir $proto $manifest -o "$tmp\latest.json"
@@ -520,9 +523,21 @@ try {
     foreach ($folder in "$dir.old", $dir) {
         if (-not (Keep-Yours $folder $dir)) { Fail "a file that is not Hyper-0x ADE's could not be moved out of ${folder}: close what uses it and run this again. Nothing was replaced." }
     }
+    # The new app comes beside the old one first (the download may be on another
+    # drive), so the swap is two renames.
+    if ((Get-Item -LiteralPath "$dir.new" -Force -ErrorAction SilentlyContinue).LinkType -in "Junction", "SymbolicLink") { Fail "$dir.new is a link: remove it and run this again. Nothing was replaced." }
+    Remove-Item -Recurse -Force "$dir.new" -ErrorAction SilentlyContinue
+    Copy-Item -LiteralPath "$tmp\h0x-ade" -Destination "$dir.new" -Recurse
     Remove-Item -Recurse -Force "$dir.old" -ErrorAction SilentlyContinue
-    if (Test-Path $dir) { Rename-Item $dir "$dir.old" }
-    Move-Item "$tmp\h0x-ade" $dir
+    try {
+        if (Test-Path $dir) { Rename-Item $dir "$dir.old" }
+        Rename-Item "$dir.new" $dir
+    } catch {
+        $why = $_
+        if (-not (Test-Path -LiteralPath $dir) -and (Test-Path -LiteralPath "$dir.old")) { Rename-Item "$dir.old" $dir }
+        Remove-Item -Recurse -Force "$dir.new" -ErrorAction SilentlyContinue
+        Fail "could not put the new app in ${dir}, so the earlier one stays: $why"
+    }
     Remove-Item -Recurse -Force "$dir.old" -ErrorAction SilentlyContinue
 
     $exe = Join-Path $dir "h0x-ade.exe"

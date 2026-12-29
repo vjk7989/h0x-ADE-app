@@ -334,6 +334,11 @@ function curl.exe {
     Copy-Item -LiteralPath "TMP\$from" -Destination $out
     $global:LASTEXITCODE = 0
 }
+# The new app cannot move in.
+function Rename-Item($Path, $NewName) {
+    if ($env:H0X_TEST_STOP_SWAP -and $Path -like "*.new") { throw "injected move failure" }
+    Microsoft.PowerShell.Management\Rename-Item -LiteralPath $Path -NewName $NewName
+}
 '@.Replace("TMP", $tmp) + "`n" + [IO.File]::ReadAllText($installer))
     New-Item -ItemType Directory -Force "$tmp\temp" | Out-Null
     function Install {
@@ -355,6 +360,18 @@ function curl.exe {
     Assert (-not (Test-Path "$ade.your-files-2\desktop.ini")) "desktop.ini counts as yours"
     Assert ((Says "$ade.your-files-2")) "the place is not named"
     Assert ([IO.File]::ReadAllText("$ade.your-files\notes.txt") -eq "from before") "an earlier folder was used again"
+    foreach ($left in "both", "only .old") {
+        New-World "a reinstall whose new app cannot move in, there before: $left"
+        if ($left -eq "only .old") {
+            Remove-Item -LiteralPath "$ade.old" -Recurse -Force
+            Move-Item -LiteralPath $ade "$ade.old"
+        }
+        With-Env @{ H0X_TEST_STOP_SWAP = "1" } { Install }
+        Assert ($code -ne 0 -and (Says "the earlier one stays")) "exit code $code"
+        Assert ([IO.File]::ReadAllText("$ade\h0x-ade.svg") -eq "mine") "the earlier app is not back"
+        Assert (Test-Path "$ade\h0x-ade.exe") "it has no program"
+        Assert (-not (Test-Path "$ade.old") -and -not (Test-Path "$ade.new")) "a copy was left beside it"
+    }
     New-World "a reinstall with only Windows' own files makes no folder"
     Put "$ade\desktop.ini"
     Put "$ade\Thumbs.db"
@@ -388,12 +405,12 @@ function curl.exe {
         Assert ((Says $place[0])) "$($place[0]) is not named"
     }
     New-World "Setup's own files go, also what a killed Setup left; files that only start like them stay"
-    foreach ($name in "unins000.exe", "unins000.dat", "is-A1b2C.tmp", "uninspiring.dat", "is-notes.tmp.txt") { Put "$ade\$name" }
+    foreach ($name in "unins000.exe", "unins000.dat", "is-A1B2C.tmp", "uninspiring.dat", "is-notes.tmp", "is-notes.tmp.txt") { Put "$ade\$name" }
     Uninstall @("-Uninstall")
     Assert-Removed
     Assert (@(Your-Places).Count -eq 1) "$(Your-Places)"
     $names = (Get-ChildItem -LiteralPath (Your-Places)[0] -Force | ForEach-Object { $_.Name } | Sort-Object) -join ", "
-    Assert ($names -eq "is-notes.tmp.txt, uninspiring.dat") "your files are: $names"
+    Assert ($names -eq "is-notes.tmp, is-notes.tmp.txt, uninspiring.dat") "your files are: $names"
     foreach ($copy in $copies) {
         New-World "an uninstall stops when your file in $copy cannot move"
         Put "$copy\notes.txt"
