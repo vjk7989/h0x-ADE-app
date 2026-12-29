@@ -1411,7 +1411,7 @@ export default class Settings extends View {
       .child(this.row(t, "Bot", on ? "Running" : "Stopped", on
         ? this.remoteButton(t, "st-r-bot-stop", "Stop bot", () => this.coreJson(["kill", "h0x-bridge-telegram"]))
         : this.remoteButton(t, "st-r-bot-start", "Start bot", () => this.startBridge("h0x-bridge-telegram", this.startArgs("h0x-bridge-telegram", "h0x-bridge=telegram", ["bridge", "run"])))))
-      .child(div().pt(8).pb(14).child(this.button(t, "st-r-help", this.showHelp ? "Hide how to use" : "How to use", (_e, cx) => { this.showHelp = !this.showHelp; cx.notify(); })))
+      .child(h_flex().pt(8).pb(14).child(this.button(t, "st-r-help", this.showHelp ? "Hide how to use" : "How to use", (_e, cx) => { this.showHelp = !this.showHelp; cx.notify(); })))
       .when(this.showHelp, (el) => el.child(v_flex().w_full().py(8).gap(4)
         .children(commands.map(([name, what]) => h_flex().gap(10)
           .child(div().w(90).flex_none().text_size(12.5).font_semibold().text_color(t.foreground).child(name))
@@ -1882,7 +1882,7 @@ export default class Settings extends View {
           .child(v_flex().flex_1().min_w(0).gap(2)
             .child(div().id("st-prof-title").text_size(18).line_height("24px").font_semibold().text_color(t.foreground).child("You're using Hyper-0x ADE without an account"))
             .child(div().text_size(12.5).line_height("18px").text_color(t.muted).child("Your spaces, terminals and agents work as usual. Sign in to turn on the features below."))
-            .child(h_flex().gap(8).pt(12).items_center()
+            .child(h_flex().gap(8).pt(12).items_center().flex_wrap()
               .children(this.signingIn
                 ? [this.waitingLine(t)]
                 : [
@@ -1969,7 +1969,7 @@ export default class Settings extends View {
             .child(div().h(1).bg(t.border))
             .child(this.button(t, "st-info-docs", "Documentation", open("https://www.pavii.tech/products/dev-tools/docs/"), "book-open", "row", true))
             .child(div().h(1).bg(t.border))
-            .child(this.button(t, "st-info-feedback", "Send feedback", () => notify({ title: "The feedback forum is coming soon.", level: "info" }), "message-square", "row")))))
+            .child(this.button(t, "st-info-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "row")))))
       .child(h_flex().w_full().items_stretch()
         .child(cell("Partners", false, true,
           partner("Built by", "Team Pavii", "st-info-pavii", "https://pavii.tech", "pavii.tech", false),

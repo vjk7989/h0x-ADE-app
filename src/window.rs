@@ -1024,7 +1024,14 @@ impl AppWindow {
                         crate::events::found_via(answer);
                     }
                     self.person = p;
-                    let _ = std::fs::remove_file(file("settings.error"));
+                    let wrong = settings::wrong_values();
+                    if wrong.is_empty() {
+                        let _ = std::fs::remove_file(file("settings.error"));
+                    } else {
+                        let note = format!("settings.json: these values can't be used, so their defaults apply: {}", wrong.join(", "));
+                        tracing::warn!("{note}");
+                        let _ = std::fs::write(file("settings.error"), note + "\n");
+                    }
                 }
                 Err(e) => self.report("settings", &e),
             }
@@ -5689,10 +5696,14 @@ impl AppWindow {
         let label = self.update_ready.clone().or_else(|| success.then(|| format!("Updated to {}", env!("CARGO_PKG_VERSION"))))?;
         let dismissal = app_version.map(|v| format!("app:{v}")).unwrap_or_else(|| label.clone());
         if self.update_dismissed.as_ref() == Some(&dismissal) { return None; }
-        // What's new has its own button where the pill sits.
-        if self.overlays.iter().any(|o| hides_update_pill(&o.id)) { return None; }
+        // What's new has its own button where the pill sits, and other windows and dialogs keep theirs clear too.
+        // A bare window is a mod's own floating piece (the 98 layout's games), which may stay open for hours.
+        if self.overlays.iter().any(|o| hides_update_pill(&o.id) || o.kind == OverlayKind::Dialog || (o.kind == OverlayKind::Window && !o.bare)) { return None; }
+        // The Changes panel's commit bar is in the pill's corner: the pill sits above it.
+        let commit_bar = self.chrome.visible_blocks().iter().any(|n| matches!(n.content(), Some(Content::Mod { name, .. }) if name == "changes"));
         let pill = div()
             .flex_none()
+            .when(commit_bar, |pill| pill.mb(settings::z(80.0)))
             .h(settings::z(UPDATE_PILL_HEIGHT))
             .pl(settings::z(14.0))
             .pr(settings::z(6.0))

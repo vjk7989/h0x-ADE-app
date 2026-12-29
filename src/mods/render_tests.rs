@@ -2449,7 +2449,7 @@ fn the_earlier_info_sentence_is_gone_from_defaults_docs_and_the_app_source() {
 }
 
 #[gpui::test]
-fn settings_info_buttons_open_only_allowed_links_and_feedback_is_coming_soon(cx: &mut TestAppContext) {
+fn settings_info_buttons_open_only_allowed_links_and_feedback_opens_the_form(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let calls = Rc::new(RefCell::new(Calls::default()));
@@ -2477,7 +2477,9 @@ fn settings_info_buttons_open_only_allowed_links_and_feedback_is_coming_soon(cx:
     assert_eq!(links, [&json!("https://www.pavii.tech/products/dev-tools/docs/"); 2], "installation guide and documentation: {:?}", c.effects);
     assert!(links.iter().all(|l| l.as_str().is_some_and(allowed_link)), "{links:?}");
     let notes: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "notify").map(|(_, a)| &a[0]).collect();
-    assert_eq!(notes, [&json!({"title":"The feedback forum is coming soon.","level":"info"})], "feedback shows only the notice, never an error: {:?}", c.effects);
+    assert!(notes.is_empty(), "feedback opens the form, never an error: {:?}", c.effects);
+    let runs: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "run").map(|(_, a)| &a[0]).collect();
+    assert_eq!(runs, [&json!("app.feedback")], "{:?}", c.effects);
 }
 
 pub(super) fn info_account_tree(cx: &mut TestAppContext, staged: &Staged, account: Value, setup: Option<&str>) -> String {
@@ -3096,6 +3098,7 @@ fn settings_remote_how_to_use_row_is_spaced_from_its_heading(cx: &mut TestAppCon
         let indent = |l: &str| l.len() - l.trim_start().len();
         let parent = lines[..at].iter().rev().find(|&&l| indent(l) < indent(lines[at])).unwrap_or_else(|| panic!("{setup:?}: no parent: {tree}"));
         assert!(parent.contains(".pt[Number(8.0)]") && parent.contains(".pb[Number(14.0)]"), "{setup:?}: {parent}");
+        assert!(parent.trim_start().starts_with("h_flex"), "in a row it keeps its own width: {setup:?}: {parent}");
     }
 }
 
@@ -15321,6 +15324,8 @@ fn settings_profile_activity_shows_the_summary_the_legend_and_a_tooltip_on_hover
     for (i, text) in [format!("{} min", grouped(cells * 42)), "longest streak".to_owned(), format!("{cells} days")].iter().enumerate() {
         assert!(tree.contains(text.as_str()), "{i} {text:?}: {tree}");
     }
+    let scroll = tree.lines().find(|l| l.contains("\"st-prof-activity-scroll\"")).unwrap_or_else(|| panic!("{tree}"));
+    assert!(scroll.contains("overflow_x"), "a narrow page scrolls the cells: {scroll}");
     let elements = activity_graph_elements(&tree);
     assert!(elements <= 80, "the graph is {elements} elements: {tree}");
     for text in ["st-prof-activity-summary", "st-prof-activity-legend-0", "st-prof-activity-legend-4", "less", "more"] {

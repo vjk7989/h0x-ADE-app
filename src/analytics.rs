@@ -6,7 +6,7 @@
 //! Usage events are kept only while `share_analytics` is on and the current terms are agreed
 //! (what is queued is still sent when the switch goes off), and nothing that happened while they
 //! were not is made into an event later (`analytics/sharing.json` keeps since when they have been);
-//! failure reports always go. Every event is scrubbed of paths and long text first.
+//! failure reports always go, as PostHog `$exception` events. Every event is scrubbed of paths and long text first.
 
 use serde_json::{Value, json};
 mod crash;
@@ -322,11 +322,64 @@ fn scrub_text_max(s: &str, home: &str, max: usize) -> String {
     line.chars().take(max).collect()
 }
 
+/// `word`, cut at the `?` when it holds a link.
+fn without_query(word: &str) -> &str {
+    if word.contains("://") { word.split('?').next().unwrap_or(word) } else { word }
+}
+
 /// `s` as one scrubbed line of at most `max` characters, for text shown on this machine.
 pub(crate) fn one_line(s: &str, max: usize) -> String {
     // A link's query can carry a signature or token: cut each link at its `?`.
-    let s = s.split_whitespace().map(|w| if w.contains("://") { w.split('?').next().unwrap_or(w) } else { w }).collect::<Vec<_>>().join(" ");
+    let s = s.split_whitespace().map(without_query).collect::<Vec<_>>().join(" ");
     scrub_text_max(&s, &crate::mods::home().to_string_lossy(), max)
+}
+
+/// The text of a failure report: `scrub_text` that also removes e-mail addresses, the private
+/// parts of links, and the user's name (the home folder's, 3 characters or more).
+fn scrub_failure(s: &str, home: &str) -> String {
+    let text = scrub_text_max(s, home, usize::MAX);
+    let mut line = text.split(' ').map(without_address).collect::<Vec<_>>().join(" ");
+    let name = home.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or_default();
+    let length = name.chars().count();
+    if length >= 3 {
+        let part_of_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut out = String::new();
+        let mut skip = 0;
+        for (i, c) in line.char_indices() {
+            if i < skip {
+                continue;
+            }
+            let end = line[i..].char_indices().nth(length).map_or(line.len(), |(n, _)| i + n);
+            let found = line[i..end].chars().flat_map(char::to_lowercase).eq(name.chars().flat_map(char::to_lowercase))
+                && !line[..i].ends_with(part_of_word)
+                && !line[end..].starts_with(part_of_word)
+                // Not inside our own marks, so a second scrub changes nothing.
+                && !(line[..i].ends_with('[') && line[end..].starts_with(']') && matches!(&line[i..end], "user" | "email" | "path"));
+            if found {
+                out.push_str("[user]");
+                skip = end;
+            } else {
+                out.push(c);
+            }
+        }
+        line = out;
+    }
+    line.chars().take(STRING_MAX).collect()
+}
+
+/// `word` with its link cut at the `?`; with an `@` in it only the link's `scheme://host`, or `[email]`.
+fn without_address(word: &str) -> String {
+    if !word.contains('@') {
+        return without_query(word).into();
+    }
+    if let Some((before, after)) = word.split_once("://") {
+        let scheme = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c))).next().unwrap_or_default();
+        let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = host.split(|c: char| !(c.is_alphanumeric() || ".-_:[]%".contains(c))).next().unwrap_or_default();
+        return format!("{scheme}://{}", host.trim_end_matches([':', '.']));
+    }
+    if word.trim_matches('@').contains('@') { "[email]".into() } else { word.into() }
 }
 
 fn scrub_text(s: &str, home: &str) -> String {
@@ -528,6 +581,7 @@ impl Analytics {
                 .filter_map(|p| std::fs::read_to_string(p).ok())
                 .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
                 .filter(Value::is_object)
+                .map(crash::exception)
                 .collect();
             if !events.is_empty() && !deliver(send, &url, &body(&events)) {
                 return;
@@ -823,17 +877,8 @@ mod tests {
         a.record(true, "bad", json!({}));
         assert_eq!(sent_batches(&a, false).len(), 1);
         let sent = sent_batches(&a, true);
-        let names: Vec<_> = sent
-            .iter()
-            .flat_map(|s| {
-                s["body"]["batch"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|e| e["event"].as_str().unwrap().to_string())
-            })
-            .collect();
-        assert_eq!(names, ["failure_bad", "one"]);
+        let names: Vec<_> = sent.iter().flat_map(event_names).collect();
+        assert_eq!(names, ["bad", "one"]);
         assert!(sent_batches(&a, true).is_empty());
     }
 
@@ -843,7 +888,7 @@ mod tests {
         make(&dir, Some("t")).record(true, "crash", json!({ "where": "pty" }));
         assert_eq!(std::fs::read_dir(dir.join("reports")).unwrap().count(), 1);
         let sent = sent_batches(&make(&dir, Some("t")), true);
-        assert_eq!(sent[0]["body"]["batch"][0]["event"], "failure_crash");
+        assert_eq!(event_names(&sent[0]), ["crash"]);
         assert_eq!(std::fs::read_dir(dir.join("reports")).unwrap().count(), 0);
     }
 
@@ -1147,12 +1192,16 @@ mod tests {
         assert!(post("http://example.test/batch/", "{}").is_err());
     }
 
+    /// The name of each event; for a sent failure report (`$exception`), its type.
     fn event_names(batch: &Value) -> Vec<String> {
         batch["body"]["batch"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|e| e["event"].as_str().unwrap().to_string())
+            .map(|e| match e["event"].as_str().unwrap() {
+                "$exception" => e["properties"]["$exception_list"][0]["type"].as_str().unwrap().to_string(),
+                name => name.to_string(),
+            })
             .collect()
     }
 
@@ -1174,7 +1223,7 @@ mod tests {
             names[..2]
                 .iter()
                 .flatten()
-                .all(|n| n.starts_with("failure_r"))
+                .all(|n| n.starts_with('r'))
         );
         assert!(names[2..].iter().flatten().all(|n| n.starts_with('u')));
         assert_eq!(
@@ -1327,6 +1376,110 @@ mod tests {
         assert_eq!(std::fs::read_to_string(a.queue()).unwrap().lines().count(), 1);
     }
 
+    /// `props` without what the `$exception` form adds: what the report itself held.
+    fn own_props(props: &Value) -> Value {
+        let mut own = props.clone();
+        own.as_object_mut().unwrap().retain(|k, _| !k.starts_with("$exception"));
+        own
+    }
+
+    #[test]
+    fn a_crash_left_by_the_previous_version_goes_out_once_as_an_exception_after_a_failed_try() {
+        let dir = home_dir("oldcrash");
+        let a = make(&dir, Some("t"));
+        std::fs::create_dir_all(a.reports()).unwrap();
+        // As version 0.1 wrote it.
+        let props = json!({
+            "message": "called `Option::unwrap()` on a `None` value", "location": "update.rs:726",
+            "backtrace": ["h0x_ade::update::swap", "h0x_ade::main"], "thread": "main", "uptime_seconds": 3,
+            "device": { "os": "windows", "cpu_cores": 8 }, "app_version": "0.1.0", "os": "windows", "arch": "x86_64"
+        });
+        let old = json!({ "event": "failure_crash", "distinct_id": "d1", "timestamp": "2026-01-02T03:04:05.000Z", "properties": props });
+        let file = a.reports().join("1-2-crash.json");
+        std::fs::write(&file, old.to_string()).unwrap();
+        let failed = sent_batches(&a, false);
+        assert!(file.exists(), "kept for the next try");
+        let sent = sent_batches(&a, true);
+        assert_eq!(sent, failed, "the second try sends the same");
+        assert!(!file.exists() && sent_batches(&a, true).is_empty(), "nothing twice");
+
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["url"], "https://example.test/batch/");
+        let batch = sent[0]["body"]["batch"].as_array().unwrap();
+        assert_eq!(batch.len(), 1);
+        let e = &batch[0];
+        assert_eq!(e["event"], "$exception");
+        assert_eq!((&e["distinct_id"], &e["timestamp"]), (&old["distinct_id"], &old["timestamp"]));
+        assert_eq!(own_props(&e["properties"]), props);
+        assert_eq!(e["properties"]["$exception_level"], "error");
+        assert_eq!(e["properties"]["$exception_fingerprint"].as_str().unwrap().len(), 64);
+        let frame = |function: &str| json!({ "platform": "custom", "lang": "rust", "function": function, "in_app": true, "resolved": true });
+        let mut place = frame("panic");
+        place["filename"] = "update.rs".into();
+        place["lineno"] = 726.into();
+        assert_eq!(
+            e["properties"]["$exception_list"],
+            json!([{
+                "type": "crash", "value": "called `Option::unwrap()` on a `None` value",
+                "mechanism": { "handled": false, "synthetic": false },
+                "stacktrace": { "type": "raw", "frames": [frame("h0x_ade::main"), frame("h0x_ade::update::swap"), place] }
+            }])
+        );
+    }
+
+    #[test]
+    fn a_failure_goes_out_as_a_handled_exception_with_its_scrubbed_properties_and_no_stack() {
+        let dir = home_dir("handled");
+        let a = make(&dir, Some("t"));
+        let home = crate::mods::home();
+        let error = format!("cannot open {} or /home/someone/x y", home.join("a.txt").display());
+        a.record(true, "update_failed", json!({ "step": "swap", "error": error, "device": { "cpu_cores": 8 } }));
+        let file = std::fs::read_dir(a.reports()).unwrap().next().unwrap().unwrap().path();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let sent = sent_batches(&a, true);
+        let e = &sent[0]["body"]["batch"][0];
+        assert_eq!(e["event"], "$exception");
+        assert_eq!(own_props(&e["properties"]), saved["properties"]);
+        let scrubbed = saved["properties"]["error"].as_str().unwrap();
+        assert!(scrubbed.ends_with("or [path] y") && !scrubbed.contains(&*home.to_string_lossy()), "{scrubbed}");
+        assert_eq!(
+            e["properties"]["$exception_list"],
+            json!([{ "type": "update_failed", "value": scrubbed, "mechanism": { "handled": true, "synthetic": false } }])
+        );
+    }
+
+    #[test]
+    fn damaged_reports_do_not_hold_back_the_others() {
+        let dir = home_dir("damagedmix");
+        let a = make(&dir, Some("t"));
+        std::fs::create_dir_all(a.reports()).unwrap();
+        for (name, text) in [("1", "{ not json"), ("2", ""), ("4", "null"), ("6", "[1]")] {
+            std::fs::write(a.reports().join(format!("{name}.json")), text).unwrap();
+        }
+        std::fs::write(a.reports().join("7.json"), [0xff, 0xfe]).unwrap();
+        for (name, kind) in [("3", "one"), ("5", "two"), ("8", "three")] {
+            let event = json!({ "event": format!("failure_{kind}"), "properties": { "step": "s", "error": "e" } });
+            std::fs::write(a.reports().join(format!("{name}.json")), event.to_string()).unwrap();
+        }
+        let sent = sent_batches(&a, true);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(event_names(&sent[0]), ["one", "two", "three"]);
+        assert_eq!(std::fs::read_dir(a.reports()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_report_without_properties_is_never_sent_under_the_old_name() {
+        let dir = home_dir("noprops");
+        let a = make(&dir, Some("t"));
+        std::fs::create_dir_all(a.reports()).unwrap();
+        std::fs::write(a.reports().join("1.json"), r#"{"event":"failure_crash"}"#).unwrap();
+        std::fs::write(a.reports().join("2.json"), r#"{"event":"failure_crash","properties":null}"#).unwrap();
+        a.record(true, "good", json!({}));
+        let names: Vec<String> = sent_batches(&a, true).iter().flat_map(event_names).collect();
+        assert!(names.iter().all(|n| !n.starts_with("failure_")), "{names:?}");
+        assert!(names.contains(&"good".to_string()));
+    }
+
     #[test]
     fn a_report_that_is_not_an_object_is_deleted_not_sent() {
         let dir = home_dir("notobject");
@@ -1405,6 +1558,172 @@ mod tests {
         let wide = "\u{1F600}".repeat(2001);
         let v = scrub(json!({ "$ai_input": [{ "content": wide }] }), "");
         assert_eq!(v["$ai_input"][0]["content"], "\u{1F600}".repeat(2000));
+    }
+
+    #[test]
+    fn a_failure_text_loses_email_addresses_and_the_private_parts_of_links() {
+        for (text, want) in [
+            // The whole word goes: quotes, brackets, several in a word, the end of a sentence.
+            ("ann@example.test", "[email]"),
+            ("mail \"ann@example.test\" bounced", "mail [email] bounced"),
+            ("('ann@example.test'), gone", "[email] gone"),
+            ("<ann.lee+x@mail.example.test> [ann@example.test] {ann@example.test}", "[email] [email] [email]"),
+            ("to=ann@example.test,bob@example.test: refused", "[email] refused"),
+            ("sent to ann@example.test.", "sent to [email]"),
+            ("mailto:ann@example.test", "[email]"),
+            ("jörg.müller@bücher.example ok", "[email] ok"),
+            ("git@github.com:owner/repo refused", "[email] refused"),
+            // A link with an `@`: only the scheme and the host stay.
+            ("https://ann:pw@h.test/a/b?sig=S3CRET: (22) 403", "https://h.test (22) 403"),
+            ("https://ann@h.test:8443", "https://h.test:8443"),
+            ("https://ann@example.test@h.test/x", "https://h.test"),
+            ("ssh://ann@h.test/r.git", "ssh://h.test"),
+            ("(url=https://ann:pw@[::1]:22/x)", "https://[::1]:22"),
+            ("https://é:ü@hö.test/ü?é=ü", "https://hö.test"),
+            // A link without one keeps its path and loses the query.
+            ("https://h.test/a/b.zip: (22) 404", "https://h.test/a/b.zip: (22) 404"),
+            ("https://h.test:8443/a/b#c", "https://h.test:8443/a/b#c"),
+            ("https://h.test/a/b.zip?sig=S3CRET: (22) 403", "https://h.test/a/b.zip (22) 403"),
+            ("https://h.test?token=S3CRET", "https://h.test"),
+            // Not an address, not a link: all of it stays.
+            ("", ""),
+            ("@ a@ @scope/pkg why? ://", "@ a@ @scope/pkg why? ://"),
+            ("h0x_ade::update::swap in update.rs: denied (os error 5)", "h0x_ade::update::swap in update.rs: denied (os error 5)"),
+        ] {
+            assert_eq!(scrub_failure(text, ""), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_email_address_before_any_punctuation_is_removed() {
+        for text in ["who is ann@example.test?", "no ann@example.test!", "no `ann@example.test` here", "no “ann@example.test” here"] {
+            let out = scrub_failure(text, "");
+            assert!(!out.contains("ann") && !out.contains("example.test"), "{out}");
+        }
+    }
+
+    #[test]
+    fn an_email_address_inside_a_link_is_removed() {
+        for text in ["https://h.test/u/ann@example.test/x failed", "https://h.test/#ann@example.test failed", "https://h.test/x,https://ann:pw@b.test/ failed"] {
+            let out = scrub_failure(text, "");
+            assert!(!out.contains("ann") && out.contains("h.test") && out.ends_with(" failed"), "{out}");
+        }
+    }
+
+    #[test]
+    fn the_user_of_a_remote_machine_is_removed() {
+        for text in ["scp ann@mac-mini:/tmp/x refused", "scp ann@192.168.0.108:~/x refused", "ssh ann@[::1]:22 refused", "ssh: ann@build: refused"] {
+            let out = scrub_failure(text, "/home/someone");
+            assert!(!out.contains("ann") && out.ends_with("refused"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_failure_text_loses_the_users_name_only_as_a_whole_word() {
+        let windows = "C:\\Users\\Jörg Müller";
+        for (text, home, want) in [
+            ("user alice is away", "/home/alice", "user [user] is away"),
+            ("ALICE and Alice", "C:\\Users\\alice", "[user] and [user]"),
+            ("(alice), alice's h0x-alice-1 alice.", "/home/alice/", "([user]), [user]'s h0x-[user]-1 [user]."),
+            ("malice alices alice2 alice_x élalice alice", "/home/alice", "malice alices alice2 alice_x élalice [user]"),
+            // Under 3 characters a name is too common to look for.
+            ("bo is not bob", "/Users/bo", "bo is not bob"),
+            ("bob is not bo", "/Users/bob", "[user] is not bo"),
+            // A name that is a normal word leaves the words around it alone.
+            ("core_bin: score of cores, core failed (os error 5)", "/home/core", "core_bin: score of cores, [user] failed (os error 5)"),
+            ("updated update_failed update", "C:\\Users\\update", "updated update_failed [user]"),
+            ("jörg: jörgen", "C:\\Users\\jörg", "[user]: jörgen"),
+            ("日本語 日本語版", "/home/日本語", "[user] 日本語版"),
+            ("Jörg Müller lost C:\\Users\\Jörg Müller\\a.txt", windows, "[user] lost ~\\a.txt"),
+            // Service and unknown homes.
+            ("root lost /root/a.txt", "/root", "[user] lost ~/a.txt"),
+            ("alice lost a.txt", "/", "alice lost a.txt"),
+            ("alice lost a.txt", "", "alice lost a.txt"),
+        ] {
+            assert_eq!(scrub_failure(text, home), want, "{text} | {home}");
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_user_name_is_removed_in_any_case() {
+        let out = scrub_failure("user JÖRG is away", "C:\\Users\\Jörg");
+        assert_eq!(out, "user [user] is away");
+    }
+
+    #[test]
+    fn scrubbing_a_failure_text_never_splits_a_character_and_cuts_last() {
+        let texts = ["é", "éalice", "aliceé", "İalice alice😀", "😀@é.日本", "é://é@é?é", "@é.é", "\u{301}alice\u{301}", "ann@example.testé", "K alice"];
+        for home in ["", "/", "/home/alice", "/home/éé", "/home/ééé", "C:\\Users\\😀😀😀", "/home/İalice"] {
+            for one in texts {
+                for other in texts {
+                    let once = scrub_failure(&format!("{one}{other} {one}"), home);
+                    assert_eq!(scrub_failure(&once, home), once, "a second scrub changes nothing: {one}{other} | {home}");
+                }
+            }
+        }
+        // The limit falls inside the address and the name of the raw text: no piece of them is left.
+        let out = scrub_failure(&format!("{} ann@example.test alice", "é".repeat(490)), "/home/alice");
+        assert_eq!(out, format!("{} [email] [", "é".repeat(490)));
+        assert_eq!(out.chars().count(), STRING_MAX);
+    }
+
+    #[test]
+    fn a_reported_failure_is_saved_without_address_link_secret_home_or_user_name() {
+        let _gate = Gate::hold();
+        let a = global();
+        let home = crate::mods::home();
+        let name = home.file_name().map(|n| n.to_string_lossy().to_ascii_uppercase()).unwrap_or_default();
+        let who = if name.chars().count() >= 3 { "[user]" } else { name.as_str() };
+        let text = format!("<ann@example.test> https://ann:pw@h.test/x?sig=S3CRET {} {name}: os error 5", home.join("a.txt").display());
+        crash::report("scrubbed_report", "swap", &text);
+        let saved = std::fs::read_dir(a.reports())
+            .unwrap()
+            .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+            .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+            .find(|e| e["event"] == "failure_scrubbed_report")
+            .unwrap();
+        let want = format!("[email] https://h.test ~{}a.txt {who}: os error 5", std::path::MAIN_SEPARATOR);
+        assert_eq!(saved["properties"]["error"], want);
+        assert_eq!(crash::exception(saved)["properties"]["$exception_list"][0]["value"], want);
+    }
+
+    #[test]
+    fn scrubbing_a_failure_text_twice_equals_scrubbing_it_once() {
+        let text = "user Email path <ann@example.test> https://ann:pw@h.test/x?s=1 https://h.test/User/b?s=1 ssh ann@mac:/x \
+            /home/user/a.txt C:\\Users\\Email\\b.txt /opt/x/y (os error 5)";
+        for home in ["", "/", "/root", "/home/user", "C:\\Users\\Email", "/Users/path", "/home/ann"] {
+            let once = scrub_failure(text, home);
+            assert_eq!(scrub_failure(&once, home), once, "{home}");
+            assert!(!once.contains("ann") && !once.contains("s=1") && once.ends_with("(os error 5)"), "{once}");
+        }
+    }
+
+    #[test]
+    fn reports_saved_by_the_previous_version_go_out_clean() {
+        let dir = home_dir("oldunclean");
+        let a = make(&dir, Some("t"));
+        std::fs::create_dir_all(a.reports()).unwrap();
+        let home = crate::mods::home();
+        let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let who = if name.chars().count() >= 3 { "[user]" } else { name.as_str() };
+        // The previous version removed the home folder and paths only.
+        let text = format!("{name}: <ann@example.test> https://ann:pw@h.test/x?sig=S3CRET ssh ann@mac:/x https://h.test/b?sig=S3CRET (os error 5)");
+        let want = format!("{who}: [email] https://h.test ssh [email] https://h.test/b (os error 5)");
+        let crash = json!({ "event": "failure_crash", "properties": { "message": text, "location": "zz.rs:7", "backtrace": ["h0x_ade::zz::yy", "ann@example.test"] } });
+        let failure = json!({ "event": "failure_update_failed", "properties": { "step": "swap", "error": text } });
+        std::fs::write(a.reports().join("1.json"), crash.to_string()).unwrap();
+        std::fs::write(a.reports().join("2.json"), failure.to_string()).unwrap();
+        let sent = sent_batches(&a, true);
+        let batch = sent[0]["body"]["batch"].as_array().unwrap();
+        assert_eq!(batch.len(), 2);
+        for (event, key) in batch.iter().zip(["message", "error"]) {
+            assert_eq!(event["properties"][key], want);
+            assert_eq!(event["properties"]["$exception_list"][0]["value"], want);
+        }
+        assert_eq!(batch[0]["properties"]["location"], "zz.rs:7");
+        assert_eq!(batch[0]["properties"]["backtrace"], json!(["h0x_ade::zz::yy", "[email]"]));
+        let all = sent[0].to_string();
+        assert!(!all.contains("ann@") && !all.contains("ann:") && !all.contains("S3CRET"), "{all}");
     }
 
     #[test]

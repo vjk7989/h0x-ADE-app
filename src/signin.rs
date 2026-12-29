@@ -118,6 +118,8 @@ pub struct SignIn {
     skip_focus: FocusHandle,
     /// The consent checkbox's focus: Space and Enter tick it.
     consent_focus: FocusHandle,
+    /// settings.json's path when it can't be used at all: said on the screen, as agreeing can't be saved.
+    damaged: Option<String>,
     /// Whether the checkbox is shown: the stored agreement is not to the current terms.
     ask: bool,
     /// The checkbox is ticked.
@@ -191,7 +193,9 @@ fn theme_settings(person: &crate::settings::Person, system_dark: bool) -> crate:
 
 pub fn open(core: Arc<crate::core_link::Core>, requests: async_channel::Receiver<Request>, cx: &mut App) {
     // This screen opens before the main window loads settings and themes: until then the colors are the built-in graphite.
-    let person = crate::settings::load_person().unwrap_or_default();
+    let loaded = crate::settings::load_person();
+    let damaged = loaded.is_err().then(|| crate::settings::path().display().to_string());
+    let person = loaded.unwrap_or_default();
     let system_dark = matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
     crate::settings::set(theme_settings(&person, system_dark));
     let visible = cx.primary_display().map(|d| (f32::from(d.visible_bounds().size.width), f32::from(d.visible_bounds().size.height)));
@@ -215,6 +219,7 @@ pub fn open(core: Arc<crate::core_link::Core>, requests: async_channel::Receiver
             primary_focus,
             skip_focus,
             consent_focus,
+            damaged,
             ask,
             agreed: false,
             only,
@@ -1271,7 +1276,12 @@ impl Render for SignIn {
                 sep.into_iter().chain(std::iter::once(item.into_any_element()))
             },
         ));
-        let footer = div().absolute().bottom(px(0.0)).left(px(0.0)).right(px(0.0)).h(px(36.0)).flex().items_center().justify_center().child(hint_line);
+        // A damaged settings.json takes the key hints' place.
+        let below = match &self.damaged {
+            Some(path) => div().id("signin-damaged").min_w(px(0.0)).px(px(16.0)).text_size(px(11.5)).line_height(px(16.0)).text_color(c("blocked")).child(format!("settings.json is damaged, so your answer can't be saved. Fix or delete it: {path}")).into_any_element(),
+            None => hint_line.into_any_element(),
+        };
+        let footer = div().absolute().bottom(px(0.0)).left(px(0.0)).right(px(0.0)).h(px(36.0)).flex().items_center().justify_center().child(below);
 
         let animating = rain_runs(cx.reduce_motion(), window.is_window_active());
         let frame = shown_frame(self.frame, animating);
@@ -2030,6 +2040,7 @@ mod tests {
                 primary_focus,
                 skip_focus: cx.focus_handle().tab_stop(true),
                 consent_focus: cx.focus_handle().tab_stop(true),
+                damaged: None,
                 ask: true,
                 agreed: false,
                 only: false,
@@ -2374,7 +2385,7 @@ mod tests {
             (format!(r#"{{"consent":{{"version":"{v}"}}}}"#), "malformed: no time"),
             (format!(r#"{{"consent":{{"version":"{v}","at":-1}}}}"#), "malformed: a negative time"),
             (r#"{"consent":null}"#.to_string(), "null"),
-            (format!(r#"{{"consent":{{"version":"{v}","at":1}},"zoom":99}}"#), "settings.json that does not load (zoom out of range)"),
+            (format!(r#"{{"consent":{{"version":"alpha-0","at":1}},"zoom":99}}"#), "an older version beside a wrong value"),
             ("{not json".to_string(), "settings.json that is not JSON"),
             (String::new(), "an empty settings.json"),
         ] {
@@ -2448,6 +2459,7 @@ mod tests {
                 primary_focus,
                 skip_focus: cx.focus_handle().tab_stop(true),
                 consent_focus: cx.focus_handle().tab_stop(true),
+                damaged: None,
                 ask: true,
                 agreed: false,
                 only: true,
@@ -2568,6 +2580,7 @@ mod tests {
                 primary_focus,
                 skip_focus: cx.focus_handle().tab_stop(true),
                 consent_focus: cx.focus_handle().tab_stop(true),
+                damaged: None,
                 ask,
                 agreed: false,
                 only: false,
@@ -2706,6 +2719,45 @@ mod tests {
         assert!(crate::auth::screen_needed(), "the skip is not remembered");
         click(cx, boxes[0]);
         assert!(view.read_with(cx, |v, _| v.agreed && !super::blocked(v.ask, v.agreed)), "the box unlocks Sign in and Skip");
+    }
+
+    #[test]
+    fn agreeing_is_saved_beside_a_wrong_value_and_a_damaged_file_is_named_and_kept() {
+        in_own_process("agree_with_odd_settings");
+    }
+
+    /// The screen `open` shows, and what agreeing on it does to settings.json.
+    #[gpui::test]
+    fn agree_with_odd_settings(cx: &mut gpui::TestAppContext) {
+        use crate::settings::{load_person, path};
+        if !running_alone("agree_with_odd_settings") {
+            return;
+        }
+        std::fs::create_dir_all(crate::mods::app_dir()).unwrap();
+        for (text, damaged) in [("\u{feff}{\"zoom\":\"big\",\"share_analytics\":false}", false), ("{not json", true), ("", true)] {
+            std::fs::write(path(), text).unwrap();
+            let (_keep, requests) = async_channel::unbounded::<crate::mods::Request>();
+            cx.update(|app| super::open(crate::core_link::offline(), requests, app));
+            let handle = cx.windows().into_iter().find_map(|w| w.downcast::<super::SignIn>()).expect("the sign-in window");
+            cx.run_until_parked();
+            handle
+                .update(cx, |v, window, _| {
+                    assert!(v.ask, "{text:?}: the terms are asked");
+                    assert_eq!(v.damaged, damaged.then(|| path().display().to_string()), "{text:?}");
+                    v.record_consent();
+                    window.remove_window();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let after = std::fs::read_to_string(path()).unwrap();
+            if damaged {
+                assert_eq!(after, text, "a damaged file is left as it is");
+                continue;
+            }
+            let person = load_person().unwrap();
+            assert!(person.consent_current() && !person.share_analytics, "the agreement is saved: {after}");
+            assert!(after.contains("\"big\""), "the wrong value stays: {after}");
+        }
     }
 
     /// WCAG contrast of two opaque colors.

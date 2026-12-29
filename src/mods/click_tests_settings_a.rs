@@ -992,11 +992,11 @@ fn settings_info_links_open_their_pages_and_say_nothing_when_they_open(cx: &mut 
 }
 
 #[gpui::test]
-fn settings_info_send_feedback_says_the_forum_is_coming_soon(cx: &mut TestAppContext) {
+fn settings_info_send_feedback_closes_settings_then_opens_the_feedback_form(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let (_, calls) = Page::settings("info").press(cx, &staged, &["st-info-feedback"]);
-    assert_eq!(actions(&calls), [("notify".to_owned(), json!([{"title":"The feedback forum is coming soon.","level":"info"}]))]);
+    assert_eq!(actions(&calls), [("closeOverlay".to_owned(), json!(["o1"])), ("run".to_owned(), json!(["app.feedback"]))]);
 }
 
 #[gpui::test]

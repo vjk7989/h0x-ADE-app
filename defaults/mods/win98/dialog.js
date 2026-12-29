@@ -86,9 +86,11 @@ export default class Dialog {
     if (mode === "boot") {
       this.stage = 1;
       sfx("startup");
+      const booting = shared("layout");
       cx.timer.after(3400, () => {
         this.close();
-        if (shared("win98.welcome") !== "off") openDialog("welcome", {});
+        // Also compared here: the layout may have changed since main.js last looked.
+        if (shared("layout") === booting && shared("win98.welcome") !== "off") openDialog("welcome", {});
       });
     } else if (mode === "shutdown") {
       sfx("shutdown");
