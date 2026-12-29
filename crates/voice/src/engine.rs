@@ -311,6 +311,11 @@ impl Session {
 
     /// The recording's text waits for this model.
     pub fn load(&mut self, path: String) {
+        // The file's name, from a Windows or a Unix path.
+        let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+        self.phrases.faint = ["moonshine-", "cohere-transcribe-"]
+            .iter()
+            .any(|family| name.starts_with(family));
         self.model = Some(path);
     }
 
@@ -810,6 +815,49 @@ mod tests {
         s.load("model".into());
         s.job();
         assert_eq!(s.done(Err("broken".into())), Err("broken".into()));
+    }
+
+    #[test]
+    fn the_models_file_name_decides_whether_very_quiet_speech_is_heard() {
+        // The phrases of 1 s of very quiet speech in a silent room.
+        let phrases = |path: Option<&str>| {
+            let mut s = Session::new();
+            if let Some(path) = path {
+                s.load(path.into());
+            }
+            s.push(&[0.00003; 1600 * 10]);
+            s.push(&[0.001; 1600 * 10]);
+            s.stop();
+            s.pending.len()
+        };
+        for path in [
+            "moonshine-streaming-tiny-Q8_0.gguf",
+            "/home/me/voice/models/moonshine-streaming-small-Q8_0.gguf",
+            r"C:\Users\Zoë 语音\voice\models\cohere-transcribe-2.0-nano-Q8_0.gguf",
+            r"C:\Users\me/voice/models\moonshine-streaming-medium-Q8_0.gguf",
+            r"\\server\share\whisper-old/cohere-transcribe-2.0-nano-Q8_0.gguf",
+        ] {
+            assert_eq!(phrases(Some(path)), 1, "{path}");
+        }
+        assert_eq!(phrases(None), 0, "no model");
+        for path in [
+            "/home/me/voice/models/whisper-base-Q8_0.gguf",
+            r"C:\voice\models\parakeet-tdt-0.6b-v3-Q8_0.gguf",
+            // The prefix only in a folder's name, or not at the start.
+            "/models/moonshine-tiny/whisper-base-Q8_0.gguf",
+            r"C:\cohere-transcribe-2\parakeet.gguf",
+            r"C:\models\moonshine-tiny\",
+            "/models/my-moonshine-tiny.gguf",
+            // Odd names.
+            "",
+            "/",
+            r"\",
+            "moonshine",
+            "cohere-transcribe",
+            "语音.gguf",
+        ] {
+            assert_eq!(phrases(Some(path)), 0, "{path:?}");
+        }
     }
 
     /// Three phrases of 3 s and more, each ended by a pause.
