@@ -175,6 +175,7 @@ fn main() {
 
     update::leave_install_folder();
     update::restore_uninstaller();
+    update::set_aside_yours();
     if update::apply_on_startup() || update::begin_start() {
         return;
     }
@@ -357,8 +358,9 @@ mod tests {
             "let relaunched = update::take_relaunched();",
             "let from_shell = !detached && !relaunched && launch::from_shell();",
             "update::leave_install_folder();",
-            // Both of the next two may delete `<install>.previous`.
             "update::restore_uninstaller();",
+            // Both of the calls after this one may delete `<install>.previous`.
+            "update::set_aside_yours();",
             "update::apply_on_startup()",
             "update::begin_start()",
             "core_link::Core::connect()",
