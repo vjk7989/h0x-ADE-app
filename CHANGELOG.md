@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Uninstall: `install.sh --uninstall`, `install.ps1 -Uninstall` and the Windows Setup uninstaller remove the app, h0x-core and h0x. Your settings and sessions stay unless you ask for them to go.
+
 ### Changed
 
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
@@ -15,6 +19,10 @@
 - The Install and How to use buttons in Settings have their normal width, and the Profile page fits a small window at large zoom.
 - Pointing at a web link now shows its address.
 - Being offline no longer counts as a failed update in failure reports, and the same update failure is sent at most once a day.
+- On Windows and Linux, an update no longer moves or deletes files that are not Hyper-0x ADE's: the app updates only in a folder of its own and says so otherwise, and the Windows installer asks for an empty folder.
+- Linux and Windows: installing or uninstalling no longer deletes files you put in the app's folder. They are kept, in a `.your-files` folder beside it when the folder goes.
+- Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.
+- Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
 
 ## [0.1.54] - 2026-12-29
 
