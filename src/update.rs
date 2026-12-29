@@ -1152,6 +1152,38 @@ pub fn update_core() {
     });
 }
 
+/// `h0x-core update` for the setup screen, on the caller's thread, holding the background updater off
+/// (`update_core`, and its retry after a failure). One already running is waited for, not doubled.
+pub fn update_core_now() -> Result<(), String> {
+    let mut c = CORE.lock().unwrap();
+    if c.updating {
+        drop(c);
+        while core().updating {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        core().error.map_or(Ok(()), Err)?;
+    } else {
+        c.updating = true;
+        c.error = None;
+        drop(c);
+        let result = crate::core_bin::update();
+        let now = result.is_ok().then(|| crate::core_bin::version(&crate::core_bin::path())).flatten();
+        let mut c = CORE.lock().unwrap();
+        c.updating = false;
+        if let Err(e) = result {
+            crate::analytics::report("core_update_failed", "update", &e);
+            c.error = Some(e.clone());
+            return Err(e);
+        }
+        if let Some(now) = now {
+            c.version = Some(now.trim_start_matches("h0x-core ").to_owned());
+        }
+        c.ready = None;
+    }
+    core_brought_up_to_date();
+    Ok(())
+}
+
 /// An empty `to` or `from` (not known) is left out of the text.
 fn rolled_back_text(part: &str, to: &str, from: &str) -> String {
     let to = if to.is_empty() { String::new() } else { format!(" to {to}") };
@@ -1696,6 +1728,24 @@ pub fn started_ok() {
     }
 }
 
+/// The core update this version needs before it can open has begun. It may take longer than the relaunch
+/// helper waits, so the helper is told the version is up, and a start that ends now was no crash. Not yet
+/// a good start: `last-good.json`, the count and `<install>.previous` stay with `started_ok`.
+pub fn core_update_began() {
+    if root().is_none() {
+        return;
+    }
+    let mut state = State::load();
+    state.launching = None;
+    state.save();
+    let _ = std::fs::write(started_marker(env!("CARGO_PKG_VERSION")), "");
+}
+
+/// The setup screen updated the core: `after_update` has nothing left to do.
+pub fn core_brought_up_to_date() {
+    let _ = std::fs::remove_file(marker());
+}
+
 /// The app is quitting on purpose: a start that ends like this was not a failure, even if
 /// it never started OK (the setup screen, a quick quit). `swap` clears the marker.
 pub fn clean_exit() {
@@ -2204,6 +2254,12 @@ pub fn after_update(connected: std::sync::Arc<crate::core_link::Core>) {
             }
         }
     });
+}
+
+/// Whether the core says whose it is and no package manager owns it. No answer is not a yes.
+pub fn core_is_ours() -> bool {
+    crate::core_link::Core::connect()
+        .is_ok_and(|core| core.call("server.status", serde_json::json!({})).is_ok_and(|status| !after_update_managed(Ok(status))))
 }
 
 fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
@@ -5369,12 +5425,17 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
     /// has already quit (no such pid), with `<root>/h0x-ade` as the executable.
     #[cfg(unix)]
     fn run_watch_sh(root: &Path, marker: &Path, pending: &Path) -> std::process::ExitStatus {
+        run_watch_text(WATCH_SH, root, marker, pending)
+    }
+
+    #[cfg(unix)]
+    fn run_watch_text(script: &str, root: &Path, marker: &Path, pending: &Path) -> std::process::ExitStatus {
         let mut previous = root.as_os_str().to_os_string();
         previous.push(".previous");
         Command::new("sh")
             .current_dir(root.parent().unwrap())
             .arg("-c")
-            .arg(WATCH_SH)
+            .arg(script)
             .arg("999999999")
             .arg(root)
             .arg(&previous)
@@ -5460,6 +5521,100 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert!(!failed_path(&root, 1).exists());
         assert!(!pending.exists(), "nothing was rolled back, so nothing to report");
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    // The helper of the version before waits for the marker only: a core update may take longer than its 60
+    // seconds (3 here) once the marker is there.
+    #[cfg(unix)]
+    #[test]
+    fn watch_sh_lets_a_new_version_work_on_past_the_deadline_once_the_marker_is_there() {
+        assert_eq!(WATCH_SH.matches("-lt 60").count(), 1);
+        let short = WATCH_SH.replace("-lt 60", "-lt 3");
+        for (name, body, kept) in [
+            ("in-time", "sleep 1; touch \"$H0X_TEST_MARKER\"; sleep 7; touch \"$(dirname \"$0\")/went-on\"", true),
+            ("never", "exec sleep 30", false),
+            ("too-late", "sleep 9; touch \"$H0X_TEST_MARKER\"", false),
+        ] {
+            let parent = std::env::temp_dir().join(format!("h0x-ade-watch-sh-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&parent);
+            let root = parent.join("my apps").join("h0x-ade");
+            let previous = parent.join("my apps").join("h0x-ade.previous");
+            fake_exe(&root.join("h0x-ade"), body);
+            fake_exe(&previous.join("h0x-ade"), "touch \"$(dirname \"$0\")/old-ran\"");
+            let (marker, pending) = (parent.join("started-0.2.0"), parent.join("pending-rollback.json"));
+            let began = std::time::Instant::now();
+            assert!(run_watch_text(&short, &root, &marker, &pending).success(), "{name}");
+            if kept {
+                assert!(began.elapsed() < Duration::from_secs(6), "the helper is done with the marker");
+                while !root.join("went-on").exists() {
+                    assert!(began.elapsed() < Duration::from_secs(30), "the new version was stopped");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            } else {
+                let note = take_pending(&pending).expect("the helper leaves a note");
+                assert_eq!((note.from.as_str(), note.to.as_str(), note.reason.as_str()), ("0.2.0", "0.1.9", "the new version did not start OK within 60 seconds"), "{name}");
+                assert!(root.join("old-ran").exists() && !marker.exists(), "{name}");
+            }
+            assert_eq!((previous.exists(), failed_path(&root, 1).exists(), pending.exists()), (kept, !kept, false), "{name}");
+            let _ = std::fs::remove_dir_all(&parent);
+        }
+    }
+
+    /// The same with the PowerShell helper and a deadline of 5 seconds.
+    #[cfg(windows)]
+    #[test]
+    fn watch_ps_lets_a_new_version_work_on_past_the_deadline_once_the_marker_is_there() {
+        // `ping -n N` takes N - 1 seconds.
+        for (name, body, kept) in [
+            ("in-time", "@ping -n 2 127.0.0.1 >nul\r\n@type nul >\"%H0X_TEST_MARKER%\"\r\n@ping -n 10 127.0.0.1 >nul\r\n@type nul >\"%~dp0went-on\"\r\n", true),
+            ("never", "@ping -n 31 127.0.0.1 >nul\r\n", false),
+            ("too-late", "@ping -n 16 127.0.0.1 >nul\r\n@type nul >\"%H0X_TEST_MARKER%\"\r\n", false),
+        ] {
+            let parent = std::env::temp_dir().join(format!("h0x-ade-watch-ps-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&parent);
+            let base = parent.join("it's my apps");
+            let (root, previous) = (base.join("h0x-ade"), base.join("h0x-ade.previous"));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&previous).unwrap();
+            std::fs::write(root.join("h0x-ade.cmd"), body).unwrap();
+            std::fs::write(previous.join("h0x-ade.cmd"), "@type nul >\"%~dp0old-ran\"\r\n").unwrap();
+            let w = Watch {
+                root: root.clone(),
+                previous: previous.clone(),
+                exe: root.join("h0x-ade.cmd"),
+                marker: base.join("started-0.2.0"),
+                quit: base.join("quit-0.2.0"),
+                pending: base.join("pending-rollback.json"),
+                new: "0.2.0".into(),
+                old: "0.1.9".into(),
+            };
+            let script = watch_script(999_999_999, &w);
+            assert_eq!(script.matches("AddSeconds(60)").count(), 1);
+            let script = script.replace("AddSeconds(60)", "AddSeconds(5)");
+            let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+            let status = Command::new(powershell)
+                .current_dir(&parent)
+                .env(RELAUNCHED, "1")
+                .env("H0X_TEST_MARKER", &w.marker)
+                .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name}");
+            let ran = root.join(if kept { "went-on" } else { "old-ran" });
+            let began = std::time::Instant::now();
+            while !ran.exists() {
+                assert!(began.elapsed() < Duration::from_secs(30), "{name}: {} never came", ran.display());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let note = take_pending(&w.pending).map(|n| (n.from, n.to, n.reason));
+            let want = (!kept).then(|| ("0.2.0".to_owned(), "0.1.9".to_owned(), "the new version did not start OK within 60 seconds".to_owned()));
+            assert_eq!(note, want, "{name}");
+            assert_eq!((previous.exists(), failed_path(&root, 1).exists(), w.marker.exists()), (kept, !kept, kept), "{name}");
+            let _ = std::fs::remove_dir_all(&parent);
+        }
     }
 
     #[test]
