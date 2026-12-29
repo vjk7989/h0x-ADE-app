@@ -308,6 +308,9 @@ struct PendingTerminalChange {
 /// How long a child not yet known as an agent may still get a pane.
 const NEW_CHILD_FOR: Duration = Duration::from_secs(30);
 
+/// Narrowest pane a new session gets: each half of the default 1280 px window, list open, has about 58.
+const MIN_SESSION_COLS: u16 = 55;
+
 /// How long a child's task has been done before its pane closes.
 const CLOSE_AFTER: Duration = Duration::from_secs(10);
 
@@ -2825,10 +2828,10 @@ impl AppWindow {
         trial.zoomed = None;
         trial.root.split(&target, axis, model::pane(pane, child), "trial".into());
         model::even(&mut trial.root, &even, axis);
-        if self.shown_size(&trial, pane, window).is_some_and(|(cols, _)| cols < 60)
+        if self.shown_size(&trial, pane, window).is_some_and(|(cols, _)| cols < MIN_SESSION_COLS)
             || even.iter().any(|p| self.shown_size(&trial, p, window)
                 // Columns narrow them all.
-                .is_some_and(|(cols, rows)| rows < 10 || (layout == SessionsLayout::Columns && cols < 60)))
+                .is_some_and(|(cols, rows)| rows < 10 || (layout == SessionsLayout::Columns && cols < MIN_SESSION_COLS)))
         {
             return Some((space, anchor, None));
         }
