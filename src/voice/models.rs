@@ -1,7 +1,7 @@
 //! The speech models offered (VADR-8), each pinned to one revision and checksum.
 
 /// Our public copy of every model on GitHub: the same files, byte for byte.
-pub const BACKUP: &str = "https://github.com/hyper-0x/h0x-ADE-Models/releases/download/speech-1/";
+pub const BACKUP: &str = "https://github.com/hyper-0x/h0x-ADE-Models/releases/download/speech-2/";
 
 pub struct Model {
     pub id: &'static str,
@@ -30,7 +30,7 @@ impl Model {
 }
 
 /// In the order they are listed.
-pub static MODELS: [Model; 6] = [
+pub static MODELS: [Model; 9] = [
     Model {
         id: "moonshine-streaming-tiny",
         name: "Moonshine Tiny",
@@ -76,6 +76,39 @@ pub static MODELS: [Model; 6] = [
         url: "https://huggingface.co/handy-computer/whisper-base-gguf/resolve/e0f69524f648720eca44c024d1d0dbb7027d1fa0/whisper-base-Q8_0.gguf",
     },
     Model {
+        id: "tinyasr-en-es-it-pt",
+        name: "TinyASR European",
+        languages: "English, Spanish, Italian, Portuguese",
+        size: 32_201_841,
+        sha256: "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20",
+        licence: "Apache-2.0",
+        attribution: None,
+        recommended: false,
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-es-it-pt.tzf.gz",
+    },
+    Model {
+        id: "tinyasr-hi-mr-ur",
+        name: "TinyASR Hindi",
+        languages: "Hindi, Marathi, Urdu",
+        size: 31_845_582,
+        sha256: "e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed",
+        licence: "Apache-2.0",
+        attribution: None,
+        recommended: false,
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/hi-mr-ur.tzf.gz",
+    },
+    Model {
+        id: "tinyasr-ta-te-kn-ml",
+        name: "TinyASR South Indian",
+        languages: "Tamil, Telugu, Kannada, Malayalam",
+        size: 38_749_394,
+        sha256: "650a602c38c3472f0edc7aed79419fa059dc1b8887dc2e49e2333503add04853",
+        licence: "Apache-2.0",
+        attribution: None,
+        recommended: false,
+        url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/ta-te-kn-ml.tzf.gz",
+    },
+    Model {
         id: "cohere-transcribe-2.0-nano",
         name: "Cohere Transcribe 2 Nano",
         languages: "14 languages",
@@ -106,14 +139,19 @@ mod tests {
     #[test]
     fn every_model_is_pinned_to_a_revision_and_a_checksum() {
         let ids: Vec<_> = MODELS.iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["moonshine-streaming-tiny", "moonshine-streaming-small", "moonshine-streaming-medium", "whisper-base", "cohere-transcribe-2.0-nano", "parakeet-tdt-0.6b-v3"]);
+        assert_eq!(ids, ["moonshine-streaming-tiny", "moonshine-streaming-small", "moonshine-streaming-medium", "whisper-base", "tinyasr-en-es-it-pt", "tinyasr-hi-mr-ur", "tinyasr-ta-te-kn-ml", "cohere-transcribe-2.0-nano", "parakeet-tdt-0.6b-v3"]);
         for m in &MODELS {
             let hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
             assert!(m.sha256.len() == 64 && hex(m.sha256), "{}", m.id);
-            let rest = m.url.strip_prefix("https://huggingface.co/handy-computer/").unwrap();
-            let revision = rest.split('/').nth(2).unwrap();
+            // TinyASR is Telegram's, one repository with a file per group of languages.
+            let (repo, file) = match m.id.strip_prefix("tinyasr-") {
+                Some(languages) => ("TelegramMessenger/TinyASR/".to_owned(), format!("models/{languages}.tzf.gz")),
+                None => (format!("handy-computer/{}-gguf/", m.id), format!("{}-Q8_0.gguf", m.id)),
+            };
+            let rest = m.url.strip_prefix("https://huggingface.co/").and_then(|u| u.strip_prefix(&repo)).and_then(|u| u.strip_prefix("resolve/")).unwrap();
+            let (revision, path) = rest.split_once('/').unwrap();
             assert!(revision.len() == 40 && hex(revision), "{}", m.id);
-            assert_eq!(m.file(), format!("{}-Q8_0.gguf", m.id));
+            assert_eq!(path, file);
             assert_eq!(m.attribution.is_some(), m.licence == "CC-BY-4.0", "{}", m.id);
         }
         assert_eq!(MODELS.iter().filter(|m| m.recommended).map(|m| m.id).collect::<Vec<_>>(), ["moonshine-streaming-small"]);
@@ -132,9 +170,13 @@ mod tests {
     #[test]
     fn every_model_has_its_own_id_file_and_checksum_and_an_address_in_the_backup() {
         let distinct = |of: fn(&Model) -> &'static str| MODELS.iter().map(of).collect::<std::collections::BTreeSet<_>>().len();
-        assert_eq!([distinct(|m| m.id), distinct(|m| m.file()), distinct(|m| m.sha256)], [6; 3]);
+        assert_eq!([distinct(|m| m.id), distinct(|m| m.file()), distinct(|m| m.sha256)], [9; 3]);
         for m in &MODELS {
-            let copy = format!("https://github.com/hyper-0x/h0x-ADE-Models/releases/download/speech-1/{}-Q8_0.gguf", m.id);
+            let file = match m.id.strip_prefix("tinyasr-") {
+                Some(languages) => format!("{languages}.tzf.gz"),
+                None => format!("{}-Q8_0.gguf", m.id),
+            };
+            let copy = format!("https://github.com/hyper-0x/h0x-ADE-Models/releases/download/speech-2/{file}");
             assert_eq!(m.copy_at(BACKUP), copy);
         }
     }

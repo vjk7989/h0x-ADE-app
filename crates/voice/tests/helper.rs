@@ -7,6 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use flate2::{Compression, read::GzEncoder};
 use serde_json::{Value, json};
 
 struct Helper {
@@ -157,6 +158,13 @@ fn wav(channels: u16, rate: u32, bits: u16, samples: usize) -> Vec<u8> {
     out
 }
 
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::new();
+    let mut packer = GzEncoder::new(bytes, Compression::fast());
+    packer.read_to_end(&mut packed).unwrap();
+    packed
+}
+
 /// The real model and jfk.wav, or None with a note.
 fn real() -> Option<(PathBuf, PathBuf)> {
     let get = |name| std::env::var_os(name).map(PathBuf::from);
@@ -227,6 +235,104 @@ fn an_unusable_model_is_an_error_and_the_helper_goes_on() {
     }
     h.send(b"{\"type\":\"stop\"}\n");
     assert_eq!(h.end(), (Some(0), vec![final_text("")]));
+}
+
+#[test]
+fn a_damaged_tinyasr_model_is_an_error_and_the_helper_goes_on() {
+    let dir = Folder::new("Zoë 语音 tiny");
+    let sound = dir.file("ok.wav", &wav(1, 16000, 16, 1600));
+    let packed = gzip(&b"<html>not found</html>".repeat(500));
+    let mut bad_sum = packed.clone();
+    let sum = bad_sum.len() - 8;
+    bad_sum[sum] ^= 1;
+    let damaged = [
+        dir.file("empty.tzf.gz", b""),
+        dir.file("text.tzf.gz", &b"<html>not found</html>".repeat(500)),
+        dir.file("magic.tzf.gz", &packed[..2]),
+        dir.file("head.tzf.gz", &packed[..10]),
+        dir.file("cut.tzf.gz", &packed[..packed.len() / 2]),
+        dir.file("no-sum.tzf.gz", &packed[..sum]),
+        dir.file("bad-sum.tzf.gz", &bad_sum),
+        dir.file("garbage.tzf.gz", &packed),
+        dir.file("nothing.tzf.gz", &gzip(b"")),
+        dir.file("name-only.tzf.gz", &gzip(b"TZF7")),
+        dir.file(
+            "no-tensors.tzf.gz",
+            &gzip(b"TZF7\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"),
+        ),
+        dir.file("huge.tzf.gz", &gzip(&[&b"TZF7"[..], &[0xff; 64]].concat())),
+        dir.file("not-packed.tzf.gz", b"TZF7\0\0\0\0"),
+    ];
+    let missing = [dir.0.join("missing.tzf.gz"), dir.0.join("folder.tzf.gz")];
+    std::fs::create_dir(&missing[1]).unwrap();
+    // The end of the name chooses the engine, not what is in the file.
+    let other = dir.file("tiny.tzf.gz.gguf", &gzip(b"TZF7"));
+
+    let mut h = Helper::new(Some(&sound));
+    let mut reason = |model: &Path| {
+        h.start(model);
+        // The sound may be heard before the model turns out to be unusable.
+        let events = h.until("error");
+        assert_eq!(events.len(), 1, "{model:?}: {events:?}");
+        assert_eq!(events[0]["ended"], true, "{model:?}");
+        events[0]["reason"].as_str().unwrap().to_owned()
+    };
+    let failed = "the speech model could not be loaded: ";
+    for model in &damaged {
+        let reason = reason(model);
+        let why = reason.strip_prefix(failed);
+        assert!(why.is_some_and(|w| !w.is_empty()), "{model:?}: {reason}");
+    }
+    for model in &missing {
+        let path = model.to_str().unwrap();
+        let expected = format!("the speech model file is missing: {path}");
+        assert_eq!(reason(model), expected);
+    }
+    let (tiny, other) = (reason(&damaged[9]), reason(&other));
+    assert_eq!(tiny, format!("{failed}model file: truncated"));
+    assert!(other.starts_with(failed) && other != tiny, "{other}");
+    h.send(b"{\"type\":\"stop\"}\n");
+    assert_eq!(h.end(), (Some(0), vec![final_text("")]));
+}
+
+#[test]
+#[ignore = "needs H0X_VOICE_TEST_TINY (en-es-it-pt.tzf.gz) and H0X_VOICE_TEST_WAV (jfk.wav)"]
+fn a_whole_tinyasr_model_works_after_cut_ones() {
+    let get = |name| PathBuf::from(std::env::var_os(name).expect(name));
+    let (model, wav) = (get("H0X_VOICE_TEST_TINY"), get("H0X_VOICE_TEST_WAV"));
+    let dir = Folder::new("Zoë Łódź 日本 tiny");
+    let linked = dir.0.join("my model.tzf.gz");
+    std::fs::hard_link(&model, &linked).unwrap();
+    let packed = std::fs::read(&model).unwrap();
+    let mut whole = Vec::new();
+    let mut unpacker = flate2::read::GzDecoder::new(&packed[..]);
+    unpacker.read_to_end(&mut whole).unwrap();
+
+    let mut h = Helper::new(Some(&wav));
+    let mut refused = |bytes: &[u8], what: &str| {
+        h.start(&dir.file("cut.tzf.gz", bytes));
+        let events = h.until("error");
+        assert_eq!(events.len(), 1, "{what}: {events:?}");
+        assert_eq!(events[0]["ended"], true, "{what}");
+        let reason = events[0]["reason"].as_str().unwrap();
+        let failed = "the speech model could not be loaded: ";
+        assert!(reason.starts_with(failed), "{what}: {reason}");
+    };
+    refused(&packed[..4_000_000], "a download that broke off");
+    refused(&packed[..packed.len() - 1], "its last byte is gone");
+    let len = whole.len();
+    for cut in [5, 100, 5_000, len / 4, len / 2, len - 1000, len - 1] {
+        refused(&gzip(&whole[..cut]), &format!("{cut} of {len} bytes"));
+    }
+
+    h.start(&linked);
+    let events = h.until("partial");
+    assert_eq!(events.len(), 1, "{events:?}");
+    h.send(b"{\"type\":\"stop\"}\n");
+    let (code, events) = h.end();
+    assert_eq!(code, Some(0));
+    let text = events.last().unwrap()["text"].as_str().unwrap();
+    assert!(!text.is_empty(), "{events:?}");
 }
 
 #[test]

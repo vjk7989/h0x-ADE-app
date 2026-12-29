@@ -5,6 +5,7 @@ mod engine;
 mod mic;
 mod phrases;
 mod protocol;
+mod tiny;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};

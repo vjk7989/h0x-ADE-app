@@ -12,6 +12,7 @@ use transcribe_cpp::{
 
 use crate::phrases::Phrases;
 use crate::protocol::Event;
+use crate::tiny::{self, Tiny};
 
 /// Sound in a phrase before the first look at it (1 s).
 const FIRST: usize = 16000;
@@ -120,7 +121,12 @@ impl Drop for Engine {
 /// The model stays loaded from one recording to the next.
 #[derive(Default)]
 struct Speech {
-    loaded: Option<(String, transcribe_cpp::Session)>,
+    loaded: Option<(String, Loaded)>,
+}
+
+enum Loaded {
+    Cpp(transcribe_cpp::Session),
+    Tiny(Box<Tiny>),
 }
 
 impl Speech {
@@ -133,14 +139,6 @@ impl Speech {
         if !Path::new(path).is_file() {
             return Err(format!("the speech model file is missing: {path}"));
         }
-        let failed = |e: Error| format!("the speech model could not be loaded: {e}");
-        // Its messages must never reach stdout.
-        transcribe_cpp::disable_logging();
-        transcribe_cpp::init_backends_default().map_err(failed)?;
-        let options = ModelOptions {
-            backend: Backend::Cpu,
-            ..Default::default()
-        };
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         // On a Mac the threads wait for each other: two, at high priority, stall
         // less than four (VADR-27).
@@ -149,18 +147,36 @@ impl Speech {
         } else {
             cores.min(4)
         };
+        if tiny::is_model(path) {
+            let model = Tiny::load(path, threads)
+                .map_err(|e| format!("the speech model could not be loaded: {e}"))?;
+            self.loaded = Some((path.to_owned(), Loaded::Tiny(Box::new(model))));
+            return Ok(());
+        }
+        let failed = |e: Error| format!("the speech model could not be loaded: {e}");
+        // Its messages must never reach stdout.
+        transcribe_cpp::disable_logging();
+        transcribe_cpp::init_backends_default().map_err(failed)?;
+        let options = ModelOptions {
+            backend: Backend::Cpu,
+            ..Default::default()
+        };
         let options_session = SessionOptions {
             n_threads: threads as i32,
             ..Default::default()
         };
         let model = Model::load_with(path, &options).map_err(failed)?;
         let session = model.session_with(&options_session).map_err(failed)?;
-        self.loaded = Some((path.to_owned(), session));
+        self.loaded = Some((path.to_owned(), Loaded::Cpp(session)));
         Ok(())
     }
 
     fn transcribe(&mut self, samples: &[f32], cancel: &CancelToken) -> Result<String, String> {
-        let (_, session) = self.loaded.as_mut().ok_or("no speech model is loaded")?;
+        let (_, loaded) = self.loaded.as_mut().ok_or("no speech model is loaded")?;
+        let session = match loaded {
+            Loaded::Cpp(session) => session,
+            Loaded::Tiny(model) => return model.transcribe(samples, cancel),
+        };
         session.set_cancel_token(cancel);
         match session.run(samples, &RunOptions::default()) {
             Ok(result) => Ok(result.text),
@@ -315,7 +331,9 @@ impl Session {
         let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
         self.phrases.faint = ["moonshine-", "cohere-transcribe-"]
             .iter()
-            .any(|family| name.starts_with(family));
+            .any(|family| name.starts_with(family))
+            // TinyASR hears it too, and has its own speech detector.
+            || tiny::is_model(name);
         self.model = Some(path);
     }
 
@@ -836,6 +854,9 @@ mod tests {
             r"C:\Users\Zoë 语音\voice\models\cohere-transcribe-2.0-nano-Q8_0.gguf",
             r"C:\Users\me/voice/models\moonshine-streaming-medium-Q8_0.gguf",
             r"\\server\share\whisper-old/cohere-transcribe-2.0-nano-Q8_0.gguf",
+            "en-es-it-pt.tzf.gz",
+            "/home/me/voice/models/ta-te-kn-ml.tzf.gz",
+            r"C:\Users\Zoë 语音\voice\models\hi-mr-ur.tzf.gz",
         ] {
             assert_eq!(phrases(Some(path)), 1, "{path}");
         }
@@ -848,6 +869,11 @@ mod tests {
             r"C:\cohere-transcribe-2\parakeet.gguf",
             r"C:\models\moonshine-tiny\",
             "/models/my-moonshine-tiny.gguf",
+            // The ending only in a folder's name, or not at the end.
+            r"C:\models\hi-mr-ur.tzf.gz\whisper-base-Q8_0.gguf",
+            "/models/hi-mr-ur.tzf.gz/",
+            "/models/hi-mr-ur.tzf.gz.part",
+            "/models/hi-mr-ur.tzf",
             // Odd names.
             "",
             "/",

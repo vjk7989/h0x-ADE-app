@@ -8,6 +8,7 @@
 - New session from here, in the menu of a pane and of a row of the agents list: pick an agent, give it a name and a task, and in a git project its own copy of the files. Rename in a row's menu names a session, with or without a pane. The list shows each session's own name, its branch when it differs, and its last report when you point at it.
 - Uninstall: `install.sh --uninstall`, `install.ps1 -Uninstall` and the Windows Setup uninstaller remove the app, h0x-core and h0x. Your settings and sessions stay unless you ask for them to go.
 - A sixth speech model for voice typing: Cohere Transcribe 2 Nano (14 languages, 528 MB).
+- TinyASR by Telegram Messenger, three small models for voice typing (about 32 to 39 MB) for English/Spanish/Italian/Portuguese, Hindi/Marathi/Urdu and Tamil/Telugu/Kannada/Malayalam; it finds the language by itself.
 - If a speech model can't be downloaded from Hugging Face, it is now fetched from our copy on GitHub. It is the same file and passes the same check.
 
 ### Changed

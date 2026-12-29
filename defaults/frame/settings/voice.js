@@ -114,6 +114,7 @@ function modelDropDown(page, t, models, chosen, label) {
   const item = (m) =>
     v_flex()
       .id(`st-voice-pick-${m.id}`)
+      .flex_none()
       .px(10)
       .py(5)
       .rounded(6)
@@ -134,6 +135,8 @@ function modelDropDown(page, t, models, chosen, label) {
       .child(div().text_size(12).text_color(t.muted).child(`${m.languages} \u00b7 ${mb(m.size)} MB \u00b7 ${status[m.state]}`));
   return Popup.new("st-voice-popup", trigger).when(open, (el) => el.content(v_flex()
     .id("st-voice-list")
+    .max_h(360)
+    .overflow_y_scroll()
     .w(320)
     .p(4)
     .rounded(8)
