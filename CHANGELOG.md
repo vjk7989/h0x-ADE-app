@@ -5,10 +5,18 @@
 ### Added
 
 - A session that an agent starts opens beside it: the main session on the left, the others in a column on the right, from the fourth on as tabs. The keyboard, the zoom and the tab on screen stay as they are, and nothing gets narrower than 60 columns or lower than 10 rows. Such a pane closes 10 seconds after its session has finished and reported, unless you have used it; the session keeps running and stays in the list. Ctrl+Shift+S (Cmd+Shift+S on a Mac) shows only the main session and brings the others back. Settings has switches for the split and for closing, and a choice of layout: main on the left, equal grid or columns.
+- Uninstall: `install.sh --uninstall`, `install.ps1 -Uninstall` and the Windows Setup uninstaller remove the app, h0x-core and h0x. Your settings and sessions stay unless you ask for them to go.
 
 ### Changed
 
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
+
+### Fixed
+
+- On Windows and Linux, an update no longer moves or deletes files that are not Hyper-0x ADE's: the app updates only in a folder of its own and says so otherwise, and the Windows installer asks for an empty folder.
+- Linux and Windows: installing or uninstalling no longer deletes files you put in the app's folder. They are kept, in a `.your-files` folder beside it when the folder goes.
+- Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.
+- Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
 
 ## [0.1.54] - 2026-12-29
 
