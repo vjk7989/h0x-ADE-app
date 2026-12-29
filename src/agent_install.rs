@@ -325,17 +325,27 @@ fn find_exe(dir: &Path) -> Option<PathBuf> {
 /// before it is unpacked; copied to `%USERPROFILE%\.opencode\bin`, which joins the user PATH.
 fn native(package: &str, work: &Path, log: &Path) -> Result<(), String> {
     let curl = crate::update::system("curl");
-    let s = |p: &Path| p.to_string_lossy().into_owned();
+    // curl runs inside `work` and names its file there: a Windows curl may read its arguments
+    // in the ANSI code page, which cannot spell every user name.
+    let fetch = |args: &[&str]| {
+        let mut curl = command(&curl, args);
+        curl.current_dir(work);
+        run(curl, log)
+    };
     let meta = work.join("latest.json");
     let url = format!("{REGISTRY}{}/latest", package.replace('/', "%2f"));
-    run(command(&curl, &["-fsSL", "--proto", "=https", "--max-time", "60", "-o", &s(&meta), &url]), log)?;
+    fetch(&["-fsSL", "--proto", "=https", "--max-time", "60", "-o", "latest.json", &url])?;
     let (tarball, integrity) = parse_meta(&std::fs::read_to_string(&meta).map_err(|e| e.to_string())?)?;
     let pkg = work.join("package.tgz");
-    run(command(&curl, &["-fsSL", "--proto", "=https", "--max-time", "280", "-o", &s(&pkg), &tarball]), log)?;
+    fetch(&["-fsSL", "--proto", "=https", "--max-time", "280", "-o", "package.tgz", &tarball])?;
     integrity_ok(&integrity, &sha512_file(&pkg).map_err(|e| e.to_string())?)?;
     let unpacked = work.join("unpacked");
     std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
-    run(command(crate::update::system("tar"), &["-xzf", &s(&pkg), "-C", &s(&unpacked)]), log)?;
+    // Inside the folder, with no path among the arguments: Windows' tar reads them in the
+    // ANSI code page, which may lack letters of the user's name.
+    let mut tar = command(crate::update::system("tar"), &["-xzf", "../package.tgz"]);
+    tar.current_dir(&unpacked);
+    run(tar, log)?;
     let exe = find_exe(&unpacked).ok_or("the package holds no opencode.exe")?;
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(crate::mods::home);
     let bin = profile.join(".opencode").join("bin");
@@ -343,7 +353,7 @@ fn native(package: &str, work: &Path, log: &Path) -> Result<(), String> {
     let partial = bin.join("opencode.exe.new");
     std::fs::copy(&exe, &partial).map_err(|e| format!("cannot copy to {}: {e}", bin.display()))?;
     std::fs::rename(&partial, bin.join("opencode.exe")).map_err(|e| format!("cannot replace opencode.exe: {e}"))?;
-    add_user_path(&s(&bin), log)
+    add_user_path(&bin.to_string_lossy(), log)
 }
 
 /// PowerShell that prints the user PATH as stored (`%VAR%` entries unexpanded) and expanded.

@@ -163,8 +163,11 @@ pub(crate) fn download(url: &str, file: &Path, max_time: &str) -> Result<Vec<u8>
     if !trusted_url(url) {
         return Err(untrusted(url));
     }
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else { return Err(format!("{}: no file name", file.display())) };
     let mut curl = crate::spawn::command(system("curl"));
-    curl.args(["-fsSL", "--max-time", max_time]).args(curl_flags(url)).args(CURL_LANDED).arg("-o").arg(file).arg(url);
+    // The file is named relative to its folder: a Windows curl may read its arguments in
+    // the ANSI code page, which cannot spell every user name.
+    curl.current_dir(dir).args(["-fsSL", "--max-time", max_time]).args(curl_flags(url)).args(CURL_LANDED).arg("-o").arg(name).arg(url);
     let out = curl.stdin(Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -958,7 +961,12 @@ fn unpack_runtime(asset: &runtime::Asset, work: &Path) -> Result<PathBuf, String
         // A zip with h0x.exe, conpty/ and THIRD-PARTY-NOTICES/.
         let home = crate::mods::ensure_app_dir().map_err(|e| format!("{}: {e}", crate::mods::app_dir().display()))?;
         let (sealed_dir, sealed) = seal(&home, &bytes, "h0x.zip")?;
-        let extracted = run(crate::spawn::command(system("tar")).arg("-xf").arg(&sealed).arg("-C").arg(work));
+        // No path goes to tar: Windows' reads its arguments in the ANSI code page, which
+        // may lack letters of the user's name. The file itself is its input (a zip is
+        // read by seeking, so not through a pipe).
+        let extracted = std::fs::File::open(&sealed)
+            .map_err(|e| format!("{}: {e}", sealed.display()))
+            .and_then(|zip| run_reading(crate::spawn::command(system("tar")).current_dir(work).args(["-xf", "-"]), zip.into()));
         let _ = std::fs::remove_dir_all(&sealed_dir);
         extracted?;
     } else {
@@ -1359,8 +1367,9 @@ fn unpack(url: &str, sha: &str, work: &Path) -> Result<PathBuf, String> {
     if sha256(&bytes) != sha.to_ascii_lowercase() {
         return Err("the download is damaged (checksum mismatch)".into());
     }
-    // The checked bytes themselves go to tar, not a file it would open again.
-    run_fed(crate::spawn::command(system("tar")).arg("-xzf").arg("-").arg("-C").arg(work), &bytes)?;
+    // The checked bytes themselves go to tar, not a file it would open again. It runs
+    // inside `work`: Windows' tar fails on a path with letters outside the ANSI code page.
+    run_fed(crate::spawn::command(system("tar")).current_dir(work).args(["-xzf", "-"]), &bytes)?;
     let app = work.join(PACKED);
     if cfg!(target_os = "macos") {
         // Authority is absent at -dv, even for a Developer ID release.
@@ -1437,7 +1446,12 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn run(cmd: &mut Command) -> Result<(), String> {
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    run_reading(cmd, Stdio::null())
+}
+
+/// `run`, with `input` as the program's standard input.
+fn run_reading(cmd: &mut Command, input: Stdio) -> Result<(), String> {
+    let out = cmd.stdin(input).output().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -7102,6 +7116,53 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             let home = crate::mods::app_dir();
             let sealed: Vec<_> = std::fs::read_dir(&home).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("sealed-")).collect();
             assert!(sealed.is_empty(), "sealed copies left in {}", home.display());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Edge: letters outside the ANSI code page in the work folder, and in the app home the sealed copy is in.
+        #[cfg(windows)]
+        #[test]
+        fn an_app_update_unpacks_under_letters_outside_the_ansi_code_page() {
+            let dir = runtime_dir("own odd app");
+            let work = dir.join("\u{10d}\u{65e5} user");
+            std::fs::create_dir_all(&work).unwrap();
+            let good = packed(&dir.join("source"), b"new app");
+            let unpack = |body: &[u8]| unpack(&serve("app.tar.gz", body).0, &sha256(body), &work);
+            for broken in [b"no archive".as_slice(), &good[..good.len() / 2]] {
+                let err = unpack(broken).unwrap_err();
+                assert!(err.starts_with(&format!("{:?}: ", system("tar"))), "{err}");
+            }
+            assert_eq!(unpack(&good), Ok(work.join(PACKED)));
+            assert_eq!(std::fs::read(work.join(PACKED).join("data")).unwrap(), b"new app");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_runtime_zip_unpacks_under_letters_outside_the_ansi_code_page() {
+            if !own_home("a_runtime_zip_unpacks_under_letters_outside_the_ansi_code_page") {
+                return;
+            }
+            let dir = runtime_dir("own odd zip");
+            let (home, work) = (dir.join("\u{10d}\u{65e5} home"), dir.join("\u{10d}\u{65e5} user").join("h0x.download"));
+            std::fs::create_dir_all(&work).unwrap();
+            // SAFETY: this process runs only this test.
+            unsafe { std::env::set_var("H0X_ADE_HOME", &home) };
+            let unpack = |body: &[u8]| {
+                let result = unpack_runtime(&runtime::Asset { version: NEW.into(), url: serve("h0x-windows-x86_64.zip", body).0, sha: sha256(body) }, &work);
+                let sealed = std::fs::read_dir(&home).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("sealed-")).count();
+                assert_eq!(sealed, 0, "a sealed copy stays: {result:?}");
+                result
+            };
+            let (new, dll): (&[u8], &[u8]) = (b"MZ new", b"dll");
+            let err = unpack(PAYLOAD).unwrap_err();
+            assert!(err.starts_with(&format!("{:?}: ", system("tar"))), "not a zip: {err}");
+            assert_eq!(unpack(&zip(&[("conpty/conpty.dll", dll)])).unwrap_err(), "the download holds no h0x");
+            let slipped = unpack(&zip(&[("h0x.exe", new), ("../escaped.txt", dll), ("conpty/../../escaped.txt", dll)]));
+            assert!(!work.parent().unwrap().join("escaped.txt").exists(), "{slipped:?}");
+            let exe = unpack(&zip(&[("h0x.exe", new), ("conpty/conpty.dll", dll)])).unwrap();
+            assert_eq!((exe.as_path(), std::fs::read(&exe).unwrap().as_slice()), (work.join("h0x.exe").as_path(), new));
+            assert_eq!(std::fs::read(work.join("conpty").join("conpty.dll")).unwrap(), dll);
             let _ = std::fs::remove_dir_all(dir);
         }
 

@@ -341,8 +341,8 @@ function Rename-Item($Path, $NewName) {
 }
 '@.Replace("TMP", $tmp) + "`n" + [IO.File]::ReadAllText($installer))
     New-Item -ItemType Directory -Force "$tmp\temp" | Out-Null
-    function Install {
-        With-Env @{ TEMP = "$tmp\temp"; TMP = "$tmp\temp" } {
+    function Install($temp = "$tmp\temp") {
+        With-Env @{ TEMP = $temp; TMP = $temp } {
             $ErrorActionPreference = "Continue"
             $script:said = $null | & $powershell -NoProfile -ExecutionPolicy Bypass -File "$tmp\installs.ps1" 2>&1 | Out-String -Width 4096
             $script:code = $LASTEXITCODE
@@ -378,6 +378,36 @@ function Rename-Item($Path, $NewName) {
     Install
     Assert ($code -eq 0 -and [IO.File]::ReadAllText("$ade\h0x-ade.exe") -eq "new") "exit code $code"
     Assert (-not (Your-Places)) "a folder was made"
+    # The shortcut is made, or taken over, for a user name with letters outside the ANSI
+    # code page; an uninstall removes it, but not one that points elsewhere by then.
+    $odd = "$tmp\$([char]0x010D)$([char]0x65E5) user"
+    function Menu-Link { (New-Object -ComObject Shell.Application).NameSpace([string](Split-Path $menu)).ParseName("HyperOx.lnk").GetLink }
+    foreach ($before in "none", "another folder's") {
+        foreach ($elsewhere in $false, $true) {
+            New-World "letters outside the code page, shortcut before: $before, elsewhere at the end: $elsewhere"
+            if ($before -eq "none") { Remove-Item -LiteralPath $menu }
+            Put-Program "$odd\Programs\h0x-core\h0x-core.exe"
+            New-Item -ItemType Directory -Force "$odd\Temp" | Out-Null
+            With-Env @{ LOCALAPPDATA = $odd } {
+                Install "$odd\Temp"
+                Assert ($code -eq 0) "exit code $code"
+                Assert ([IO.File]::ReadAllText("$odd\Programs\h0x-ade\h0x-ade.exe") -eq "new") "the app is not there"
+                Assert (-not (Get-ChildItem -LiteralPath "$odd\Temp" -Filter "h0x-ade-install-*")) "the download stays"
+                $link = Menu-Link
+                Assert ($link.Path -ceq "$odd\Programs\h0x-ade\h0x-ade.exe") "the shortcut opens $($link.Path)"
+                if ($elsewhere) {
+                    $link.Path = "$odd\Programs\h0x-ade-notes\h0x-ade.exe"
+                    $link.Save()
+                }
+                Uninstall @("-Uninstall")
+                Assert ($code -eq 0) "exit code $code"
+                Assert (-not (Test-Path -LiteralPath "$odd\Programs\h0x-ade")) "the app is still there"
+                Assert ((Test-Path -LiteralPath $menu) -eq $elsewhere) "the shortcut: $(Test-Path -LiteralPath $menu)"
+            }
+            Remove-Item -LiteralPath $odd -Recurse -Force
+        }
+    }
+
     New-World "a reinstall stops when your file cannot move"
     Put-Yours $ade
     $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$ade\h0x-ade.exe"))

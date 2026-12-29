@@ -54,7 +54,10 @@ function Check-Core($url) {
 }
 # curl.exe https only (redirects too), and where it ended up must pass `check` as well.
 function Get-File($url, $out, $protocol, $check) {
-    $final = curl.exe -fsSL --proto $protocol --proto-redir $protocol -w "%{url_effective}" -o $out $url
+    # From inside the folder: a curl.exe may read its arguments in the ANSI code
+    # page, so a path fails for a user name with letters outside it.
+    Push-Location -LiteralPath (Split-Path $out)
+    try { $final = curl.exe -fsSL --proto $protocol --proto-redir $protocol -w "%{url_effective}" -o (Split-Path -Leaf $out) $url } finally { Pop-Location }
     if ($LASTEXITCODE) { return $false }
     if ($final) { & $check $final }
     return $true
@@ -317,7 +320,7 @@ if ($Uninstall) {
         Write-Host "removed the start at login entry"
     }
     $menu = Join-Path ([Environment]::GetFolderPath("Programs")) "HyperOx.lnk"
-    if ((Test-Path -LiteralPath $menu) -and (In-App (New-Object -ComObject WScript.Shell).CreateShortcut($menu).TargetPath)) { Remove-Ours $menu }
+    if ((Test-Path -LiteralPath $menu) -and (In-App (New-Object -ComObject Shell.Application).NameSpace([string](Split-Path $menu)).ParseName("HyperOx.lnk").GetLink.Path)) { Remove-Ours $menu }
     $toastKey = "HKCU:\Software\Classes\AppUserModelId\HyperOx.Desktop"
     if (In-App (Get-ItemProperty -LiteralPath $toastKey -ErrorAction SilentlyContinue).IconUri) { Remove-Ours $toastKey }
 
@@ -464,7 +467,8 @@ try {
 
     $manifest = "$releases/latest/download/latest.json"
     Check $manifest
-    curl.exe -fsSL --proto $proto --proto-redir $proto $manifest -o "$tmp\latest.json"
+    Push-Location -LiteralPath $tmp
+    try { curl.exe -fsSL --proto $proto --proto-redir $proto $manifest -o latest.json } finally { Pop-Location }
     if ($LASTEXITCODE) { Fail "cannot reach $releases" }
     $m = Get-Content -Raw "$tmp\latest.json" | ConvertFrom-Json
     $t = $m.targets.$target
@@ -514,7 +518,10 @@ try {
         & $checker update --from $archive --check | Out-Null
         if ($LASTEXITCODE) { Fail "$asset is not signed by the Hyper-0x release key, or h0x-core could not check it (see above; h0x-core 0.1.9 or newer is needed)" }
     }
-    & $tar -xzf $archive -C $tmp
+    # From inside the folder: Windows' tar reads its arguments in the ANSI code
+    # page, so a path fails for a user name with letters outside it.
+    Push-Location -LiteralPath $tmp
+    try { & $tar -xzf $asset } finally { Pop-Location }
     if ($LASTEXITCODE -or -not (Test-Path "$tmp\h0x-ade\h0x-ade.exe")) { Fail "the download holds no complete app" }
 
     # A running app's folder can be renamed, not deleted: the old one goes
@@ -542,8 +549,11 @@ try {
 
     $exe = Join-Path $dir "h0x-ade.exe"
     $menu = Join-Path ([Environment]::GetFolderPath("Programs")) "HyperOx.lnk"
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($menu)
-    $link.TargetPath = $exe
+    # Shell.Application, as WScript.Shell has the same ANSI limit. It only edits a
+    # shortcut that exists, and an empty file counts as one.
+    if (-not (Test-Path -LiteralPath $menu)) { [IO.File]::WriteAllBytes($menu, [byte[]]@()) }
+    $link = (New-Object -ComObject Shell.Application).NameSpace([string](Split-Path $menu)).ParseName("HyperOx.lnk").GetLink
+    $link.Path = [string]$exe
     $link.WorkingDirectory = $env:USERPROFILE
     $link.Description = "Terminals and coding agents that keep running"
     $link.Save()
