@@ -263,7 +263,324 @@ try again without elevation";
         click(cx, shown[0]);
         assert!(view.update(cx, |this, _| matches!(this.need, Need::Fix(Mismatch::Newer { generation: u64::MAX })) && matches!(this.state, super::State::Ready)));
     }
+
+    // ---- a core of ours that is too old is updated at the start ----
+
+    #[cfg(unix)]
+    fn core_dir() -> std::path::PathBuf {
+        crate::mods::app_dir().join("fake core")
+    }
+
+    #[cfg(unix)]
+    fn hello(version: &str, methods: &[&str]) -> serde_json::Value {
+        serde_json::json!({ "generation": crate::core_link::GENERATION, "version": version, "methods": methods })
+    }
+
+    /// The core the app uses from now on: a script that says `hello`, answers the first call with `status`
+    /// (None: it goes away instead) and does `update` for `h0x-core update`. `updates` and `connects` in
+    /// `core_dir` get a line for each. Returns what the setup screen opens with.
+    #[cfg(unix)]
+    fn fake_core(hello: &serde_json::Value, status: Option<serde_json::Value>, update: &str) -> Need {
+        let dir = core_dir();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |hello: &serde_json::Value| format!("{}\n", serde_json::json!({ "id": 0, "result": hello }));
+        std::fs::write(dir.join("hello"), line(hello)).unwrap();
+        std::fs::write(dir.join("good"), line(&self::hello(crate::core_link::core_min(), crate::core_link::USES))).unwrap();
+        let answer = if status.is_some() { "dd bs=1 count=9 >/dev/null 2>&1; cat \"$d/status\"; cat >/dev/null" } else { "exit 0" };
+        // One frame: channel 0, data, the length, the reply to call 1.
+        let reply = serde_json::json!({ "id": 1, "result": status }).to_string();
+        let frame = [&[0; 5][..], &(reply.len() as u32).to_le_bytes(), reply.as_bytes()].concat();
+        std::fs::write(dir.join("status"), frame).unwrap();
+        let script = format!(
+            "#!/bin/sh\nd='{}'\ncase \"$1\" in\n--version) echo 'h0x-core 0.0.1';;\nupdate)\necho \"$*\" >> \"$d/updates\"\n{update}\n;;\nconnect)\necho x >> \"$d/connects\"\nread -r _\ncat \"$d/hello\"\n{answer}\n;;\nesac\n",
+            dir.display()
+        );
+        let bin = dir.join("h0x-core");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::core_bin::use_core(bin);
+        Need::Fix(crate::core_link::check(hello).unwrap_err())
+    }
+
+    #[cfg(unix)]
+    fn ours() -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "version": "h0x-core 0.0.1", "installed_by": null }))
+    }
+
+    /// What `h0x-core update` does when it works, when it fails, and to wait for the file `go` first.
+    #[cfg(unix)]
+    const WORKS: &str = "cp \"$d/good\" \"$d/hello\"; echo '{\"now\":\"h0x-core 9.9.9\"}'";
+    #[cfg(unix)]
+    const FAILS: &str = "echo '{\"error\":{\"message\":\"no space left\",\"hint\":\"free some\"}}' >&2; exit 1";
+    #[cfg(unix)]
+    const WAITS: &str = "n=0; while [ ! -e \"$d/go\" ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done; ";
+
+    /// How often the core was told `what` ("updates" or "connects").
+    #[cfg(unix)]
+    fn times(what: &str) -> usize {
+        std::fs::read_to_string(core_dir().join(what)).map_or(0, |text| text.lines().count())
+    }
+
+    /// The setup window as `open` leaves it, once nothing moves any more.
+    #[cfg(unix)]
+    fn opened(cx: &mut gpui::TestAppContext, need: Need) -> (gpui::Entity<super::Setup>, &mut gpui::VisualTestContext) {
+        let (view, cx) = open(cx, need, super::State::Ready);
+        cx.update(|window, app| view.update(app, |this, cx| this.update_ours(window, cx)));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// Runs `then` in a thread once the core update has begun, then lets that update end.
+    #[cfg(unix)]
+    fn while_updating<T: Send + 'static>(then: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+        std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            while times("updates") == 0 {
+                assert!(began.elapsed() < std::time::Duration::from_secs(25), "the core update never began");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let out = then();
+            std::fs::write(core_dir().join("go"), "").unwrap();
+            out
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_core_of_ours_that_is_too_old_is_updated_at_the_start_without_a_click() {
+        in_own_process("old_core_start", &[]);
+    }
+
+    /// Too old, and without the methods the app calls: busy from the first moment, one update, then the next window.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn old_core_start(cx: &mut gpui::TestAppContext) {
+        if !running_alone("old_core_start") {
+            return;
+        }
+        let (_keep, requests) = async_channel::unbounded();
+        for (n, old) in [hello("0.0.1", crate::core_link::USES), hello(crate::core_link::core_min(), &[])].iter().enumerate() {
+            let need = fake_core(old, ours(), WORKS);
+            // Left by an app update; the second start had none before it.
+            let updated = crate::mods::app_dir().join(".updated");
+            if n == 0 {
+                std::fs::write(&updated, "").unwrap();
+            }
+            cx.update(|app| super::open(need, requests.clone(), app));
+            let setup = cx.windows().into_iter().find_map(|w| w.downcast::<super::Setup>()).expect("the setup window");
+            let view = setup.entity(&*cx).unwrap();
+            assert!(view.read_with(cx, |this, _| matches!(this.state, super::State::Busy(super::UPDATING))), "no button works before the core is asked");
+            drop(view);
+            cx.run_until_parked();
+            assert_eq!(std::fs::read_to_string(core_dir().join("updates")).unwrap(), "update --json\n", "{old}");
+            assert!(!cx.windows().iter().any(|w| w.downcast::<super::Setup>().is_some()), "the setup window is gone: {old}");
+            assert_eq!(cx.windows().len(), n + 1, "the next window is open: {old}");
+            assert!(!updated.exists(), "`after_update` has nothing left to do");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_core_update_that_fails_or_changes_nothing_is_tried_once_and_leaves_the_button() {
+        in_own_process("old_core_stays", &[]);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn old_core_stays(cx: &mut gpui::TestAppContext) {
+        use crate::core_link::Mismatch;
+        if !running_alone("old_core_stays") {
+            return;
+        }
+        let old = hello("0.0.1", crate::core_link::USES);
+        let updated = crate::mods::app_dir().join(".updated");
+        // The core says it went well and is as old as before: never accepted, and not tried again on its own.
+        for (update, error) in [("echo '{\"now\":\"h0x-core 0.0.1\"}'", None), (FAILS, Some("no space left (free some)"))] {
+            let need = fake_core(&old, ours(), update);
+            std::fs::write(&updated, "").unwrap();
+            let (view, cx) = opened(cx, need);
+            assert_eq!(times("updates"), 1, "{update}");
+            assert_eq!(failed(&view, cx).as_deref(), error);
+            assert!(view.update(cx, |this, _| matches!(&this.need, Need::Fix(Mismatch::TooOld { have, .. }) if have == "0.0.1")), "{update}");
+            assert!(view.update(cx, |this, _| !matches!(this.state, super::State::Busy(_))), "{update}");
+            assert_eq!(updated.exists(), error.is_some(), "a failed one is still to be made up for");
+            let shown = buttons(cx);
+            assert_eq!(shown.len(), 1, "Update h0x-core");
+            assert_eq!(times("updates"), 1, "{update}");
+            click(cx, shown[0]);
+            assert_eq!(times("updates"), 2, "the button tries again: {update}");
+        }
+        // While it is busy the button does nothing.
+        let need = fake_core(&old, ours(), WORKS);
+        let (_, cx) = open(cx, need, super::State::Busy(super::UPDATING));
+        let shown = buttons(cx);
+        click(cx, shown[0]);
+        assert_eq!((times("connects"), times("updates")), (0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_core_that_is_not_ours_to_update_and_the_other_screens_wait_for_the_person() {
+        in_own_process("other_cores_wait", &[]);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn other_cores_wait(cx: &mut gpui::TestAppContext) {
+        use crate::core_link::Mismatch;
+        if !running_alone("other_cores_wait") {
+            return;
+        }
+        let old = hello("0.0.1", crate::core_link::USES);
+        for owner in ["nix", "homebrew"] {
+            let need = fake_core(&old, Some(serde_json::json!({ "version": "h0x-core 0.0.1", "installed_by": owner })), WORKS);
+            let (view, cx) = opened(cx, need);
+            assert!(view.update(cx, |this, _| matches!((&this.need, &this.state), (Need::Fix(Mismatch::TooOld { .. }), super::State::Ready))), "{owner}");
+            assert_eq!(buttons(cx).len(), 1, "{owner}: the button, as before");
+            assert_eq!(times("updates"), 0, "{owner}");
+        }
+        // These screens do not even ask the core.
+        fake_core(&old, ours(), WORKS);
+        for (need, count) in [(Need::Install, 2), (Need::Connect("no answer".into()), 1), (Need::Fix(Mismatch::Newer { generation: 2 }), 1)] {
+            let (view, cx) = opened(cx, need);
+            assert!(view.update(cx, |this, _| matches!(this.state, super::State::Ready)));
+            assert_eq!(buttons(cx).len(), count);
+        }
+        assert_eq!((times("connects"), times("updates")), (0, 0));
+        // It cannot be started any more.
+        let need = fake_core(&old, ours(), WORKS);
+        crate::core_bin::use_core(core_dir().join("gone"));
+        let (view, cx) = opened(cx, need);
+        assert!(view.update(cx, |this, _| matches!(this.state, super::State::Ready)));
+        assert_eq!((buttons(cx).len(), times("updates")), (1, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_core_that_does_not_say_whose_it_is_waits_for_the_person() {
+        in_own_process("silent_core_waits", &[]);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn silent_core_waits(cx: &mut gpui::TestAppContext) {
+        if !running_alone("silent_core_waits") {
+            return;
+        }
+        let need = fake_core(&hello("0.0.1", crate::core_link::USES), None, WORKS);
+        let (view, cx) = opened(cx, need);
+        assert_eq!(times("updates"), 0);
+        assert!(view.update(cx, |this, _| matches!(this.state, super::State::Ready)));
+        assert_eq!(buttons(cx).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_updater_starts_no_second_core_update_during_the_first() {
+        in_own_process("one_core_update", &[]);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn one_core_update(cx: &mut gpui::TestAppContext) {
+        if !running_alone("one_core_update") {
+            return;
+        }
+        let need = fake_core(&hello("0.0.1", crate::core_link::USES), ours(), &format!("{WAITS}{FAILS}"));
+        let other = while_updating(|| {
+            // What the background updater does once it has found a newer core and no agent works.
+            crate::update::update_core();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        });
+        opened(cx, need);
+        other.join().unwrap();
+        assert_eq!(times("updates"), 1);
+    }
+
+    /// `in_own_process` from an installed copy: the test program in a folder like a release's, with an older
+    /// version beside it. The updater's state counts only for an installed app.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_that_updates_the_core_is_neither_a_crash_nor_yet_a_good_start() {
+        const NAME: &str = "installed_core_start";
+        let exe = std::env::current_exe().unwrap();
+        let folder = exe.with_file_name(format!("setup-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let root = folder.join("h0x-ade");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(folder.join("h0x-ade.previous")).unwrap();
+        std::fs::write(root.join("h0x-ade.svg"), "<svg/>").unwrap();
+        let here = root.join("h0x-ade");
+        if std::fs::hard_link(&exe, &here).is_err() {
+            std::fs::copy(&exe, &here).unwrap();
+        }
+        let home = std::path::PathBuf::from(format!("/var/tmp/h0x-setup-test-{NAME}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let out = std::process::Command::new(&here)
+            .args(["--exact", &format!("setup::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env("H0X_ADE_HOME", &home)
+            .env("H0X_ADE_TEST_WINDOW", NAME)
+            .output()
+            .unwrap();
+        let kept = here.is_file() && folder.join("h0x-ade.previous").is_dir();
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&folder);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        assert!(kept, "both versions are where they were");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn installed_core_start(cx: &mut gpui::TestAppContext) {
+        if !running_alone("installed_core_start") {
+            return;
+        }
+        let home = crate::mods::app_dir();
+        std::fs::create_dir_all(&home).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        let (started, quit) = (home.join(format!("started-{version}")), home.join(format!("quit-{version}")));
+        let state = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(crate::mods::app_dir().join("update-state.json")).unwrap()).unwrap();
+        // As the update to this version left it.
+        std::fs::write(home.join("update-state.json"), serde_json::json!({ "current": version, "ok": 0, "trying": version }).to_string()).unwrap();
+        std::fs::write(home.join("last-good.json"), r#"{"version":"0.0.9"}"#).unwrap();
+        let old = hello("0.0.1", crate::core_link::USES);
+
+        // Not ours: the screen waits for a click, so this start counts as before.
+        assert!(!crate::update::begin_start());
+        let need = fake_core(&old, Some(serde_json::json!({ "version": "h0x-core 0.0.1", "installed_by": "nix" })), WORKS);
+        opened(cx, need);
+        assert!(!started.exists());
+        assert_eq!(state()["launching"], version);
+        crate::update::clean_exit();
+        std::fs::remove_file(&quit).unwrap();
+
+        for update in [FAILS, WORKS] {
+            let _ = std::fs::remove_file(&started);
+            assert!(!crate::update::begin_start(), "the start before this one was no crash");
+            assert_eq!(state()["launching"], version);
+            let need = fake_core(&old, ours(), &format!("{WAITS}{update}"));
+            let marker = started.clone();
+            let during = while_updating(move || (state(), marker.is_file()));
+            opened(cx, need);
+            let (during, told) = during.join().unwrap();
+            assert!(told, "the helper of the version before is told while the core updates");
+            for (when, state) in [("during", &during), ("after", &state())] {
+                assert_eq!((state["launching"].as_str(), state["trying"].as_str(), state["ok"].as_u64()), (None, Some(version), Some(0)), "{when}: {update}");
+            }
+            assert_eq!(std::fs::read_to_string(home.join("last-good.json")).unwrap(), r#"{"version":"0.0.9"}"#, "{update}");
+            assert!(!quit.exists(), "{update}");
+            assert_eq!(times("updates"), 1, "{update}");
+            // Killed during the update, the next start finds this state.
+            std::fs::write(home.join("update-state.json"), during.to_string()).unwrap();
+        }
+        assert!(!crate::update::begin_start());
+        assert!(!home.join("pending-rollback.json").exists());
+    }
 }
+
+const UPDATING: &str = "Updating h0x-core… your terminals keep running.";
 
 enum State {
     Ready,
@@ -286,8 +603,19 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
         ..Default::default()
     };
     let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
-    cx.open_window(options, |_, cx| cx.new(|_| Setup { need, state: State::Ready, requests: Some(requests), icon }))
-        .expect("cannot open the Hyper-0x ADE window");
+    cx.open_window(options, |window, cx| {
+        // macOS does not quit with the last window, and nothing else would end the app.
+        window.on_window_should_close(cx, |_, cx| {
+            cx.quit();
+            true
+        });
+        cx.new(|cx| {
+            let mut setup = Setup { need, state: State::Ready, requests: Some(requests), icon };
+            setup.update_ours(window, cx);
+            setup
+        })
+    })
+    .expect("cannot open the Hyper-0x ADE window");
     cx.activate(true);
 }
 
@@ -343,7 +671,30 @@ impl Setup {
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run("Updating h0x-core… your terminals keep running.", || crate::core_bin::update().map(|_| None).inspect_err(|e| crate::analytics::report("core_update_failed", "update", e)), window, cx);
+        self.run(UPDATING, || crate::update::update_core_now().map(|()| None), window, cx);
+    }
+
+    /// A core of ours that is too old for this app is updated without waiting for the click: right after an
+    /// app update nobody may click before the old version's helper puts it back. Called once per start.
+    fn update_ours(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.need, Need::Fix(Mismatch::TooOld { .. } | Mismatch::Missing(_))) {
+            return;
+        }
+        // No button works while the core is asked whose it is.
+        self.state = State::Busy(UPDATING);
+        cx.spawn_in(window, async move |this, cx| {
+            let ours = cx.background_executor().spawn(async { crate::update::core_is_ours() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if ours {
+                    crate::update::core_update_began();
+                    this.update(window, cx);
+                } else {
+                    this.state = State::Ready;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {

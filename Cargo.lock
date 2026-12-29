@@ -3644,7 +3644,7 @@ dependencies = [
 
 [[package]]
 name = "h0x-ade"
-version = "0.1.53"
+version = "0.1.54"
 dependencies = [
  "anyhow",
  "async-channel",
