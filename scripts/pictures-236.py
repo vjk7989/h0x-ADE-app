@@ -10,7 +10,8 @@ APP, CORE = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:3])
 OUT = pathlib.Path("out").resolve()
 OUT.mkdir(exist_ok=True)
 LINES, FAILED = [], []
-WIDE, NARROW, HIGH = 1500, 900, 950
+WIDE, NARROW, HIGH = 1540, 900, 950
+SCENE_SECONDS = 60
 SIDE = 268  # the sidebar's width in defaults/layouts/main.json (scale factor 1)
 
 STAND_IN = r'''#!/usr/bin/python3
@@ -63,14 +64,32 @@ def fail(*words):
     note("FAIL", *words)
 
 
+def check(ok, *words):
+    if ok:
+        note("PASS", *words)
+    else:
+        fail(*words)
+
+
+class Late(BaseException):
+    """A scene's time is up (not an Exception: nothing on the way may swallow it)."""
+
+
+def late(*_):
+    raise Late(f"the scene took more than {SCENE_SECONDS} s")
+
+
+signal.signal(signal.SIGALRM, late)
+
+
 def xdo(*args):
     return subprocess.run(["xdotool", *map(str, args)], capture_output=True, text=True, timeout=20).stdout
 
 
-def until(what, check, seconds=30):
+def until(what, test, seconds=20):
     end = time.time() + seconds
     while True:
-        value = check()
+        value = test()
         if value:
             return value
         if time.time() > end:
@@ -151,9 +170,9 @@ class Run:
     # ---- the window ---------------------------------------------------------
 
     def find_window(self):
-        for i in xdo("search", "--onlyvisible", "--name", ".*").split():
-            g = dict(l.split("=") for l in xdo("getwindowgeometry", "--shell", i).split() if "=" in l)
-            if g and int(g["WIDTH"]) > 500 and int(g["HEIGHT"]) > 400:
+        """The app's window by its name (never the root), of the app's pid where the window says one."""
+        for i in xdo("search", "--onlyvisible", "--name", "Hyper-0x ADE").split():
+            if xdo("getwindowpid", i).strip() in ("", str(self.app.pid)):
                 return i
 
     def geometry(self):
@@ -164,8 +183,27 @@ class Run:
         xdo("windowsize", self.window, width, HIGH)
         xdo("windowmove", self.window, 20, 20)
         xdo("windowactivate", self.window)
-        time.sleep(2)
-        note(self.mode, "window", self.geometry())
+
+        def resized():
+            return self.geometry()[2:] == (width, HIGH) and self.grab(self.home / "tmp/size.png").size == (width, HIGH)
+
+        try:
+            until("the new size", resized, 15)
+        except RuntimeError:
+            pass
+        time.sleep(1.5)
+        shot = self.grab(self.home / "tmp/size.png")
+        check(self.geometry()[2:] == (width, HIGH) == shot.size, self.mode, "window", width, "asked; geometry", self.geometry(), "shot", shot.size)
+        self.origin(shot)
+
+    def origin(self, shot):
+        """Pointer positions are right only if the geometry's corner is the picture's corner."""
+        left, top, width, height = self.geometry()
+        path = self.home / "tmp/screen.png"
+        subprocess.run(["import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", "+repage", str(path)], check=True, timeout=30)
+        screen = Image.open(path).convert("RGB")
+        differ = ImageStat.Stat(ImageChops.difference(screen, shot.crop((0, 0, *screen.size))).convert("L")).mean[0]
+        check(differ < 8, self.mode, f"window origin {left},{top} (screen against shot differs by {differ:.1f})")
 
     def move(self, x, y):
         left, top, _, _ = self.geometry()
@@ -191,44 +229,51 @@ class Run:
             subprocess.run(["import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", "+repage", str(path)], check=True, timeout=30)
         return Image.open(path).convert("RGB")
 
-    def find(self, phrase, box=None):
-        """The middle of `phrase`'s first word, read off the picture (OCR), or None."""
+    def find(self, phrase, box=None, scale=4):
+        """The middle of the topmost `phrase`'s first word inside `box`, read off the picture (OCR), or None."""
         im = self.grab(self.home / "tmp/look.png")
-        box = box or (0, 0, im.width, im.height)
-        part = im.crop(box).convert("L")
-        part = part.resize((part.width * 3, part.height * 3), Image.LANCZOS)
+        left, top, right, bottom = box or (0, 0, *im.size)
+        left, top, right, bottom = max(0, int(left)), max(0, int(top)), min(im.width, int(right)), min(im.height, int(bottom))
+        part = im.crop((left, top, right, bottom)).convert("L")
+        part = part.resize((part.width * scale, part.height * scale), Image.LANCZOS)
         if ImageStat.Stat(part).mean[0] < 128:
             part = ImageChops.invert(part)
         part.save(self.home / "tmp/ocr.png")
-        tsv = subprocess.run(["tesseract", str(self.home / "tmp/ocr.png"), "stdout", "--psm", "11", "tsv"], capture_output=True, text=True, timeout=90).stdout
+        tsv = subprocess.run(["tesseract", str(self.home / "tmp/ocr.png"), "stdout", "--psm", "11", "tsv"], capture_output=True, text=True, timeout=60).stdout
         lines = {}
         for row in tsv.splitlines()[1:]:
             f = row.split("\t")
             if len(f) == 12 and f[11].strip():
                 lines.setdefault(tuple(f[1:5]), []).append((f[11].lower().strip(".,:;|\u2026"), *map(int, f[6:10])))
         want = phrase.lower().split()
+        found = []
         for words in lines.values():
             for i in range(len(words) - len(want) + 1):
                 if all(words[i + j][0].startswith(w) for j, w in enumerate(want)):
                     _, x, y, w, h = words[i]
-                    return box[0] + (x + w / 2) / 3, box[1] + (y + h / 2) / 3
-        return None
+                    found.append((top + (y + h / 2) / scale, left + (x + w / 2) / scale))
+        return (min(found)[1], min(found)[0]) if found else None
 
-    def row(self, phrase):
-        """A row of the Agents list on the left."""
+    def agents_box(self):
+        """The Agents list on the left, under its heading."""
+        _, _, _, height = self.geometry()
+        head = self.find("Agents", (0, 250, SIDE, height))
+        return head and (0, head[1] + 10, SIDE, height)
+
+    def row(self, *words):
+        """A row of the Agents list, by the first word of its name (names are cut off); the first of `words` seen."""
         def look():
-            _, _, _, height = self.geometry()
-            head = self.find("Agents", (0, 250, SIDE, height))
-            return head and self.find(phrase, (0, int(head[1]) + 10, SIDE, height))
-        return until(f"row {phrase!r} in the left list", look, 45)
+            box = self.agents_box()
+            return box and next((at for at in (self.find(w, box) for w in words) if at), None)
+        return until(f"row {words} in the left list", look, 25)
 
     # ---- the scene ----------------------------------------------------------
 
     def start(self):
         self.window = until("the window", self.find_window, 90)
         until("h0x-ade answers", lambda: self.ade("status", check=False), 60)
-        self.size(WIDE)
         time.sleep(4)
+        note(self.mode, "window as the app opens it", self.geometry())
         for _ in range(4):
             if self.overlays():
                 self.do("overlay.close")  # the welcome of a first start
@@ -242,7 +287,19 @@ class Run:
         for space in before["spaces"]:
             self.do("space.close", id=space["id"], confirmed=True)
         self.state("main", "working")
-        self.do("terminal.rename", terminal=self.ids["main"], name="Build the website")
+
+        def listed():
+            world = self.ade("ls", check=False) or {}
+            return any(t["terminal"] == self.ids["main"] and t["status"] == "working"
+                       for s in world.get("spaces", []) for tab in s["tabs"] for t in tab["terminals"])
+
+        def renamed():
+            args = json.dumps({"terminal": self.ids["main"], "name": "Build the website"})
+            return not (self.ade("do", "terminal.rename", args, check=False) or {}).get("error")
+
+        until("the app lists the main session", listed, 30)
+        # "Listed" comes before the app's own record of it is there: asked until it takes.
+        until("the main session's name", renamed, 30)
         time.sleep(2)
 
     def child(self, key, agent, title, parent="main", folder=None, *words):
@@ -251,7 +308,7 @@ class Run:
                           "--parent", self.ids[parent], "--cwd", folder or self.site, agent, f"role={key}", *words)
         self.ids[key] = reply["address"]
         note(self.mode, "started", title, self.ids[key], "parent", self.ids[parent])
-        until(f"a pane for {title}", lambda: self.ids[key] in self.panes(), 40)
+        until(f"a pane for {title}", lambda: self.ids[key] in self.panes(), 30)
         time.sleep(2)
 
     def focus(self, key="main"):
@@ -279,10 +336,26 @@ class Run:
         time.sleep(1.5)
         path = OUT / f"{name}-{self.mode}.png"
         im = self.grab(path)
-        note(self.mode, "picture", path.name, im.size, "panes", self.panes())
+        note(self.mode, "picture", path.name, im.size, self.layout())
         if all(lo == hi for lo, hi in im.getextrema()):
             fail(path.name, "is one flat colour")
         return im
+
+    def layout(self):
+        """Every session: its tab (numbered) and its columns x rows, from `h0x-ade ls` and `h0x-core get`."""
+        panes, tabs, out = self.panes(), [], []
+        for key, terminal in self.ids.items():
+            record = self.core("get", terminal, check=False) or {}
+            tab = panes.get(terminal, (None, None))[1]
+            if tab and tab not in tabs:
+                tabs.append(tab)
+            out.append(f"{key}: tab {tabs.index(tab) + 1 if tab else 'none'} {record.get('cols')}x{record.get('rows')}")
+        return "; ".join(out)
+
+    def one_tab(self, *keys):
+        panes = self.panes()
+        tabs = [panes.get(self.ids.get(k), (None, None))[1] for k in keys]
+        return None not in tabs and len(set(tabs)) == 1
 
     def left(self, name, im):
         part = im.crop((0, 0, SIDE, im.height))
@@ -291,8 +364,12 @@ class Run:
     def scene(self, what, steps):
         note(self.mode, "==", what)
         try:
-            steps()
-        except Exception:
+            signal.alarm(SCENE_SECONDS)
+            try:
+                steps()
+            finally:
+                signal.alarm(0)
+        except (Exception, Late):
             fail(self.mode, what, traceback.format_exc()[-1500:])
             try:
                 subprocess.run(["import", "-window", "root", str(OUT / f"failed-{what.split()[0]}-{self.mode}.png")], timeout=30)
@@ -308,6 +385,19 @@ class Run:
             note(self.mode, "could not close what is open:", e)
 
     def pictures(self):
+        def default_window():
+            self.child("dark", "claude", "Dark header")
+            self.state("dark", "working")
+            self.focus()
+            try:
+                self.picture("11-default-window")
+                check(self.one_tab("main", "dark"), self.mode, "a split in the window as the app opens it;", self.layout())
+            finally:
+                # Only for this picture: 04 starts its own at the wide size.
+                terminal = self.ids.pop("dark")
+                self.core("kill", terminal)
+                until("its pane is gone", lambda: terminal not in self.panes())
+
         def dark_header():
             made = self.core("worktree", "create", "--json", f"--folder={self.site}", "--", "dark-header")
             self.child("dark", "claude", "Dark header", folder=made["path"])
@@ -331,34 +421,38 @@ class Run:
 
         def split():
             self.focus()
-            self.row("Form texts")
+            check(self.one_tab("main", "dark", "contact", "speed"), self.mode, "main and three sessions are panes of one tab;", self.layout())
+            self.row("Form")
             self.left("01-split-left-list", self.picture("01-split"))
 
         def folded():
-            _, y = self.row("Build")
+            _, y = self.row("Build", "website")  # the topmost of either is the main row
             icon = (24, y)  # the agent's icon folds its sessions
             self.click(*icon)
             try:
                 self.left("02-folded-left-list", self.picture("02-folded"))
-                if self.find("Speed check", (0, int(self.find("Agents", (0, 250, SIDE, HIGH))[1]) + 10, SIDE, HIGH)):
+                box = self.agents_box()
+                if not box or self.find("Speed", box):
                     fail(self.mode, "the main row did not fold")
             finally:
                 self.click(*icon)
 
         def hover():
-            self.move(*self.row("Speed check"))
+            x, y = self.row("Speed")
+            self.move(x, y)
             time.sleep(2)
             self.picture("06-last-report", park=False)
-            if not self.find("home page loads"):
+            if not self.find("home page loads", (0, y - 150, 800, y + 150)):
                 fail(self.mode, "no last report seen by the pointer")
 
         def menu_and_dialog():
-            x, y = self.row("Dark header")
+            x, y = self.row("Dark")
             self.click(x, y, 3)
-            item = until("the menu", lambda: self.find("session from here"))
+            item = until("the menu", lambda: self.find("session from here", (x - 250, y - 250, x + 350, y + 250)))
             self.picture("07-row-menu", park=False)
             self.click(*item)
-            label = until("the dialog", lambda: self.find("Task"))
+            _, _, width, height = self.geometry()
+            label = until("the dialog", lambda: self.find("Task", (width / 2 - 260, height / 2 - 270, width / 2 + 260, height / 2 + 270)))
             time.sleep(1)
             xdo("type", "--delay", "30", "Add the footer links to the home page.")
             self.click(label[0] + 80, label[1] - 37)  # the Name field, above the Task label
@@ -372,25 +466,38 @@ class Run:
             pane = self.panes()[self.ids["main"]][0]
             self.do("team.only", pane=pane)
             try:
-                self.picture("03-only-main")
-                if not self.find("hidden"):
+                # "4 hidden . 1 needs you . Show", in the main pane's header (defaults/mods/pane).
+                _, _, width, _ = self.geometry()
+                try:
+                    until("the number of hidden sessions", lambda: self.find("hidden", (width - 420, 45, width, 85)))
+                except RuntimeError:
                     fail(self.mode, "no number of hidden sessions")
+                self.picture("03-only-main")
             finally:
                 self.do("team.only", pane=pane)
 
         def settings_page():
+            # The switches are under "New sessions" on the Look page (look() in defaults/frame/settings/main.js),
+            # below the themes. This screen has no pointer device with a wheel: the scrollbar is dragged.
             self.do("app.settings", section="look")
-            time.sleep(3)
             _, _, width, height = self.geometry()
-            for _ in range(30):
-                at = self.find("Close a session")
-                if at and at[1] < height * 0.75:
-                    break
-                self.move(width * 0.6, height * 0.6)
-                xdo("click", "--repeat", "2", 5)
-                time.sleep(0.8)
-            else:
-                fail(self.mode, "the session switches were not found on the Settings page")
+            title = until("the Settings page", lambda: self.find("Settings", (0, 0, width, height * 0.45), 2))
+            content = ((width - 878) / 2 + 190, 0, (width + 878) / 2, height)
+            x, y = (width + 878) / 2 - 7, title[1] + 40  # the dialog is 880 wide, its scrollbar at the right edge
+            self.move(x, y)
+            xdo("mousedown", 1)
+            try:
+                for _ in range(18):
+                    at = self.find("Close a session", content, 2)
+                    if at and at[1] < height * 0.7:
+                        break
+                    y += 25
+                    self.move(x, y)
+                    time.sleep(0.4)
+                else:
+                    fail(self.mode, "the session switches were not found on the Settings page")
+            finally:
+                xdo("mouseup", 1)
             self.picture("09-settings", park=False)
 
         def narrow():
@@ -398,8 +505,6 @@ class Run:
             self.size(NARROW)
             try:
                 self.picture("10-narrow")
-                if self.geometry()[2] > NARROW + 50:
-                    fail(self.mode, "the window did not get narrow")
             finally:
                 self.size(WIDE)
 
@@ -410,6 +515,8 @@ class Run:
             self.focus()
             self.picture("05-five-sub-sessions")
 
+        self.scene("11 default window", default_window)
+        self.size(WIDE)
         for what, steps in (("04 one sub-session", dark_header), ("setup of the other sessions", others), ("01 split", split),
                             ("02 folded", folded), ("06 last report", hover), ("07-08 menu and dialog", menu_and_dialog),
                             ("03 only main", only_main), ("09 settings", settings_page), ("10 narrow", narrow), ("05 five", five)):
@@ -456,7 +563,7 @@ for mode in ("light", "dark"):
             run.end()
 
 NAMES = ["01-split", "01-split-left-list", "02-folded", "02-folded-left-list", "03-only-main", "04-one-sub-session",
-         "05-five-sub-sessions", "06-last-report", "07-row-menu", "08-new-session-dialog", "09-settings", "10-narrow"]
+         "05-five-sub-sessions", "06-last-report", "07-row-menu", "08-new-session-dialog", "09-settings", "10-narrow", "11-default-window"]
 for name in NAMES:
     light, dark = (OUT / f"{name}-{m}.png" for m in ("light", "dark"))
     if not (light.exists() and dark.exists()):

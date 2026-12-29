@@ -101,6 +101,9 @@ jobs:
           xpid=$!
           sleep 4
           export DISPLAY=:9
+          # No frames: xdotool's window position is off by a frame's size, and pointer positions are counted from it.
+          mkdir -p ~/.config/openbox
+          sed 's|<applications>|&<application class="*"><decor>no</decor></application>|' /etc/xdg/openbox/rc.xml > ~/.config/openbox/rc.xml
           openbox & wm=$!
           picom --backend xrender --no-fading-openclose & compositor=$!
           sleep 2
