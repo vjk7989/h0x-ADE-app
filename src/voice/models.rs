@@ -1,5 +1,8 @@
 //! The speech models offered (VADR-8), each pinned to one revision and checksum.
 
+/// Our public copy of every model on GitHub: the same files, byte for byte.
+pub const BACKUP: &str = "https://github.com/hyper-0x/h0x-ADE-Models/releases/download/speech-1/";
+
 pub struct Model {
     pub id: &'static str,
     pub name: &'static str,
@@ -19,10 +22,15 @@ impl Model {
     pub fn file(&self) -> &'static str {
         self.url.rsplit('/').next().unwrap_or(self.url)
     }
+
+    /// Its address in the copy at `base` (`BACKUP`).
+    pub fn copy_at(&self, base: &str) -> String {
+        format!("{base}{}", self.file())
+    }
 }
 
 /// In the order they are listed.
-pub static MODELS: [Model; 5] = [
+pub static MODELS: [Model; 6] = [
     Model {
         id: "moonshine-streaming-tiny",
         name: "Moonshine Tiny",
@@ -68,6 +76,17 @@ pub static MODELS: [Model; 5] = [
         url: "https://huggingface.co/handy-computer/whisper-base-gguf/resolve/e0f69524f648720eca44c024d1d0dbb7027d1fa0/whisper-base-Q8_0.gguf",
     },
     Model {
+        id: "cohere-transcribe-2.0-nano",
+        name: "Cohere Transcribe 2 Nano",
+        languages: "14 languages",
+        size: 527_797_280,
+        sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+        licence: "Apache-2.0",
+        attribution: None,
+        recommended: false,
+        url: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
+    },
+    Model {
         id: "parakeet-tdt-0.6b-v3",
         name: "Parakeet TDT 0.6B v3",
         languages: "25 languages",
@@ -82,12 +101,12 @@ pub static MODELS: [Model; 5] = [
 
 #[cfg(test)]
 mod tests {
-    use super::MODELS;
+    use super::{BACKUP, MODELS, Model};
 
     #[test]
     fn every_model_is_pinned_to_a_revision_and_a_checksum() {
         let ids: Vec<_> = MODELS.iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["moonshine-streaming-tiny", "moonshine-streaming-small", "moonshine-streaming-medium", "whisper-base", "parakeet-tdt-0.6b-v3"]);
+        assert_eq!(ids, ["moonshine-streaming-tiny", "moonshine-streaming-small", "moonshine-streaming-medium", "whisper-base", "cohere-transcribe-2.0-nano", "parakeet-tdt-0.6b-v3"]);
         for m in &MODELS {
             let hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
             assert!(m.sha256.len() == 64 && hex(m.sha256), "{}", m.id);
@@ -108,5 +127,15 @@ mod tests {
             assert!(m.attribution.is_none_or(|credit| credit.contains(m.name) && credit.contains("CC BY 4.0")), "{}", m.id);
         }
         assert!(MODELS.iter().any(|m| m.languages != "English"), "one model is multilingual");
+    }
+
+    #[test]
+    fn every_model_has_its_own_id_file_and_checksum_and_an_address_in_the_backup() {
+        let distinct = |of: fn(&Model) -> &'static str| MODELS.iter().map(of).collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!([distinct(|m| m.id), distinct(|m| m.file()), distinct(|m| m.sha256)], [6; 3]);
+        for m in &MODELS {
+            let copy = format!("https://github.com/hyper-0x/h0x-ADE-Models/releases/download/speech-1/{}-Q8_0.gguf", m.id);
+            assert_eq!(m.copy_at(BACKUP), copy);
+        }
     }
 }
