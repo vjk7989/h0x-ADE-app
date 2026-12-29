@@ -6,6 +6,14 @@
 
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
 
+## [0.1.54] - 2026-12-29
+
+A small update that makes updating reliable. Bundles h0x-core 0.1.31, like 0.1.53.
+
+### Fixed
+
+- Updating the app now also updates an older h0x-core by itself, and your terminals keep running. Before, the update could go back to the old version after a minute.
+
 ## [0.1.53] - 2026-12-28
 
 Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.31, which asks before a remote answer goes to a program it does not know.
