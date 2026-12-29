@@ -893,18 +893,8 @@ fn talk_fill() -> gpui::Hsla {
     surface.opacity(0.9)
 }
 
-/// The pointer comes to rest on the bar: "Change shortcut" shows only then.
-fn talk_hover(cx: &mut gpui::VisualTestContext) {
-    talk_settles(cx);
-    let (bar, _) = talk_pill(cx).expect("the bar is there");
-    let zoom = crate::settings::get().zoom;
-    // Left of the wave, where no button is.
-    cx.simulate_mouse_move(gpui::point(gpui::px(bar.origin.x + 8.0 * zoom), gpui::px(bar.origin.y + bar.size.height / 2.0)), None, gpui::Modifiers::default());
-    cx.run_until_parked();
-}
-
 /// The strip once it stands still, in pixels as designed for zoom 1: its box, the wave's bars with their colours,
-/// left to right, and "Change shortcut" if it is there.
+/// left to right, and the settings gear if it is there.
 struct TalkCard {
     card: gpui::Bounds<f32>,
     bars: Vec<(gpui::Bounds<f32>, gpui::Hsla)>,
@@ -913,7 +903,9 @@ struct TalkCard {
 
 fn talk_card(cx: &mut gpui::VisualTestContext) -> TalkCard {
     talk_settles(cx);
-    cx.update(|window, _| {
+    // At rest the gear is a picture only, no quad: it is told by its name.
+    let gear = cx.debug_bounds("voice-settings");
+    let mut strip = cx.update(|window, _| {
         let scale = window.scale_factor() * crate::settings::get().zoom;
         let quads: Vec<_> = window.painted_quads().into_iter().map(|q| {
             let b = q.bounds;
@@ -921,23 +913,22 @@ fn talk_card(cx: &mut gpui::VisualTestContext) -> TalkCard {
         }).collect();
         let inside = |card: &gpui::Bounds<f32>, b: &gpui::Bounds<f32>| b.origin.x > card.origin.x && b.origin.x + b.size.width < card.origin.x + card.size.width && b.origin.y > card.origin.y && b.origin.y + b.size.height < card.origin.y + card.size.height;
         for (at, (card, _)) in quads.iter().enumerate().filter(|(_, (b, fill))| b.size.width > 200.0 && b.size.width < 500.0 && b.size.height < 100.0 && *fill == Some(talk_fill())) {
-            let (mut bars, mut button) = (Vec::new(), None);
+            let mut bars = Vec::new();
             for (b, fill) in quads[at + 1..].iter().filter(|(b, _)| inside(card, b)) {
                 if (b.size.width - 4.0).abs() < 0.6 {
                     bars.push((*b, fill.unwrap()));
-                } else if b.size.width > 30.0 {
-                    // Its fill and its border may be quads of their own.
-                    assert!(button.is_none_or(|known| known == *b), "one button: {button:?} and {b:?}");
-                    button = Some(*b);
                 }
             }
             if !bars.is_empty() {
                 bars.sort_by(|(a, _), (b, _)| a.origin.x.total_cmp(&b.origin.x));
-                return TalkCard { card: *card, bars, button };
+                return TalkCard { card: *card, bars, button: None };
             }
         }
         panic!("the strip is not drawn");
-    })
+    });
+    let zoom = crate::settings::get().zoom;
+    strip.button = gear.map(|b| gpui::bounds(gpui::point(f32::from(b.origin.x) / zoom, f32::from(b.origin.y) / zoom), gpui::size(f32::from(b.size.width) / zoom, f32::from(b.size.height) / zoom)));
+    strip
 }
 
 /// Long enough for the strip to have come or gone.
@@ -966,9 +957,8 @@ fn voice_wave_on_screen(cx: &mut gpui::TestAppContext) {
     talk_run(&view, "voice.toggle", false, cx);
 
     // Whatever is heard and said, only the bars' heights change.
-    talk_hover(cx);
     let first = talk_card(cx);
-    let button = first.button.expect("Change shortcut is there");
+    let button = first.button.expect("the gear is there");
     assert_eq!(first.bars.len(), 5);
     let mut heights = [(f32::MAX, f32::MIN); 5];
     for words in ["", "a few words", &"many more words ".repeat(60)] {
@@ -1020,7 +1010,7 @@ fn voice_wave_on_screen(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
-fn change_shortcut_ends_the_voice_recording_as_usual_and_opens_its_settings() {
+fn the_voice_settings_gear_ends_the_voice_recording_as_usual_and_opens_its_settings() {
     in_own_process_with_a_silent_voice("voice_change_shortcut");
 }
 
@@ -1045,17 +1035,22 @@ fn voice_change_shortcut(cx: &mut gpui::TestAppContext) {
     // Only where there is room for the words beside it.
     talk_focus(&view, "a", cx);
     talk_run(&view, "voice.toggle", false, cx);
-    for (width, zoom, there) in [(300.0, 1.0, Some(false)), (481.0, 1.0, Some(false)), (482.0, 1.0, Some(true)), (962.0, 1.0, None), (964.0, 1.0, None), (966.0, 1.0, None), (968.0, 1.0, None), (800.0, 2.0, Some(false)), (1200.0, 2.0, None), (1200.0, 1.0, Some(true))] {
+    for (width, zoom, there) in [(274.0, 1.0, Some(false)), (275.0, 1.0, Some(true)), (482.0, 1.0, Some(true)), (962.0, 1.0, None), (968.0, 1.0, None), (548.0, 2.0, Some(false)), (550.0, 2.0, Some(true)), (800.0, 2.0, Some(true)), (1200.0, 2.0, None), (1200.0, 1.0, Some(true))] {
         cx.simulate_resize(size(px(width), px(900.0)));
         cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.zoom = zoom, window, cx)));
         cx.run_until_parked();
-        talk_hover(cx);
         let strip = talk_card(cx);
-        assert_eq!((strip.button.is_some(), strip.bars.len()), (there.unwrap_or(strip.card.size.width >= 450.0), 5), "{width} wide at zoom {zoom}, the strip {}", strip.card.size.width);
+        assert_eq!((strip.button.is_some(), strip.bars.len()), (there.unwrap_or(strip.card.size.width >= 243.0), 5), "{width} wide at zoom {zoom}, the strip {}", strip.card.size.width);
+        if let Some(gear) = strip.button {
+            let card = strip.card;
+            assert!(gear.size.width >= 28.0 && gear.size.height >= 28.0, "{gear:?}");
+            assert!((card.origin.x + card.size.width - gear.origin.x - gear.size.width - 14.0).abs() <= 1.5, "at the right end: {gear:?} in {card:?}");
+            assert!((gear.origin.y + gear.size.height / 2.0 - card.origin.y - card.size.height / 2.0).abs() <= 1.0, "centred: {gear:?} in {card:?}");
+            assert!(strip.bars.iter().all(|(bar, _)| bar.origin.x + bar.size.width < gear.origin.x), "clear of the wave");
+        }
     }
     // Ended another way its place stays, empty: nothing moves, and a click there is the terminal's.
     talk_feed(&view, Update::Partial { committed: "word ".repeat(40), tentative: String::new() }, cx);
-    talk_hover(cx);
     let before = talk_card(cx);
     let b = before.button.expect("it is there while listening");
     talk_run(&view, "voice.toggle", false, cx);
@@ -1081,7 +1076,6 @@ fn voice_change_shortcut(cx: &mut gpui::TestAppContext) {
         talk_focus(&view, "a", cx);
         if held { cx.simulate_keystrokes(DEFAULT_SHORTCUT) } else { talk_run(&view, "voice.toggle", false, cx); }
         talk_feed(&view, Update::Partial { committed: "said".into(), tentative: "so far".into() }, cx);
-        talk_hover(cx);
         for _ in 0..5 {
             talk_tick(cx);
             talk_card(cx);
@@ -1113,6 +1107,178 @@ fn voice_change_shortcut(cx: &mut gpui::TestAppContext) {
         cx.update(|window, cx| view.update(cx, |this, cx| this.close_overlay("settings", window, cx)));
         cx.run_until_parked();
     }
+}
+
+/// The room the words have, from left to right, and where the last of the dots after them ends, in pixels as designed
+/// for zoom 1. The dots must be there.
+fn talk_words_room(cx: &mut gpui::VisualTestContext) -> (f32, f32, f32) {
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor() * crate::settings::get().zoom;
+        let small = |v: gpui::ScaledPixels| (v.0 / scale - 3.0).abs() < 0.5;
+        let dots: Vec<_> = window.painted_quads().into_iter().filter(|q| small(q.bounds.size.width) && small(q.bounds.size.height)).collect();
+        assert_eq!(dots.len(), 3, "the dots after the words");
+        let room = dots[0].content_mask.bounds;
+        let last = dots.iter().map(|q| (q.bounds.origin.x.0 + q.bounds.size.width.0) / scale).fold(0.0, f32::max);
+        (room.origin.x.0 / scale, (room.origin.x.0 + room.size.width.0) / scale, last)
+    })
+}
+
+#[test]
+fn the_voice_settings_gear_keeps_its_place_and_the_words_end_before_it() {
+    in_own_process_with_a_silent_voice("voice_gear_room");
+}
+
+#[gpui::test]
+fn voice_gear_room(cx: &mut gpui::TestAppContext) {
+    use super::voice_strip::Strip;
+    use crate::voice::{DEFAULT_SHORTCUT, Phase, Update, phase};
+    use gpui::{point, px, size};
+    if !running_alone("voice_gear_room") { return; }
+    let (view, cx) = open_talk_terminals(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+
+    // Under the microphone question there is no gear, but its room (33 with the gap) stays: the question breaks
+    // into lines as on a bar 33 narrower that is too small for one.
+    talk_start(&view, "a", cx);
+    talk_feed(&view, Update::Asking, cx);
+    let height = |width: f32, cx: &mut gpui::VisualTestContext| {
+        cx.simulate_resize(size(px(width), px(900.0)));
+        cx.run_until_parked();
+        let bar = talk_pill(cx).expect("the question is there").0;
+        assert!((bar.size.width - (width - 32.0)).abs() <= 1.0, "{bar:?} in {width}");
+        assert_eq!(cx.debug_bounds("voice-settings"), None, "asking, {width} wide");
+        bar.size.height
+    };
+    for width in [275.0, 283.0, 291.0, 299.0, 307.0] {
+        assert_eq!(height(width, cx), height(width - 33.0, cx), "{width} wide");
+    }
+    assert!(height(340.0, cx) < height(307.0, cx), "more room does take fewer lines");
+    // Nor on the bar that keeps words to copy.
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    view.update(cx, |this, cx| {
+        this.talk.strip = Some(Strip::Kept("kept words".into()));
+        cx.notify();
+    });
+    talk_settles(cx);
+    assert!(talk_pill(cx).is_some() && cx.debug_bounds("voice-settings").is_none(), "kept text");
+    crate::voice::cancel();
+    talk_tick(cx);
+
+    // At its usual place, and moved with the shortcut down, which has a second line under the words too.
+    for moved in [false, true] {
+        talk_focus(&view, "a", cx);
+        if moved { cx.simulate_keystrokes(DEFAULT_SHORTCUT) } else { talk_run(&view, "voice.toggle", false, cx); }
+        view.update(cx, |this, cx| {
+            this.talk.place = moved.then_some(point(0.9, 0.2));
+            cx.notify();
+        });
+        for zoom in [0.5, 1.0, 2.0] {
+            cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.zoom = zoom, window, cx)));
+            // The limit is the same at every zoom.
+            for (width, there) in [(274.0, false), (275.0, true), (600.0, true)] {
+                cx.simulate_resize(size(px(width * zoom), px(900.0)));
+                cx.run_until_parked();
+                let why = format!("{width} units wide at zoom {zoom}, moved: {moved}");
+                let mut first = None;
+                for words in ["", "a few words", &"w".repeat(5000)] {
+                    talk_feed(&view, Update::Partial { committed: String::new(), tentative: words.into() }, cx);
+                    // Sound after the words: the dots show where these end.
+                    talk_feed(&view, Update::Level(0.5), cx);
+                    let hint = view.read_with(cx, |this, _| this.voice_hint()).unwrap();
+                    assert!(!moved || !hint.is_empty(), "{why}: a second line");
+                    let strip = talk_card(cx);
+                    let (left, right, last) = talk_words_room(cx);
+                    assert_eq!(strip.button.is_some(), there, "{why}, the strip {:?}", strip.card);
+                    // About 120: the border is a pixel at every zoom.
+                    assert!(right - left >= 117.0 && last <= right + 0.5, "{why}: {} bytes end at {last} in {left} to {right}", words.len());
+                    if let Some(gear) = strip.button {
+                        assert!(gear.size.width >= 28.0 && gear.size.height >= 28.0, "{why}: {gear:?}");
+                        assert!(right <= gear.origin.x && gear.origin.x + gear.size.width < strip.card.origin.x + strip.card.size.width, "{why}: words to {right}, {gear:?} in {:?}", strip.card);
+                    }
+                    let now = (strip.card, strip.button, left, right);
+                    assert_eq!(*first.get_or_insert(now), now, "{why}: {} bytes move something", words.len());
+                }
+            }
+        }
+        // Finishing takes the gear, not its room.
+        let (left, right, _) = talk_words_room(cx);
+        talk_run(&view, "voice.toggle", false, cx);
+        assert_eq!((phase(), talk_card(cx).button), (Phase::Finishing, None));
+        let now = talk_words_room(cx);
+        assert_eq!((now.0, now.1), (left, right), "finishing, moved: {moved}");
+        crate::voice::cancel();
+        talk_tick(cx);
+    }
+}
+
+#[test]
+fn only_a_whole_left_click_on_the_voice_settings_gear_does_anything_and_none_moves_the_bar() {
+    in_own_process_with_a_silent_voice("voice_gear_presses");
+}
+
+#[gpui::test]
+fn voice_gear_presses(cx: &mut gpui::TestAppContext) {
+    use super::movable::{remember_voice, voice_place};
+    use crate::voice::{Phase, phase};
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px};
+    if !running_alone("voice_gear_presses") { return; }
+    cx.executor().allow_parking();
+    let (view, cx) = open_talk_terminals(cx);
+    let place = Some(point(0.25, 0.25));
+    remember_voice(place);
+    talk_start(&view, "b", cx);
+    talk_focus(&view, "a", cx);
+    let focused = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.read(cx).terms["a"].focus.is_focused(window));
+    let open = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>());
+    let dragged = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |this, _| this.win_drag.is_some());
+    let gear = talk_card(cx).button.expect("the gear is there");
+    let home = talk_bar(cx);
+    let position = point(px(gear.origin.x + gear.size.width / 2.0), px(gear.origin.y + gear.size.height / 2.0));
+    let press = |button: MouseButton, click_count: usize, cx: &mut gpui::VisualTestContext| {
+        cx.simulate_event(MouseDownEvent { position, modifiers: Modifiers::default(), button, click_count, first_mouse: false });
+    };
+    let release = |button: MouseButton, click_count: usize, cx: &mut gpui::VisualTestContext| {
+        cx.simulate_event(MouseUpEvent { position, modifiers: Modifiers::default(), button, click_count });
+    };
+
+    // The pointer rests on it, long enough for its tip.
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    talk_later(1000, cx);
+    assert_eq!((talk_card(cx).button, talk_bar(cx), focused(cx), phase()), (Some(gear), home, true, Phase::Listening), "hover");
+
+    for button in [MouseButton::Right, MouseButton::Middle] {
+        for count in [1, 2] {
+            press(button, count, cx);
+            assert!(focused(cx) && !dragged(cx), "{button:?} down, {count}");
+            release(button, count, cx);
+            assert_eq!((phase(), open(cx), focused(cx)), (Phase::Listening, vec![], true), "{button:?}, {count}");
+            assert_eq!((talk_bar(cx), voice_place()), (home, place), "{button:?}, {count}");
+        }
+    }
+
+    // The recording ends another way between press and release: that is no click any more.
+    press(MouseButton::Left, 1, cx);
+    assert_eq!((phase(), open(cx), focused(cx), dragged(cx)), (Phase::Listening, vec![], true, false), "only pressed");
+    talk_run(&view, "voice.toggle", false, cx);
+    assert_eq!(talk_card(cx).button, None);
+    release(MouseButton::Left, 1, cx);
+    assert_eq!((phase(), open(cx), focused(cx)), (Phase::Finishing, vec![], true), "let go while finishing");
+
+    // A real double-click: its second press finds no gear, and is still not the bar's, which would forget its place.
+    talk_start(&view, "b", cx);
+    talk_focus(&view, "a", cx);
+    assert_eq!(talk_card(cx).button, Some(gear));
+    press(MouseButton::Left, 1, cx);
+    assert!(focused(cx), "until it is let go");
+    release(MouseButton::Left, 1, cx);
+    assert_eq!((phase(), open(cx)), (Phase::Finishing, vec!["settings".to_owned()]));
+    press(MouseButton::Left, 2, cx);
+    assert!(!dragged(cx));
+    release(MouseButton::Left, 2, cx);
+    assert_eq!((phase(), talk_strip(&view, cx).as_deref()), (Phase::Finishing, Some("there/b")));
+    assert_eq!((talk_bar(cx), voice_place()), (home, place), "after a double-click");
+    crate::voice::cancel();
 }
 
 #[test]
@@ -1260,7 +1426,6 @@ fn voice_pill_place(cx: &mut gpui::TestAppContext) {
         assert_eq!((first.size.width, first.size.height), (460.0, 52.0));
         assert!(talk_same_place(first, talk_pill_place(Some(pane), cx)), "{slot}: {first:?} over {pane:?}");
         // No words, few, many, and one that has no place to break.
-        talk_hover(cx);
         let button = talk_card(cx).button;
         assert!(button.is_some());
         for (committed, tentative) in [("", ""), ("a few words", "and more"), (&*"word ".repeat(2000), ""), (&*"w".repeat(5000), ""), ("", &*"w".repeat(5000)), ("one\nand\r\ntwo", "\n")] {
@@ -1444,7 +1609,6 @@ fn voice_pill_comes_and_goes(cx: &mut gpui::TestAppContext) {
 
     // It fades where it was, and what is clicked is what is under it, its button's place too.
     talk_feed(&view, Update::Partial { committed: "secret words".into(), tentative: String::new() }, cx);
-    talk_hover(cx);
     let button = talk_card(cx).button.unwrap();
     cx.update(|window, cx| view.read(cx).terms["b"].focus.clone().focus(window, cx));
     let (there, _) = talk_pill(cx).unwrap();
@@ -3394,9 +3558,8 @@ fn voice_bar_odd_drags(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
 
     // Begun on a button it moves nothing, a double-click there forgets nothing, and let go elsewhere it is no click.
-    talk_hover(cx);
     let button = talk_card(cx).button.expect("the pointer is over the bar");
-    let on = (button.origin.x + 20.0, button.origin.y + button.size.height / 2.0);
+    let on = (button.origin.x + button.size.width / 2.0, button.origin.y + button.size.height / 2.0);
     let here = talk_bar(cx);
     for count in [1, 2] {
         press(on, MouseButton::Left, count, cx);
@@ -3404,7 +3567,6 @@ fn voice_bar_odd_drags(cx: &mut gpui::TestAppContext) {
         cx.simulate_mouse_move(point(px(100.0), px(100.0)), MouseButton::Left, Modifiers::default());
         talk_drop((100.0, 100.0), cx);
         assert_eq!((talk_bar(cx), voice_place(), phase()), (here, Some(place), Phase::Listening), "press {count}");
-        talk_hover(cx);
     }
 
     // The terminal goes during a drag: the words to copy stay where the bar was dragged to.
