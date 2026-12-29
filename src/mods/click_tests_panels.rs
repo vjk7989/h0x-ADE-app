@@ -2845,7 +2845,9 @@ fn agents_panel_rows_focus_pin_fold_peek_sort_and_fold_their_section(cx: &mut Te
     for a in values.get_mut("agents").unwrap().as_array_mut().unwrap() {
         a["program"]["icon"] = json!("icons/pi.svg");
     }
+    let name = "a session with a very long name ".repeat(8);
     values.get_mut("agents").unwrap()[1]["space_name"] = json!(long);
+    values.get_mut("terminals").unwrap()[1]["name"] = json!(name);
     values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(
         json!({"address":"k1","name":"helper","title":"helper","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","program":null,"cwd":"/fixture/project"}),
     );
@@ -2885,11 +2887,17 @@ fn agents_panel_rows_focus_pin_fold_peek_sort_and_fold_their_section(cx: &mut Te
         !tree.contains("\"ag-t1\"") && tree.contains("\"ag-t2\""),
         "the Working section folded: {tree}"
     );
-    let line = holder(tree, &long);
-    assert!(
-        line.contains(".min_w[Number(0.0)]") && line.contains(".truncate"),
-        "{line}"
-    );
+    // The name leads, then the space: both are cut, and the space, which only gets the room left, first.
+    let space = format!("\u{b7} {long}");
+    assert_eq!(agent_texts(tree, "ag-t2")[..2], [name.as_str(), space.as_str()]);
+    for (text, takes_what_is_left) in [(&name, false), (&space, true)] {
+        let line = holder(tree, text);
+        assert!(
+            line.contains(".min_w[Number(0.0)]") && line.contains(".truncate"),
+            "{line}"
+        );
+        assert_eq!(line.contains(".flex_1"), takes_what_is_left, "{line}");
+    }
 }
 
 #[gpui::test]
