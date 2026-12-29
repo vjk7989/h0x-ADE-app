@@ -201,7 +201,7 @@ export default class Agents extends View {
     });
   }
 
-  subRow(t, s, shown, compact, since, now, mainBranch) {
+  subRow(t, s, shown, compact, mainBranch) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
     const pic = icon(k.program, 14, t.foreground);
@@ -231,8 +231,6 @@ export default class Agents extends View {
       .child(h_flex().flex_1().min_w(0).gap(5).items_center()
         .child(div().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(given(k) || k.template || k.program?.name || k.address))
         .when(Boolean(branch), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(branch))))
-      // A pinned kept sub-agent has a row of its own, and that row says it is busy.
-      .when(st === "working" && !this.ownRow.has(k.address), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).mr(6).child(busyVerb(k.address, since.get(k.tab) ?? null, now))))
       // One that reports no state runs on: never drawn as finished.
       .child(this.status(t, { status: st || "working" }, compact));
   }
@@ -273,7 +271,6 @@ export default class Agents extends View {
     // it, it gets no row of its own, unless it's pinned.
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
-    this.ownRow = new Set(list.map((a) => a.address));
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
@@ -292,7 +289,7 @@ export default class Agents extends View {
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, workingSince, now, byAddress.get(a.address)?.branch))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, byAddress.get(a.address)?.branch))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
@@ -389,7 +386,10 @@ export default class Agents extends View {
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      // A given name comes first and takes the room; the space follows it.
+      const mine = given(byAddress.get(a.address));
+      const name = mine || (full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a)));
+      const after = !full ? null : !mine ? more : mine === a.space_name ? null : a.space_name;
       return h_flex()
         .id(`ag-${a.address}`)
         .px(8)
@@ -415,12 +415,12 @@ export default class Agents extends View {
             cx.notify();
           })).child(pic)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-          .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
+          .child(div().min_w(0).when(!mine, el => el.max_w(after ? 120 : 200)).truncate().text_color(idle ? t.muted : t.foreground).child(name))
+          .when(Boolean(after), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${after}`))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         .when(this.hovered === a.address, el => el.child(pin))
-        .when(a.status === "working", el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyVerb(a.address, workingSince.get(a.tab) ?? null, now))))
+        .when(a.status === "working" && subs.length === 0, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyVerb(a.address, workingSince.get(a.tab) ?? null, now))))
         .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
         .children([this.guardBadge(t, a)].filter(Boolean))
         .child(this.status(t, a, byPriority && !isPinned));

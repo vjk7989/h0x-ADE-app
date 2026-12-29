@@ -2984,6 +2984,107 @@ fn agents_rows_show_the_given_name_another_branch_and_the_last_report(cx: &mut T
     }
 }
 
+// The texts of the row with `id`, in order.
+fn agent_texts(tree: &str, id: &str) -> Vec<String> {
+    agent_row(tree, id)
+        .lines()
+        .filter_map(|l| l.trim_start().strip_prefix("text "))
+        .map(|t| serde_json::from_str(t).unwrap_or_else(|_| t.to_owned()))
+        .collect()
+}
+
+#[gpui::test]
+fn agents_main_rows_lead_with_the_given_name_and_the_space_follows(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = "Payments review ".repeat(20);
+    let long = long.trim();
+    // t1 is in the space "Local" and t2 in "Remote". `None`: no name was given, the row is as it always was.
+    // The first texts of both rows under each order; under a space's header the space goes without saying.
+    for (t1, t2, priority, grouped) in [
+        (None, None, [["Local", "\u{b7} Build"], ["Remote", "\u{b7} Remote task"]], ["Build", "Remote task"]),
+        (Some("My main"), None, [["My main", "\u{b7} Local"], ["Remote", "\u{b7} Remote task"]], ["My main", "Remote task"]),
+        (Some("42"), None, [["42", "\u{b7} Local"], ["Remote", "\u{b7} Remote task"]], ["42", "Remote task"]),
+        (Some(long), None, [[long, "\u{b7} Local"], ["Remote", "\u{b7} Remote task"]], [long, "Remote task"]),
+        (Some("docs"), Some("docs"), [["docs", "\u{b7} Local"], ["docs", "\u{b7} Remote"]], ["docs", "docs"]),
+    ] {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        for (i, name) in [t1, t2].into_iter().enumerate() {
+            let terminal = &mut values.get_mut("terminals").unwrap()[i];
+            terminal["name"] = Value::Null;
+            terminal["labels"] = name.map_or(json!({}), |n| json!({"h0x.name":n}));
+        }
+        for sort in ["priority", "grouped"] {
+            let (trees, _) = press(cx, &staged, "mods/agents", values.clone(), &[], &[("agents.sort", json!(sort))], &[]);
+            let tree = trees.last().unwrap();
+            for (i, (id, name)) in [("ag-t1", t1), ("ag-t2", t2)].into_iter().enumerate() {
+                let texts = agent_texts(tree, id);
+                let row = agent_row(tree, id);
+                let lead = holder(&row, &texts[0]);
+                assert!(lead.contains(".truncate") && lead.contains(".min_w[Number(0.0)]"), "{lead}");
+                // A given name has no width of its own to stop at.
+                assert_eq!(lead.contains(".max_w["), name.is_none(), "{sort} {id}: {lead}");
+                if sort == "priority" {
+                    assert_eq!(texts[..2], priority[i], "{id}: {tree}");
+                    assert!(holder(&row, &texts[1]).contains(".truncate"), "{row}");
+                } else {
+                    assert_eq!(texts[0], grouped[i], "{id}: {tree}");
+                    assert!(!texts.iter().any(|t| t.starts_with('\u{b7}')), "{id}: {texts:?}");
+                }
+            }
+        }
+    }
+    // Pinned, it has no space header above it: both, under either order.
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("terminals").unwrap()[0]["labels"] = json!({"h0x.name":"My main"});
+    values.get_mut("agents").unwrap()[0]["pinned"] = json!(true);
+    for sort in ["priority", "grouped"] {
+        let (trees, _) = press(cx, &staged, "mods/agents", values.clone(), &[], &[("agents.sort", json!(sort))], &[]);
+        assert_eq!(agent_texts(trees.last().unwrap(), "ag-t1")[..2], ["My main", "\u{b7} Local"], "{sort}");
+    }
+    // Named like its space: said once.
+    values.get_mut("terminals").unwrap()[0]["labels"] = json!({"h0x.name":"Local"});
+    for sort in ["priority", "grouped"] {
+        let (trees, _) = press(cx, &staged, "mods/agents", values.clone(), &[], &[("agents.sort", json!(sort))], &[]);
+        let texts = agent_texts(trees.last().unwrap(), "ag-t1");
+        assert!(texts[0] == "Local" && !texts.iter().any(|t| t.starts_with('\u{b7}')), "{sort}: {texts:?}");
+    }
+}
+
+#[gpui::test]
+fn agents_rows_lose_the_activity_word_only_while_they_have_sub_sessions(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // The words end in an ellipsis; nothing else in the fixture does.
+    let words = |tree: &str, id: &str| agent_texts(tree, id).iter().filter(|t| t.ends_with('\u{2026}')).count();
+    for sort in ["priority", "grouped"] {
+        for status in ["working", "idle"] {
+            let mut values = fixture(true, props(), updates("current", "current"));
+            let alone = values["terminals"].clone();
+            values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"k1","name":"helper","title":"","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":status,"program":null}));
+            // The sub-session ends after the first description.
+            write_probe(&staged, "mods/agents", &format!(
+                "export default class Probe extends Real {{ init(p, cx) {{ super.init(p, cx); cx.timer.after(20, (cx) => {{ setShared('fixture.terminals', {alone}); cx.notify(); }}); }} }}"
+            ));
+            let (trees, _) = press(cx, &staged, "probe", values, &[], &[("agents.sort", json!(sort))], &[]);
+            let (before, after) = (&trees[0], trees.last().unwrap());
+            assert_eq!((words(before, "ag-t1"), words(before, "sub-k1")), (0, 0), "{sort} {status}: {before}");
+            assert_eq!(agent_row(before, "sub-k1").contains("spinner.svg"), status == "working", "{sort}: {before}");
+            assert!(agent_row(before, "ag-t1").contains("spinner.svg"), "{sort}: {before}");
+            assert!(!after.contains("\"sub-k1\""), "{after}");
+            assert_eq!(words(after, "ag-t1"), 1, "{sort} {status}: alone again, the word is back: {after}");
+        }
+    }
+    // A folded row has its sub-sessions all the same.
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"k1","name":"helper","title":"","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","program":null}));
+    let steps = [("fold-t1", "click")];
+    let (trees, _) = press(cx, &staged, "mods/agents", values, &[], &[], &steps);
+    let tree = trees.last().unwrap();
+    pressed(tree, &steps);
+    assert_eq!(words(tree, "ag-t1"), 0, "{tree}");
+}
+
 #[gpui::test]
 fn agents_rows_list_no_one_and_fifty_sessions_and_the_fold_counts_them(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);

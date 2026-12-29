@@ -6945,7 +6945,7 @@ fn busy_verb_shows_only_while_working(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_kept_working_sub_agent_is_listed_once_under_its_parent_with_one_busy_verb(cx: &mut TestAppContext) {
+fn a_kept_working_sub_agent_is_listed_once_under_its_parent_and_only_a_row_of_its_own_has_a_busy_verb(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let verbs = |tree: &str| BUSY_VERBS.iter().map(|v| tree.matches(&format!("{v}\u{2026}")).count()).sum::<usize>();
@@ -6959,19 +6959,19 @@ fn a_kept_working_sub_agent_is_listed_once_under_its_parent_with_one_busy_verb(c
         let tree = describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
         assert!(tree.contains(":id[Str(\"ag-t1\")]") && tree.contains(":id[Str(\"sub-t3\")]"), "pinned {pinned}: {tree}");
         if pinned {
-            // A pinned one keeps its own row too, and that row says it is busy.
+            // A pinned one keeps its own row too, and only that row says it is busy.
             assert!(tree.contains(":id[Str(\"ag-t3\")]"), "{tree}");
-            assert_eq!(verbs(&tree), 2, "one verb per working row: {tree}");
+            assert_eq!(verbs(&tree), 1, "only the row without sub-agents has a verb: {tree}");
         } else {
             assert!(!tree.contains(":id[Str(\"ag-t3\")]"), "no second row for the sub-agent: {tree}");
-            assert_eq!(verbs(&tree), 2, "the parent's row and the sub-agent's sub-row carry one verb each: {tree}");
+            assert_eq!(verbs(&tree), 0, "neither the parent's row nor the sub-row has a verb: {tree}");
         }
         assert!(!tree.to_lowercase().contains("herding"), "{tree}");
     }
 }
 
 #[gpui::test]
-fn a_working_kept_sub_agent_under_an_idle_parent_shows_one_busy_verb_on_its_sub_row(cx: &mut TestAppContext) {
+fn a_working_kept_sub_agent_under_an_idle_parent_shows_a_spinner_and_no_busy_verb(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let verbs = |tree: &str| BUSY_VERBS.iter().map(|v| tree.matches(&format!("{v}\u{2026}")).count()).sum::<usize>();
@@ -6983,7 +6983,9 @@ fn a_working_kept_sub_agent_under_an_idle_parent_shows_one_busy_verb_on_its_sub_
     values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"t3","name":"Helper","title":"Helper","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","report":{"app":"pi"},"program":program,"cwd":"/fixture/project"}));
     let tree = describe_with_values(cx, &staged, "mods/agents", values, None).unwrap();
     assert!(tree.contains(":id[Str(\"sub-t3\")]") && !tree.contains(":id[Str(\"ag-t3\")]"), "{tree}");
-    assert_eq!(verbs(&tree), 1, "only the working sub-agent has a verb: {tree}");
+    assert_eq!(verbs(&tree), 0, "a sub-row has no verb: {tree}");
+    let sub = &tree[tree.find(":id[Str(\"sub-t3\")]").unwrap()..];
+    assert!(sub.contains("spinner.svg"), "its spinner says it works: {tree}");
 }
 
 // The files panel's editing: the real mod under a wrapper that takes commands from the test,
