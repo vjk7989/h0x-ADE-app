@@ -3287,27 +3287,63 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let root = work.join(PACKED);
         let staged = beside(&root, ".new");
         let receipt = beside(&root, ".new.json");
-        let old = beside(&root, ".previous");
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("LICENSE"), "running").unwrap();
         std::fs::create_dir_all(&staged).unwrap();
         std::fs::write(&receipt, r#"{"version":"9.9.9"}"#).unwrap();
-        // A file at the backup path blocks renaming the installed folder.
-        std::fs::write(&old, "blocker").unwrap();
-        // Windows may replace a file by renaming a folder over it, but not rename a folder with an open file in it.
+        // Windows renames no folder with an open file in it; unix none in a folder its owner may not write to.
         #[cfg(windows)]
-        let held = {
-            std::fs::write(root.join("LICENSE"), "").unwrap();
-            std::fs::File::open(root.join("LICENSE")).unwrap()
-        };
-        let error = swap(&root, "9.9.9").unwrap_err();
+        let held = std::fs::File::open(root.join("LICENSE")).unwrap();
+        #[cfg(unix)]
+        let mode = |mode| std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        #[cfg(unix)]
+        {
+            mode(0o555);
+            if std::fs::write(work.join("probe"), "").is_ok() {
+                mode(0o755);
+                std::fs::remove_dir_all(work).unwrap();
+                return; // root ignores the mode
+            }
+        }
+        let result = swap(&root, "9.9.9");
         #[cfg(windows)]
         drop(held);
+        #[cfg(unix)]
+        mode(0o755);
+        let error = result.unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error}");
-        assert!(root.is_dir());
+        assert_eq!(std::fs::read_to_string(root.join("LICENSE")).unwrap(), "running");
         assert!(staged.is_dir());
-        assert!(receipt.is_file());
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), "blocker");
+        assert_eq!(std::fs::read_to_string(&receipt).unwrap(), r#"{"version":"9.9.9"}"#);
+        assert!(!beside(&root, ".previous").exists());
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_the_place_of_the_previous_folder_pauses_the_update_and_stays() {
+        // The update status is process-wide.
+        if !in_own_home("a_file_in_the_place_of_the_previous_folder_pauses_the_update_and_stays") {
+            return;
+        }
+        let root = crate::mods::app_dir().join("my apps").join(PACKED);
+        let (staged, receipt, old) = (beside(&root, ".new"), beside(&root, ".new.json"), beside(&root, ".previous"));
+        for (dir, text) in [(&root, "running"), (&staged, "new")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("LICENSE"), text).unwrap();
+        }
+        std::fs::write(&receipt, r#"{"version":"9.9.9"}"#).unwrap();
+        std::fs::write(&old, "blocker").unwrap();
+        *READY.lock().unwrap() = Some("9.9.9".into());
+        let error = swap(&root, "9.9.9").unwrap_err();
+        assert_eq!(app_error_kind(), Some("paused"));
+        let status = app_error().unwrap();
+        assert_eq!(error.to_string(), status);
+        assert!(status.starts_with("Updates are paused: ") && status.contains(&format!("{} cannot be read as a folder", old.file_name().unwrap().display())), "{status}");
+        assert_eq!(ready(), None);
+        assert!(take_notices().is_empty());
+        for (file, text) in [(root.join("LICENSE"), "running"), (staged.join("LICENSE"), "new"), (receipt, r#"{"version":"9.9.9"}"#), (old, "blocker")] {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{}", file.display());
+        }
     }
 
     #[test]
@@ -3467,6 +3503,8 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         std::fs::remove_dir_all(work).unwrap();
     }
 
+    // Only Setup on Windows makes these files; in a Linux install they are not ours.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_uninstaller_survives_two_updates_and_a_roll_back() {
         // `swap` writes the updater's state into the app home.
@@ -3870,7 +3908,8 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let files = installer.split("[Files]").nth(1).unwrap().split("[Icons]").next().unwrap();
         let ours: std::collections::BTreeSet<String> = files
             .lines()
-            .filter(|line| line.contains(r"{app}"))
+            // The uninstall script goes beside the folder, not into it.
+            .filter(|line| line.contains(r"{app}") && !line.contains(r#"DestDir: "{app}\..";"#))
             .map(|line| {
                 let name = line.strip_prefix(r#"Source: "{#SourceDir}\"#).and_then(|rest| rest.split_once(r#""; DestDir: "{app}"; "#)).unwrap_or_else(|| panic!("{line}")).0;
                 assert!(!name.contains(['\\', '*']) && !line.contains("recursesubdirs"), "one file at the top: {line}");
