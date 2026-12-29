@@ -15,6 +15,7 @@
 - Linux and Windows: installing or uninstalling no longer deletes files you put in the app's folder. They are kept, in a `.your-files` folder beside it when the folder goes.
 - Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.
 - Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
+- On Windows and Linux, an update no longer moves or deletes files that are not Hyper-0x ADE's: the app updates only in a folder of its own and says so otherwise, and the Windows installer asks for an empty folder.
 
 ## [0.1.54] - 2026-12-29
 

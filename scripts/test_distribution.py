@@ -209,14 +209,73 @@ esac''')
         section = iss.split("[UninstallDelete]\n")[1].split("\n[")[0]
         entries = re.findall(r'^Type: (\w+); Name: "\{app\}([^"]*)"$', section, re.M)
         self.assertEqual(len(entries), len([l for l in section.splitlines() if l and not l.startswith(";")]))
-        for name in sorted(names):
+        # These two may hold files of the person's: code takes ours out, one by one (next test).
+        by_code = {".previous", ".failed-1", ".failed-12"}
+        for name in sorted(by_code):
+            with self.subTest(name=name):
+                self.assertFalse([p for _, p in entries if fnmatch.fnmatchcase(name, p)])
+        for name in sorted(names - by_code):
             with self.subTest(name=name):
                 kinds = {kind for kind, pattern in entries if fnmatch.fnmatchcase(name, pattern)}
                 self.assertTrue(kinds & ({"files", "filesandordirs"} if name.endswith(".json") else {"filesandordirs"}))
         # Nothing of the person's: not a folder that only starts with the same name.
-        for name in ("", "-notes", ".backup", ".old", "-core"):
+        for name in ("", "-notes", ".backup", ".old", "-core", ".your-files", ".your-files-2"):
             with self.subTest(name=name):
                 self.assertFalse([p for _, p in entries if fnmatch.fnmatchcase(name, p)])
+
+    def pascal(self, name):
+        """The body of a function or procedure of the Windows installer, without its comments."""
+        iss = (ROOT / "distribution/windows/h0x-ade.iss").read_text(encoding="utf-8")
+        body = re.search(rf"^(?:function|procedure) {name}\b.*?^end;$", iss, re.M | re.S).group(0)
+        return re.sub(r"^\s*//.*\n", "", body, flags=re.M)
+
+    def test_windows_uninstall_takes_only_our_files_out_of_kept_versions(self):
+        iss = (ROOT / "distribution/windows/h0x-ade.iss").read_text(encoding="utf-8")
+        self.assertNotIn("DelTree", iss)
+        ours = re.findall(r'^Source: "\{#SourceDir\}\\([^"]+)"; DestDir: "\{app\}";', iss, re.M)
+        remove = self.pascal("RemoveOurFiles")
+        # One list; a name we stop shipping stays in it.
+        installed = self.pascal("InstalledName")
+        listed = re.search(r"'\|([^']+)\|'\) > 0\)", installed).group(1).split("|")
+        self.assertLessEqual({name.lower() for name in ours}, set(listed))
+        self.assertIn("or UninstallerName(Name) or SetupTempName(Name);", installed)
+        self.assertEqual(remove.count("DeleteFile("), 1)
+        self.assertIn("if (Found.Attributes and $10 = 0) and InstalledName(Found.Name) then DeleteFile(Dir + '\\' + Found.Name);", remove)
+        name = self.pascal("UninstallerName")
+        self.assertIn("(Length(Name) = 12) and (Copy(Name, 1, 5) = 'unins') and AllDigits(Copy(Name, 6, 3))", name)
+        self.assertIn("((Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg'))", name)
+        temp = self.pascal("SetupTempName")
+        self.assertIn("(Length(Name) = 12) and (Copy(Name, 1, 3) = 'is-') and (ExtractFileExt(Name) = '.tmp')", temp)
+        self.assertIn("Pos(Name[I], '0123456789ABCDEFGHIJKLMNOPQRSTUV') = 0", temp)
+        # Upper case only: the name is compared as it is on disk.
+        self.assertNotIn("Lowercase", temp)
+        # A link is left alone before anything is deleted; the folder goes last, and only when empty.
+        self.assertLess(remove.index("if Found.Attributes and $400 <> 0 then Exit;"), remove.index("DeleteFile("))
+        self.assertRegex(remove, r"RemoveDir\(Dir\);\nend;$")
+        self.assertEqual(iss.count("RemoveDir("), 1)
+        leftovers = self.pascal("RemoveUpdateLeftovers")
+        self.assertIn("RemoveOurFiles(ExpandConstant('{app}.previous'));", leftovers)
+        self.assertIn("FindFirst(ExpandConstant('{app}.failed-*'), Found)", leftovers)
+        self.assertIn("RemoveOurFiles(ExtractFilePath(ExpandConstant('{app}')) + Found.Name);", leftovers)
+        self.assertNotIn("Delete", leftovers)
+        step = self.pascal("CurUninstallStepChanged")
+        self.assertLess(step.index("if CurUninstallStep <> usPostUninstall then Exit;"), step.index("RemoveUpdateLeftovers;"))
+
+    def test_windows_setup_refuses_a_folder_with_other_files_in_silent_mode_too(self):
+        refused = self.pascal("FolderRefused")
+        # Ours already, new, or empty: accepted. Any other entry: refused, naming the folder.
+        self.assertIn("if FileExists(Dir + '\\h0x-ade.exe') then Exit;", refused)
+        self.assertIn("if not FindFirst(Dir + '\\*', Found) then Exit;", refused)
+        # A folder that holds only what is ours is repaired, with or without h0x-ade.exe.
+        self.assertIn("or not (InstalledName(Found.Name) or (Name = 'desktop.ini') or (Name = 'thumbs.db'))) then", refused)
+        self.assertRegex(refused, r"if \(Name <> '\.'\) and \(Name <> '\.\.'\) and \(\(Found\.Attributes and \$10 <> 0\)[^;]+then\s+Result := '[^']+' \+ Dir \+ '[^']+';")
+        self.assertEqual(refused.count("Exit"), 2)
+        page = self.pascal("NextButtonClick")
+        self.assertIn("Result := (CurPageID <> wpSelectDir) or (FolderRefused = '');", page)
+        # Silent mode shows no page, and a box must not wait for a click there.
+        self.assertIn("Result := FolderRefused;", self.pascal("PrepareToInstall"))
+        iss = (ROOT / "distribution/windows/h0x-ade.iss").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"(?<!Suppressible)MsgBox\(", iss), [])
 
     def test_installer_refuses_look_alike_github_hosts(self):
         for host in ("github.com.evil.com", "evil.com/github.com", "user@github.com@evil.com",

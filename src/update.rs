@@ -353,6 +353,7 @@ fn app_error_kind() -> Option<&'static str> {
 const NOTE_MAX: usize = 160;
 
 /// "check": the manifest couldn't be fetched or read (nothing downloaded); "download": anything after.
+/// (`may_swap` sets a third, "paused".)
 fn set_app_error_kind(kind: &'static str, result: &Result<Option<String>, String>) {
     *APP_ERROR.lock().unwrap() = result.as_ref().err().map(|e| (kind, crate::analytics::one_line(e, NOTE_MAX)));
 }
@@ -529,7 +530,9 @@ pub fn start() {
             CHECKING.store(true, Ordering::Relaxed);
             let mut wait = EVERY;
             let mut succeeded = true;
-            if let Some(root) = &app {
+            if let Some(root) = &app
+                && may_swap(root)
+            {
                 let (checked, kind) = check(root);
                 set_app_error_kind(kind, &checked);
                 match checked {
@@ -1573,15 +1576,20 @@ pub fn restore_uninstaller() {
     }
 }
 
-/// Copies `unins*.{dat,msg,exe}` from `previous` into an `install` with no
+/// Setup's own uninstaller files: `unins`, three digits, `.exe`, `.dat` or `.msg`.
+fn uninstaller_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.strip_prefix("unins").and_then(|rest| rest.split_once('.')).is_some_and(|(number, end)| number.len() == 3 && number.bytes().all(|b| b.is_ascii_digit()) && ["exe", "dat", "msg"].contains(&end))
+}
+
+/// Copies Setup's uninstaller (`unins*.{dat,msg,exe}`) from `previous` into an `install` with no
 /// `unins*.exe`. The exe goes last, so a copy that stops half way is tried again.
 fn copy_uninstaller(previous: &Path, install: &Path) -> std::io::Result<()> {
     fn uninstaller(dir: &Path) -> std::io::Result<Vec<String>> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let Ok(name) = entry?.file_name().into_string() else { continue };
-            let lower = name.to_ascii_lowercase();
-            if lower.starts_with("unins") && [".exe", ".dat", ".msg"].iter().any(|end| lower.ends_with(end)) {
+            if uninstaller_name(&name) {
                 found.push(name);
             }
         }
@@ -1669,12 +1677,12 @@ pub fn started_ok() {
     }
     let version = env!("CARGO_PKG_VERSION");
     let mut state = State::load();
-    let drop_previous = state.started(version);
+    let old_can_go = state.started(version);
     state.save();
     let _ = std::fs::write(started_marker(version), "");
     let _ = std::fs::write(crate::mods::app_dir().join("last-good.json"), serde_json::json!({ "version": version }).to_string());
-    if drop_previous {
-        let _ = std::fs::remove_dir_all(beside(&root, ".previous"));
+    if old_can_go {
+        drop_previous(&root);
     }
 }
 
@@ -1735,12 +1743,142 @@ pub fn apply() -> std::io::Result<bool> {
     swap(&root, version).map(|()| true)
 }
 
+/// What a release puts in the install folder: the Windows installer's [Files] (distribution/windows/h0x-ade.iss),
+/// and what scripts/package packs for Linux.
+// A name we stop shipping stays here: older installs still hold it.
+const WINDOWS_FILES: [&str; 7] = ["h0x-ade.exe", "h0x-voice.exe", "h0x-ade.svg", "h0x-ade.ico", "h0x-ade-notify.png", "LICENSE", "THIRD-PARTY-NOTICES"];
+const LINUX_FILES: [&str; 5] = ["h0x-ade", "h0x-voice", "h0x-ade.svg", "LICENSE", "THIRD-PARTY-NOTICES"];
+
+/// A file we installed. A link or a folder is not one.
+fn installed(entry: &std::fs::DirEntry) -> bool {
+    let Ok(name) = entry.file_name().into_string() else { return false };
+    if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        return false;
+    }
+    if !cfg!(windows) {
+        return LINUX_FILES.contains(&name.as_str());
+    }
+    let lower = name.to_ascii_lowercase();
+    // Setup, killed, leaves `is-XXXXX.tmp`: five of 0-9 and A-V, in upper case.
+    let setup_left = name.strip_prefix("is-").and_then(|rest| rest.strip_suffix(".tmp")).is_some_and(|id| id.len() == 5 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'V')));
+    // `.tmp`: a copy `copy_uninstaller` had not finished.
+    setup_left || uninstaller_name(lower.strip_suffix(".tmp").unwrap_or(&lower)) || WINDOWS_FILES.iter().any(|ours| ours.eq_ignore_ascii_case(&name))
+}
+
+/// What a file manager leaves in any folder.
+fn harmless(name: &std::ffi::OsStr) -> bool {
+    ["desktop.ini", "Thumbs.db", ".directory"].iter().any(|left| name.eq_ignore_ascii_case(left))
+}
+
+/// The first name in `dir` that moving or deleting it would take along though it is neither ours nor
+/// `harmless`; empty when the folder can't be read. A macOS bundle is always ours.
+fn foreign_name(dir: &Path) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Some(String::new()) };
+    entries
+        .filter_map(|entry| match entry {
+            Ok(entry) => (!installed(&entry) && !harmless(&entry.file_name())).then(|| entry.file_name().to_string_lossy().replace(char::is_control, " ")),
+            Err(_) => Some(String::new()),
+        })
+        .min()
+}
+
+/// True when moving or deleting `dir` takes only our files (and `harmless` ones).
+fn only_ours(dir: &Path) -> bool {
+    foreign_name(dir).is_none()
+}
+
+/// Whether an update may move the install folder aside and make room for `.previous`; if not, the update
+/// status says why. That is no failure: nothing is reported.
+fn may_swap(root: &Path) -> bool {
+    // A missing install is left to the rename, which says so.
+    if std::fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return true;
+    }
+    let held = match foreign_name(root) {
+        Some(name) => Some((root.to_path_buf(), name)),
+        None => {
+            set_aside(root);
+            let old = beside(root, ".previous");
+            // A link is not followed.
+            let name = std::fs::symlink_metadata(&old).ok().and_then(|meta| if meta.is_dir() { foreign_name(&old) } else { Some(String::new()) });
+            name.map(|name| (old, name))
+        }
+    };
+    let Some((folder, name)) = held else { return true };
+    let folder = unverbatim(&folder).0;
+    let text = if name.is_empty() {
+        format!("Updates are paused: {folder} cannot be read as a folder. Once it can, the app updates by itself.")
+    } else {
+        format!("Updates are paused: {folder} also holds other files ({name}). Move them out and the app updates by itself.")
+    };
+    *APP_ERROR.lock().unwrap() = Some(("paused", text));
+    *READY.lock().unwrap() = None;
+    false
+}
+
+/// At a start, before the window: the uninstaller of the version before deletes `<install>.previous` whole,
+/// so what is not ours leaves it now.
+pub fn set_aside_yours() {
+    if let Some(root) = root() {
+        set_aside(&root);
+    }
+}
+
+/// Moves what we did not install out of `<install>.previous`, one by one, into a free `<install>.your-files`
+/// (-2, -3 ...). Ours stay for the rollback. One that can't be moved stays and is tried again.
+fn set_aside(root: &Path) {
+    let old = beside(root, ".previous");
+    // A link is not followed.
+    if !std::fs::symlink_metadata(&old).is_ok_and(|meta| meta.is_dir()) || only_ours(&old) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&old) else { return };
+    let foreign: Vec<_> = entries.flatten().filter(|entry| !installed(entry) && !harmless(&entry.file_name())).collect();
+    let named = |n: u32| {
+        let mut name = root.file_name().unwrap_or_default().to_os_string();
+        name.push(if n == 1 { ".your-files".to_owned() } else { format!(".your-files-{n}") });
+        root.with_file_name(name)
+    };
+    let Some(kept) = (1..1000).map(named).find(|path| path.symlink_metadata().is_err()) else { return };
+    if let Err(e) = std::fs::create_dir(&kept) {
+        tracing::warn!("update: cannot make {}: {e}", kept.display());
+        return;
+    }
+    let mut moved = false;
+    for entry in foreign {
+        match std::fs::rename(entry.path(), kept.join(entry.file_name())) {
+            Ok(()) => moved = true,
+            Err(e) => tracing::warn!("update: cannot move {}: {e}", entry.path().display()),
+        }
+    }
+    if moved {
+        notify("info", format!("Files that are not Hyper-0x ADE's were in its folder. They are now in {}.", unverbatim(&kept).0));
+    } else {
+        let _ = std::fs::remove_dir(&kept);
+    }
+}
+
+/// Deletes `<install>.previous`, but never one that still holds something of yours.
+fn drop_previous(root: &Path) {
+    set_aside(root);
+    let old = beside(root, ".previous");
+    if std::fs::symlink_metadata(&old).is_ok_and(|meta| meta.is_dir()) && only_ours(&old) {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+}
+
 /// Swaps `version` in. The working version stays as `<install>.previous` until the
 /// new one has started OK 3 times (`started_ok`), so a rollback has it to go back to.
 fn swap(root: &Path, version: &str) -> std::io::Result<()> {
     let staged = beside(root, ".new");
     let old = beside(root, ".previous");
-    let _ = std::fs::remove_dir_all(&old);
+    if !may_swap(root) {
+        return Err(std::io::Error::other(app_error().unwrap_or_default()));
+    }
+    drop_previous(root);
     if let Err(e) = std::fs::rename(root, &old) {
         tracing::warn!("update: cannot move {} aside: {e}", root.display());
         crate::analytics::report("update_failed", "swap", &format!("cannot move the old version aside: {e}"));
@@ -3158,8 +3296,8 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         // Windows may replace a file by renaming a folder over it, but not rename a folder with an open file in it.
         #[cfg(windows)]
         let held = {
-            std::fs::write(root.join("held"), "").unwrap();
-            std::fs::File::open(root.join("held")).unwrap()
+            std::fs::write(root.join("LICENSE"), "").unwrap();
+            std::fs::File::open(root.join("LICENSE")).unwrap()
         };
         let error = swap(&root, "9.9.9").unwrap_err();
         #[cfg(windows)]
@@ -3337,17 +3475,17 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         }
         let (work, previous, root) = unins_dirs("cycle", &[], &["unins000.exe", "unins000.dat"]);
         std::fs::remove_dir(&previous).unwrap();
-        std::fs::write(root.join("which"), "1").unwrap();
+        std::fs::write(root.join("LICENSE"), "1").unwrap();
         // A release has no uninstaller in it.
         let update = |version: &str| {
             let staged = beside(&root, ".new");
             std::fs::create_dir_all(&staged).unwrap();
-            std::fs::write(staged.join("which"), version).unwrap();
+            std::fs::write(staged.join("LICENSE"), version).unwrap();
             swap(&root, version).unwrap();
             assert!(!root.join("unins000.exe").exists(), "{version}: the swap loses it");
         };
         let check = |version: &str| {
-            assert_eq!(std::fs::read_to_string(root.join("which")).unwrap(), version);
+            assert_eq!(std::fs::read_to_string(root.join("LICENSE")).unwrap(), version);
             for file in ["unins000.exe", "unins000.dat"] {
                 assert_eq!(std::fs::read_to_string(root.join(file)).ok().as_deref(), Some("own"), "{version}: {file}");
             }
@@ -3430,11 +3568,11 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let work = std::env::temp_dir().join(format!("h0x-update-rollback-{}", std::process::id()));
         let root = work.join(PACKED);
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("previous"), "keep me").unwrap();
+        std::fs::write(root.join("LICENSE"), "keep me").unwrap();
         // The missing stage fails only after the installed folder was moved.
         let error = swap(&root, "9.9.9").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(std::fs::read_to_string(root.join("previous")).unwrap(), "keep me");
+        assert_eq!(std::fs::read_to_string(root.join("LICENSE")).unwrap(), "keep me");
         assert!(!beside(&root, ".previous").exists());
         std::fs::remove_dir_all(work).unwrap();
     }
@@ -3676,6 +3814,10 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
 
     #[test]
     fn a_missing_install_is_an_error_and_leaves_the_download_alone() {
+        // A refused folder sets the update status, which is process-wide.
+        if !in_own_home("a_missing_install_is_an_error_and_leaves_the_download_alone") {
+            return;
+        }
         let work = std::env::temp_dir().join(format!("h0x-update-no-install-{}", std::process::id()));
         let root = work.join(PACKED);
         let staged = beside(&root, ".new");
@@ -3694,15 +3836,321 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         let root = work.join(PACKED);
         let old = beside(&root, ".previous");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("current"), "running").unwrap();
+        std::fs::write(root.join("LICENSE"), "running").unwrap();
         // A backup from an earlier update is in the way of the new one.
-        std::fs::create_dir_all(old.join("nested")).unwrap();
-        std::fs::write(old.join("nested/stale"), "older").unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("LICENSE"), "older").unwrap();
         let error = swap(&root, "9.9.9").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(std::fs::read_to_string(root.join("current")).unwrap(), "running");
+        assert_eq!(std::fs::read_to_string(root.join("LICENSE")).unwrap(), "running");
         assert!(!beside(&root, ".new").exists());
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    /// The names the lines of `text` put at the top of the folder `$dir`: `cp <from>... "$dir/"` or `cp <from> "$dir/<name>"`.
+    fn packed_names(text: &str) -> Vec<String> {
+        text.split("cp ")
+            .skip(1)
+            .flat_map(|command| {
+                let words: Vec<&str> = command.split([';', '\n']).next().unwrap().split_whitespace().map(|word| word.trim_matches('"')).collect();
+                let (to, from) = words.split_last().unwrap();
+                let to = to.strip_prefix("$dir/").unwrap_or_else(|| panic!("not into the release folder: {command}"));
+                let named = |path: &&str| path.rsplit('/').next().unwrap().to_owned();
+                if to.is_empty() { from.iter().map(named).collect() } else { vec![to.to_owned()] }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn our_file_names_are_those_the_installer_and_the_package_script_put_there() {
+        let sorted = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<std::collections::BTreeSet<_>>();
+        let (windows, linux) = (sorted(&WINDOWS_FILES), sorted(&LINUX_FILES));
+        assert_eq!((windows.len(), linux.len()), (WINDOWS_FILES.len(), LINUX_FILES.len()), "no name twice");
+        let installer = include_str!("../distribution/windows/h0x-ade.iss");
+        let files = installer.split("[Files]").nth(1).unwrap().split("[Icons]").next().unwrap();
+        let ours: std::collections::BTreeSet<String> = files
+            .lines()
+            .filter(|line| line.contains(r"{app}"))
+            .map(|line| {
+                let name = line.strip_prefix(r#"Source: "{#SourceDir}\"#).and_then(|rest| rest.split_once(r#""; DestDir: "{app}"; "#)).unwrap_or_else(|| panic!("{line}")).0;
+                assert!(!name.contains(['\\', '*']) && !line.contains("recursesubdirs"), "one file at the top: {line}");
+                name.to_owned()
+            })
+            .collect();
+        // A name we stopped shipping stays in the list.
+        assert!(ours.is_subset(&windows), "{ours:?}");
+        let script = include_str!("../scripts/package");
+        let packing = script.split("mkdir -p \"$dir\"").nth(1).unwrap().split("notices_path=").next().unwrap();
+        let (both, choice): (Vec<&str>, Vec<&str>) = packing.lines().partition(|line| !line.contains("$os == windows"));
+        let [choice] = choice[..] else { panic!("one line for each system: {choice:?}") };
+        let (on_windows, elsewhere) = choice.split_once("; else ").unwrap();
+        for (packed, ours) in [(on_windows, windows), (elsewhere, linux)] {
+            let names: std::collections::BTreeSet<String> = packed_names(packed).into_iter().chain(packed_names(&both.join("\n"))).collect();
+            assert!(names.is_subset(&ours), "{packed}: {names:?}");
+        }
+    }
+
+    /// An install folder with only our files and what file managers leave, each holding `text`.
+    #[cfg(not(target_os = "macos"))]
+    fn fill(dir: &Path, text: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let ours: &[&str] = if cfg!(windows) { &WINDOWS_FILES } else { &LINUX_FILES };
+        for name in ours.iter().chain(&["desktop.ini", "Thumbs.db", ".directory"]) {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+    }
+
+    /// The names in `dir` and its folders, with the text of each file; links are named, not followed.
+    #[cfg(not(target_os = "macos"))]
+    fn tree(dir: &Path) -> Vec<(PathBuf, Option<String>)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            let kind = entry.file_type().unwrap();
+            found.push((entry.path(), kind.is_file().then(|| std::fs::read_to_string(entry.path()).unwrap())));
+            if kind.is_dir() {
+                found.extend(tree(&entry.path()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// A link to a folder (Windows: a junction, which needs no rights).
+    #[cfg(not(target_os = "macos"))]
+    fn link_to_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap().status.success(), "junction {}", link.display());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_install_folder_with_anything_else_in_it_is_not_swapped_and_the_status_says_why() {
+        if !in_own_home("an_install_folder_with_anything_else_in_it_is_not_swapped_and_the_status_says_why") {
+            return;
+        }
+        let home = crate::mods::app_dir();
+        let outside = home.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("LICENSE"), "outside").unwrap();
+        let work = home.join("my apps \u{e9}");
+        let root = work.join(PACKED);
+        let refuse = |what: &str, put: &dyn Fn(&Path)| {
+            let _ = std::fs::remove_dir_all(&work);
+            fill(&root, "running");
+            fill(&beside(&root, ".new"), "new");
+            fill(&beside(&root, ".previous"), "older");
+            put(&root);
+            let before = tree(&work);
+            // The second try says the same, once more without a notice.
+            for _ in 0..2 {
+                *APP_ERROR.lock().unwrap() = None;
+                *READY.lock().unwrap() = Some("9.9.9".into());
+                assert!(!may_swap(&root), "{what}");
+                assert_eq!(*READY.lock().unwrap(), None, "{what}: no restart is offered");
+                let text = app_error().unwrap();
+                assert!(text.contains(&root.display().to_string()) && text.contains("also holds other files (") && !text.contains('\n'), "{what}: {text}");
+                assert!(text.starts_with("Updates are paused: ") && text.ends_with("Move them out and the app updates by itself."), "{what}: {text}");
+                assert_eq!(app_error_kind(), Some("paused"), "{what}");
+                assert_eq!(swap(&root, "9.9.9").unwrap_err().to_string(), text, "{what}");
+                assert!(take_notices().is_empty(), "{what}");
+                assert!(tree(&work) == before, "{what}: something moved");
+                assert!(!home.join("update-state.json").exists() && !marker().exists(), "{what}");
+            }
+        };
+        for name in ["notes.txt", ".hidden", "\u{65e5}\u{672c} \u{e9}.txt", "LICENSE.txt", "h0x-ade.svg.bak", "h0x-ade.dll", "desktop.ini.txt", "unins000.txt", "uninspiring.dat", "unins00.exe", "unins0000.dat", "unins000.tmp", "is-1234.tmp", "is-123456.tmp", "is-12_45.tmp", "is-notes.tmp", "is-a1b2c.tmp", "is-ABCDW.tmp", "my-unins000.exe", " LICENSE"] {
+            refuse(name, &|root| std::fs::write(root.join(name), "mine").unwrap());
+        }
+        refuse("an empty folder", &|root| std::fs::create_dir(root.join("mine")).unwrap());
+        refuse("a folder with one of our names", &|root| {
+            std::fs::remove_file(root.join("LICENSE")).unwrap();
+            std::fs::create_dir(root.join("LICENSE")).unwrap();
+        });
+        refuse("a link with one of our names", &|root| {
+            std::fs::remove_file(root.join("LICENSE")).unwrap();
+            link_to_folder(&outside, &root.join("LICENSE"));
+        });
+        #[cfg(windows)]
+        refuse("a hidden file", &|root| {
+            std::fs::write(root.join("mine"), "mine").unwrap();
+            assert!(Command::new("attrib").arg("+h").arg(root.join("mine")).status().unwrap().success());
+        });
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for name in ["License", "H0X-ADE", "h0x-ade.exe", "unins000.exe"] {
+                refuse(name, &|root| std::fs::write(root.join(name), "mine").unwrap());
+            }
+            refuse("a link to a file of ours", &|root| {
+                std::fs::remove_file(root.join("LICENSE")).unwrap();
+                std::os::unix::fs::symlink(root.join("h0x-ade"), root.join("LICENSE")).unwrap();
+            });
+            // A name that is no text (`tree` cannot be asked: some disks refuse the name).
+            let _ = std::fs::remove_dir_all(&work);
+            fill(&root, "running");
+            if std::fs::write(root.join(std::ffi::OsStr::from_bytes(b"\xff\xfe")), "mine").is_ok() {
+                assert!(!may_swap(&root));
+            }
+        }
+        assert_eq!(std::fs::read_to_string(outside.join("LICENSE")).unwrap(), "outside");
+
+        // Only ours, and what file managers leave: it goes through, and `.previous` is the old version.
+        let _ = std::fs::remove_dir_all(&work);
+        fill(&root, "running");
+        fill(&beside(&root, ".new"), "new");
+        fill(&beside(&root, ".previous"), "older");
+        #[cfg(windows)]
+        for name in ["UNINS000.EXE", "unins000.dat", "unins001.msg", "unins000.exe.tmp", "is-A1B2V.tmp"] {
+            std::fs::write(root.join(name), "running").unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::rename(root.join("LICENSE"), root.join("License")).unwrap();
+        swap(&root, "9.9.9").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("THIRD-PARTY-NOTICES")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(beside(&root, ".previous").join("THIRD-PARTY-NOTICES")).unwrap(), "running");
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 2, "nothing else is left beside it");
+        assert!(take_notices().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_install_folder_that_cannot_be_read_is_not_swapped() {
+        use std::os::unix::fs::PermissionsExt;
+        if !in_own_home("an_install_folder_that_cannot_be_read_is_not_swapped") {
+            return;
+        }
+        let root = crate::mods::app_dir().join(PACKED);
+        fill(&root, "running");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let all_powerful = std::fs::read_dir(&root).is_ok();
+        let (allowed, swapped) = (may_swap(&root), swap(&root, "9.9.9").is_ok());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(all_powerful || !allowed, "root reads everything");
+        assert!(!swapped && root.join("h0x-ade").is_file() && !beside(&root, ".previous").exists());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn what_is_not_ours_leaves_the_previous_folder_once_and_is_never_deleted() {
+        if !in_own_home("what_is_not_ours_leaves_the_previous_folder_once_and_is_never_deleted") {
+            return;
+        }
+        let work = crate::mods::app_dir().join("my apps");
+        let (root, outside) = (work.join(PACKED), work.join("outside"));
+        let previous = beside(&root, ".previous");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("far.txt"), "far").unwrap();
+        fill(&root, "running");
+        // No previous version, then one with nothing but ours.
+        set_aside(&root);
+        fill(&previous, "older");
+        if cfg!(windows) {
+            std::fs::write(previous.join("unins000.exe"), "older").unwrap();
+        }
+        let ours = tree(&previous);
+        set_aside(&root);
+        assert!(tree(&previous) == ours && take_notices().is_empty());
+
+        std::fs::write(previous.join("notes.txt"), "mine").unwrap();
+        std::fs::write(previous.join(".hidden"), "mine").unwrap();
+        std::fs::write(previous.join("\u{65e5}\u{672c} \u{e9}.txt"), "mine").unwrap();
+        std::fs::create_dir_all(previous.join("photos").join("2026")).unwrap();
+        std::fs::write(previous.join("photos").join("2026").join("LICENSE"), "mine").unwrap();
+        link_to_folder(&outside, &previous.join("link"));
+        // These names are taken: by a folder with a file of the same name, and by a file.
+        let named = |end: &str| root.with_file_name(format!("{PACKED}{end}"));
+        std::fs::create_dir_all(named(".your-files")).unwrap();
+        std::fs::write(named(".your-files").join("notes.txt"), "earlier").unwrap();
+        std::fs::write(named(".your-files-2"), "a file").unwrap();
+        set_aside(&root);
+        assert!(tree(&previous) == ours, "ours stay for going back");
+        let kept = named(".your-files-3");
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+        for name in ["notes.txt", ".hidden", "\u{65e5}\u{672c} \u{e9}.txt", "photos/2026/LICENSE"] {
+            assert_eq!(read(kept.join(name)), "mine", "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 5);
+        assert!(std::fs::read_link(kept.join("link")).is_ok(), "the link moved, not what it leads to");
+        assert_eq!((read(outside.join("far.txt")), read(named(".your-files").join("notes.txt")), read(named(".your-files-2"))), ("far".into(), "earlier".into(), "a file".into()));
+        let notices: Vec<_> = take_notices().into_iter().map(|n| (n.level, n.text)).collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].0 == "info" && notices[0].1.contains(&kept.display().to_string()), "{notices:?}");
+
+        // The next start finds nothing to do, and the third good start deletes only the old version.
+        let before = tree(&work);
+        set_aside(&root);
+        assert!(tree(&work) == before && take_notices().is_empty());
+        drop_previous(&root);
+        assert!(!previous.exists() && kept.join("photos").is_dir() && take_notices().is_empty());
+
+        // Files put there since the last start are safe at the next swap too.
+        fill(&previous, "older");
+        std::fs::write(previous.join("late.txt"), "mine").unwrap();
+        fill(&beside(&root, ".new"), "new");
+        swap(&root, "9.9.9").unwrap();
+        assert_eq!(read(named(".your-files-4").join("late.txt")), "mine");
+        assert_eq!((read(root.join("LICENSE")), read(previous.join("LICENSE"))), ("new".into(), "running".into()));
+        assert_eq!(take_notices().len(), 1);
+
+        // A link in the place of `.previous` is neither emptied nor deleted.
+        std::fs::remove_dir_all(&previous).unwrap();
+        link_to_folder(&outside, &previous);
+        set_aside(&root);
+        drop_previous(&root);
+        assert!(std::fs::read_link(&previous).is_ok() && take_notices().is_empty());
+        assert_eq!(read(outside.join("far.txt")), "far");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn one_that_cannot_be_moved_keeps_the_previous_folder_until_it_can() {
+        if !in_own_home("one_that_cannot_be_moved_keeps_the_previous_folder_until_it_can") {
+            return;
+        }
+        let work = crate::mods::app_dir().join("my apps");
+        let root = work.join(PACKED);
+        let (previous, staged) = (beside(&root, ".previous"), beside(&root, ".new"));
+        fill(&root, "running");
+        fill(&staged, "new");
+        fill(&previous, "older");
+        let stuck = previous.join("stuck");
+        std::fs::create_dir(&stuck).unwrap();
+        std::fs::write(stuck.join("open.txt"), "mine").unwrap();
+        std::fs::write(previous.join("notes.txt"), "mine").unwrap();
+        // Windows moves no folder with an open file in it; Linux none that its owner may not write to.
+        #[cfg(windows)]
+        let held = std::fs::File::open(stuck.join("open.txt")).unwrap();
+        #[cfg(unix)]
+        let mode = |mode| std::fs::set_permissions(&stuck, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        #[cfg(unix)]
+        {
+            mode(0o555);
+            if std::fs::write(stuck.join("probe"), "").is_ok() {
+                return; // root ignores the mode
+            }
+        }
+        let named = |end: &str| root.with_file_name(format!("{PACKED}{end}"));
+        set_aside(&root);
+        assert!(!previous.join("notes.txt").exists() && named(".your-files").join("notes.txt").is_file(), "the other one moved");
+        assert_eq!(take_notices().len(), 1);
+        // Tried at every start, without a word or an empty folder; never deleted, and no swap over it.
+        let before = tree(&work);
+        assert!(before.contains(&(stuck.join("open.txt"), Some("mine".into()))));
+        set_aside(&root);
+        drop_previous(&root);
+        assert!(swap(&root, "9.9.9").is_err());
+        assert!(tree(&work) == before, "nothing moved");
+        assert!(take_notices().is_empty());
+
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        mode(0o755);
+        swap(&root, "9.9.9").unwrap();
+        assert_eq!(std::fs::read_to_string(named(".your-files-2").join("stuck").join("open.txt")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(previous.join("LICENSE")).unwrap(), "running");
+        assert_eq!(take_notices().len(), 1);
     }
 
     #[test]

@@ -63,10 +63,8 @@ Filename: "{app}\h0x-ade.exe"; Description: "Launch Hyper-0x ADE"; Flags: nowait
 
 ; What the app's own updates keep beside the install folder.
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}.previous"
 Type: filesandordirs; Name: "{app}.new"
 Type: filesandordirs; Name: "{app}.download"
-Type: filesandordirs; Name: "{app}.failed-*"
 Type: files; Name: "{app}.new.json"
 
 [Code]
@@ -91,6 +89,121 @@ end;
 function InstallCore: Boolean;
 begin
   Result := NewCore;
+end;
+
+function AllDigits(S: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := S <> '';
+  for I := 1 to Length(S) do
+    if (S[I] < '0') or (S[I] > '9') then Result := False;
+end;
+
+// Setup's own uninstaller files: unins, three digits, .exe, .dat or .msg (+ .tmp).
+function UninstallerName(Name: string): Boolean;
+var
+  Ext: string;
+begin
+  Name := Lowercase(Name);
+  if ExtractFileExt(Name) = '.tmp' then Name := Copy(Name, 1, Length(Name) - 4);
+  Ext := ExtractFileExt(Name);
+  Result := (Length(Name) = 12) and (Copy(Name, 1, 5) = 'unins') and AllDigits(Copy(Name, 6, 3))
+    and ((Ext = '.exe') or (Ext = '.dat') or (Ext = '.msg'));
+end;
+
+// Setup's own temporary files, left when it is killed: is-XXXXX.tmp, five of 0-9 and A-V in upper case.
+function SetupTempName(Name: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := (Length(Name) = 12) and (Copy(Name, 1, 3) = 'is-') and (ExtractFileExt(Name) = '.tmp');
+  for I := 4 to 8 do
+    if Result and (Pos(Name[I], '0123456789ABCDEFGHIJKLMNOPQRSTUV') = 0) then Result := False;
+end;
+
+// A file we installed. A name we stop shipping stays here: older installs still hold it.
+function InstalledName(Name: string): Boolean;
+begin
+  Result := (Pos('|' + Lowercase(Name) + '|', '|h0x-ade.exe|h0x-voice.exe|h0x-ade.svg|h0x-ade.ico|h0x-ade-notify.png|license|third-party-notices|') > 0)
+    or UninstallerName(Name) or SetupTempName(Name);
+end;
+
+// The app's updates move and delete its whole folder, so it gets a folder of its own.
+function FolderRefused: string;
+var
+  Dir, Name: string;
+  Found: TFindRec;
+begin
+  Result := '';
+  Dir := WizardDirValue;
+  if FileExists(Dir + '\h0x-ade.exe') then Exit;
+  // A folder that is there and cannot be listed is refused too.
+  if DirExists(Dir) then Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' cannot be listed: choose an empty or new folder.';
+  if not FindFirst(Dir + '\*', Found) then Exit;
+  Result := '';
+  try
+    repeat
+      Name := Lowercase(Found.Name);
+      // A folder ($10) under one of our names is not ours.
+      if (Name <> '.') and (Name <> '..') and ((Found.Attributes and $10 <> 0)
+        or not (InstalledName(Found.Name) or (Name = 'desktop.ini') or (Name = 'thumbs.db'))) then
+        Result := 'Hyper-0x ADE needs a folder of its own. ' + Dir + ' has other files in it: choose an empty or new folder.';
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := (CurPageID <> wpSelectDir) or (FolderRefused = '');
+  if not Result then SuppressibleMsgBox(FolderRefused, mbError, MB_OK, IDOK);
+end;
+
+// Also reached in silent mode, and when the folder page is not shown.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := FolderRefused;
+end;
+
+// A folder an update left beside ours: only our files go, then the folder if nothing else is in it.
+procedure RemoveOurFiles(Dir: string);
+var
+  Found: TFindRec;
+begin
+  if not FindFirst(Dir, Found) then Exit;
+  FindClose(Found);
+  // A link is not followed.
+  if Found.Attributes and $400 <> 0 then Exit;
+  if FindFirst(Dir + '\*', Found) then
+  try
+    repeat
+      if (Found.Attributes and $10 = 0) and InstalledName(Found.Name) then DeleteFile(Dir + '\' + Found.Name);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+  RemoveDir(Dir);
+end;
+
+procedure RemoveUpdateLeftovers;
+var
+  Found: TFindRec;
+  Prefix: string;
+begin
+  RemoveOurFiles(ExpandConstant('{app}.previous'));
+  Prefix := ExtractFileName(ExpandConstant('{app}.failed-'));
+  if FindFirst(ExpandConstant('{app}.failed-*'), Found) then
+  try
+    repeat
+      // The updater numbers them: another name is not one of its folders.
+      if AllDigits(Copy(Found.Name, Length(Prefix) + 1, Length(Found.Name))) then
+        RemoveOurFiles(ExtractFilePath(ExpandConstant('{app}')) + Found.Name);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
 end;
 
 function Listed(Raw, Dir: string): Boolean;
@@ -159,6 +272,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then RunUninstallScript;
   if CurUninstallStep <> usPostUninstall then Exit;
+  RemoveUpdateLeftovers;
   RemoveFromPath(ExpandConstant('{app}'));
   // Only if the uninstall took the core away (one that was already there stays).
   if not FileExists(CoreDirPath + '\h0x-core.exe') then RemoveFromPath(CoreDirPath);
