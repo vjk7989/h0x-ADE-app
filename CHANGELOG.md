@@ -17,7 +17,7 @@ Safer links and folders, and a corrected privacy sentence. Bundles h0x-core 0.1.
 
 ### Fixed
 
-- Windows: the app's update of h0x uses the installer's own copy, works when the app was started from an h0x pane, and says why it failed.
+- Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
 - Settings → Info now says correctly what stays on your computer and what is sent. Sharing works as before: it is on by default and you can turn it off there.
 - The app uses 24 fewer third-party libraries, and four withdrawn library versions are replaced. On Linux, a system message with parts the app does not know no longer ends its connection to the desktop.
 

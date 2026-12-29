@@ -771,17 +771,7 @@ mod runtime {
     pub fn find() -> Option<PathBuf> {
         let installs = installs();
         let installs: Vec<&Path> = installs.iter().map(PathBuf::as_path).collect();
-        let mut path = std::env::var_os("PATH").unwrap_or_default();
-        // Windows: the installer keeps `h0x` at one stable place; an old PATH may still name a release's own folder.
-        if cfg!(windows)
-            && let Some(local) = std::env::var_os("LOCALAPPDATA")
-        {
-            let stable = PathBuf::from(local).join("Programs").join("HyperOx").join("bin");
-            if let Ok(joined) = std::env::join_paths(std::iter::once(stable).chain(std::env::split_paths(&path))) {
-                path = joined;
-            }
-        }
-        candidates(&path, &installs).into_iter().find(|bin| version(bin).is_some())
+        candidates(&std::env::var_os("PATH").unwrap_or_default(), &installs).into_iter().find(|bin| version(bin).is_some())
     }
 
     /// A nix profile or store path: nix owns that runtime.
@@ -4273,88 +4263,6 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
                 assert!(!text.contains(private), "{private} in {text}");
             }
         }
-    }
-
-    /// Windows: `h0x` from its own install folder before an older one still named by PATH.
-    #[cfg(windows)]
-    #[test]
-    fn the_installed_h0x_is_found_before_the_one_on_path_and_after_the_one_beside_the_core() {
-        if !in_own_home("the_installed_h0x_is_found_before_the_one_on_path_and_after_the_one_beside_the_core") {
-            return;
-        }
-        let dir = crate::mods::app_dir().join("Jane's PC");
-        std::fs::create_dir_all(&dir).unwrap();
-        // A program that prints the file `<itself>.says`; without one it fails. Windows' own compiler makes it.
-        let (source, program) = (dir.join("says.cs"), dir.join("says.exe"));
-        std::fs::write(&source, "class P { static void Main() { System.Console.Write(System.IO.File.ReadAllText(System.Reflection.Assembly.GetExecutingAssembly().Location + \".says\")); } }").unwrap();
-        let compiler = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
-        run(crate::spawn::command(compiler).arg("/nologo").arg(format!("/out:{}", program.display())).arg(&source)).unwrap();
-        let put = |folder: PathBuf, says: Option<&str>| {
-            std::fs::create_dir_all(&folder).unwrap();
-            let bin = folder.join("h0x.exe");
-            std::fs::copy(&program, &bin).unwrap();
-            let words = folder.join("h0x.exe.says");
-            match says {
-                Some(says) => std::fs::write(words, says).unwrap(),
-                None => drop(std::fs::remove_file(words)),
-            }
-            bin
-        };
-        let local = dir.join("Local");
-        let stable = local.join("Programs").join("HyperOx").join("bin");
-        let old = put(local.join("Programs").join("HyperOx").join("releases").join("0.9.15"), Some("h0x 0.9.15"));
-        crate::core_bin::use_core(dir.join("core").join("h0x-core.exe"));
-        // SAFETY: the child process runs this test alone.
-        unsafe {
-            std::env::set_var("LOCALAPPDATA", &local);
-            std::env::set_var("PATH", old.parent().unwrap());
-        }
-        assert_eq!(runtime::find(), Some(old.clone()), "not installed there: PATH, as before");
-        std::fs::create_dir_all(&stable).unwrap();
-        assert_eq!(runtime::find(), Some(old.clone()), "an empty folder");
-        put(stable.clone(), None);
-        assert_eq!(runtime::find(), Some(old.clone()), "a program there that does not answer");
-        put(stable.clone(), Some("hexdump 2.1"));
-        assert_eq!(runtime::find(), Some(old.clone()), "another program there");
-        let installed = put(stable, Some("h0x 0.9.17"));
-        assert_eq!(runtime::find(), Some(installed.clone()));
-        for none in [None, Some("")] {
-            // SAFETY: as above.
-            unsafe {
-                match none {
-                    Some(empty) => std::env::set_var("LOCALAPPDATA", empty),
-                    None => std::env::remove_var("LOCALAPPDATA"),
-                }
-            }
-            assert_eq!(runtime::find(), Some(old.clone()), "LOCALAPPDATA {none:?}");
-        }
-        // SAFETY: as above.
-        unsafe {
-            std::env::set_var("LOCALAPPDATA", &local);
-            std::env::remove_var("PATH");
-        }
-        assert_eq!(runtime::find(), Some(installed), "no PATH");
-        let beside = put(dir.join("runtime"), Some("h0x 0.9.1"));
-        assert_eq!(runtime::find(), Some(beside), "the one beside the core stays first");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn elsewhere_only_path_says_where_h0x_is() {
-        if !in_own_home("elsewhere_only_path_says_where_h0x_is") {
-            return;
-        }
-        let dir = crate::mods::app_dir();
-        let on_path = dir.join("bin").join("h0x");
-        fake_exe(&on_path, "echo h0x 0.9.15");
-        fake_exe(&dir.join("Local/Programs/HyperOx/bin/h0x"), "echo h0x 0.9.17");
-        crate::core_bin::use_core(dir.join("none").join("core").join("h0x-core"));
-        // SAFETY: the child process runs this test alone.
-        unsafe {
-            std::env::set_var("LOCALAPPDATA", dir.join("Local"));
-            std::env::set_var("PATH", on_path.parent().unwrap());
-        }
-        assert_eq!(runtime::find(), Some(on_path));
     }
 
     #[test]
