@@ -70,14 +70,10 @@ jobs:
         include:
           # Linux on the oldest Ubuntu we can: the app links the system's
           # glibc, so this sets how old a distro it runs on.
-          - { target: linux-x86_64, runner: ubuntu-22.04 }
-          - { target: linux-aarch64, runner: ubuntu-22.04-arm }
-          - { target: macos-aarch64, runner: macos-15 }
           - { target: windows-x86_64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
     # Only tags can access the release environment's Apple certificate
     # (optional: without it macOS builds are signed ad hoc).
-    environment: ${{ github.ref_type == 'tag' && 'release' || 'build' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -149,12 +145,6 @@ jobs:
       - name: Build and pack
         # A stuck build fails here, not at the job's limit.
         timeout-minutes: 35
-        env:
-          APPLE_CERTIFICATE_P12: ${{ runner.os == 'macOS' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_P12 || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          # Compiled into the release binary; builds without them send no analytics.
-          H0X_ADE_POSTHOG_TOKEN: ${{ vars.POSTHOG_PROJECT_TOKEN }}
-          H0X_ADE_POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
         run: scripts/package
       - name: Verify release notices
         run: |
@@ -193,226 +183,11 @@ jobs:
           key: release-v2-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
       # The one-file Windows download. Unsigned (no Authenticode certificate):
       # SmartScreen warns. iscc ships on the windows runner images.
-      - name: Windows installer
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          # The core this release pins, fetched as install.ps1 does: the
-          # release's manifest, its checksum, then the release key's signature,
-          # checked by the downloaded h0x-core itself (trust on first use, as
-          # a first install.ps1 run does).
-          core=$(tr -d '[:space:]' < distribution/core-version)
-          base="https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v$core"
-          mkdir -p dist/core-dl dist/h0x-core
-          curl -fsSL --proto '=https' "$base/manifest.json" -o dist/core-dl/manifest.json
-          read -r url sha < <(python -c "import json;t=json.load(open('dist/core-dl/manifest.json'))['targets']['windows-x86_64'];print(t['url'],t['sha256'])" | tr -d '\r')
-          case "$url" in https://github.com/*) ;; *) echo "unexpected core url $url" >&2; exit 1 ;; esac
-          zip="dist/core-dl/${url##*/}"
-          curl -fsSL --proto '=https' "$url" -o "$zip"
-          curl -fsSL --proto '=https' "$url.minisig" -o "$zip.minisig"
-          echo "$sha  $zip" | sha256sum -c -
-          "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$zip")" -C "$(cygpath -w "$PWD/dist/h0x-core")"
-          test -s dist/h0x-core/conpty/conpty.dll
-          dist/h0x-core/h0x-core.exe update --from "$(cygpath -w "$PWD/$zip")" --check
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          tar -xzf dist/h0x-ade-windows-x86_64.tar.gz -C dist
-          iscc=$(command -v iscc || ls "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")
-          MSYS2_ARG_CONV_EXCL='*' "$iscc" "/DAppVersion=$version" "/DSourceDir=$(cygpath -w "$PWD/dist/h0x-ade")" "/DCoreDir=$(cygpath -w "$PWD/dist/h0x-core")" distribution/windows/h0x-ade.iss
-          test -s dist/HyperOx-Setup-x64.exe
-      # On the throwaway runner: install, check, upgrade over itself, uninstall.
-      # The app is never launched (silent setup skips the launch checkbox).
-      - name: Smoke-test the Windows installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $setup = (Resolve-Path dist/HyperOx-Setup-x64.exe).Path
-          $ade = Join-Path $env:LOCALAPPDATA 'Programs\h0x-ade'
-          $core = Join-Path $env:LOCALAPPDATA 'Programs\h0x-core'
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
-          $pin = (Get-Content distribution/core-version -Raw).Trim()
-          function Assert($ok, $what) { if (-not $ok) { throw "smoke test failed: $what" } }
-          function Install { Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$PWD\setup.log" -Wait }
-          function UserPath { ([string](Get-ItemProperty HKCU:\Environment).Path) -split ';' | ForEach-Object { $_.TrimEnd('\') } }
-          Install
-          Assert (Test-Path "$ade\h0x-ade.exe") 'h0x-ade.exe installed'
-          Assert (Test-Path "$ade\h0x-voice.exe") 'h0x-voice.exe installed'
-          Assert (Test-Path "$core\h0x-core.exe") 'h0x-core.exe installed'
-          Assert (Test-Path "$core\conpty\conpty.dll") 'conpty installed'
-          # h0x-ade is a GUI-subsystem exe: PowerShell's & closes its stdout, so capture it through a file.
-          Start-Process -FilePath "$ade\h0x-ade.exe" -ArgumentList '--version' -NoNewWindow -Wait -RedirectStandardOutput "$env:RUNNER_TEMP\ade-version.txt"
-          Assert ((Get-Content "$env:RUNNER_TEMP\ade-version.txt" -Raw).Trim() -eq "h0x-ade $version") 'h0x-ade --version'
-          Assert ((& "$core\h0x-core.exe" --version) -eq "h0x-core $pin") 'h0x-core --version'
-          Assert ((UserPath) -contains $ade) 'app dir on the user PATH'
-          Assert ((UserPath) -contains $core) 'core dir on the user PATH'
-          Assert (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'HyperOx.lnk')) 'Start menu shortcut'
-          $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
-          Assert (@(Get-ChildItem $uninstall | Where-Object { $_.PSChildName -like 'h0x-ade*' }).Count -eq 1) 'uninstall entry'
-          Install
-          Assert (Test-Path "$ade\h0x-ade.exe") 'h0x-ade.exe after upgrade'
-          Assert (Test-Path "$ade\h0x-voice.exe") 'h0x-voice.exe after upgrade'
-          Assert (Test-Path "$core\h0x-core.exe") 'h0x-core.exe after upgrade'
-          Start-Process "$ade\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait
-          # The uninstaller hands over to a temporary copy of itself: wait for it.
-          for ($i = 0; $i -lt 60 -and ((Test-Path $ade) -or (Test-Path $core)); $i++) { Start-Sleep 1 }
-          Assert (-not (Test-Path $ade)) 'app dir removed'
-          Assert (-not (Test-Path $core)) 'core dir removed'
-          Assert (-not ((UserPath) -contains $ade) -and -not ((UserPath) -contains $core)) 'PATH cleaned'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure() && runner.os == 'Windows'
-        with:
-          name: installer-setup-log
-          path: setup.log
-          if-no-files-found: ignore
-          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: h0x-ade-${{ matrix.target }}
           path: |
             dist/h0x-ade-${{ matrix.target }}.tar.gz
-            dist/HyperOx-Setup-x64.exe
           if-no-files-found: error
           retention-days: 7
 
-  # ci.yml runs when the tagged commit reaches a branch; wait for its result.
-  # A newer push cancels it: rerun it and this job carries on.
-  ci-passed:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      actions: read
-    steps:
-      - name: Wait for ci on this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          while :; do
-            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=1" \
-              --jq '.workflow_runs[0] | "\(.status) \(.conclusion) \(.id)"') || run="api error"
-            echo "ci for $GITHUB_SHA: $run"
-            case "$run" in
-              "completed success "*) exit 0 ;;
-              "completed cancelled "*) echo "cancelled by a newer push: rerun that ci run, this job keeps waiting" ;;
-              completed*) exit 1 ;;
-            esac
-            sleep 30
-          done
-
-  # A website download, never a dependency of update publishing below.
-  # scripts/mac-dmg signs and notarizes with the Apple secrets; without them
-  # it makes an ad hoc signed, unnotarized DMG. Also runs on manual builds.
-  mac-dmg:
-    needs: [build, ci-passed]
-    if: always() && needs.build.result == 'success' && (github.event_name != 'push' || needs.ci-passed.result == 'success')
-    environment: release
-    runs-on: macos-15
-    timeout-minutes: 40
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: h0x-ade-macos-aarch64
-          path: dist
-      - name: Install DMG tools
-        run: brew install create-dmg jq
-      - name: Build the DMG (signed and notarized if the Apple secrets are set)
-        env:
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: |
-          tar -xzf dist/h0x-ade-macos-aarch64.tar.gz -C dist
-          scripts/mac-dmg dist/HyperOx.app dist/HyperOx-macos-aarch64.dmg
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: HyperOx-dmg
-          path: dist/HyperOx-macos-aarch64.dmg
-          if-no-files-found: error
-          retention-days: 7
-
-  # Tarballs and installers first, latest.json last: the updater and the
-  # installers read it. Re-running an old tag's run republishes that version.
-  release:
-    needs: [build, ci-passed, mac-dmg]
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    # The signing key lives in the protected "signing" environment: each
-    # release waits for the owner's approval and only v* tags may use it.
-    environment: signing
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Manifest
-        env:
-          H0X_ADE_RELEASES_URL: https://github.com/hyper-0x/h0x-ADE-Releases/releases
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          core=$(tr -d '[:space:]' < distribution/core-version)
-          python3 - "$version" "$core" <<'PY'
-          import hashlib, json, pathlib, sys, os
-          version, core = sys.argv[1], sys.argv[2]
-          base = os.environ["H0X_ADE_RELEASES_URL"]
-          targets = {}
-          for f in sorted(pathlib.Path("dist").glob("h0x-ade-*.tar.gz")):
-              t = f.name.removeprefix("h0x-ade-").removesuffix(".tar.gz")
-              targets[t] = {"url": f"{base}/download/v{version}/{f.name}", "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
-          # core_min: the oldest core this app works with.
-          doc = {"version": version, "core_min": core, "notes": f"Hyper-0x ADE {version}", "targets": targets}
-          pathlib.Path("dist/latest.json").write_text(json.dumps(doc, indent=2) + "\n")
-          print(json.dumps(doc, indent=2))
-          PY
-      # changelog.md is this version's CHANGELOG section with its heading
-      # (`## [<version>] - <date>`): the app reads it as the update's notes.
-      - name: Release notes from the changelog
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          awk -v heading="## [$version]" 'index($0, heading) == 1 { found = 1; print; next } found && /^## / { exit } found { print }' CHANGELOG.md > dist/changelog.md
-          tail -n +2 dist/changelog.md > RELEASE_NOTES.md
-          [ -s RELEASE_NOTES.md ] || echo "$GITHUB_REF_NAME" > RELEASE_NOTES.md
-      - name: Sign assets
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-        run: |
-          sudo apt-get update -q && sudo apt-get install -y minisign
-          [ -n "$MINISIGN_SECRET_KEY" ] || { echo "MINISIGN_SECRET_KEY is not set" >&2; exit 1; }
-          (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key")
-          files=(dist/h0x-ade-*.tar.gz distribution/install.sh distribution/install.ps1 dist/changelog.md dist/latest.json)
-          # The DMG job may have failed (it does not gate the release).
-          for f in dist/HyperOx-Setup-x64.exe dist/HyperOx-macos-aarch64.dmg; do
-            if [ -f "$f" ]; then files+=("$f"); fi
-          done
-          # The key has no password; an empty line answers a prompt if one comes.
-          for f in "${files[@]}"; do
-            printf '\n' | minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f"
-          done
-      - name: Delete the signing key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/minisign.key"
-      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
-        with:
-          name: h0x-ade ${{ github.ref_name }}
-          body_path: RELEASE_NOTES.md
-          files: |
-            dist/h0x-ade-*.tar.gz
-            dist/HyperOx-Setup-x64.exe
-            dist/HyperOx-macos-aarch64.dmg
-            distribution/install.sh
-            distribution/install.ps1
-            dist/changelog.md
-            dist/*.minisig
-            distribution/*.minisig
-            dist/latest.json
