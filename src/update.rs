@@ -2236,6 +2236,10 @@ impl State {
     }
 
     fn save(&self) {
+        // A unit test without a home of its own never writes to the user's.
+        if cfg!(test) && std::env::var_os("H0X_ADE_HOME").is_none() {
+            return;
+        }
         let dir = crate::mods::app_dir();
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(text) = serde_json::to_string(self) {
