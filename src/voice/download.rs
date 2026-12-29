@@ -1,5 +1,6 @@
 //! Model downloads into `<app dir>/voice/models`. A file there under its final name has been
 //! checked against the pinned size and sha256; until then it is `<file>.part`.
+//! A model its own address does not give is fetched from our copy on GitHub.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::models::Model;
+use super::models::{BACKUP, Model};
 
 /// Room left on the drive after a download.
 const SPARE: u64 = 200_000_000;
@@ -42,7 +43,8 @@ pub fn state(model: &Model) -> State {
 
 /// Downloads `model`, resuming an earlier `.part`. Blocks until it ends: call it on a background thread.
 pub fn download(model: &Model) -> Result<(), String> {
-    download_in(&dir(), model)
+    // A test whose download fails must not fetch the real copy.
+    download_from(&dir(), model, if cfg!(test) { "http://127.0.0.1:1/" } else { BACKUP })
 }
 
 /// Stops a running download and keeps its `.part` for the next start.
@@ -82,7 +84,8 @@ fn state_in(dir: &Path, model: &Model) -> State {
     }
 }
 
-fn download_in(dir: &Path, model: &Model) -> Result<(), String> {
+/// `copy` is the folder address of the backup.
+fn download_from(dir: &Path, model: &Model, copy: &str) -> Result<(), String> {
     let part = part_in(dir, model);
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -92,7 +95,7 @@ fn download_in(dir: &Path, model: &Model) -> Result<(), String> {
         }
         jobs.insert(part.clone(), Job::Running(cancel.clone()));
     }
-    let result = run(dir, model, &part, &cancel);
+    let result = run(dir, model, copy, &part, &cancel);
     let mut jobs = JOBS.lock().unwrap();
     match &result {
         Err(reason) if !cancel.load(Ordering::Relaxed) => jobs.insert(part, Job::Failed(reason.clone())),
@@ -101,15 +104,40 @@ fn download_in(dir: &Path, model: &Model) -> Result<(), String> {
     result
 }
 
-fn run(dir: &Path, model: &Model, part: &Path, cancel: &AtomicBool) -> Result<(), String> {
+/// Why an address did not give the model.
+enum Miss {
+    /// The site or what it sent: the other address may do better.
+    Site(String),
+    /// A cancel, or this computer: the other address would not help.
+    Here(String),
+}
+
+fn run(dir: &Path, model: &Model, copy: &str, part: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let file = dir.join(model.file());
     if whole(&file, model) {
         return Ok(());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let first = match attempt(dir, model, model.url, part, &file, cancel) {
+        Ok(()) => return Ok(()),
+        Err(Miss::Here(why)) => return Err(why),
+        Err(Miss::Site(why)) => why,
+    };
+    // A cancel may have come while the file was being checked.
+    if cancel.load(Ordering::Relaxed) {
+        return Err("download cancelled".into());
+    }
+    attempt(dir, model, &model.copy_at(copy), part, &file, cancel).map_err(|miss| match miss {
+        Miss::Here(why) => why,
+        Miss::Site(_) => format!("could not download {}: {first}; neither Hugging Face nor the GitHub backup worked", model.name),
+    })
+}
+
+/// Fetches what `part` still lacks from `url`, then checks and names it.
+fn attempt(dir: &Path, model: &Model, url: &str, part: &Path, file: &Path, cancel: &AtomicBool) -> Result<(), Miss> {
     let mut have = length(part);
     if have > model.size {
-        std::fs::remove_file(part).map_err(|e| format!("{}: {e}", part.display()))?;
+        std::fs::remove_file(part).map_err(|e| Miss::Here(format!("{}: {e}", part.display())))?;
         have = 0;
     }
     if have < model.size {
@@ -117,16 +145,16 @@ fn run(dir: &Path, model: &Model, part: &Path, cancel: &AtomicBool) -> Result<()
         if let Some(free) = crate::update::free_space(dir).filter(|&free| free < need) {
             let volume = crate::update::volume_label(dir);
             let mb = |n: u64| n / 1_000_000;
-            return Err(format!("not enough space on {volume} to download {}: needs about {} MB, {} MB free", model.name, mb(need), mb(free)));
+            return Err(Miss::Here(format!("not enough space on {volume} to download {}: needs about {} MB, {} MB free", model.name, mb(need), mb(free))));
         }
-        fetch(model, model.url, part, cancel)?;
+        fetch(model, url, part, cancel)?;
     }
-    finish(model, part, &file)
+    finish(model, part, file)
 }
 
 /// Runs curl until `url` is all in `part`, it is cancelled, or more arrives than the model's size.
-fn fetch(model: &Model, url: &str, part: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    let failed = |why: String| format!("could not download {}: {why}", model.name);
+fn fetch(model: &Model, url: &str, part: &Path, cancel: &AtomicBool) -> Result<(), Miss> {
+    let failed = |why: String| Miss::Here(format!("could not download {}: {why}", model.name));
     let (Some(dir), Some(name)) = (part.parent(), part.file_name()) else { return Err(failed("no file name".into())) };
     let mut curl = crate::spawn::command(crate::update::system("curl"));
     // The file is named relative to its folder: Windows' curl reads its arguments in the ANSI
@@ -145,9 +173,9 @@ fn fetch(model: &Model, url: &str, part: &Path, cancel: &AtomicBool) -> Result<(
             let _ = child.wait();
             if too_big {
                 let _ = std::fs::remove_file(part);
-                return Err(failed("the server sent more than expected".into()));
+                return Err(Miss::Site("the server sent more than expected".into()));
             }
-            return Err("download cancelled".into());
+            return Err(Miss::Here("download cancelled".into()));
         }
         if child.try_wait().map_err(|e| failed(format!("curl: {e}")))?.is_some() {
             break;
@@ -162,20 +190,22 @@ fn fetch(model: &Model, url: &str, part: &Path, cancel: &AtomicBool) -> Result<(
     if out.status.code() == Some(33) {
         let _ = std::fs::remove_file(part);
     }
-    Err(failed(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    // 23: curl could not write the file.
+    Err(if out.status.code() == Some(23) { failed(why) } else { Miss::Site(why) })
 }
 
 /// Gives `part` its final name if it has the pinned size and sha256, else deletes it.
-fn finish(model: &Model, part: &Path, file: &Path) -> Result<(), String> {
+fn finish(model: &Model, part: &Path, file: &Path) -> Result<(), Miss> {
     use sha2::Digest;
-    let unreadable = |e: std::io::Error| format!("{}: {e}", part.display());
+    let unreadable = |e: std::io::Error| Miss::Here(format!("{}: {e}", part.display()));
     let mut hash = sha2::Sha256::new();
     let read = std::io::copy(&mut std::fs::File::open(part).map_err(unreadable)?, &mut hash).map_err(unreadable)?;
     if read != model.size || format!("{:x}", hash.finalize()) != model.sha256 {
         let _ = std::fs::remove_file(part);
-        return Err("The download was damaged and has been deleted. Try again.".into());
+        return Err(Miss::Site("the file was damaged and has been deleted".into()));
     }
-    std::fs::rename(part, file).map_err(|e| format!("{}: {e}", file.display()))
+    std::fs::rename(part, file).map_err(|e| Miss::Here(format!("{}: {e}", file.display())))
 }
 
 fn cancel_in(dir: &Path, model: &Model) {
@@ -218,6 +248,17 @@ mod tests {
     const NOWHERE: &str = "http://127.0.0.1:1/model.gguf";
     /// How much of `big` a cut or paused answer sends.
     const HALF: usize = 150_000;
+    /// A backup with nothing there, so no test goes to the network.
+    const NO_COPY: &str = "http://127.0.0.1:1/";
+
+    fn download_in(dir: &Path, model: &Model) -> Result<(), String> {
+        download_from(dir, model, NO_COPY)
+    }
+
+    /// `url` as the folder address of a backup.
+    fn copy_of(url: &str) -> &str {
+        url.strip_suffix("model.gguf").unwrap()
+    }
 
     /// A loopback site that serves `BODY`, from the offset a `Range` header asks for.
     fn serve() -> &'static str {
@@ -305,6 +346,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("h0x ade voix é {name} {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// A site that answers every request with the error `status`.
+    fn refusing(status: &'static str) -> &'static str {
+        site(move |_, stream| {
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot here\n");
+        })
+    }
+
+    /// A backup that serves `big`, and the offsets it was asked for.
+    fn noted_copy() -> (&'static str, Arc<Mutex<Vec<Option<usize>>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let url = site(move |from, stream| {
+            seen.lock().unwrap().push(from);
+            reply(stream, from, &big(), usize::MAX);
+        });
+        (copy_of(url), asked)
     }
 
     #[test]
@@ -519,6 +578,200 @@ mod tests {
             assert_eq!(state_in(&dir, &model(url)), State::Ready, "{name}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn the_backup_resumes_a_cut_download_and_replaces_a_wrong_file() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let copy = copy_of(site(move |from, stream| {
+            seen.lock().unwrap().push(from);
+            reply(stream, from, &big(), usize::MAX);
+        }));
+        let cut = big_model(site(|from, stream| reply(stream, from, &big(), HALF)));
+        let wrong = big_model(site(|from, stream| reply(stream, from, &big()[1..], usize::MAX)));
+        for (name, model) in [("cut", cut), ("wrong", wrong)] {
+            let dir = folder(&format!("backup {name}"));
+            assert_eq!(download_from(&dir, &model, copy), Ok(()), "{name}");
+            assert_eq!(state_in(&dir, &model), State::Ready, "{name}");
+            assert!(std::fs::read(dir.join("model.gguf")).unwrap() == big(), "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(*asked.lock().unwrap(), [Some(HALF), None]);
+    }
+
+    #[test]
+    fn a_cancel_during_the_backup_keeps_the_part() {
+        let dir = folder("backup cancel");
+        let copy = copy_of(site(|from, stream| {
+            reply(stream, from, &big(), HALF);
+            hold(stream);
+        }));
+        let model = big_model(NOWHERE);
+        std::thread::scope(|s| {
+            let running = s.spawn(|| download_from(&dir, &model, copy));
+            wait_for_bytes(&dir, &model);
+            cancel_in(&dir, &model);
+            assert_eq!(running.join().unwrap(), Err("download cancelled".into()));
+        });
+        assert_eq!(state_in(&dir, &model), State::NotDownloaded);
+        assert!(big().starts_with(&std::fs::read(part_in(&dir, &model)).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_of_the_first_address_does_not_start_the_backup() {
+        let dir = folder("no backup after cancel");
+        let asked = Arc::new(AtomicBool::new(false));
+        let seen = asked.clone();
+        let copy = copy_of(site(move |_, _| seen.store(true, Ordering::Relaxed)));
+        let model = big_model(site(|from, stream| {
+            reply(stream, from, &big(), HALF);
+            hold(stream);
+        }));
+        std::thread::scope(|s| {
+            let running = s.spawn(|| download_from(&dir, &model, copy));
+            wait_for_bytes(&dir, &model);
+            cancel_in(&dir, &model);
+            running.join().unwrap().unwrap_err();
+        });
+        assert!(!asked.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_address_that_answers_with_an_error_is_replaced_by_the_backup() {
+        for (status, left) in [("404 Not Found", 0), ("500 Internal Server Error", HALF)] {
+            let dir = folder(&format!("backup {}", &status[..3]));
+            let (copy, asked) = noted_copy();
+            let model = big_model(refusing(status));
+            std::fs::create_dir_all(&dir).unwrap();
+            // What an earlier start left is resumed from the backup too.
+            if left > 0 {
+                std::fs::write(part_in(&dir, &model), &big()[..left]).unwrap();
+            }
+            assert_eq!(download_from(&dir, &model, copy), Ok(()), "{status}");
+            assert_eq!(*asked.lock().unwrap(), [(left > 0).then_some(left)], "{status}");
+            assert_eq!(state_in(&dir, &model), State::Ready, "{status}");
+            assert!(std::fs::read(dir.join("model.gguf")).unwrap() == big(), "{status}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_first_address_that_sends_too_much_is_replaced_by_the_backup_from_zero() {
+        let dir = folder("backup too much");
+        let (copy, asked) = noted_copy();
+        // Never ends by itself: only the size check stops it.
+        let model = big_model(site(|from, stream| {
+            let body = big().repeat(3);
+            reply(stream, from, &body, 2 * body.len() / 3);
+            hold(stream);
+        }));
+        assert_eq!(download_from(&dir, &model, copy), Ok(()));
+        assert_eq!(*asked.lock().unwrap(), [None], "nothing of the first file is kept");
+        assert_eq!(state_in(&dir, &model), State::Ready);
+        assert!(std::fs::read(dir.join("model.gguf")).unwrap() == big());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_failures_are_one_sentence_with_the_first_cause_and_the_next_try_works() {
+        let wrong = || site(|from, stream| reply(stream, from, &big()[1..], usize::MAX));
+        for (name, url, bad_copy, cause) in [
+            ("both wrong", wrong(), wrong(), "damaged"),
+            ("both refuse", refusing("404 Not Found"), refusing("500 Internal Server Error"), "404"),
+        ] {
+            let (dir, model) = (folder(name), big_model(url));
+            let reason = download_from(&dir, &model, copy_of(bad_copy)).expect_err(name);
+            assert!(reason.starts_with("could not download Test: ") && reason.contains(cause), "{name}: {reason}");
+            assert!(reason.ends_with("; neither Hugging Face nor the GitHub backup worked"), "{name}: {reason}");
+            assert!(!reason.contains('\n') && !reason.contains("500"), "{name}: {reason}");
+            assert_eq!(state_in(&dir, &model), State::Failed(reason), "{name}");
+            assert!(!part_in(&dir, &model).exists() && !dir.join("model.gguf").exists(), "{name}");
+            assert_eq!(download_from(&dir, &model, noted_copy().0), Ok(()), "{name}");
+            assert_eq!(state_in(&dir, &model), State::Ready, "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_wrong_part_completed_by_the_backup_is_not_accepted_and_the_next_try_starts_from_zero() {
+        let dir = folder("backup wrong part");
+        let (copy, copy_asked) = noted_copy();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        // One wrong byte in a cut answer, then the right file.
+        let model = big_model(site(move |from, stream| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(from);
+            let mut body = big();
+            if seen.len() == 1 {
+                body[0] ^= 1;
+                reply(stream, from, &body, HALF);
+            } else {
+                reply(stream, from, &body, usize::MAX);
+            }
+        }));
+        let reason = download_from(&dir, &model, copy).unwrap_err();
+        assert_eq!(*copy_asked.lock().unwrap(), [Some(HALF)], "the backup resumed the wrong bytes");
+        assert_eq!(state_in(&dir, &model), State::Failed(reason));
+        assert!(!part_in(&dir, &model).exists() && !dir.join("model.gguf").exists());
+        assert_eq!(download_from(&dir, &model, copy), Ok(()));
+        assert_eq!(*asked.lock().unwrap(), [None, None]);
+        assert!(std::fs::read(dir.join("model.gguf")).unwrap() == big());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_problem_on_this_computer_does_not_ask_the_backup() {
+        let good = || big_model(site(|from, stream| reply(stream, from, &big(), usize::MAX)));
+        let full = Model { size: u64::MAX / 2, ..good() };
+        // A folder in the way of the `.part`, then of the model itself.
+        for (name, model, blocked) in [("no space", full, None), ("part", good(), Some("model.gguf.part")), ("name", good(), Some("model.gguf"))] {
+            let dir = folder(&format!("no backup {name}"));
+            let (copy, asked) = noted_copy();
+            if let Some(blocked) = blocked {
+                std::fs::create_dir_all(dir.join(blocked).join("in the way")).unwrap();
+            }
+            let reason = download_from(&dir, &model, copy).expect_err(name);
+            assert!(!reason.contains("GitHub"), "{name}: {reason}");
+            assert!(asked.lock().unwrap().is_empty(), "{name}: {reason}");
+            assert_eq!(state_in(&dir, &model), State::Failed(reason), "{name}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_state_stays_downloading_while_the_backup_takes_over() {
+        let (dir, go) = (folder("backup state"), Arc::new(AtomicBool::new(false)));
+        let model = big_model(refusing("404 Not Found"));
+        let copy = copy_of(paused(&go));
+        let (mut started, mut from_copy) = (false, false);
+        std::thread::scope(|s| {
+            let running = s.spawn(|| download_from(&dir, &model, copy));
+            while !running.is_finished() {
+                match state_in(&dir, &model) {
+                    State::Downloading { done, total } => {
+                        assert!(done <= total && total == model.size, "{done} of {total}");
+                        started = true;
+                        // Only the backup sends any bytes.
+                        if done > 0 {
+                            from_copy = true;
+                            go.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    State::NotDownloaded if !started => {}
+                    State::Ready if from_copy => {}
+                    other => panic!("shown during the download: {other:?}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(running.join().unwrap(), Ok(()));
+        });
+        assert!(from_copy, "the backup was seen downloading");
+        assert_eq!(state_in(&dir, &model), State::Ready);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

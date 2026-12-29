@@ -38,6 +38,9 @@ pub struct Phrases {
     quiet: usize,
     /// Frames with sound so far, over all phrases.
     sounds: usize,
+    /// Hear very quiet speech too. Only for a model that writes nothing for faint noise:
+    /// the others make up words from it.
+    pub faint: bool,
 }
 
 impl Phrases {
@@ -113,7 +116,8 @@ impl Phrases {
     /// Three times the lowest level of the last 10 s, within bounds.
     fn quiet_level(&self, newest: f32) -> f32 {
         let lowest = self.history.iter().copied().fold(newest, f32::min);
-        (lowest * 3.0).clamp(0.002, 0.03)
+        let least = if self.faint { 0.0007 } else { 0.002 };
+        (lowest * 3.0).clamp(least, 0.03)
     }
 
     fn frame(&mut self) {
@@ -360,6 +364,43 @@ mod tests {
             p.push(&vec![voice; 10 * FRAME]);
             assert!(p.open().is_some(), "{voice} over {room}");
             assert!(p.finish().is_some());
+        }
+    }
+
+    #[test]
+    fn very_quiet_speech_is_a_phrase_only_when_faint_speech_is_wanted() {
+        // Voice level in a very quiet room, and the phrases it gives with `faint` off and on.
+        for (voice, off, on) in [
+            (0.00065, 0, 0),
+            (0.00075, 0, 1),
+            (0.0009, 0, 1),
+            (0.0019, 0, 1),
+            (0.0021, 1, 1),
+        ] {
+            for (faint, expected) in [(false, off), (true, on)] {
+                let mut p = Phrases::default();
+                p.faint = faint;
+                assert!(p.push(&[0.00003; 20 * FRAME]).is_empty());
+                assert!(p.push(&[voice; 10 * FRAME]).is_empty());
+                let done = p.push(&[0.00003; PAUSE * FRAME]);
+                assert_eq!(done.len(), expected, "{voice}, faint {faint}");
+                assert_eq!(p.finish(), None, "{voice}, faint {faint}");
+            }
+        }
+    }
+
+    #[test]
+    fn faint_steady_noise_is_never_a_phrase() {
+        for room in [0.0002, 0.0005, 0.0007, 0.001, 0.0015] {
+            for faint in [false, true] {
+                let mut p = Phrases::default();
+                p.faint = faint;
+                for _ in 0..3 * HISTORY {
+                    assert!(p.push(&[room; FRAME]).is_empty(), "{room}, faint {faint}");
+                    assert_eq!(p.open(), None, "{room}, faint {faint}");
+                }
+                assert_eq!(p.finish(), None, "{room}, faint {faint}");
+            }
         }
     }
 
