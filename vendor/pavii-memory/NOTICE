@@ -1,0 +1,13 @@
+Pavii Memory
+Copyright 2026 vjk7989
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Pavii Memory uses Hindsight as its memory engine. Hindsight is not bundled with Pavii Memory;
+it is installed separately and keeps its own licence:
+
+- Hindsight, MIT License, Copyright (c) 2025 Vectorize AI, Inc.
+  https://github.com/hindsightai/hindsight
+
+Parts of Pavii Memory's design build on Hindsight's. If Hindsight code is ever included in
+this repository, it keeps its original copyright notice and MIT licence text next to it.

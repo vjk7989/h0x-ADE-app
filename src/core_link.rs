@@ -518,6 +518,12 @@ impl Core {
         // Claude launches only: the core's shim reads it to choose its HyperOx settings.
         if let Some(v) = token_saver {
             env["H0X_TOKEN_SAVER"] = v.into();
+            // Pavii Memory: this computer only, its files are here.
+            if on.is_none() && crate::settings::get().pavii_memory {
+                for (key, value) in crate::memory::terminal_env(&crate::mods::app_dir()).into_iter().flatten() {
+                    env[key] = value.into();
+                }
+            }
         }
         // No pane for new sessions: the core then tells an agent nothing about them.
         if !crate::settings::get().sessions_beside {
@@ -1060,6 +1066,12 @@ mod tests {
 
     /// The `terminal.run` params that `core.run` sends for `argv` on `on` with `token_saver`.
     fn run_params(argv: &[&str], on: Option<&str>, token_saver: Option<&str>) -> Value {
+        let argv = argv.iter().map(|s| s.to_string()).collect();
+        sent_params(|core| core.run(argv, None, json!({}), on, None, json!({}), token_saver))
+    }
+
+    /// The `terminal.run` params that `start` sends.
+    fn sent_params(start: impl FnOnce(&Core) -> Result<String>) -> Value {
         let (writer, frames) = mpsc::channel();
         let (_lost_tx, lost) = async_channel::bounded(1);
         let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
@@ -1076,8 +1088,7 @@ mod tests {
                 .send(Ok(json!({"address": "t1"}))).unwrap();
             request["params"].clone()
         });
-        let argv = argv.iter().map(|s| s.to_string()).collect();
-        assert_eq!(core.run(argv, None, json!({}), on, None, json!({}), token_saver).unwrap(), "t1");
+        assert_eq!(start(&core).unwrap(), "t1");
         peer.join().unwrap()
     }
 
@@ -1138,6 +1149,175 @@ mod tests {
         assert_eq!((first["env"]["H0X_TOKEN_SAVER"].as_str(), second["env"]["H0X_TOKEN_SAVER"].as_str()), (Some("1"), Some("0")));
         assert!(third["env"].get("H0X_TOKEN_SAVER").is_none(), "no value left over from an earlier launch");
         assert_eq!(first["argv"], second["argv"]);
+    }
+
+    /// Runs again in a child process whose app home (`H0X_ADE_HOME`) has Pavii Memory set up.
+    #[test]
+    fn pavii_memory_variables_go_only_to_local_claude_launches_while_it_is_on() {
+        const CHILD: &str = "H0X_TEST_PAVII_MEMORY_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("h0x-ade pavii_memory launch {}", std::process::id()));
+            std::fs::create_dir_all(home.join("pavii-memory")).unwrap();
+            std::fs::write(home.join("pavii-memory").join("ready"), crate::memory::setup::ready_hash()).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "core_link::tests::pavii_memory_variables_go_only_to_local_claude_launches_while_it_is_on", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("H0X_ADE_HOME", &home)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        // `claude` with Token Saver on and off, on another machine, and a launch that is not Claude's.
+        let cases = [(None, Some("1")), (None, Some("0")), (Some("box"), Some("1")), (None, None)];
+        let launch = |pavii_memory| {
+            crate::settings::set(crate::settings::Settings { pavii_memory, ..Default::default() });
+            cases.map(|(on, saver)| run_params(&["claude"], on, saver)["env"].clone())
+        };
+        let (off, on) = (launch(false), launch(true));
+        let memory = crate::memory::terminal_env(&crate::mods::app_dir()).unwrap();
+        for ((machine, saver), (off, on)) in cases.into_iter().zip(off.into_iter().zip(on)) {
+            let mut want = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
+            if let Some(v) = saver { want["H0X_TOKEN_SAVER"] = v.into(); }
+            assert_eq!(off, want, "{machine:?} {saver:?}");
+            if machine.is_none() && saver.is_some() {
+                for (key, value) in &memory { want[*key] = value.as_str().into(); }
+            }
+            assert_eq!(on, want, "{machine:?} {saver:?}");
+        }
+    }
+
+    /// Runs the test `name` again in a child process with `env` and its own app home, where Pavii Memory is
+    /// set up. In the child: that home's `pavii-memory` folder; in the parent: None, once the child passed.
+    fn in_pavii_memory_home(name: &str, env: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+        const CHILD: &str = "H0X_TEST_PAVII_MEMORY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return Some(std::path::PathBuf::from(std::env::var_os("H0X_ADE_HOME").unwrap()).join("pavii-memory"));
+        }
+        let home = std::env::temp_dir().join(format!("h0x-ade {name} Jos\u{e9} \u{65e5}\u{672c} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("pavii-memory")).unwrap();
+        std::fs::write(home.join("pavii-memory").join("ready"), crate::memory::setup::ready_hash()).unwrap();
+        let test = format!("core_link::tests::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
+            .envs(env.iter().copied())
+            .env(CHILD, "1")
+            .env("H0X_ADE_HOME", &home)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        None
+    }
+
+    fn set_pavii_memory(pavii_memory: bool) {
+        crate::settings::set(crate::settings::Settings { pavii_memory, ..Default::default() });
+    }
+
+    /// The env of a launch with Token Saver `saver`, with Pavii Memory's four variables when it is in `memory`.
+    fn pavii_memory_env(saver: Option<&str>, memory: Option<&std::path::Path>) -> Value {
+        let mut env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
+        if let Some(v) = saver { env["H0X_TOKEN_SAVER"] = v.into(); }
+        if let Some(root) = memory {
+            env["H0X_PAVII_MEMORY"] = "1".into();
+            env["H0X_PAVII_MEMORY_DIR"] = root.join("app").to_str().unwrap().into();
+            env["PAVII_MEMORY_HOME"] = root.join("data").to_str().unwrap().into();
+            env["PAVII_MEMORY_API"] = "http://127.0.0.1:9177".into();
+        }
+        env
+    }
+
+    #[test]
+    fn pavii_memory_switch_and_setup_are_read_at_each_launch_and_without_them_nothing_changes() {
+        let Some(root) = in_pavii_memory_home("pavii_memory_switch_and_setup_are_read_at_each_launch_and_without_them_nothing_changes", &[]) else { return };
+        let root = root.as_path();
+        let ready = root.join("ready");
+        // Every parameter of the launch, not only its env.
+        let check = |memory: Option<&std::path::Path>, when: &str| {
+            let want = json!({"argv": ["claude"], "cwd": null, "env": pavii_memory_env(Some("1"), memory), "labels": {}, "on": null, "keep": true, "display": {}});
+            assert_eq!(run_params(&["claude"], None, Some("1")), want, "{when}");
+        };
+        check(None, "the default settings");
+        for round in 0..2 {
+            set_pavii_memory(true);
+            check(Some(root), &format!("on, round {round}"));
+            set_pavii_memory(false);
+            check(None, &format!("off again, round {round}"));
+        }
+        set_pavii_memory(true);
+        std::fs::remove_file(&ready).unwrap();
+        check(None, "`ready` is gone");
+        std::fs::create_dir(&ready).unwrap();
+        check(None, "`ready` is a folder");
+        std::fs::remove_dir_all(root).unwrap();
+        check(None, "never set up");
+        assert!(!root.exists(), "a launch creates no folder");
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(&ready, crate::memory::setup::ready_hash()).unwrap();
+        check(Some(root), "set up while the app runs");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1, "only `ready`: no app or data folder");
+    }
+
+    #[test]
+    fn pavii_memory_follows_claude_by_full_path_resumed_and_as_a_session_but_no_other_program() {
+        let Some(root) = in_pavii_memory_home("pavii_memory_follows_claude_by_full_path_resumed_and_as_a_session_but_no_other_program", &[]) else { return };
+        set_pavii_memory(true);
+        // The flag as the window works it out from the program asked for.
+        let launch = |argv: &[&str], on: Option<&str>, more: &Value| {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let saver = crate::programs::token_saver_env(true, &argv);
+            sent_params(|core| core.run_with(more.clone(), argv, None, json!({}), on, None, json!({}), saver))
+        };
+        let session = json!({"parent": "t7", "name": "Fix Jos\u{e9}'s \"build\""});
+        let id = "0b9f0c1e-5a57-4c0e-9d0f-0123456789ab";
+        let claude: [&[&str]; 7] = [
+            &["claude"],
+            &["claude", "--resume", id],
+            &["claude", "--continue"],
+            &["CLAUDE.EXE", "--session-id", id],
+            &["/usr/local/bin/claude", "-r", id],
+            &[r"C:\Program Files\claude\claude.exe"],
+            &[r"\\server\share\claude.exe", "go"],
+        ];
+        for argv in claude {
+            for more in [&json!({}), &session] {
+                let here = launch(argv, None, more);
+                assert_eq!(here["env"], pavii_memory_env(Some("1"), Some(root.as_path())), "{argv:?} {more}");
+                assert_eq!((&here["argv"], &here["parent"], &here["name"]), (&json!(argv), &more["parent"], &more["name"]));
+                let there = launch(argv, Some("box"), more);
+                assert_eq!(there["env"], pavii_memory_env(Some("1"), None), "on another machine: {argv:?} {more}");
+            }
+        }
+        // `claude.cmd` by its full path is no Claude launch for Token Saver either.
+        let others: [&[&str]; 8] = [&[], &[""], &["codex"], &["claude-code"], &["npx", "claude"], &["zsh", "-c", "claude"], &["pwsh.exe", "-c", "claude"], &[r"C:\Users\Jane Doe\AppData\Roaming\npm\claude.cmd"]];
+        for argv in others {
+            for more in [&json!({}), &session] {
+                assert_eq!(launch(argv, None, more)["env"], pavii_memory_env(None, None), "{argv:?} {more}");
+            }
+        }
+    }
+
+    #[test]
+    fn pavii_memory_passes_on_no_key_and_nothing_from_the_apps_own_environment() {
+        let own = [
+            "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "PAVII_MEMORY_API_KEY", "PAVII_MEMORY_SERVER_CMD", "HINDSIGHT_API_URL", "HINDSIGHT_API_LLM_API_KEY",
+            // The names it does send, with other values: a standalone Pavii Memory's must not win.
+            "H0X_PAVII_MEMORY", "H0X_PAVII_MEMORY_DIR", "PAVII_MEMORY_HOME", "PAVII_MEMORY_API",
+        ];
+        let Some(root) = in_pavii_memory_home("pavii_memory_passes_on_no_key_and_nothing_from_the_apps_own_environment", &own.map(|key| (key, "from-the-app"))) else { return };
+        assert!(own.iter().all(|key| std::env::var(key).unwrap() == "from-the-app"));
+        for on in [true, false] {
+            set_pavii_memory(on);
+            for saver in ["1", "0"] {
+                let params = run_params(&["claude"], None, Some(saver));
+                assert_eq!(params["env"], pavii_memory_env(Some(saver), on.then_some(root.as_path())), "{on} {saver}");
+                assert!(!params.to_string().contains("from-the-app"), "{params}");
+            }
+        }
     }
 
     #[test]

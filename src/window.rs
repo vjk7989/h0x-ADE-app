@@ -539,6 +539,8 @@ pub struct AppWindow {
     update_status_key: Option<crate::update::StatusKey>,
     /// The voice models' states as mods last saw them.
     voice_states: Vec<crate::voice::download::State>,
+    /// Pavii Memory as mods last saw it.
+    memory_view: Value,
     /// A model downloading to be used (`voice.download` with `choose`), and the one chosen then.
     voice_pick: Option<(&'static crate::voice::models::Model, Option<String>)>,
     /// Voice typing's shortcut, strip and timer.
@@ -657,6 +659,7 @@ impl AppWindow {
             update_status: String::new(),
             update_status_key: None,
             voice_states: crate::voice::states(),
+            memory_view: crate::memory::view(),
             voice_pick: None,
             talk: voice_strip::Talk::new(window, cx),
             focus: cx.focus_handle(),
@@ -2365,6 +2368,7 @@ impl AppWindow {
         let working = self.live.values().any(|rec| rec["status"] == "working");
         crate::update::note_agents(working);
         crate::activity::tick(working);
+        crate::memory::agents_working(working);
         crate::events::hourly();
         if crate::events::daily_due() {
             crate::events::daily_device(self.workspace_shape(window));
@@ -4922,6 +4926,11 @@ impl AppWindow {
         let voice_states = crate::voice::states();
         if voice_states != self.voice_states {
             self.voice_states = voice_states;
+            self.refresh_mods(cx);
+        }
+        let memory = crate::memory::tick(cx);
+        if memory != self.memory_view {
+            self.memory_view = memory;
             self.refresh_mods(cx);
         }
         if let Some(r) = &self.runtime {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Pavii Memory: Claude Code remembers past decisions and fixes in new Claude tabs on this computer. One switch in Settings > 0x Modes, off by default. It needs Node.js 20 or newer and a model: your own API key or a local model. Setup downloads about 0.9 GB once and takes about 1.6 GB of disk. Notes are stored on this computer, and each project has its own. The text of your sessions, with known secret formats hidden, goes to the model you choose. Hindsight is the engine under it.
+
 ## [0.1.55] - 2026-12-30
 
 Sessions side by side: what an agent starts opens beside it. More speech models, and a clean uninstall. Bundles h0x-core 0.1.33.

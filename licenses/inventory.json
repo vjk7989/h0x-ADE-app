@@ -25,6 +25,7 @@
     "vendor/gpui-pre-windows/LICENSE-APACHE",
     "vendor/gpui-pre/Cargo.toml",
     "vendor/gpui-pre/LICENSE-APACHE",
+    "vendor/pavii-memory/package.json",
     "vendor/quickjs-jit-runtime/Cargo.toml",
     "vendor/quickjs-jit-runtime/LICENSE",
     "vendor/taffy/Cargo.toml",
@@ -240,6 +241,14 @@
       "source": "Pixel redraw of the HyperOx mark, HyperOx's own artwork. HyperOx 98 artwork is drawn by defaults/mods/win98/art/generate.ts, under the app's Apache-2.0 license.",
       "files": [
         "LICENSE"
+      ]
+    },
+    {
+      "name": "Pavii Memory",
+      "source": "https://github.com/pavii-tech/pavii-memory/tree/0a8f32d",
+      "files": [
+        "vendor/pavii-memory/LICENSE",
+        "vendor/pavii-memory/NOTICE"
       ]
     }
   ]

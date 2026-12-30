@@ -1,0 +1,17 @@
+{
+  "name": "pavii-memory",
+  "version": "0.1.1",
+  "description": "Memory for AI coding agents",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "pavii-memory": "src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

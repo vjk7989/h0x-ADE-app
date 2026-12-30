@@ -8,7 +8,7 @@ use super::render_tests::{
     gate_stats_calls, gate_stats_reply, module, props, updates, written,
 };
 use gpui::TestAppContext;
-use gpui_shell::{Capabilities, HostModule, HostValue, ShellRuntime, plugin::DescriptionSession, policy::Policy};
+use gpui_shell::{Capabilities, HostError, HostModule, HostValue, ShellRuntime, plugin::DescriptionSession, policy::Policy};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -731,6 +731,579 @@ fn settings_0x_modes_refresh_asks_the_core_once_and_shows_the_answer(cx: &mut Te
     assert_eq!(gate_stats_calls(&calls), 1);
     let tree = trees.last().unwrap();
     assert!(tree.contains("Tokens saved: \u{2014}") && label_of(tree, "st-modes-refresh") == text("Refresh"), "{tree}");
+}
+
+// 0x Modes: Pavii Memory ----------------------------------------------
+
+// 0x Modes with a stand-in for the app's `memory()` and `memoryAction()`, and `pavii_memory` in the file. With
+// `fails`, every action is refused.
+fn memory_page(now: Value, on: bool, fails: bool) -> Page {
+    let file = if on { r#"{"zoom":2,"pavii_memory":true}"# } else { r#"{"zoom":2}"# };
+    Page::settings("modes").settings_file(Some(file)).host(move |host, calls| {
+        host.function("memory", move |_| Ok(super::to_host(&now))).function("memoryAction", move |a| {
+            let args = (0..2).filter_map(|i| a.get(i).map(super::from_host)).filter(|v| !v.is_null()).collect();
+            calls.borrow_mut().effects.push(("memoryAction".into(), args));
+            if fails { Err(HostError::new("refused sk-marker")) } else { Ok(HostValue::Null) }
+        })
+    })
+}
+
+fn memory_now(state: &str) -> Value {
+    json!({"state": state, "size": 1_800_000_000u64, "step": 2, "steps": 4, "reason": null, "tokensToday": 12400, "dailyTokens": 150000, "model": null, "projects": null})
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_with_the_default_stand_in_is_off_and_starts_nothing(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Only the action is replaced, to see that none is asked; `memory()` is the fixture's own.
+    let page = || Page::settings("modes").host(|host, calls| {
+        host.function("memoryAction", move |_| {
+            calls.borrow_mut().effects.push(("memoryAction".into(), Vec::new()));
+            Ok(HostValue::Null)
+        })
+    });
+    let (trees, calls) = page().press(cx, &staged, &[]);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains("\"st-memory-row\"") && tree.contains("Notes are stored on this computer.") && !tree.contains("\"st-memory-remove\""), "{tree}");
+    assert!(calls.borrow().writes.is_empty() && effects(&calls, "memoryAction").is_empty());
+    // The switch is off: pressing it turns memory on, and that alone starts nothing.
+    let (_, calls) = page().press(cx, &staged, &["st-memory"]);
+    assert_eq!(last_written(&calls), json!({"pavii_memory": true}));
+    assert!(effects(&calls, "memoryAction").is_empty());
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_each_state_shows_its_text_and_buttons(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let states: [(&str, &str, &[&str]); 11] = [
+        ("needs-node", "uses Node.js 20 or newer", &["node", "check"]),
+        ("not-set-up", "Setup downloads about 1.8 GB, once.", &["setup", "not-now"]),
+        ("setting-up", "Step 2 of 4.", &["cancel"]),
+        ("setup-failed", "Setup stopped: unknown reason. What arrived is kept.", &["retry"]),
+        ("needs-model", "Choose the AI model that writes the notes", &["save"]),
+        ("starting", "Getting ready.", &[]),
+        ("on", "On. 12,400 of 150,000 tokens used today. New Claude tabs use it.", &["projects", "model"]),
+        ("resting", "Ready. It starts with your next agent.", &["projects"]),
+        ("waiting-memory", "Waiting for free memory (1.5 GB).", &[]),
+        ("model-problem", "The model did not answer.", &["model", "retry"]),
+        ("failed", "The memory engine did not start.", &["retry"]),
+    ];
+    for (state, shown, buttons) in states {
+        let (trees, calls) = memory_page(memory_now(state), true, false).press(cx, &staged, &[]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains(shown), "{state}: {tree}");
+        for id in ["node", "check", "setup", "not-now", "cancel", "retry", "save", "projects", "model", "remove"] {
+            assert_eq!(tree.contains(&format!("\"st-memory-{id}\"")), buttons.contains(&id), "{state} {id}: {tree}");
+        }
+        assert!(effects(&calls, "memoryAction").is_empty(), "{state}: showing starts nothing");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_switch_and_not_now_change_only_their_key(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (on, id, want) in [(false, "st-memory", json!({"zoom": 2, "pavii_memory": true})), (true, "st-memory", json!({"zoom": 2})), (true, "st-memory-not-now", json!({"zoom": 2}))] {
+        let (_, calls) = memory_page(memory_now("not-set-up"), on, false).press(cx, &staged, &[id]);
+        assert_eq!(last_written(&calls), want, "{id}");
+        assert!(effects(&calls, "memoryAction").is_empty(), "{id}");
+    }
+    let (_, calls) = memory_page(memory_now("not-set-up"), true, false).press_twice(cx, &staged, &["st-memory-setup"]);
+    assert_eq!(effects(&calls, "memoryAction"), [json!(["setup"])]);
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_key_is_sent_once_and_emptied_even_when_saving_fails(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let typed = "this.memory.name.set_value('a-model'); this.memory.key.set_value(' sk-marker ');";
+    let sent = [json!(["set-model", {"provider": "anthropic", "model": "a-model", "key": "sk-marker"}])];
+    for fails in [false, true] {
+        let page = || memory_page(memory_now("needs-model"), true, fails).setup(typed);
+        let (_, calls) = page().press_twice(cx, &staged, &["st-memory-save"]);
+        assert_eq!(effects(&calls, "memoryAction"), sent, "fails: {fails}");
+        // The second Save finds the field empty.
+        let (trees, calls) = page().press(cx, &staged, &["st-memory-save", "st-memory-save"]);
+        assert_eq!(effects(&calls, "memoryAction"), sent, "fails: {fails}");
+        let tree = trees.last().unwrap();
+        assert!(tree.contains("Enter the API key for this provider.") && !tree.contains("sk-marker"), "{tree}");
+        assert!(calls.borrow().writes.is_empty(), "the key is not in settings");
+    }
+    let (trees, _) = memory_page(memory_now("needs-model"), true, true).setup(typed).press(cx, &staged, &["st-memory-save"]);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains("Try again.") && !tree.contains("sk-marker"), "a refusal is said without its text: {tree}");
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_deletes_and_forget_ask_first(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut now = memory_now("on");
+    now["projects"] = json!([{"bank": "b1", "name": "one", "notes": 3, "last": "2026-12-29T10:00:00Z"}]);
+    for (ask, action) in [("forget-0", json!(["forget", {"bank": "b1"}])), ("delete-all", json!(["delete-all"]))] {
+        let yes = if ask == "forget-0" { "st-memory-forget-yes" } else { "st-memory-delete-all-yes" };
+        let ids = ["st-memory-projects", &format!("st-memory-{ask}")];
+        let (_, calls) = memory_page(now.clone(), true, false).press(cx, &staged, &ids);
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["projects"])], "{ask}: asking deletes nothing");
+        let (_, calls) = memory_page(now.clone(), true, false).press(cx, &staged, &[ids[0], ids[1], yes]);
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["projects"]), action], "{ask}");
+    }
+    let mut off = memory_now("off");
+    off["setUp"] = json!(true);
+    let (_, calls) = memory_page(off.clone(), false, false).press(cx, &staged, &["st-memory-remove"]);
+    assert!(effects(&calls, "memoryAction").is_empty());
+    let (_, calls) = memory_page(off, false, false).press(cx, &staged, &["st-memory-remove", "st-memory-remove-yes"]);
+    assert_eq!(effects(&calls, "memoryAction"), [json!(["remove"])]);
+    now["projects"] = json!([]);
+    let (trees, _) = memory_page(now, true, false).press(cx, &staged, &["st-memory-projects"]);
+    assert!(trees.last().unwrap().contains("No notes yet"), "{}", trees.last().unwrap());
+}
+
+// `memory()` answers `first`, and `then` once `after` controls were pressed.
+fn memory_moving(first: Value, then: Value, after: usize) -> Page {
+    let mut page = memory_page(Value::Null, true, false);
+    let edit = page.host.take().unwrap();
+    page.host(move |host, calls| {
+        edit(host, calls.clone()).function("memory", move |_| {
+            let pressed = calls.borrow().shared.get("test.clicked").and_then(Value::as_array).map_or(0, Vec::len);
+            Ok(super::to_host(if pressed < after { &first } else { &then }))
+        })
+    })
+}
+
+// The engine is on, with these projects as (bank, name).
+fn memory_projects(projects: &[(&str, &str)]) -> Value {
+    let mut now = memory_now("on");
+    now["projects"] = projects.iter().map(|(bank, name)| json!({"bank": bank, "name": name, "notes": 3, "last": null})).collect();
+    now
+}
+
+const MEMORY_LIST: &str = "this.memory.open = true;";
+
+#[gpui::test]
+fn settings_0x_modes_memory_an_unknown_or_missing_state_has_no_buttons_and_can_be_turned_off(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut none = memory_now("");
+    none.as_object_mut().unwrap().remove("state");
+    for now in [memory_now("from-a-newer-app"), memory_now("ON"), memory_now(""), none] {
+        let (trees, _) = memory_page(now.clone(), true, false).setup(MEMORY_LIST).press(cx, &staged, &[]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains("Notes are stored on this computer."), "{now}: {tree}");
+        assert!(!tree.replace("\"st-memory-row\"", "").contains("\"st-memory-"), "{now}: only the switch: {tree}");
+        let (_, calls) = memory_page(now.clone(), true, false).press(cx, &staged, &["st-memory"]);
+        assert_eq!(last_written(&calls), json!({"zoom": 2}), "{now}");
+        assert!(effects(&calls, "memoryAction").is_empty(), "{now}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_missing_or_null_fields_never_show_as_nan_or_undefined(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut broken = Vec::new();
+    for state in ["needs-node", "not-set-up", "setting-up", "setup-failed", "needs-model", "starting", "on", "resting", "waiting-memory", "model-problem", "failed"] {
+        let nulls = json!({"state": state, "size": null, "reason": null, "step": null, "steps": null, "done": null, "total": null, "tokensToday": null, "dailyTokens": null, "model": null, "projects": null, "setUp": null});
+        for now in [json!({"state": state}), nulls] {
+            // The list and the model form are open where the state has them.
+            let (trees, _) = memory_page(now.clone(), true, false).setup(MEMORY_LIST).setup("this.memory.change = true;").press(cx, &staged, &[]);
+            broken.extend(trees.last().unwrap().lines().filter(|l| l.contains("NaN") || l.contains("undefined")).map(|l| format!("{now}: {}", l.trim())));
+        }
+    }
+    assert!(broken.is_empty(), "{broken:#?}");
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_limit_is_reached_at_the_exact_number_and_not_one_below(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let reached = "Today's limit is reached. New notes are saved tomorrow.";
+    for (used, want) in [
+        (0, "On. 0 of 150,000 tokens used today. New Claude tabs use it."),
+        (999, "On. 999 of 150,000 tokens used today. New Claude tabs use it."),
+        (1000, "On. 1,000 of 150,000 tokens used today. New Claude tabs use it."),
+        (149_999, "On. 149,999 of 150,000 tokens used today. New Claude tabs use it."),
+        (150_000, reached),
+        (150_001, reached),
+    ] {
+        let mut now = memory_now("on");
+        now["tokensToday"] = json!(used);
+        let (trees, _) = memory_page(now, true, false).press(cx, &staged, &[]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains(&text(want)), "{used}: {tree}");
+        assert!(tree.contains("\"st-memory-projects\"") && tree.contains("\"st-memory-model\""), "{used}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_setup_shows_its_step_the_bytes_and_the_reason_it_stopped(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (state, reason, done, total, want) in [
+        ("setting-up", "installing the engine", json!(null), json!(null), "Step 2 of 4: installing the engine."),
+        ("setting-up", "installing the engine", json!(0), json!(0), "Step 2 of 4: installing the engine."),
+        ("setting-up", "downloading the models", json!(0), json!(600_000_000), "Step 2 of 4: downloading the models. 0 of 600 MB"),
+        ("setting-up", "downloading the models", json!(600_000_000), json!(600_000_000), "Step 2 of 4: downloading the models. 600 of 600 MB"),
+        ("setup-failed", "", json!(null), json!(null), "Setup stopped: unknown reason. What arrived is kept."),
+        ("setup-failed", "The disk is full.", json!(null), json!(null), "Setup stopped: The disk is full. What arrived is kept."),
+        ("setup-failed", r"C:\Users\Ünï 用户\pavii-memory: Access is denied", json!(null), json!(null), r"Setup stopped: C:\Users\Ünï 用户\pavii-memory: Access is denied. What arrived is kept."),
+    ] {
+        let mut now = memory_now(state);
+        (now["reason"], now["done"], now["total"]) = (json!(reason), done, total);
+        let (trees, _) = memory_page(now, true, false).press(cx, &staged, &[]);
+        assert!(trees.last().unwrap().contains(&text(want)), "{want}: {}", trees.last().unwrap());
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_each_button_asks_once_for_its_own_action_even_when_double_clicked(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (state, id, action) in [
+        ("needs-node", "check", "check"),
+        ("setting-up", "cancel", "cancel"),
+        ("setup-failed", "retry", "setup"),
+        ("model-problem", "retry", "start"),
+        ("failed", "retry", "start"),
+        ("on", "projects", "projects"),
+        ("resting", "projects", "start"),
+    ] {
+        let (_, calls) = memory_page(memory_now(state), true, false).press_twice(cx, &staged, &[&format!("st-memory-{id}")]);
+        assert_eq!(effects(&calls, "memoryAction"), [json!([action])], "{state} {id}");
+        assert!(calls.borrow().writes.is_empty(), "{state} {id}");
+    }
+    let (_, calls) = memory_page(memory_now("needs-node"), true, false).press(cx, &staged, &["st-memory-node"]);
+    assert_eq!(effects(&calls, "openLink"), [json!(["https://nodejs.org"])]);
+    assert!(effects(&calls, "memoryAction").is_empty());
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_cancel_deletes_nothing_and_a_double_click_deletes_once(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut off = memory_now("off");
+    off["setUp"] = json!(true);
+    for (now, on, ask, question, action) in [
+        (memory_projects(&[("b1", "one")]), true, "forget-0", "forget", json!(["forget", {"bank": "b1"}])),
+        (memory_projects(&[("b1", "one")]), true, "delete-all", "delete-all", json!(["delete-all"])),
+        (memory_projects(&[]), true, "delete-all", "delete-all", json!(["delete-all"])),
+        (off, false, "remove", "remove", json!(["remove"])),
+    ] {
+        let [ask, no, yes] = [format!("st-memory-{ask}"), format!("st-memory-{question}-no"), format!("st-memory-{question}-yes")];
+        let page = |fails| memory_page(now.clone(), on, fails).setup(MEMORY_LIST);
+        let (trees, calls) = page(false).press(cx, &staged, &[&ask, &no]);
+        let tree = trees.last().unwrap();
+        assert!(effects(&calls, "memoryAction").is_empty(), "{ask}: Cancel");
+        assert!(tree.contains(&format!("\"{ask}\"")) && !tree.contains(&yes), "{ask}: the question is gone: {tree}");
+        // The second click of a double click does not answer the question.
+        let (trees, calls) = page(false).press_twice(cx, &staged, &[&ask]);
+        assert!(effects(&calls, "memoryAction").is_empty() && trees.last().unwrap().contains(&yes), "{ask}: {}", trees.last().unwrap());
+        let (trees, calls) = page(true).press_twice(cx, &staged, &[&ask, &yes]);
+        let tree = trees.last().unwrap();
+        assert_eq!(effects(&calls, "memoryAction"), [action], "{ask}: once, also when refused");
+        assert!(tree.contains("That didn't work. Try again.") && !tree.contains("sk-marker") && !tree.contains(&yes), "{ask}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_forget_hits_the_asked_one_of_two_projects_with_the_same_name(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let page = || memory_page(memory_projects(&[("b1", "api"), ("b2", "api")]), true, false).setup(MEMORY_LIST);
+    for (asked, bank) in [(vec!["st-memory-forget-0"], "b1"), (vec!["st-memory-forget-1"], "b2"), (vec!["st-memory-forget-0", "st-memory-forget-1"], "b2"), (vec!["st-memory-delete-all", "st-memory-forget-0"], "b1")] {
+        let (trees, _) = page().press(cx, &staged, &asked);
+        let tree = trees.last().unwrap();
+        assert_eq!((tree.matches("Forget the notes of api?").count(), tree.matches("Delete all notes and logs?").count()), (1, 0), "{asked:?}: one question: {tree}");
+        let (_, calls) = page().press(cx, &staged, &[asked.as_slice(), &["st-memory-forget-yes"]].concat());
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["forget", {"bank": bank}])], "{asked:?}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_a_forget_question_follows_its_project_when_the_list_changes(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let first = memory_projects(&[("b1", "one"), ("b2", "two")]);
+    // New order: the row asked about is another one now.
+    let moved = memory_projects(&[("b2", "two"), ("b3", "three"), ("b1", "one")]);
+    let (trees, calls) = memory_moving(first.clone(), moved, 1).setup(MEMORY_LIST).press(cx, &staged, &["st-memory-forget-0", "st-memory-forget-yes"]);
+    assert!(trees.iter().any(|t| t.contains("text \"three\"") && t.contains("Forget the notes of one?")), "{}", trees.last().unwrap());
+    assert!(trees.iter().all(|t| !t.contains("Forget the notes of two?")));
+    assert_eq!(effects(&calls, "memoryAction"), [json!(["forget", {"bank": "b1"}])]);
+    // Gone, replaced by one of the same name, or the list is not there: no question is left.
+    let mut unloaded = memory_now("on");
+    unloaded["projects"] = Value::Null;
+    for then in [memory_projects(&[("b2", "two")]), memory_projects(&[("b9", "one")]), memory_projects(&[]), unloaded] {
+        let (trees, calls) = memory_moving(first.clone(), then.clone(), 1).setup(MEMORY_LIST).press(cx, &staged, &["st-memory-forget-0"]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains("\"st-memory-list\"") && !tree.contains("Forget the notes of") && !tree.contains("st-memory-forget-yes"), "{then}: {tree}");
+        assert!(effects(&calls, "memoryAction").is_empty(), "{then}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_change_model_keeps_the_saved_key_only_for_its_own_provider(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut now = memory_now("on");
+    now["model"] = json!({"provider": "anthropic", "name": "a-model"});
+    let sent = |provider: &str, key: &str| vec![json!(["set-model", {"provider": provider, "model": "a-model", "key": key}])];
+    for (typed, providers, want) in [
+        ("", vec![], sent("anthropic", "")),
+        ("sk-marker", vec![], sent("anthropic", "sk-marker")),
+        ("", vec!["openai", "anthropic"], sent("anthropic", "")),
+        ("sk-marker", vec!["openai"], vec![]),
+        ("sk-marker", vec!["openai", "anthropic"], sent("anthropic", "")),
+        ("sk-marker", vec!["anthropic"], sent("anthropic", "sk-marker")),
+        ("", vec!["openai"], vec![]),
+        ("   ", vec!["gemini"], vec![]),
+        ("sk-marker", vec!["ollama"], sent("ollama", "")),
+        ("sk-marker", vec!["lmstudio"], sent("lmstudio", "")),
+    ] {
+        let picks: Vec<String> = providers.iter().map(|p| format!("st-memory-provider-{p}")).collect();
+        let mut ids = vec!["st-memory-model"];
+        ids.extend(picks.iter().map(String::as_str));
+        ids.push("st-memory-save");
+        let typing = format!("this.memory.key.set_value('{typed}');");
+        let (trees, calls) = memory_page(now.clone(), true, false).setup(&typing).press(cx, &staged, &ids);
+        let tree = trees.last().unwrap();
+        assert_eq!(effects(&calls, "memoryAction"), want, "{typed:?} {providers:?}");
+        // Saved: the form closes. Not sent: it stays and says why.
+        assert_eq!(tree.contains("\"st-memory-form\""), want.is_empty(), "{typed:?} {providers:?}: {tree}");
+        assert_eq!(tree.contains("Enter the API key for this provider."), want.is_empty(), "{typed:?} {providers:?}: {tree}");
+        assert!(trees.iter().all(|t| !t.contains("sk-marker")), "{providers:?}: the key is never in the page tree");
+        assert!(calls.borrow().writes.is_empty(), "{providers:?}: nor in settings.json");
+    }
+    let (trees, _) = memory_page(now, true, true).press(cx, &staged, &["st-memory-model", "st-memory-save"]);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains("\"st-memory-form\"") && tree.contains("Try again."), "a refused change stays open: {tree}");
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_a_key_typed_before_picking_a_local_model_is_gone_after_save(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let page = || memory_page(memory_now("needs-model"), true, false).setup("this.memory.name.set_value('a-model'); this.memory.key.set_value('sk-marker');");
+    for provider in ["ollama", "lmstudio"] {
+        let pick = format!("st-memory-provider-{provider}");
+        let (trees, _) = page().press(cx, &staged, &[&pick]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains("Nothing leaves this computer for this step.") && !tree.contains("Text from your sessions"), "{provider}: {tree}");
+        let (trees, calls) = page().press(cx, &staged, &[&pick, "st-memory-save", "st-memory-provider-openai", "st-memory-save"]);
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["set-model", {"provider": provider, "model": "a-model", "key": ""}])], "the old key goes to nobody");
+        let tree = trees.last().unwrap();
+        assert!(tree.contains("Enter the API key for this provider.") && tree.contains("Text from your sessions, with known secret formats hidden, goes to this model."), "{tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_an_empty_model_name_sends_nothing_and_still_empties_the_key(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for name in [json!(null), json!({"provider": "anthropic", "name": "  "})] {
+        let (mut first, mut then) = (memory_now("on"), memory_now("on"));
+        first["model"] = name.clone();
+        then["model"] = json!({"provider": "anthropic", "name": "a-model"});
+        // The name is there the second time; what is sent then shows what is left in the key field.
+        let page = memory_moving(first, then, 2).setup("this.memory.key.set_value('sk-marker');");
+        let (trees, calls) = page.press(cx, &staged, &["st-memory-model", "st-memory-save", "st-memory-model", "st-memory-save"]);
+        assert!(trees.iter().any(|t| t.contains("Enter a model name.")), "{name}: {}", trees.last().unwrap());
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["set-model", {"provider": "anthropic", "model": "a-model", "key": ""}])], "{name}");
+    }
+}
+
+// What the page draws of an input is its handle, so the mask itself is checked where it is set.
+#[test]
+fn settings_0x_modes_memory_key_field_is_masked_and_never_unmasked() {
+    let js = include_str!("../../defaults/frame/settings/memory.js");
+    assert_eq!(js.matches("set_masked(").count(), 1);
+    assert!(js.contains("page.memory.key.set_masked(true);"));
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_leaving_the_page_or_cancel_drops_the_typed_key_and_the_question(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut now = memory_projects(&[("b1", "one")]);
+    now["model"] = json!({"provider": "anthropic", "name": "a-model"});
+    let page = |now: &Value, on| memory_page(now.clone(), on, false).value("window", macos()).setup(MEMORY_LIST).setup("this.memory.key.set_value('sk-marker');");
+    let away = ["st-s-info", "st-s-modes"];
+    for leave in [&away[..], &["st-memory-form-cancel"]] {
+        let ids = [&["st-memory-model"][..], leave].concat();
+        let (trees, _) = page(&now, true).press(cx, &staged, &ids);
+        assert!(!trees.last().unwrap().contains("\"st-memory-form\""), "{leave:?}: {}", trees.last().unwrap());
+        let (_, calls) = page(&now, true).press(cx, &staged, &[ids.as_slice(), &["st-memory-model", "st-memory-save"]].concat());
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["set-model", {"provider": "anthropic", "model": "a-model", "key": ""}])], "{leave:?}");
+    }
+    let mut off = memory_now("off");
+    off["setUp"] = json!(true);
+    for (now, on, ask) in [(&now, true, "st-memory-forget-0"), (&now, true, "st-memory-delete-all"), (&off, false, "st-memory-remove")] {
+        let (trees, calls) = page(now, on).press(cx, &staged, &[ask, away[0], away[1]]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains(&format!("\"{ask}\"")) && !tree.contains("-yes\""), "{ask}: {tree}");
+        assert!(effects(&calls, "memoryAction").is_empty(), "{ask}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_switching_off_takes_the_form_the_list_and_the_question_away(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for ask in ["st-memory-forget-0", "st-memory-delete-all"] {
+        let page = memory_page(memory_projects(&[("b1", "one")]), true, false).setup(MEMORY_LIST);
+        let (trees, calls) = page.press(cx, &staged, &["st-memory-model", ask, "st-memory"]);
+        assert!(trees.iter().any(|t| t.contains("\"st-memory-form\"") && t.contains("\"st-memory-list\"") && t.contains("-yes\"")), "all three were open");
+        let tree = trees.last().unwrap();
+        assert!(tree.contains("Notes are stored on this computer.") && !tree.replace("\"st-memory-row\"", "").contains("\"st-memory-"), "{ask}: {tree}");
+        assert_eq!(last_written(&calls), json!({"zoom": 2}), "{ask}");
+        assert!(effects(&calls, "memoryAction").is_empty(), "{ask}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_switch_keeps_every_other_key_and_an_odd_value_counts_as_off(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let file = |value: Value| json!({"zoom": 1.25, "token_saver": false, "mods": {"m": {"allow": true}}, "my own \u{dc}n\u{ef}": [1, {"a": null}], "pavii_memory": value});
+    let mut without = file(json!(null));
+    without.as_object_mut().unwrap().remove("pavii_memory");
+    for value in [json!("true"), json!(1), json!(null), json!([true]), json!(false)] {
+        let page = || memory_page(memory_now("on"), false, false).settings_file(Some(&file(value.clone()).to_string()));
+        let (trees, _) = page().press(cx, &staged, &[]);
+        assert!(!trees.last().unwrap().contains("tokens used today"), "{value} is off: {}", trees.last().unwrap());
+        let (_, calls) = page().press_twice(cx, &staged, &["st-memory"]);
+        assert_eq!(last_written(&calls), file(json!(true)), "{value}: a double click turns it on");
+    }
+    let (_, calls) = memory_page(memory_now("on"), true, false).settings_file(Some(&file(json!(true)).to_string())).press_twice(cx, &staged, &["st-memory"]);
+    assert_eq!(last_written(&calls), without);
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_list_shows_counts_and_long_or_odd_names_whole(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = "a-really-long-project-name-".repeat(40);
+    let names = [long.as_str(), r"C:\Users\Ünï 用户\my repo", "\u{202e}\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{1f600}", "\"quotes\" <b>&amp; ${x}"];
+    let mut now = memory_now("on");
+    now["projects"] = names.iter().zip([0, 1, 2, 12345]).enumerate().map(|(i, (name, notes))| json!({"bank": format!("b{i}"), "name": name, "notes": notes, "last": null})).collect();
+    now["projects"][2]["last"] = json!("2026-12-29T12:00:00Z");
+    for (i, name) in names.iter().enumerate() {
+        let (trees, _) = memory_page(now.clone(), true, false).setup(MEMORY_LIST).press(cx, &staged, &[&format!("st-memory-forget-{i}")]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains(&text(name)) && tree.contains(&text(&format!("Forget the notes of {name}?"))), "{name}: {tree}");
+        for notes in [text("0 notes"), text("1 note"), text("12,345 notes"), "text \"2 notes \u{b7} last ".to_owned()] {
+            assert!(tree.contains(&notes), "{notes}: {tree}");
+        }
+        assert!(!tree.contains("Invalid Date"), "{tree}");
+        let button = holder(tree, &format!(":id[Str(\"st-memory-forget-{i}\")]"));
+        assert!(button.contains(".flex_none"), "the name does not squeeze the button out: {button}");
+        let column = ancestors(tree, &text(name))[1];
+        assert!(column.contains(".min_w[Number(0.0)]") && column.contains(".flex_1"), "the name gives way: {column}");
+    }
+}
+
+// A page that takes longer than the render limit (50 ms of script) fails to describe: all of Settings would be an error.
+#[gpui::test]
+fn settings_0x_modes_memory_hundreds_of_projects_stay_inside_the_render_limit(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let many: Vec<(String, String)> = (0..500).map(|i| (format!("b{i}"), format!("project-{i}"))).collect();
+    let many: Vec<(&str, &str)> = many.iter().map(|(bank, name)| (bank.as_str(), name.as_str())).collect();
+    let page = memory_page(memory_projects(&many), true, false).setup(MEMORY_LIST);
+    let (trees, calls) = page.press(cx, &staged, &["st-memory-delete-all", "st-memory-forget-0", "st-memory-forget-yes"]);
+    assert_eq!(effects(&calls, "memoryAction"), [json!(["forget", {"bank": "b0"}])]);
+    assert!(trees.last().unwrap().contains("text \"project-0\""));
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_an_open_list_is_asked_for_again_only_while_on_and_not_loaded(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (state, on, open, loaded, want) in [
+        ("on", true, true, false, vec![json!(["projects"])]),
+        ("on", true, true, true, vec![]),
+        ("on", true, false, false, vec![]),
+        ("on", false, true, false, vec![]),
+        ("resting", true, true, false, vec![]),
+        ("starting", true, true, false, vec![]),
+    ] {
+        let mut now = memory_now(state);
+        if loaded {
+            now["projects"] = json!([]);
+        }
+        let mut page = memory_page(now, on, false).setup(&format!("this.memory.open = {open};"));
+        page.wait_ms = 5200; // one turn of the page's 5 s timer
+        let (_, calls) = page.press(cx, &staged, &[]);
+        assert_eq!(effects(&calls, "memoryAction"), want, "{state} on={on} open={open} loaded={loaded}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_change_model_again_drops_a_key_typed_for_another_provider(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut now = memory_now("on");
+    now["model"] = json!({"provider": "anthropic", "name": "a-model"});
+    // The form is open on OpenAI with a key typed, and Change model is pressed again.
+    let page = memory_page(now, true, false).setup("this.memory.change = true; this.memory.provider = 'openai'; this.memory.key.set_value('sk-marker');");
+    let (_, calls) = page.press(cx, &staged, &["st-memory-model", "st-memory-save"]);
+    assert_eq!(effects(&calls, "memoryAction"), [json!(["set-model", {"provider": "anthropic", "model": "a-model", "key": ""}])]);
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_off_and_on_again_brings_nothing_half_done_back(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut now = memory_projects(&[("b1", "one")]);
+    now["model"] = json!({"provider": "anthropic", "name": "a-model"});
+    let page = || memory_page(now.clone(), true, false).setup(MEMORY_LIST).setup("this.memory.key.set_value('sk-marker');");
+    let ids = ["st-memory-model", "st-memory-forget-0", "st-memory", "st-memory"];
+    let (trees, _) = page().press(cx, &staged, &ids);
+    let tree = trees.last().unwrap();
+    assert!(tree.contains("tokens used today") && !tree.contains("\"st-memory-form\"") && !tree.contains("\"st-memory-list\"") && !tree.contains("-yes\""), "{tree}");
+    let (_, calls) = page().press(cx, &staged, &[ids.as_slice(), &["st-memory-model", "st-memory-save"]].concat());
+    assert_eq!(effects(&calls, "memoryAction"), [json!(["set-model", {"provider": "anthropic", "model": "a-model", "key": ""}])]);
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_projects_while_resting_starts_and_the_list_waits_for_on(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Also when the list was left open: the press never closes it, and nothing says Loading.
+    for setup in ["", MEMORY_LIST] {
+        let (trees, calls) = memory_page(memory_now("resting"), true, false).setup(setup).press(cx, &staged, &["st-memory-projects"]);
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["start"])], "{setup}");
+        assert!(trees.iter().all(|t| !t.contains("\"st-memory-list\"")), "{}", trees.last().unwrap());
+        let page = memory_moving(memory_now("resting"), memory_projects(&[("b1", "one")]), 1).setup(setup);
+        let (trees, calls) = page.press(cx, &staged, &["st-memory-projects"]);
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["start"])], "{setup}");
+        assert!(trees.last().unwrap().contains("text \"one\""), "{}", trees.last().unwrap());
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_show_more_adds_fifty_and_an_asked_row_stays(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let many: Vec<(String, String)> = (0..120).map(|i| (format!("b{i}"), format!("project-{i}"))).collect();
+    let mut many: Vec<(&str, &str)> = many.iter().map(|(bank, name)| (bank.as_str(), name.as_str())).collect();
+    let first = memory_projects(&many);
+    let more = "st-memory-more";
+    for (ids, last) in [(vec![], 49), (vec![more], 99), (vec![more, more], 119)] {
+        let (trees, _) = memory_page(first.clone(), true, false).setup(MEMORY_LIST).press(cx, &staged, &ids);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains(&text(&format!("project-{last}"))) && !tree.contains(&text(&format!("project-{}", last + 1))), "{last}: {tree}");
+        assert_eq!(tree.contains("\"st-memory-more\""), last < 119, "{tree}");
+        assert!(tree.contains("\"st-memory-delete-all\""), "{tree}");
+    }
+    // The list turns round while the question is open: the asked project is now past the first fifty.
+    many.reverse();
+    let page = memory_moving(first, memory_projects(&many), 1).setup(MEMORY_LIST);
+    let (trees, calls) = page.press(cx, &staged, &["st-memory-forget-0", "st-memory-forget-yes"]);
+    assert!(trees.iter().any(|t| t.contains(&text("project-119")) && t.contains(&text("project-0")) && t.contains("Forget the notes of project-0?")));
+    assert_eq!(effects(&calls, "memoryAction"), [json!(["forget", {"bank": "b0"}])]);
 }
 
 // Mods -----------------------------------------------------------------

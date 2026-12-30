@@ -470,6 +470,9 @@ pub struct Person {
     /// 0x Modes > Smart routing (needs Token Saver): pick the tools and model for a task started with a prompt. Off unless set.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "bool_or_false")]
     pub smart_routing: bool,
+    /// Pavii Memory: agents remember past decisions and fixes. Off unless set.
+    #[serde(skip_serializing_if = "is_false", deserialize_with = "bool_or_false")]
+    pub pavii_memory: bool,
     /// New sessions started by an agent get a pane beside it. On unless turned off.
     #[serde(skip_serializing_if = "is_true", deserialize_with = "bool_or_true")]
     pub sessions_beside: bool,
@@ -699,6 +702,7 @@ impl Default for Person {
             share_analytics: true,
             token_saver: true,
             smart_routing: false,
+            pavii_memory: false,
             sessions_beside: true,
             sessions_layout: SessionsLayout::MainLeft,
             sessions_close_when_done: true,
@@ -749,6 +753,7 @@ pub struct Settings {
     pub share_analytics: bool,
     pub token_saver: bool,
     pub smart_routing: bool,
+    pub pavii_memory: bool,
     pub sessions_beside: bool,
     pub sessions_layout: SessionsLayout,
     pub sessions_close_when_done: bool,
@@ -851,6 +856,7 @@ impl Default for Settings {
             share_analytics: true,
             token_saver: true,
             smart_routing: false,
+            pavii_memory: false,
             sessions_beside: true,
             sessions_layout: SessionsLayout::MainLeft,
             sessions_close_when_done: true,
@@ -903,6 +909,7 @@ impl Settings {
             share_analytics: person.share_analytics,
             token_saver: person.token_saver,
             smart_routing: person.smart_routing,
+            pavii_memory: person.pavii_memory,
             sessions_beside: person.sessions_beside,
             sessions_layout: person.sessions_layout,
             sessions_close_when_done: person.sessions_close_when_done,
@@ -1893,6 +1900,50 @@ mod tests {
             assert!(!person.smart_routing, "{bad:?}");
         }
         assert!(parse_person(r#"{"smart_routing":false,"zoom":1.5}"#).unwrap().zoom == 1.5);
+    }
+
+    #[test]
+    fn pavii_memory_defaults_off_round_trips_and_a_bad_value_keeps_the_file() {
+        let absent: Person = serde_json::from_str(r#"{"zoom":1.5}"#).unwrap();
+        assert!(!absent.pavii_memory && !Person::default().pavii_memory && !Settings::default().pavii_memory);
+        assert!(serde_json::to_value(&absent).unwrap().get("pavii_memory").is_none());
+        let on: Person = serde_json::from_str(r#"{"pavii_memory":true}"#).unwrap();
+        assert!(on.pavii_memory && Settings::compose(&on, &crate::layout::Look::default(), true).pavii_memory);
+        assert_eq!(serde_json::to_value(&on).unwrap()["pavii_memory"], serde_json::json!(true));
+        let bad = parse_person(r#"{"pavii_memory":"true","zoom":1.5}"#).unwrap();
+        assert!(!bad.pavii_memory && bad.zoom == 1.5);
+    }
+
+    #[test]
+    fn pavii_memory_turns_on_only_for_a_real_true_and_the_rest_of_the_file_is_kept() {
+        for bad in ["null", "0", "1", "-1.5", r#""""#, r#""on""#, r#""TRUE""#, "[]", "[true]", "{}", r#"{"pavii_memory":true}"#, "false"] {
+            // Also behind a BOM and with CRLF line ends.
+            for text in [format!(r#"{{"zoom":1.5,"pavii_memory":{bad},"token_saver":false}}"#), format!("\u{feff}{{\r\n\"pavii_memory\": {bad},\r\n\"zoom\": 1.5,\r\n\"token_saver\": false\r\n}}\r\n")] {
+                let person = parse_person(&text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+                assert!(!person.pavii_memory && !Settings::compose(&person, &crate::layout::Look::default(), true).pavii_memory, "{text:?}");
+                assert!(person.zoom == 1.5 && !person.token_saver, "the rest is kept: {text:?}");
+            }
+        }
+        // Another name is not this setting.
+        for text in [r#"{"Pavii_Memory":true}"#, r#"{"pavii_memory ":true}"#, r#"{"pavii-memory":true}"#, "{}"] {
+            assert!(!parse_person(text).unwrap().pavii_memory, "{text:?}");
+        }
+        // A wrong value elsewhere does not turn it off, and the key written twice is refused.
+        let person = parse_person(r#"{"pavii_memory":true,"zoom":99}"#).unwrap();
+        assert!(person.pavii_memory && person.zoom == Person::default().zoom);
+        assert!(parse_person(r#"{"pavii_memory":true,"pavii_memory":false}"#).is_err());
+    }
+
+    #[test]
+    fn pavii_memory_survives_a_save_and_a_load_each_time_it_is_switched() {
+        let mut person = parse_person(r#"{"zoom":1.25,"token_saver":false}"#).unwrap();
+        for on in [true, false, true, false] {
+            person.pavii_memory = on;
+            let text = serde_json::to_string_pretty(&person).unwrap();
+            assert_eq!(text.contains("pavii_memory"), on, "off is not written: {text}");
+            person = parse_person(&text).unwrap();
+            assert_eq!((person.pavii_memory, person.token_saver, person.zoom), (on, false, 1.25), "{text}");
+        }
     }
 
     #[test]

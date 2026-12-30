@@ -796,3 +796,94 @@ export default class extends View {
     cx.run_until_parked();
     window.update(cx, |_, window, _| window.remove_window()).unwrap();
 }
+
+/// `memory` and `memoryAction` called from JavaScript, in the settings frame and in a mod. Runs again in a child
+/// process with an app home of its own; the switch is off there, so that even a wrongly accepted call does nothing.
+#[gpui::test]
+fn memory_calls_from_javascript_reject_wrong_arguments_and_other_mods_without_repeating_them(cx: &mut TestAppContext) {
+    const NAME: &str = "memory_calls_from_javascript_reject_wrong_arguments_and_other_mods_without_repeating_them";
+    const CHILD: &str = "H0X_TEST_MEMORY_JAVASCRIPT";
+    const KEY: &str = "sk-marker-3c4d";
+    if std::env::var_os(CHILD).is_none() {
+        let home = std::env::temp_dir().join(format!("h0x-ade memory javascript {}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("mods::lifecycle_tests::{NAME}"), "--nocapture"])
+            .env(CHILD, "1")
+            .env("H0X_ADE_HOME", &home)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+    cx.update(gpui_shell::init);
+    let fixture = Fixture::new(&r#"
+import { View, div } from "gpui-kit";
+import { memory, memoryAction } from "h0x";
+import { note } from "fixture";
+const KEY = "THE-KEY";
+const model = { provider: "openai", model: "m", key: KEY };
+const wrong = [
+  [], [undefined], [null], [1], [true], [["setup"]], [{ name: "setup" }], [""], [KEY], [KEY.repeat(50000)], ["Setup"], ["setup "],
+  ["setup", 0], ["setup", 1], ["setup", false], ["setup", ""], ["setup", KEY], ["setup", []], ["setup", {}], ["remove", { all: undefined }],
+  ["set-model"], ["set-model", undefined], ["set-model", null], ["set-model", 1], ["set-model", KEY], ["set-model", [model]], ["set-model", {}],
+  ["set-model", { ...model, url: KEY }], ["set-model", { ...model, url: undefined }], ["set-model", { ...model, key: undefined }],
+  ["set-model", { ...model, key: null }], ["set-model", { ...model, key: 7 }], ["set-model", { ...model, key: [KEY] }], ["set-model", { ...model, provider: { KEY } }],
+  ["forget"], ["forget", "b"], ["forget", {}], ["forget", { bank: undefined }], ["forget", { bank: null }], ["forget", { bank: ["b"] }], ["forget", { bank: "b", key: KEY }],
+  ["setup", () => KEY], ["forget", { bank: () => KEY }],
+];
+// Well formed, so only the switch refuses these.
+const right = [["setup"], ["setup", undefined], ["setup", null], ["check"], ["start"], ["projects"], ["delete-all"], ["set-model", model], ["forget", { bank: KEY.repeat(50000) }]];
+export default class extends View {
+  init(_, cx) {
+    cx.spawn(async () => {
+      for (const [kind, calls] of [["wrong", wrong], ["right", right]]) {
+        for (const [i, args] of calls.entries()) {
+          let said = "accepted";
+          try { await memoryAction(...args); } catch (e) { said = String(e?.message ?? e); }
+          note(kind, i, said);
+        }
+      }
+      let said;
+      try { said = JSON.stringify(memory()); } catch (e) { said = String(e?.message ?? e); }
+      note("memory", 0, said);
+    });
+  }
+  render() { return div(); }
+}"#.replace("THE-KEY", KEY));
+    for (copy, name) in [(46, "frame-settings"), (47, "my-mod")] {
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        let calls = notes.clone();
+        let note = HostModule::new("fixture").function("note", move |a| {
+            calls.borrow_mut().push((a.string(0)?.to_owned(), a.number(1)?, a.string(2)?.to_owned()));
+            Ok(HostValue::Null)
+        });
+        gpui_shell::policy::set_default(Policy::new().with_capabilities(capabilities())
+            .with_host_module(module(Instance { name: name.into(), props: Value::Null }, copy)).unwrap()
+            .with_host_module(note).unwrap());
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let window = cx.add_window(|_, _| Empty);
+        let _root = window.update(cx, |_, window, cx| runtime.try_load(&fixture.0, window, cx).unwrap()).unwrap();
+        cx.run_until_parked();
+        let notes = notes.borrow();
+        assert_eq!(notes.len(), 43 + 9 + 1, "{name}: every call is answered: {notes:?}");
+        for (kind, i, said) in notes.iter() {
+            assert!(!said.contains(KEY), "{name} {kind} {i} repeats what it was given");
+            let callback = said.contains("callback");
+            match (name, kind.as_str()) {
+                ("my-mod", _) => assert!(said.contains(MEMORY_REFUSED) || callback, "{kind} {i}: {said}"),
+                (_, "wrong") => assert!(said != "accepted" && !said.contains("is off"), "{i}: {said}"),
+                (_, "right") => assert!(said.contains("Pavii Memory is off"), "{i}: {said}"),
+                _ => {
+                    let view: Value = serde_json::from_str(said).unwrap();
+                    assert_eq!((&view["state"], &view["setUp"], &view["model"]), (&json!("off"), &json!(false), &Value::Null));
+                }
+            }
+        }
+        window.update(cx, |_, window, _| window.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+    assert!(!app_dir().join("pavii-memory").exists());
+}

@@ -828,6 +828,12 @@ What's about the user, never a look:
   big tool outputs (long logs, large files, JSON) before an agent reads them;
   Settings → 0x Modes has the switch. It applies to new Claude Code terminals;
   any value other than `false` reads as on.
+- `pavii_memory`: `true` turns Pavii Memory on (default `false`): Claude Code
+  keeps notes of past decisions and fixes, one set per project, on this
+  computer. Settings → 0x Modes has the switch, setup, the model and the delete
+  buttons. It applies to new Claude Code terminals on this computer; any other
+  value reads as off. Turning it off drops what is not saved yet, so change it
+  only when the person asks.
 - `smart_routing`: `true` lets the core pick a tool set and, for read-only work, a
   cheaper model for a Claude Code launch that has a task (default `false`); it
   needs `token_saver` on, and any failure leaves the plain Token Saver launch.
@@ -1071,7 +1077,10 @@ All of it is in `h0x.d.ts`. In short:
   selection, working, blocked, done, idle, unknown, ansi0..15; light and
   dark themes name the same ones), `settings()` (with `dark`: the
   appearance now), `keys()`, `voice()` (the speech models with their download state,
-  the voice shortcut as shown and why it isn't bound), `voiceShortcutProblem(keys)`, `commands()` (every app
+  the voice shortcut as shown and why it isn't bound), `voiceShortcutProblem(keys)`, `memory()` and
+  `memoryAction(name, args)` (Pavii Memory's state, setup, model and deleting
+  notes; only the Settings frame may use them, and no app command does any of
+  it), `commands()` (every app
   command, its arguments and what it does), `layouts()` (the layout names).
   `focused().agent` is the agent an agent block shows.
   `focused().space`/`tab` describe the current window context. With a layout terminal
