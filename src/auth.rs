@@ -24,7 +24,7 @@ const API_KEY: &str = "AIzaSyBoU_fZ2-5aNVDgxjLqSJq_GBUL4BfvG6o";
 const PROJECT_ID: &str = "pavii-ai3";
 const LOGIN_URL: &str = "https://www.pavii.tech/login/";
 const GRACE_SECS: u64 = 30 * 24 * 60 * 60;
-const SIGN_IN_WAIT: Duration = Duration::from_secs(5 * 60);
+const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Largest callback body accepted.
 const MAX_BODY: usize = 16 * 1024;
 const MAX_HEAD: usize = 8 * 1024;
@@ -105,14 +105,40 @@ pub fn remove(uid: &str) -> Result<(), String> {
     remove_in(&crate::mods::app_dir(), uid)
 }
 
-/// Blocks (up to 5 minutes) until the browser sign-in finishes. `open` gets the URL to show the
+/// Blocks (up to 15 minutes) until the browser sign-in finishes. `open` gets the URL to show the
 /// user. Errors: "cancelled", "timeout", "network: <detail>", "rejected: <reason>", or other text.
 pub fn sign_in(open: impl FnOnce(&str)) -> Result<Account, String> {
     let done = sign_in_in(&crate::mods::app_dir(), open, &securetoken, SIGN_IN_WAIT);
     if done.is_ok() {
         CELEBRATE.store(true, Ordering::SeqCst);
     }
+    // Every attempt, from either screen, ends here once. Only the fixed word goes out.
+    crate::analytics::event("signin_result", serde_json::json!({ "result": outcome(&done) }));
     done
+}
+
+/// How a sign-in ended, as one fixed word: never the error's own text.
+fn outcome<T>(done: &Result<T, String>) -> &'static str {
+    let Err(e) = done else { return "ok" };
+    match e.as_str() {
+        "cancelled" => "cancelled",
+        "timeout" => "timeout",
+        e if e.starts_with("network:") => "network",
+        e if e.starts_with("rejected:") => "rejected",
+        e if e.starts_with("listener:") => "listener",
+        e if e.starts_with("secret:") || e.starts_with("accounts:") => "storage",
+        _ => "other",
+    }
+}
+
+/// The browser link of the waiting sign-in, with that attempt's number. It holds the port and the
+/// state value: never log it or send it anywhere.
+static LINK: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+/// The link of the sign-in being waited for; `None` once it has ended or was cancelled.
+pub fn sign_in_link() -> Option<String> {
+    let link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+    link.as_ref().filter(|(attempt, _)| *attempt == CANCELS.load(Ordering::SeqCst)).map(|(_, url)| url.clone())
 }
 
 /// Set by a completed sign-in; the window takes it to play the confetti.
@@ -764,16 +790,21 @@ fn sign_in_in(dir: &Path, open: impl FnOnce(&str), exchange: Exchange, wait: Dur
         return Err("listener: unusable port".into());
     }
     let state = new_state();
-    open(&format!("{LOGIN_URL}?client=hyperox-desktop&port={port}&state={state}"));
-    let (stream, form) = wait_for_callback(&listener, &state, wait, cancels)?;
-    let Form::Session { refresh_token } = form else { return Err("cancelled".into()) };
-    let done = verify(&refresh_token, exchange).and_then(|(claims, refresh)| {
-        if CANCELS.load(Ordering::SeqCst) != cancels {
-            return Err("cancelled".into());
-        }
-        store_session(dir, &claims, &refresh, now())
+    let url = format!("{LOGIN_URL}?client=hyperox-desktop&port={port}&state={state}");
+    *LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((cancels, url.clone()));
+    open(&url);
+    let done = wait_for_callback(&listener, &state, wait, cancels).and_then(|(stream, form)| {
+        let Form::Session { refresh_token } = form else { return Err("cancelled".into()) };
+        let done = verify(&refresh_token, exchange).and_then(|(claims, refresh)| {
+            if CANCELS.load(Ordering::SeqCst) != cancels {
+                return Err("cancelled".into());
+            }
+            store_session(dir, &claims, &refresh, now())
+        });
+        redirect(stream, result_word(&done));
+        done
     });
-    redirect(stream, result_word(&done));
+    LINK.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(attempt, _)| *attempt == cancels);
     done
 }
 

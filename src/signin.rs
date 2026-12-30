@@ -49,6 +49,10 @@ const SKIP_NOTE: [&str; 2] = ["You can skip this for now.", "Sign in later in Se
 const SIGN_IN_NOTE: &str = "Opens pavii.tech. Use Google, GitHub or email.";
 const WAITING_TITLE: &str = "Finish signing in using your browser";
 const WAITING_BODY: &str = "Then come back to this window.";
+const LINK_HINT: &str = "If the page did not open, use this link.";
+const COPY_LINK: &str = "Copy link";
+const COPIED: &str = "Copied";
+const OPEN_AGAIN: &str = "Open again";
 const TERMS_URL: &str = "https://pavii.tech/hyperox/terms";
 const PRIVACY_URL: &str = "https://pavii.tech/hyperox/privacy";
 /// "I agree to the {Terms} and {Privacy Policy}": the two links' words and where they go.
@@ -84,8 +88,8 @@ fn decide(bypass: bool, done: impl FnOnce() -> bool, agreed: impl FnOnce() -> bo
     !bypass && !(done() && agreed())
 }
 
-/// What to tell the person about a failed sign-in.
-fn friendly(error: &str) -> &'static str {
+/// What to tell the person about a failed sign-in (also on Settings > Profile).
+pub(crate) fn friendly(error: &str) -> &'static str {
     if error == "cancelled" {
         CANCELLED
     } else if error == "timeout" {
@@ -110,6 +114,8 @@ pub struct SignIn {
     state: State,
     /// Bumped by every attempt and by Cancel: a result from an older attempt is ignored.
     attempt: u64,
+    /// This attempt's link is on the clipboard.
+    copied: bool,
     core: Option<Arc<crate::core_link::Core>>,
     requests: Option<async_channel::Receiver<Request>>,
     focus: FocusHandle,
@@ -213,6 +219,7 @@ pub fn open(core: Arc<crate::core_link::Core>, requests: async_channel::Receiver
         let view = cx.new(|_| SignIn {
             state: State::Idle,
             attempt: 0,
+            copied: false,
             core: Some(core),
             requests: Some(requests),
             focus,
@@ -274,6 +281,7 @@ impl SignIn {
         self.record_consent();
         self.attempt += 1;
         let attempt = self.attempt;
+        self.copied = false;
         self.state = State::Waiting;
         // The button that was clicked is gone now: the keys (Esc, Tab) go to the screen again.
         self.focus_main(window, cx);
@@ -319,11 +327,16 @@ impl SignIn {
 
     /// Opens the main window signed out, the way a successful sign-in does (minus `identify`).
     fn skip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A browser sign-in in flight must finish or be cancelled first.
-        if matches!(self.state, State::Waiting) || blocked(self.ask, self.agreed) {
+        if blocked(self.ask, self.agreed) {
             return;
         }
         let (Some(core), Some(requests)) = (self.core.take(), self.requests.take()) else { return };
+        // A browser sign-in in flight is given up, as Cancel does.
+        if matches!(self.state, State::Waiting) {
+            crate::auth::cancel_sign_in();
+            self.attempt += 1;
+            self.state = State::Idle;
+        }
         self.record_consent();
         self.hand_over();
         if let Err(e) = crate::auth::skip_screen() {
@@ -405,6 +418,13 @@ impl SignIn {
         cx.notify();
     }
 
+    fn copy_link(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = crate::auth::sign_in_link() else { return };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+        self.copied = true;
+        cx.notify();
+    }
+
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
             "enter" => match enter_action(self.state, self.skip_focus.is_focused(window), blocked(self.ask, self.agreed)) {
@@ -438,12 +458,12 @@ fn consent_event(version: &str) -> serde_json::Value {
     serde_json::json!({ "version": version, "$set": { "consent_version": version } })
 }
 
-/// What Enter does: nothing while waiting or until the terms are ticked, Skip when Skip has focus, else sign in.
+/// What Enter does: nothing until the terms are ticked, Skip when Skip has focus, else sign in (not while waiting).
 fn enter_action(state: State, skip_focused: bool, blocked: bool) -> Action {
     match state {
-        State::Waiting => Action::None,
         _ if blocked => Action::None,
         _ if skip_focused => Action::Skip,
+        State::Waiting => Action::None,
         _ => Action::Start,
     }
 }
@@ -487,7 +507,7 @@ enum Status {
 fn content(state: State) -> Content {
     match state {
         State::Idle => Content { status: None, primary: Some(SIGN_IN), secondary: None, note: Some(SIGN_IN_NOTE), skip: true },
-        State::Waiting => Content { status: Some(Status::Waiting), primary: None, secondary: Some("Cancel"), note: None, skip: false },
+        State::Waiting => Content { status: Some(Status::Waiting), primary: None, secondary: Some("Cancel"), note: None, skip: true },
         State::Failed(e) => Content { status: Some(Status::Error(e)), primary: Some(TRY_AGAIN), secondary: None, note: None, skip: true },
     }
 }
@@ -1083,6 +1103,8 @@ impl Render for SignIn {
         let (light, tint) = (light(), tint());
         let view = if self.only { content_only() } else { content(self.state) };
         let idle = matches!(self.state, State::Idle);
+        // The link and its buttons need room: the gaps above and below them are smaller while waiting.
+        let waiting = matches!(self.state, State::Waiting);
         let off = blocked(self.ask, self.agreed);
         let status = view.status.map(|status| {
             let (title, body, tone) = match &status {
@@ -1113,11 +1135,14 @@ impl Render for SignIn {
                             Some(_) => div().text_size(px(13.5)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(c("foreground")).child(title),
                             None => div().text_size(px(12.5)).line_height(px(20.0)).text_color(c("foreground")).child(title),
                         })
-                        .when_some(body, |d, body| d.child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(c("muted")).child(body))),
+                        .when_some(body, |d, body| {
+                            let line = |text: &'static str| div().text_size(px(13.0)).line_height(px(20.0)).text_color(c("muted")).child(text);
+                            d.child(line(body)).child(line(LINK_HINT))
+                        }),
                 )
         });
 
-        // The hero: title, what the app is, the sign-in action and, until a sign-in is under way, Skip.
+        // The hero: title, what the app is, the sign-in action and Skip.
         let (pad_x, pad_top, pad_bottom, title, title_lh) = if compact { (26.0, 24.0, 20.0, 26.0, 32.0) } else { (32.0, 30.0, 26.0, 32.0, 38.0) };
         let hero = card("signin-card", if compact { 22.0 } else { 26.0 }, s, light)
             .flex()
@@ -1132,7 +1157,7 @@ impl Render for SignIn {
             .child(div().mt(z(8.0, s)).max_w(z(470.0, s)).text_size(z(14.5, s)).line_height(z(22.0, s)).text_color(c("muted")).child(TAGLINE))
             .child(
                 div()
-                    .mt(z(26.0, s))
+                    .mt(z(if waiting { 12.0 } else { 26.0 }, s))
                     .flex()
                     .flex_col()
                     .items_start()
@@ -1143,7 +1168,22 @@ impl Render for SignIn {
                         let id = if idle { "signin" } else { "retry" };
                         d.child(primary_button(id, label, s, off, opens_browser(label)).track_focus(&self.primary_focus).on_click(cx.listener(|this, _, w, cx| this.start(w, cx))))
                     })
-                    .when_some(view.secondary, |d, label| d.child(quiet_button("cancel", label, s, false).on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx)))))
+                    .when_some(view.secondary, |d, label| {
+                        let copy = if self.copied { COPIED } else { COPY_LINK };
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(z(10.0, s))
+                                .child(quiet_button("copy-link", copy, s, false).on_click(cx.listener(|this, _, _, cx| this.copy_link(cx))))
+                                .child(quiet_button("open-again", OPEN_AGAIN, s, false).on_click(|_, _, _| {
+                                    if let Some(url) = crate::auth::sign_in_link() {
+                                        crate::links::open(&crate::links::Target::Url(url));
+                                    }
+                                }))
+                                .child(quiet_button("cancel", label, s, false).on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx)))),
+                        )
+                    })
                     .when_some(view.note, |d, note| {
                         let row = div().flex().text_size(z(12.5, s)).line_height(z(18.0, s)).text_color(c("muted"));
                         d.child(match note.split_once(TEAM_DOMAIN) {
@@ -1166,7 +1206,7 @@ impl Render for SignIn {
                         .child(div().h(px(1.0)).self_stretch().bg(veil(light, 0.08, 0.07)))
                         .child(
                             div()
-                                .pt(z(16.0, s))
+                                .pt(z(if waiting { 10.0 } else { 16.0 }, s))
                                 .flex()
                                 .items_center()
                                 .gap(z(14.0, s))
@@ -1793,11 +1833,11 @@ mod tests {
     }
 
     #[test]
-    fn waiting_shows_the_spinner_and_only_cancel() {
+    fn waiting_shows_the_spinner_with_cancel_and_skip() {
         let c = content(State::Waiting);
         assert_eq!((c.primary, c.secondary, c.note), (None, Some("Cancel"), None));
         assert_eq!(c.status, Some(Status::Waiting));
-        assert!(!c.skip, "a browser sign-in is in flight: no Skip");
+        assert!(c.skip, "Skip gives up the wait");
     }
 
     #[test]
@@ -1835,9 +1875,9 @@ mod tests {
     }
 
     #[test]
-    fn enter_signs_in_at_the_root_skips_on_skip_and_does_nothing_while_waiting() {
+    fn enter_signs_in_at_the_root_and_skips_on_skip_even_while_waiting() {
         assert_eq!(enter_action(State::Waiting, false, false), Action::None);
-        assert_eq!(enter_action(State::Waiting, true, false), Action::None);
+        assert_eq!(enter_action(State::Waiting, true, false), Action::Skip);
         assert_eq!(enter_action(State::Idle, false, false), Action::Start);
         assert_eq!(enter_action(State::Idle, true, false), Action::Skip);
         assert_eq!(enter_action(State::Failed(CANCELLED), false, false), Action::Start);
@@ -2027,6 +2067,7 @@ mod tests {
             SignIn {
                 state: State::Idle,
                 attempt: 0,
+                copied: false,
                 core: None,
                 requests: None,
                 focus: cx.focus_handle(),
@@ -2125,14 +2166,13 @@ mod tests {
     }
 
     #[test]
-    fn enter_follows_the_skip_focus_after_every_failure_and_never_acts_while_waiting() {
+    fn enter_follows_the_skip_focus_after_every_failure_and_only_skips_while_waiting() {
         for error in [CANCELLED, TIMEOUT, REJECTED, OTHER, UNREACHABLE] {
             assert_eq!(enter_action(State::Failed(error), false, false), Action::Start, "{error}");
             assert_eq!(enter_action(State::Failed(error), true, false), Action::Skip, "{error}");
         }
-        for skip_focused in [false, true] {
-            assert_eq!(enter_action(State::Waiting, skip_focused, false), Action::None);
-        }
+        assert_eq!(enter_action(State::Waiting, false, false), Action::None);
+        assert_eq!(enter_action(State::Waiting, true, false), Action::Skip);
     }
 
     #[test]
@@ -2191,8 +2231,8 @@ mod tests {
         for state in states {
             let shown = content(state).skip;
             assert_eq!(enter_action(state, true, false) == Action::Skip, shown, "{:?}", content(state).status);
-            // While waiting, a sign-in is in flight: no Skip shown, and Enter does nothing at all.
-            if !shown {
+            // While waiting, a sign-in is in flight: Enter away from Skip does nothing.
+            if matches!(state, State::Waiting) {
                 assert_eq!(enter_action(state, false, false), Action::None);
             }
         }
@@ -2446,6 +2486,7 @@ mod tests {
             SignIn {
                 state: State::Idle,
                 attempt: 0,
+                copied: false,
                 core: None,
                 requests: None,
                 focus: cx.focus_handle(),
@@ -2532,7 +2573,7 @@ mod tests {
 
     // ---- the controls, clicked where they are drawn ----
     // Not clicked here: the main button with the terms agreed (a real browser sign-in that waits
-    // up to 5 minutes), Skip with the terms agreed (it opens the main window), and the Terms,
+    // up to 15 minutes), Skip with the terms agreed (it opens the main window), and the Terms,
     // Privacy and link-row links (`crate::links::open` starts the system browser; `open_with`
     // is checked above).
 
@@ -2567,6 +2608,7 @@ mod tests {
             super::SignIn {
                 state,
                 attempt: 0,
+                copied: false,
                 core,
                 requests,
                 focus: cx.focus_handle(),
@@ -2665,7 +2707,7 @@ mod tests {
         in_own_process("cancel_click");
     }
 
-    /// `cancel`: while the browser is awaited it is the only button; a click cancels (the attempt
+    /// `cancel`: while the browser is awaited, a click cancels (the attempt
     /// moves on, the screen says cancelled and offers Try again and Skip); a second press at the
     /// same place starts nothing.
     #[gpui::test]
@@ -2675,9 +2717,9 @@ mod tests {
         }
         let (view, cx) = screen(cx, State::Waiting, false, None);
         let (main, quiet, boxes) = controls(cx);
-        assert!(main.is_empty() && boxes.is_empty(), "only Cancel while waiting");
-        assert_eq!(quiet.len(), 1, "Cancel");
-        let cancel = quiet[0];
+        assert!(main.is_empty() && boxes.is_empty(), "no main button and no box while waiting");
+        assert_eq!(quiet.len(), 4, "Copy link, Open again, Cancel and Skip");
+        let cancel = quiet[2];
         click(cx, cancel);
         let (state, attempt) = view.read_with(cx, |v, _| (v.state, v.attempt));
         assert!(matches!(state, State::Failed(m) if m == CANCELLED), "the wait is cancelled");

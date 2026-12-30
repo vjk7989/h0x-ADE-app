@@ -1,0 +1,78 @@
+# Temporary: real pictures of the sign-in screen while it waits. Never merged, publishes nothing.
+name: pictures-signin
+on: { push: { branches: [ci/pictures-signin] } }
+permissions: { contents: read }
+concurrency: { group: pictures-signin, cancel-in-progress: true }
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  # h0x-wt's own toolchain (core's h0x-wt/rust-toolchain.toml).
+  WT_RUST_TOOLCHAIN: 1.96.1
+  ZIG_VERSION: 0.17.0
+  ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  pictures:
+    runs-on: windows-2022
+    timeout-minutes: 70
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      # The last one installed is the default: the app's and the core's.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      # main's caches, restored only.
+      - name: Restore build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ci-v2-windows-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-pictures
+          restore-keys: ci-v2-windows-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      - name: Restore Zig packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-pkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ hashFiles('vendor/ghostty/**/build.zig.zon') }}
+      - name: Fetch Zig packages
+        timeout-minutes: 20
+        run: scripts/zig-fetch vendor/ghostty
+      - name: Windows build dependencies
+        run: echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+      - name: Keep unchanged sources fresh
+        run: scripts/ci-sources restore
+      - name: Build the app
+        timeout-minutes: 40
+        run: cargo build --locked --config 'profile.dev.package."*".opt-level=0' --bin h0x-ade
+      - name: Get the released core
+        run: |
+          mkdir -p core
+          version=$(tr -d '[:space:]' < distribution/core-version)
+          curl -fsSL --retry 3 -o core.zip "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v$version/h0x-core-windows-x86_64.zip"
+          unzip -q core.zip -d core
+          find core -maxdepth 2
+      - name: Take the pictures
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          python -m pip -q install pillow rapidocr-onnxruntime
+          $core = (Get-ChildItem core -Recurse -Filter h0x-core.exe | Select-Object -First 1).FullName
+          python scripts/pictures-signin.py target/debug/h0x-ade.exe $core
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: pictures-signin, path: out, retention-days: 3 }

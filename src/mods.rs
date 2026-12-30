@@ -1550,15 +1550,27 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 let _ = tx.send_blocking(crate::auth::sign_in(|url| crate::links::open(&crate::links::Target::Url(url.to_owned()))));
             });
             Ok(async move {
-                Ok(match rx.recv().await {
-                    Ok(Ok(_)) => {
+                Ok(match rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok(_) => {
                         crate::analytics::identify(crate::auth::current().as_ref());
                         HostValue::Null
                     }
-                    Ok(Err(why)) => HostValue::Str(why),
-                    Err(_) => HostValue::Str("sign-in was interrupted".into()),
+                    // Settings tells a cancel apart by this word; anything else is said plainly.
+                    Err(why) if why == "cancelled" => HostValue::Str(why),
+                    Err(why) => HostValue::Str(crate::signin::friendly(&why).into()),
                 })
             })
+        })
+        // Copies the waiting sign-in's link, or opens it again; the link itself never reaches the module.
+        .function("accountSignInLink", move |a| {
+            if !account_ok { return Err(HostError::new(ACCOUNT_REFUSED)); }
+            let Some(url) = crate::auth::sign_in_link() else { return Ok(HostValue::Bool(false)) };
+            if a.get(0).map(from_host) == Some(Value::Bool(true)) {
+                crate::links::open(&crate::links::Target::Url(url));
+                return Ok(HostValue::Bool(true));
+            }
+            let copied = gpui_shell::with_current_app(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(url)));
+            Ok(HostValue::Bool(copied.is_some()))
         })
         .function("accountCancelSignIn", move |_| {
             if !account_ok { return Err(HostError::new(ACCOUNT_REFUSED)); }
