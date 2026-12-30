@@ -1,0 +1,137 @@
+# Temporary: sub-sessions checked in the really running app. Never merged, publishes nothing.
+name: sub-check
+on: { push: { branches: [ci/pictures-sub-0155] } }
+permissions: { contents: read }
+concurrency: { group: sub-check, cancel-in-progress: true }
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  ZIG_VERSION: 0.17.0
+  ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: pictures, runner: ubuntu-24.04 }
+          - { part: restart, runner: ubuntu-24.04 }
+          # A release build, as users run it, on release.yml's runner and cache.
+          - { part: memory, runner: ubuntu-22.04 }
+    name: ${{ matrix.part }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      # main's caches, restored only.
+      - name: Restore build cache
+        if: matrix.part != 'memory'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ci-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-sub-check
+          restore-keys: ci-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      - name: Restore release build cache
+        if: matrix.part == 'memory'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: release-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-sub-check
+          restore-keys: |
+            release-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('Cargo.lock') }}-
+            release-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      - name: Restore Zig packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-pkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ hashFiles('vendor/ghostty/**/build.zig.zon') }}
+      - name: Fetch Zig packages
+        timeout-minutes: 20
+        run: scripts/zig-fetch vendor/ghostty
+      - name: Build and screen dependencies
+        timeout-minutes: 10
+        run: |
+          apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          sudo apt-get $apt update
+          sudo apt-get $apt install -y --no-install-recommends \
+            pkg-config clang libclang-dev minisign \
+            libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev \
+            xserver-xorg-core xserver-xorg-video-dummy openbox picom x11-xserver-utils xdotool imagemagick dbus \
+            tesseract-ocr tesseract-ocr-eng
+      - name: Keep unchanged sources fresh
+        run: scripts/ci-sources restore
+      - name: Build the app
+        timeout-minutes: 45
+        run: |
+          if [ "${{ matrix.part }}" = memory ]; then
+            cargo build --release --locked --bin h0x-ade
+            echo "APP=target/release/h0x-ade" >> "$GITHUB_ENV"
+          else
+            cargo build --locked --config 'profile.dev.package."*".opt-level=0' --bin h0x-ade
+            echo "APP=target/debug/h0x-ade" >> "$GITHUB_ENV"
+          fi
+      # The published core the app pins, checked against the release key that
+      # ci.yml's launch test uses (tests/launch_folder.rs) before anything in it runs.
+      - name: Fetch the pinned h0x-core release
+        timeout-minutes: 5
+        run: |
+          version=$(tr -d '[:space:]' < distribution/core-version)
+          [ "$version" = 0.1.33 ] || { echo "core pin is $version"; exit 1; }
+          dir="$RUNNER_TEMP/core" file=h0x-core-linux-x86_64.tar.gz
+          mkdir -p "$dir"
+          base="https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v$version/$file"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/$file" "$base"
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/$file.minisig" "$base.minisig"
+          key=$(sed -n 's/^const PUBLIC_KEY: &str = "\(.*\)";$/\1/p' tests/launch_folder.rs)
+          [ -n "$key" ]
+          minisign -V -P "$key" -m "$RUNNER_TEMP/$file"
+          tar -xzf "$RUNNER_TEMP/$file" -C "$dir"
+          "$dir/h0x-core" --version
+      - name: Check in the running app
+        timeout-minutes: 45
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" -q install pillow
+          printf 'Section "Device"\n Identifier "d"\n Driver "dummy"\n VideoRam 256000\nEndSection\nSection "Monitor"\n Identifier "m"\n HorizSync 5-1000\n VertRefresh 5-200\n Modeline "1600x1000" 132.25 1600 1696 1864 2128 1000 1003 1009 1038\nEndSection\nSection "Screen"\n Identifier "s"\n Device "d"\n Monitor "m"\n DefaultDepth 24\n SubSection "Display"\n  Depth 24\n  Modes "1600x1000"\n  Virtual 1600 1000\n EndSubSection\nEndSection\n' > "$RUNNER_TEMP/x.conf"
+          sudo Xorg :9 -config "$RUNNER_TEMP/x.conf" -noreset -ac +extension Composite > "$RUNNER_TEMP/x.log" 2>&1 &
+          xpid=$!
+          sleep 4
+          export DISPLAY=:9
+          # No frames: xdotool's window position is off by a frame's size, and pointer positions are counted from it.
+          mkdir -p ~/.config/openbox
+          sed 's|<applications>|&<application class="*"><decor>no</decor></application>|' /etc/xdg/openbox/rc.xml > ~/.config/openbox/rc.xml
+          openbox & wm=$!
+          picom --backend xrender --no-fading-openclose & compositor=$!
+          sleep 2
+          xsetroot -solid '#30343c'
+          code=0
+          dbus-run-session "$RUNNER_TEMP/v/bin/python" scripts/pictures-236.py "$APP" "$RUNNER_TEMP/core/h0x-core" "${{ matrix.part }}" || code=$?
+          kill "$compositor" "$wm" || true
+          sudo kill "$xpid" || true
+          exit "$code"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: "${{ matrix.part }}", path: out, retention-days: 7 }
