@@ -34,8 +34,9 @@ const tabButton = (page, t, id, label, onClick, kind) =>
 export function voiceModes(page, t) {
   const set = settings().voice;
   const on = set.enabled === true;
+  const gear = svg("mods/workspace-chrome/settings.svg").size(16).text_color(t.foreground);
   const controls = h_flex().gap(12).items_center()
-    .child(tabButton(page, t, "st-voice-open", "Shortcut and models", (_e, cx) => page.openSection("voice", cx)))
+    .child(tabButton(page, t, "st-voice-open", gear, (_e, cx) => page.openSection("voice", cx)).w(28).px(0).justify_center().tooltip("Voice typing settings"))
     .child(page.toggle(t, "st-voice", on, (_e, cx) => saveVoice(page, (v) => (v.enabled = !on), cx)).tab_index(0).focus((s) => s.opacity(0.8)));
   return v_flex()
     .w_full()
