@@ -33,6 +33,7 @@ Sessions side by side: what an agent starts opens beside it. More speech models,
 - Windows: install and update work with user names outside the system's language.
 - Windows: with the mouse wheel set to scroll one screen at a time, scrolling in a terminal no longer freezes the app.
 - A power cut can no longer leave a settings or layout file empty.
+- On Linux, a message from another program can no longer cut the app off from D-Bus or use up its memory (RUSTSEC-2026-0740).
 - Double-clicking a tab renames it, instead of sometimes closing it and ending its terminal.
 - A file with a very long line no longer freezes the editor; the end of such a line is shown without colors.
 - One wrong value in settings.json no longer makes the app drop the whole file and ask for the Terms at every start: only that setting is at its default. If the file cannot be read at all, the first screen says so and where it is.
