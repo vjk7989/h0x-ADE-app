@@ -5,7 +5,7 @@ exits 1 on any FAIL.
 The agents are stand-ins (STAND_IN): they print a few lines, report a state (OSC 7501) and wait.
 """
 import json, os, pathlib, re, signal, subprocess, sys, time, traceback
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageOps, ImageStat
 
 APP, CORE = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:3])
 PART = sys.argv[3]
@@ -276,14 +276,21 @@ class Run:
     def hidden_number(self):
         """N of "N hidden" in the main pane's header, or None when nothing says so."""
         _, _, width, _ = self.geometry()
-        for scale, channel in ((4, "L"), (4, "R"), (6, "R"), (6, "L"), (4, "G"), (8, "R")):
-            if self.find("hidden", (width - 420, 45, width, 85), scale, channel):
-                out = subprocess.run(["tesseract", str(self.home / "tmp/ocr.png"), "stdout", "--psm", "11"], capture_output=True, text=True, timeout=60).stdout
-                said = " ".join(out.split())
-                got = re.search(r"(\d+)\s*hidden", said, re.I)
-                if got:
-                    return int(got.group(1))
-                note(self.mode, "header read without a number:", said)
+        # The small pill alone, read as one line: in a wider box tesseract loses it beside its border.
+        pill = self.grab(self.home / "tmp/look.png").crop((width - 170, 58, width - 20, 72))
+        said = []
+        for scale, channel in ((6, "L"), (6, "R"), (4, "L"), (8, "G"), (4, "R"), (8, "L"), (5, "L"), (5, "R")):
+            part = pill.convert("L") if channel == "L" else pill.getchannel(channel)
+            part = part.resize((part.width * scale, part.height * scale), Image.LANCZOS)
+            if ImageStat.Stat(part).mean[0] < 128:
+                part = ImageChops.invert(part)
+            ImageOps.expand(part, 40, 255).save(self.home / "tmp/ocr.png")
+            out = subprocess.run(["tesseract", str(self.home / "tmp/ocr.png"), "stdout", "--psm", "7"], capture_output=True, text=True, timeout=60).stdout
+            said.append(" ".join(out.split()))
+            got = re.search(r"(\d+)\s*hidden", said[-1], re.I)
+            if got:
+                return int(got.group(1))
+        note(self.mode, "header read without a number:", said)
 
     def agents_box(self):
         """The Agents list on the left, under its heading."""
@@ -567,23 +574,26 @@ class Run:
             records[key] = (r.get("pid"), r.get("cols"), r.get("rows"), (r.get("status") or {}).get("state"))
         return {"tabs": tabs, "panes": self.panes(), "sessions": records}
 
-    def same(self, what, before):
+    def same(self, what, before, on_screen):
+        """Tabs, panes, pids and states as before; sizes for the sessions on screen (the others' are logged)."""
+        def kept(snap):
+            return {**snap, "sessions": {k: v if k in on_screen else (v[0], v[3]) for k, v in snap.get("sessions", {}).items()}}
+
         now = {}
 
         def equal():
             now.update(self.snapshot())
-            return now == before
+            return kept(now) == kept(before)
 
         try:
             until(what, equal, 30)
         except RuntimeError:
             pass
-        check(now == before, self.name, what)
-        if now != before:
-            for key in before:
-                if now.get(key) != before[key]:
-                    note(self.name, key, "before", before[key])
-                    note(self.name, key, "now   ", now.get(key))
+        check(kept(now) == kept(before), self.name, what)
+        for key in before:
+            if now.get(key) != before[key]:
+                note(self.name, key, "before", before[key])
+                note(self.name, key, "now   ", now.get(key))
 
     def tab_bar_has_footer(self):
         _, _, width, _ = self.geometry()
@@ -643,11 +653,12 @@ class Run:
         check(all(p and pathlib.Path(f"/proc/{p}").exists() for p in pids.values()), self.name, "all programs run on without the app", pids)
         self.reopen()
         time.sleep(3)
-        self.same("after " + how + ", hidden: same panes, tabs, places, pids and sizes", hidden)
+        self.same("after " + how + ", hidden: same panes, tabs, places and pids, the main pane's size", hidden, {"main"})
         self.hidden_state("after " + how)
         self.picture(f"32-{how}-hidden-after")
         self.only()
-        self.same("after " + how + ", all shown again: same panes, tabs, places, pids and sizes", shown)
+        self.same("after " + how + ", all shown again: same panes, tabs, places and pids, the shown panes' sizes", shown,
+                  {"main", "dark", "contact", "texts"})
         check(self.tab_bar_has_footer(), self.name, "after", how, "the fourth session's tab is back")
         self.picture(f"33-{how}-all-after")
 

@@ -17,8 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # A release build, as users run it, on release.yml's runner and cache.
-          - { part: memory, runner: ubuntu-22.04 }
+          - { part: pictures, runner: ubuntu-24.04 }
+          - { part: restart, runner: ubuntu-24.04 }
     name: ${{ matrix.part }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
