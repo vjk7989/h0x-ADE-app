@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-## [0.1.55] - 2026-12-29
+## [0.1.55] - 2026-12-30
 
-Sessions side by side: what an agent starts opens beside it. More speech models, and a clean uninstall. Bundles h0x-core 0.1.32.
+Sessions side by side: what an agent starts opens beside it. More speech models, and a clean uninstall. Bundles h0x-core 0.1.33.
 
 ### Added
 
