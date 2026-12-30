@@ -105,6 +105,43 @@ pub fn remove(uid: &str) -> Result<(), String> {
     remove_in(&crate::mods::app_dir(), uid)
 }
 
+/// A sign-in that has its number but has not started yet.
+pub struct Attempt(u64);
+
+/// Takes the next sign-in's number: call it on the thread that can cancel, before the sign-in goes to another
+/// thread, so that a cancel which comes first is not overtaken. It cancels any pending sign-in.
+pub fn begin_sign_in() -> Attempt {
+    Attempt(next_attempt())
+}
+
+impl Attempt {
+    /// [`sign_in`] under the number taken by [`begin_sign_in`].
+    pub fn run(self, open: impl FnOnce(&str)) -> Result<Account, String> {
+        TAKEN.set(Some(self.0));
+        sign_in(open)
+    }
+}
+
+thread_local! {
+    /// The number [`Attempt::run`] hands to the sign-in it starts.
+    static TAKEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn next_attempt() -> u64 {
+    CANCELS.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Makes `url` the link on offer, unless the attempt was cancelled or a newer one began. Checked under the lock, so
+/// an older attempt never writes over a newer one's link.
+fn publish(attempt: u64, url: &str) -> bool {
+    let mut link = LINK.lock().unwrap_or_else(|e| e.into_inner());
+    let current = CANCELS.load(Ordering::SeqCst) == attempt;
+    if current {
+        *link = Some((attempt, url.to_string()));
+    }
+    current
+}
+
 /// Blocks (up to 15 minutes) until the browser sign-in finishes. `open` gets the URL to show the
 /// user. Errors: "cancelled", "timeout", "network: <detail>", "rejected: <reason>", or other text.
 pub fn sign_in(open: impl FnOnce(&str)) -> Result<Account, String> {
@@ -783,7 +820,10 @@ fn serve(mut stream: TcpStream, state: &str, cancels: u64, tx: &mpsc::Sender<(Tc
 
 fn sign_in_in(dir: &Path, open: impl FnOnce(&str), exchange: Exchange, wait: Duration) -> Result<Account, String> {
     // One sign-in at a time: starting one cancels any pending one.
-    let cancels = CANCELS.fetch_add(1, Ordering::SeqCst) + 1;
+    let cancels = TAKEN.take().unwrap_or_else(next_attempt);
+    if CANCELS.load(Ordering::SeqCst) != cancels {
+        return Err("cancelled".into());
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("listener: {e}"))?;
     let port = listener.local_addr().map_err(|e| format!("listener: {e}"))?.port();
     if port < 1024 {
@@ -791,7 +831,9 @@ fn sign_in_in(dir: &Path, open: impl FnOnce(&str), exchange: Exchange, wait: Dur
     }
     let state = new_state();
     let url = format!("{LOGIN_URL}?client=hyperox-desktop&port={port}&state={state}");
-    *LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((cancels, url.clone()));
+    if !publish(cancels, &url) {
+        return Err("cancelled".into());
+    }
     open(&url);
     let done = wait_for_callback(&listener, &state, wait, cancels).and_then(|(stream, form)| {
         let Form::Session { refresh_token } = form else { return Err("cancelled".into()) };
@@ -1178,6 +1220,161 @@ pub(crate) mod tests {
         assert_eq!(result.unwrap_err(), "cancelled");
         assert_eq!(load(&dir), Store::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_link_is_the_opened_one_while_waiting_and_gone_after_every_ending() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(SIGN_IN_WAIT, Duration::from_secs(900), "15 minutes");
+        assert_eq!(sign_in_link(), None, "nothing is waiting");
+        let dir = scratch("link-endings");
+        let offline = |_: &str| Err(Failure::Network("offline".into()));
+        let rejected = |_: &str| Err(Failure::Rejected("USER_DISABLED".into()));
+        let ok = exchange_ok("u1");
+        let session = "refresh_token=rt";
+        let long = Duration::from_secs(20);
+        let cases: [(&str, Exchange, Duration, Option<&'static str>); 6] = [
+            ("ok", &ok, long, Some(session)),
+            ("network: offline", &offline, long, Some(session)),
+            ("rejected: USER_DISABLED", &rejected, long, Some(session)),
+            ("cancelled", &ok, long, Some("error=cancelled")),
+            ("timeout", &ok, Duration::from_millis(200), None),
+            // The browser thread cancels: the link is gone at once, before the wait has ended.
+            ("cancelled", &ok, long, None),
+        ];
+        let mut links = Vec::new();
+        for (want, exchange, wait, body) in cases {
+            let (result, url) = run_sign_in(&dir, exchange, wait, move |port, state| {
+                let link = sign_in_link().expect("a link while waiting");
+                assert_eq!((url_part(&link, "port"), url_part(&link, "state")), (port.to_string(), state.clone()));
+                match body {
+                    Some(body) => {
+                        post(port, "/callback", &format!("state={state}&{body}"));
+                    }
+                    None if wait == Duration::from_secs(20) => {
+                        cancel_sign_in();
+                        assert_eq!(sign_in_link(), None, "cancelled: no link");
+                    }
+                    None => {}
+                }
+            });
+            assert_eq!(result.map_or_else(|e| e, |_| "ok".into()), want);
+            assert_eq!(sign_in_link(), None, "{want}: no link after it");
+            assert!(!links.contains(&url), "every attempt has its own link");
+            links.push(url);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_attempt_that_ends_last_leaves_the_newer_link() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (scratch("overlap-a"), scratch("overlap-b"));
+        let (tx, rx) = mpsc::channel::<String>();
+        let (exchanging_tx, exchanging) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let (tx1, a) = (tx.clone(), &a);
+            let one = s.spawn(move || {
+                // Held in the token exchange, where a cancel is only seen afterwards.
+                let slow = |rt: &str| {
+                    exchanging_tx.send(()).unwrap();
+                    let _ = released.recv_timeout(Duration::from_secs(20));
+                    exchange_ok("u1")(rt)
+                };
+                sign_in_in(a, |url| tx1.send(url.to_string()).unwrap(), &slow, Duration::from_secs(20))
+            });
+            let first_url = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(sign_in_link().as_ref(), Some(&first_url));
+            let (port, state) = (url_part(&first_url, "port").parse().unwrap(), url_part(&first_url, "state"));
+            let browser = s.spawn(move || post(port, "/callback", &format!("state={state}&refresh_token=rt")));
+            exchanging.recv_timeout(Duration::from_secs(10)).unwrap();
+            let b = &b;
+            let two = s.spawn(move || sign_in_in(b, |url| tx.send(url.to_string()).unwrap(), &exchange_ok("u2"), Duration::from_secs(20)));
+            let second_url = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_ne!(first_url, second_url);
+            assert_eq!(sign_in_link().as_ref(), Some(&second_url), "the newer link, while both run");
+            release.send(()).unwrap();
+            assert_eq!(one.join().unwrap(), Err("cancelled".to_string()));
+            assert!(!browser.join().unwrap().contains("result=ok"));
+            assert_eq!(sign_in_link().as_ref(), Some(&second_url), "the older one ending does not clear it");
+            cancel_sign_in();
+            assert_eq!(sign_in_link(), None);
+            assert_eq!(two.join().unwrap(), Err("cancelled".to_string()));
+        });
+        assert_eq!((load(&a), load(&b)), (Store::default(), Store::default()));
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn a_cancel_before_the_sign_in_has_started_keeps_the_browser_shut() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Cancel, Skip or a closed window, then a newer attempt: each comes before the older one's thread runs.
+        for overtake in [cancel_sign_in as fn(), || drop(begin_sign_in())] {
+            let attempt = begin_sign_in();
+            overtake();
+            assert_eq!(attempt.run(|_| panic!("the browser was opened")), Err("cancelled".to_string()));
+            assert_eq!(sign_in_link(), None);
+        }
+    }
+
+    #[test]
+    fn an_older_attempt_that_is_ready_late_does_not_take_the_newer_link() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (Attempt(older), Attempt(newer)) = (begin_sign_in(), begin_sign_in());
+        assert!(publish(newer, "new"));
+        assert!(!publish(older, "old"));
+        assert_eq!(sign_in_link().as_deref(), Some("new"));
+        cancel_sign_in();
+        assert!(!publish(newer, "new"), "nor does a cancelled one publish");
+        assert_eq!(sign_in_link(), None);
+    }
+
+    #[test]
+    fn every_sign_in_ending_is_one_fixed_word_whatever_the_error_text_holds() {
+        assert_eq!(outcome(&Ok::<(), String>(())), "ok");
+        let secret = "ada@example.test https://www.pavii.tech/login/?client=hyperox-desktop&port=50123&state=abc C:\\Users\\Ada";
+        for (error, want) in [
+            ("cancelled".to_string(), "cancelled"),
+            ("timeout".into(), "timeout"),
+            ("network: curl: (6) Could not resolve host".into(), "network"),
+            (format!("network: {secret}"), "network"),
+            ("network:".into(), "network"),
+            ("rejected: USER_DISABLED".into(), "rejected"),
+            ("rejected: account mismatch".into(), "rejected"),
+            (format!("rejected: {secret}"), "rejected"),
+            ("listener: unusable port".into(), "listener"),
+            (format!("listener: {secret}"), "listener"),
+            (format!("secret: {secret}"), "storage"),
+            ("accounts: No space left on device".into(), "storage"),
+            // Unknown, empty, mixed case, a prefix that is not one, very long.
+            (String::new(), "other"),
+            (" ".into(), "other"),
+            ("Cancelled".into(), "other"),
+            ("cancelled by ada@example.test".into(), "other"),
+            ("TIMEOUT".into(), "other"),
+            ("Network: offline".into(), "other"),
+            ("network offline".into(), "other"),
+            (" network: offline".into(), "other"),
+            (secret.into(), "other"),
+            ("x".repeat(1 << 20), "other"),
+            (format!("network: {}", "x".repeat(1 << 20)), "network"),
+        ] {
+            assert_eq!(outcome(&Err::<(), _>(error.clone())), want, "{:.80}", error);
+        }
+    }
+
+    // The analytics queue belongs to the analytics module's own tests (they check that nothing is kept with sharing
+    // off or the terms not agreed), so the one call that feeds it is read here.
+    #[test]
+    fn a_sign_in_queues_one_result_event_with_only_the_word() {
+        let source = include_str!("auth.rs").split("#[cfg(test)]").next().unwrap();
+        assert_eq!(source.matches("analytics::").count(), 1, "one event, in one place");
+        let body = &source[source.find("pub fn sign_in(").expect("sign_in")..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        assert!(body.contains(r#"crate::analytics::event("signin_result", serde_json::json!({ "result": outcome(&done) }));"#), "{body}");
+        assert!(!body.contains("return") && !body.contains('?'), "no way out before the event: {body}");
     }
 
     #[test]

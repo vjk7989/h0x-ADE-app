@@ -866,6 +866,82 @@ fn settings_profile_a_failed_or_cancelled_sign_in_is_said_and_the_button_comes_b
     }
 }
 
+// A sign-in that waits until it is cancelled, as the real one does.
+fn waiting_sign_in(host: HostModule, calls: Rc<RefCell<Calls>>) -> HostModule {
+    let pending: Rc<RefCell<Option<async_channel::Sender<()>>>> = Rc::default();
+    let (starting, begun) = (pending.clone(), calls.clone());
+    host.async_function("accountSignIn", move |_| {
+        begun.borrow_mut().effects.push(("accountSignIn".into(), Vec::new()));
+        let (tx, rx) = async_channel::bounded(1);
+        *starting.borrow_mut() = Some(tx);
+        Ok(async move {
+            let _ = rx.recv().await;
+            Ok(HostValue::Str("cancelled".into()))
+        })
+    })
+    .function("accountCancelSignIn", move |_| {
+        calls.borrow_mut().effects.push(("accountCancelSignIn".into(), Vec::new()));
+        pending.borrow_mut().take();
+        Ok(HostValue::Null)
+    })
+}
+
+#[gpui::test]
+fn settings_profile_open_again_and_copy_link_ask_for_the_waiting_link_and_start_nothing(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for waiting in [true, false] {
+        let page = profile(account_value(&[], None)).host(move |host, calls| {
+            let asked = calls.clone();
+            waiting_sign_in(host, calls).function("accountSignInLink", move |a| {
+                asked.borrow_mut().effects.push(("accountSignInLink".into(), vec![json!(matches!(a.get(0), Some(HostValue::Bool(true))))]));
+                Ok(HostValue::Bool(waiting))
+            })
+        });
+        let (trees, calls) = page.press(cx, &staged, &["st-prof-signin", "st-prof-open-again", "st-prof-copy-link"]);
+        assert_eq!(effects(&calls, "accountSignInLink"), [json!([true]), json!([false])]);
+        assert_eq!(actions(&calls), [("accountSignIn".to_owned(), json!([]))], "one attempt");
+        assert!(trees[1].contains("If the page did not open, use this link."), "{}", trees[1]);
+        assert_eq!(label_of(&trees[2], "st-prof-copy-link"), text("Copy link"), "opening again copies nothing");
+        // Nothing waiting any more: it does not say Copied.
+        let want = if waiting { "Copied" } else { "Copy link" };
+        assert_eq!(label_of(trees.last().unwrap(), "st-prof-copy-link"), text(want));
+    }
+}
+
+#[gpui::test]
+fn settings_profile_a_new_attempt_says_copy_link_again(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let page = profile(account_value(&[], None)).host(|host, calls| waiting_sign_in(host, calls).function("accountSignInLink", |_| Ok(HostValue::Bool(true))));
+    let (trees, calls) = page.press(cx, &staged, &["st-prof-signin", "st-prof-copy-link", "st-prof-cancel", "st-prof-signin"]);
+    assert!(trees.iter().any(|t| t.contains("Copied")), "the first attempt's link was copied");
+    assert_eq!(effects(&calls, "accountSignIn").len(), 2);
+    assert_eq!(label_of(trees.last().unwrap(), "st-prof-copy-link"), text("Copy link"), "the second attempt has another link");
+}
+
+// The page's Copy link through the real host function, with a real sign-in waiting (its "browser" is this test).
+#[gpui::test]
+fn settings_profile_copy_link_puts_the_waiting_link_on_the_clipboard_and_never_in_the_page(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let _one = crate::auth::tests::SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let staged = Staged::new();
+    let (tx, opened) = std::sync::mpsc::channel();
+    let attempt = std::thread::spawn(move || crate::auth::sign_in(|url| tx.send(url.to_owned()).unwrap()));
+    let url = opened.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let page = profile(account_value(&[], None)).host(|host, calls| {
+        let real = super::module(super::Instance { name: "frame-settings".into(), props: Value::Null }, 90_001);
+        waiting_sign_in(host, calls).function("accountSignInLink", move |a| real.call("accountSignInLink", a))
+    });
+    let (trees, _) = page.press(cx, &staged, &["st-prof-signin", "st-prof-copy-link"]);
+    crate::auth::cancel_sign_in();
+    assert_eq!(attempt.join().unwrap(), Err("cancelled".to_string()));
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()), Some(url.clone()), "exactly this attempt's link");
+    assert_eq!(label_of(trees.last().unwrap(), "st-prof-copy-link"), text("Copied"));
+    let state = url.rsplit_once("state=").unwrap().1;
+    assert!(trees.iter().all(|t| !t.contains(state) && !t.contains("client=hyperox-desktop")), "the page never holds the link");
+}
+
 #[gpui::test]
 fn settings_profile_switch_account_opens_the_menu_and_a_second_click_closes_it(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);

@@ -1546,8 +1546,10 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .async_function("accountSignIn", move |_| {
             if !account_ok { return Err(HostError::new(ACCOUNT_REFUSED)); }
             let (tx, rx) = async_channel::bounded(1);
+            // Numbered here: a cancel right after this call finds it, however late the thread starts.
+            let browser = crate::auth::begin_sign_in();
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(crate::auth::sign_in(|url| crate::links::open(&crate::links::Target::Url(url.to_owned()))));
+                let _ = tx.send_blocking(browser.run(|url| crate::links::open(&crate::links::Target::Url(url.to_owned()))));
             });
             Ok(async move {
                 Ok(match rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) {
@@ -2850,7 +2852,7 @@ mod tests {
                 r"my-mod\workspace-chrome",
             ] {
                 let host = module(Instance { name: name.into(), props: Value::Null }, 1);
-                for function in ["account", "accountCancelSignIn", "accountSwitch", "accountSignOut", "accountRemove"] {
+                for function in ["account", "accountCancelSignIn", "accountSignInLink", "accountSwitch", "accountSignOut", "accountRemove"] {
                     let err = host.call(function, &uid()).expect_err(name);
                     assert_eq!(err.message(), REFUSED, "{name:?} {function}");
                     assert!(host.call(function, &HostArguments::default()).is_err(), "{name:?} {function}");
@@ -2929,6 +2931,151 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn the_sign_in_link_answers_only_false_when_nothing_is_waiting() {
+        std::thread::spawn(|| {
+            use gpui_shell::HostArguments;
+            let _g = crate::auth::tests::SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+            for name in ["frame-settings", "frame-account"] {
+                let host = module(Instance { name: name.into(), props: Value::Null }, 1);
+                for args in [
+                    HostArguments::default(),
+                    HostArguments::new([HostValue::Bool(true)]),
+                    HostArguments::new([HostValue::Bool(false)]),
+                    HostArguments::new([HostValue::Null]),
+                    HostArguments::new([HostValue::Str("true".into())]),
+                    HostArguments::new([HostValue::Number(1.0)]),
+                ] {
+                    assert_eq!(host.call("accountSignInLink", &args), Ok(HostValue::Bool(false)), "{name}: {args:?}");
+                }
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The whole of accountSignIn against a "browser" that is this test: runs itself again in a child process whose
+    /// PATH holds only fake `open`, `xdg-open` and `curl` scripts, on a home of its own.
+    #[cfg(unix)]
+    #[test]
+    fn account_sign_in_answers_cancelled_or_plain_words_and_the_link_reaches_no_answer_or_log() {
+        use gpui_shell::HostArguments;
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "account_sign_in_answers_cancelled_or_plain_words_and_the_link_reaches_no_answer_or_log";
+        const CHILD: &str = "H0X_TEST_MODS_SIGN_IN";
+        let script = |path: &Path, text: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("h0x-mods-sign-in-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            for opener in ["open", "xdg-open"] {
+                script(&home.join("bin").join(opener), "echo \"$1\" >> \"$H0X_ADE_HOME/opened\"");
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("mods::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("H0X_ADE_HOME", &home)
+                .env("PATH", home.join("bin"))
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let home = app_dir();
+        let log = std::fs::File::create(home.join("log")).unwrap();
+        tracing_subscriber::fmt().with_max_level(tracing::Level::TRACE).with_writer(std::sync::Arc::new(log)).init();
+        let host = module(Instance { name: "frame-settings".into(), props: Value::Null }, 1);
+        let begin = || host.begin("accountSignIn", &HostArguments::default()).unwrap_or_else(|e| panic!("{}", e.message()));
+        let wait = |mut answer: std::pin::Pin<Box<dyn Future<Output = Result<HostValue, HostError>> + Send>>| {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for _ in 0..2000 {
+                if let std::task::Poll::Ready(done) = answer.as_mut().poll(&mut cx) {
+                    return done.unwrap_or_else(|e| panic!("{}", e.message()));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no answer");
+        };
+        // The link of the attempt that just began (not `old`'s).
+        let link = |old: &str| {
+            for _ in 0..1000 {
+                if let Some(url) = crate::auth::sign_in_link().filter(|url| url != old) {
+                    return url;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no link");
+        };
+        let opened = |url: &str, times: usize| {
+            let seen = || std::fs::read_to_string(home.join("opened")).unwrap_or_default().lines().filter(|l| *l == url).count();
+            for _ in 0..1000 {
+                if seen() >= times {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(seen(), times, "the browser was given the link");
+        };
+        let answer_with = |url: &str, body: &str| {
+            let part = |key: &str| url.split(['?', '&']).find_map(|p| p.strip_prefix(key)).unwrap().to_owned();
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", part("port=").parse::<u16>().unwrap())).unwrap();
+            let body = format!("state={}&{body}", part("state="));
+            write!(s, "POST /callback HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let _ = s.read_to_string(&mut String::new());
+        };
+        let link_call = |open: bool| host.call("accountSignInLink", &HostArguments::new([HostValue::Bool(open)]));
+        let said = |s: &str| HostValue::Str(s.into());
+        let mut links = vec![String::new()];
+
+        // How the token exchange goes, and what the page is told. No `curl` at all is a network failure too.
+        let refused = "read -r body; printf '%s\\n400' '{\"error\":{\"code\":400,\"message\":\"USER_DISABLED\"}}'";
+        let down = "read -r body; printf '%s\\n503' '{\"error\":{\"message\":\"ada@example.test https://evil.test\"}}'";
+        for (curl, want) in [(None, crate::signin::friendly("network: x")), (Some(refused), crate::signin::friendly("rejected: x")), (Some(down), crate::signin::friendly("network: x"))] {
+            if let Some(curl) = curl {
+                script(&home.join("bin/curl"), curl);
+            }
+            let answer = begin();
+            let url = link(links.last().unwrap());
+            opened(&url, 1);
+            assert_eq!(link_call(true), Ok(HostValue::Bool(true)), "opened again");
+            opened(&url, 2);
+            assert_eq!(crate::auth::sign_in_link().as_ref(), Some(&url), "still the same attempt");
+            assert_eq!(link_call(false), Ok(HostValue::Bool(false)), "no app here to copy with: still only a boolean");
+            answer_with(&url, "refresh_token=rt");
+            assert_eq!(wait(answer), said(want));
+            assert_eq!(link_call(true), Ok(HostValue::Bool(false)), "over: nothing to open");
+            links.push(url);
+        }
+        // Cancelled in the browser, in the app, and by a newer attempt.
+        let answer = begin();
+        links.push(link(links.last().unwrap()));
+        answer_with(links.last().unwrap(), "error=cancelled");
+        assert_eq!(wait(answer), said("cancelled"));
+        let older = begin();
+        links.push(link(links.last().unwrap()));
+        let newer = begin();
+        links.push(link(links.last().unwrap()));
+        assert_eq!(wait(older), said("cancelled"));
+        assert_eq!(crate::auth::sign_in_link().as_ref(), links.last(), "the newer link stays");
+        host.call("accountCancelSignIn", &HostArguments::default()).unwrap();
+        assert_eq!(wait(newer), said("cancelled"));
+        assert!(crate::auth::accounts().is_empty() && crate::auth::screen_needed(), "no account, no marker");
+
+        tracing::warn!("the log is captured");
+        let log = std::fs::read_to_string(home.join("log")).unwrap();
+        assert!(log.contains("the log is captured"), "{log}");
+        for url in &links[1..] {
+            let state = url.rsplit_once("state=").unwrap().1;
+            assert!(!log.contains(state) && !log.contains("client=hyperox-desktop"), "{log}");
+        }
     }
 
     #[test]
