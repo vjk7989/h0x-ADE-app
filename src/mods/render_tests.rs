@@ -238,7 +238,7 @@ pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Call
         shared.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
-    for name in ["run", "playSound", "setAgentOrder", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes", "openLink", "copyText", "accountSwitch", "accountSignOut", "accountRemove", "accountCancelSignIn", "installOpenCode", "openFile"] {
+    for name in ["run", "playSound", "setAgentOrder", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes", "openLink", "copyText", "accountSwitch", "accountSignOut", "accountRemove", "accountCancelSignIn", "accountSignInLink", "installOpenCode", "openFile"] {
         let calls = calls.clone();
         module = module.function(name, move |a| {
             if name == "run" {
@@ -11862,7 +11862,7 @@ pub(super) fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<Todo
         h.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
-    for name in ["run", "openOverlay", "closeOverlay", "notify", "playSound", "openLink", "copyText", "accountSwitch", "accountSignOut", "accountRemove", "accountCancelSignIn", "installOpenCode", "openFile"] {
+    for name in ["run", "openOverlay", "closeOverlay", "notify", "playSound", "openLink", "copyText", "accountSwitch", "accountSignOut", "accountRemove", "accountCancelSignIn", "accountSignInLink", "installOpenCode", "openFile"] {
         let h = host.clone();
         module = module.function(name, move |a| {
             let args: Vec<Value> = (0..2).filter_map(|i| a.get(i).map(from_host)).collect();

@@ -31,61 +31,6 @@ function violet(t) {
   return 0.2126 * (n >> 16) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255) > 127.5 ? "#7a2cff" : "#a57eff";
 }
 
-// The pixel line at the pointer: 4 px squares along its path. LIFE plus a tick stays under 0.7 s.
-const CELL = 4, LIFE = 660, TICK = 34, MOST = 150;
-
-function laySquare(cells, gx, gy, t, path) {
-  const key = `${gx},${gy}`, old = cells.get(key);
-  cells.delete(key);
-  cells.set(key, { x: gx * CELL, y: gy * CELL, t: old && old.t > t ? old.t : t, path: path || old?.path });
-  if (cells.size > MOST) cells.delete(cells.keys().next().value);
-}
-
-// One more square of the path. `recent` holds the stroke's last five, as [gx, gy, laid by this stroke].
-function layStep(cells, recent, gx, gy, now) {
-  const key = `${gx},${gy}`, own = !cells.get(key)?.path, last = recent.at(-1), before = recent.at(-2);
-  laySquare(cells, gx, gy, now, true);
-  if (last && last[0] === gx && last[1] === gy) return;
-  // No corners, so a slanted path is no wider: when the squares on both sides of one touch, it goes.
-  if (before && last[2] && Math.abs(before[0] - gx) === 1 && Math.abs(before[1] - gy) === 1) {
-    cells.delete(`${last[0]},${last[1]}`);
-    recent.pop();
-  }
-  recent.push([gx, gy, own]);
-  if (recent.length > 5) recent.shift();
-  if (recent.length < 5) return;
-  // A few stray squares, only where the path is straight: below a row or right of a column, so it stays within 8 px.
-  const row = recent.every((s) => s[1] === recent[0][1]), col = recent.every((s) => s[0] === recent[0][0]);
-  const [mx, my] = recent[2], sx = col ? mx + 1 : mx, sy = row ? my + 1 : my;
-  if ((row || col) && (mx * 7 + my * 13) % 9 === 0 && cells.has(`${mx},${my}`) && !cells.get(`${sx},${sy}`)?.path) laySquare(cells, sx, sy, now - 250);
-}
-
-// Lays squares from the last point to (x, y). After a silence it starts afresh: the pointer may have left the window.
-function layTrail(trail, x, y, now) {
-  // Not a place on any screen: lay nothing, and start afresh at the next one.
-  if (!(Math.hypot(x, y) < 1e10)) {
-    trail.from = null;
-    return;
-  }
-  pruneTrail(trail, now);
-  const quiet = trail.from ? now - trail.from.t : -1;
-  const from = quiet >= 0 && quiet < 200 ? trail.from : { x, y };
-  const steps = Math.max(1, Math.ceil(Math.hypot(x - from.x, y - from.y) / CELL));
-  // A jump too long to lay whole leaves a gap: its end is a stroke of its own.
-  const recent = (steps <= MOST && from.recent) || [];
-  for (let i = Math.max(1, steps - MOST + 1); i <= steps; i++) {
-    const gx = Math.floor((from.x + ((x - from.x) * i) / steps) / CELL);
-    const gy = Math.floor((from.y + ((y - from.y) * i) / steps) / CELL);
-    layStep(trail.cells, recent, gx, gy, now);
-  }
-  trail.from = { x, y, t: now, recent };
-}
-
-function pruneTrail(trail, now) {
-  // A square from the future means the clock was set back: gone too.
-  for (const [key, c] of trail.cells) if (now - c.t >= LIFE || c.t > now) trail.cells.delete(key);
-}
-
 // The key bound to a command, as people press it: "Ctrl+Shift+P".
 function bound(action) {
   const k = keys().find((b) => b.section === "global" && b.action === action);
@@ -112,8 +57,6 @@ export default class Welcome extends View {
     this.foundVia = true; // settings.json found_via; null (not yet asked) shows the question
     this.openCodeInstalled = false;
     this.openCodeStarted = false;
-    this.trail = { cells: new Map(), from: null };
-    this.ticker = null; // repaints while squares are alive
     this.handle = cx.focus_handle();
     this.handle.focus();
     // It opens while the window is still starting, which takes the keyboard
@@ -149,33 +92,6 @@ export default class Welcome extends View {
     } catch {
       this.machines = [];
     }
-  }
-
-  pointerAt(p, cx) {
-    if (settings().reduce_motion) return;
-    layTrail(this.trail, p.x, p.y, Date.now());
-    this.ticker ??= cx.timer.every(TICK, (cx) => {
-      pruneTrail(this.trail, Date.now());
-      if (!this.trail.cells.size) {
-        this.ticker.cancel();
-        this.ticker = null;
-      }
-      cx.notify();
-    });
-  }
-
-  // The line's squares, under everything else in the window.
-  line(t) {
-    if (settings().reduce_motion) {
-      this.trail.cells.clear();
-      this.trail.from = null;
-    }
-    const color = violet(t), now = Date.now();
-    return div()
-      .absolute()
-      .inset_0()
-      .overflow_hidden()
-      .children([...this.trail.cells.values()].map((c) => div().absolute().left(c.x).top(c.y).size(CELL).bg(color).opacity(Math.min(1, Math.max(0, 1 - (now - c.t) / LIFE)))));
   }
 
   done(outcome) {
@@ -854,11 +770,6 @@ export default class Welcome extends View {
         else return;
         cx.stop_propagation();
       })
-      .on_mouse_move((e, cx) => this.pointerAt(e.local_position, cx))
-      .on_hover((over) => {
-        if (!over) this.trail.from = null;
-      })
-      .child(this.line(t))
       .children([header, body, footer]);
   }
 }

@@ -385,6 +385,114 @@ fn tab_bar_closing_the_only_tab_twice_sends_one_close_for_it_per_press(cx: &mut 
     );
 }
 
+// Real presses where the bar draws its tabs, each on the bar as the last one left it: selecting a tab moves its
+// close button under the pointer.
+#[gpui::test]
+fn tab_bar_a_double_click_that_selects_a_tab_renames_it_and_any_other_press_on_a_close_button_closes(
+    cx: &mut TestAppContext,
+) {
+    use super::render_tests::{FilesMounted, files_wait, todo_press};
+    use gpui::{Pixels, Point, VisualTestContext, point, px, size};
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(
+        staged.0.join("main.js"),
+        "import Real from './mods/tabs/main.js'; export default class Live extends Real { init(props, cx) { super.init(props, cx); cx.timer.every(10, (cx) => cx.notify()); } }",
+    )
+    .unwrap();
+    let values = fixture(true, props(), updates("current", "current"));
+    let spaces = values["spaces"].clone();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    gpui_shell::policy::set_default(policy(&staged, module(values, calls.clone())));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window =
+        cx.add_window(|window, cx| FilesMounted(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let visual = &mut visual;
+    visual.simulate_resize(size(px(1400.), px(60.)));
+
+    // Draws the bar with these tabs; returns each one's left and right edge and the middle of the active one's
+    // close button (12 px, inside a 10 px padding and a 1 px border).
+    let show = |visual: &mut VisualTestContext, ids: &[&str], active: &str| {
+        let mut spaces = spaces.clone();
+        spaces[0]["tabs"] = ids.iter().map(|id| tab(id, id, *id == active)).collect();
+        calls
+            .borrow_mut()
+            .shared
+            .insert("fixture.spaces".into(), spaces);
+        for _ in 0..2 {
+            files_wait(visual, 50);
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        let mut tabs: Vec<(f32, f32, f32)> = visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads().into_iter();
+            quads
+                .filter(|q| {
+                    (q.bounds.size.height.0 / scale - 29.).abs() < 0.6
+                        && (q.corner_radii.top_left.0 / scale - 7.).abs() < 0.1
+                })
+                .map(|q| {
+                    let (x, y) = (q.bounds.origin.x.0 / scale, q.bounds.origin.y.0 / scale);
+                    (x, x + q.bounds.size.width.0 / scale, y + 14.5)
+                })
+                .collect()
+        });
+        // Each is a background and a border.
+        tabs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        tabs.dedup_by(|a, b| (a.0 - b.0).abs() < 1.);
+        assert_eq!(tabs.len(), ids.len(), "{ids:?} are drawn: {tabs:?}");
+        let (_, right, y) = tabs[ids.iter().position(|id| *id == active).unwrap()];
+        let edges: Vec<(f32, f32)> = tabs.iter().map(|t| (t.0, t.1)).collect();
+        (edges, point(px(right - 17.), px(y)))
+    };
+    // A press; the commands it ran.
+    let press = |visual: &mut VisualTestContext, at: Point<Pixels>, count: usize| {
+        calls.borrow_mut().effects.clear();
+        todo_press(visual, at, count);
+        visual.run_until_parked();
+        picked(&calls.borrow().effects, &["run"])
+    };
+    let ran = |name: &str, id: &str| vec![json!(["run", [name, {"id": id}]])];
+
+    for (from, to, index) in [("tab1", "tab2", 1), ("tab2", "tab1", 0)] {
+        let ids = ["tab1", "tab2"];
+        let (_, close) = show(visual, &ids, to);
+        // On the button's left half, which the tab also covers before it is selected.
+        let at = point(close.x - px(4.), close.y);
+        let (edges, _) = show(visual, &ids, from);
+        let (left, right) = edges[index];
+        assert!(
+            left < f32::from(at.x) && f32::from(at.x) < right,
+            "{at:?} is on {to} before too: {edges:?}"
+        );
+        assert_eq!(press(visual, at, 1), ran("tab.select", to));
+        show(visual, &ids, to);
+        assert_eq!(
+            press(visual, at, 2),
+            ran("tab.rename", to),
+            "the second click of a double click"
+        );
+        // The pointer was on the close button all along: one click there closes the active tab.
+        assert_eq!(press(visual, at, 1), ran("tab.close", to));
+    }
+
+    // Two quick closes: a tab selected by a click a while ago, then the one that takes its place.
+    let ids = ["tab1", "tab2", "tab3"];
+    let (edges, close) = show(visual, &ids, "tab1");
+    let name = |tab: (f32, f32)| point(px(tab.0 + 13.), close.y);
+    assert_eq!(press(visual, name(edges[0]), 1), ran("tab.select", "tab1"));
+    assert_eq!(press(visual, close, 1), ran("tab.close", "tab1"));
+    let (_, next) = show(visual, &ids[1..], "tab2");
+    assert_eq!(press(visual, next, 2), ran("tab.close", "tab2"));
+
+    // A click selected another tab than the one whose button is pressed twice.
+    let (edges, _) = show(visual, &ids, "tab3");
+    assert_eq!(press(visual, name(edges[0]), 1), ran("tab.select", "tab1"));
+    let (_, close) = show(visual, &ids, "tab2");
+    assert_eq!(press(visual, close, 2), ran("tab.close", "tab2"));
+}
+
 #[gpui::test]
 fn tab_bar_panel_buttons_open_switch_and_close_the_side_panel(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);

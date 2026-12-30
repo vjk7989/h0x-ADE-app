@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/ghostty-sys", "crates/voice"]
-exclude = ["vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/taffy", "vendor/quickjs-jit-runtime", "vendor/zed-xim", "vendor/xim-ctext", "vendor/zbus", "vendor/tinyasr"]
+exclude = ["vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/taffy", "vendor/quickjs-jit-runtime", "vendor/zed-xim", "vendor/xim-ctext", "vendor/tinyasr"]
 resolver = "2"
 
 [workspace.package]
@@ -10,7 +10,7 @@ publish = false
 
 [package]
 name = "h0x-ade"
-version = "0.1.54"
+version = "0.1.55"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -52,8 +52,8 @@ gpui_wgpu = { package = "gpui-pre-wgpu", path = "vendor/gpui-pre-wgpu", features
 skrifa = "=0.44.0"
 swash = "=0.2.10"
 tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
-# The test of our zbus copy (tests/dbus_unknown_header.rs).
-zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
+# For tests/dbus_unknown_header.rs; the version the app itself uses.
+zbus = { version = "=5.19.2", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_linux = { package = "gpui-pre-linux", version = "=0.3.8", features = ["render-to-image"] }
@@ -90,9 +90,6 @@ xim-ctext = { path = "vendor/xim-ctext" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # Our copy: a flex item's min-content was measured even when unused (HyperOx:).
 taffy = { path = "vendor/taffy" }
-# Our copy: a D-Bus message with an unknown header field or flag ended the
-# connection (RUSTSEC-2026-0724, HyperOx:).
-zbus = { path = "vendor/zbus" }
 
 # Our copy: the JIT copied all its call feedback on every refresh scan and
 # threw it away, ~40% of the main thread with a mod of many small

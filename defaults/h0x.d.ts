@@ -379,10 +379,12 @@ export function openLink(url: string): string | null;
 /** Who is signed in: the current account and every account on this computer (never tokens). App frames only (Settings and the logo menu). */
 export function account(): { current: Account | null; accounts: Account[] };
 export interface Account { uid: string; provider: "google.com" | "github.com" | "password"; name: string | null; email: string | null; picture: string | null }
-/** Opens the browser to sign in and resolves when done (up to 5 minutes): an error message, or null. App frames only (Settings and the logo menu). */
+/** Opens the browser to sign in and resolves when done (up to 15 minutes): an error message ("cancelled" after a cancel), or null. App frames only (Settings and the logo menu). */
 export function accountSignIn(): Promise<string | null>;
 /** Stops a pending accountSignIn at once (it then resolves to "cancelled"); does nothing when none is pending. App frames only (Settings and the logo menu). */
 export function accountCancelSignIn(): null;
+/** Copies the pending accountSignIn's browser link to the clipboard, or with `open` opens it again; false when none is pending. App frames only (Settings and the logo menu). */
+export function accountSignInLink(open: boolean): boolean;
 /** Makes another signed-in account current. Returns an error message, or null. App frames only (Settings and the logo menu). */
 export function accountSwitch(uid: string): string | null;
 /** Signs an account out (it stays on this computer). Returns an error message, or null. App frames only (Settings and the logo menu). */
@@ -393,8 +395,7 @@ export function accountRemove(uid: string): string | null;
 export function copyText(text: string): string | null;
 
 /** What the app runs with: the shown layout's look (theme name, fonts, sizes, terminal
- *  padding and opacity) with the person's zoom and sounds, and `reduce_motion`: whether the
- *  system asks for less motion. */
+ *  padding and opacity) with the person's zoom and sounds. */
 export function settings(): Record<string, unknown>;
 
 /** Every key binding: { section, keys, action }. */

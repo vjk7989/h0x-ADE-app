@@ -191,12 +191,15 @@ fn fetch_media(notes: &[Note]) {
         if file.is_file() { continue; }
         // The same URL may be in both the startup and newly fetched feed.
         let temp = file.with_extension(format!("{:?}.new", std::thread::current().id()));
+        // curl runs inside the folder and names its file there: a Windows curl may read its
+        // arguments in the ANSI code page, which cannot spell every user name.
         let result = crate::spawn::command(crate::update::system("curl"))
+            .current_dir(&dir)
             .args(["-fsSL", "--max-time", "30", "--max-filesize", "16777216"])
             .args(crate::update::CURL_HTTPS)
             .args(crate::update::CURL_LANDED)
             .arg("-o")
-            .arg(&temp).arg(url).stdin(std::process::Stdio::null()).output();
+            .arg(temp.file_name().unwrap_or_default()).arg(url).stdin(std::process::Stdio::null()).output();
         // A redirect off the trusted hosts leaves the temp file to be deleted below.
         if result.is_ok_and(|out| out.status.success() && crate::update::landed(&out.stdout).is_ok())
             && std::fs::rename(&temp, &file).is_ok()

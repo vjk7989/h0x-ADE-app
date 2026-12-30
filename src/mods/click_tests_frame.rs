@@ -5,13 +5,12 @@
 //! their arguments, the overlay closing, the command run. A control that is not in the frame fails the test.
 use super::render_tests::{Calls, Empty, Staged, account_value, advance, agents_fixture, describe_with_values, files_keys, files_wait, fixture, module, props, updates, written};
 use super::{from_host, to_host};
-use crate::pixel_line::measure::{across, one_piece};
 use gpui::TestAppContext;
 use gpui_shell::{Capabilities, HostError, HostModule, HostValue, ShellRuntime, plugin::DescriptionSession, policy::Policy};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -394,11 +393,11 @@ fn welcome_checks(cx: &mut TestAppContext, checks: &str) -> String {
     let staged = Staged::new();
     let script = staged.0.join("frame/welcome/main.js");
     let text = std::fs::read_to_string(&script).unwrap();
-    std::fs::write(&script, text + "\nexport { violet, laySquare, layTrail, pruneTrail, CELL, LIFE, TICK, MOST };\n").unwrap();
+    std::fs::write(&script, text + "\nexport { violet };\n").unwrap();
     std::fs::write(
         staged.0.join("main.js"),
-        "import { View, div } from 'gpui-kit';\nimport { violet, laySquare, layTrail, pruneTrail, CELL, LIFE, TICK, MOST } from './frame/welcome/main.js';\n\
-         const bad = [], check = (ok, what) => { if (!ok) bad.push(what); };\nconst fresh = () => ({ cells: new Map(), from: null });\n"
+        "import { View, div } from 'gpui-kit';\nimport { violet } from './frame/welcome/main.js';\n\
+         const bad = [], check = (ok, what) => { if (!ok) bad.push(what); };\n"
             .to_owned()
             + checks
             + "\nexport default class extends View { render() { return div().child('FAILED ' + bad.slice(0, 20).join('; ') + ' END'); } }\n",
@@ -420,167 +419,12 @@ fn welcome_checks(cx: &mut TestAppContext, checks: &str) -> String {
     tree
 }
 
-// A drawing on a fresh trail: lines with the pointer gone in between, each as corners, followed in moves of about so many px.
-type Drawing = (Vec<Vec<(f64, f64)>>, f64);
-
-// What the welcome's `layTrail` leaves of each drawing: its squares as (column, row, age), the first point laid 10 ms before
-// the rest. A square of the path is 0 or 10 ms old, a stray one 250 or more. The script only lays them, one drawing per
-// timer tick: the engine stops any call after 0.5 s, loading included, and an unoptimized build is slow.
-fn welcome_squares(cx: &mut TestAppContext, drawings: &[Drawing]) -> Vec<Vec<(i32, i32, i32)>> {
-    let staged = Staged::new();
-    let script = staged.0.join("frame/welcome/main.js");
-    let text = std::fs::read_to_string(&script).unwrap();
-    std::fs::write(&script, text + "\nexport { layTrail, CELL };\n").unwrap();
-    std::fs::write(
-        staged.0.join("main.js"),
-        r#"
-import { View, div } from 'gpui-kit';
-import { layTrail, CELL } from './frame/welcome/main.js';
-import { drawing, laid } from 'fixture';
-export default class extends View {
-  init(_props, cx) {
-    cx.timer.every(50, () => {
-      const next = drawing();
-      if (!next) return;
-      const [lines, move] = next, trail = { cells: new Map(), from: null };
-      let now = 1000;
-      for (const line of lines) {
-        trail.from = null;
-        let [ax, ay] = line[0];
-        layTrail(trail, ax, ay, now);
-        now = 1010;
-        for (const [bx, by] of line.slice(1)) {
-          const steps = Math.max(1, Math.round(Math.hypot(bx - ax, by - ay) / move));
-          for (let i = 1; i <= steps; i++) layTrail(trail, ax + ((bx - ax) * i) / steps, ay + ((by - ay) * i) / steps, now);
-          [ax, ay] = [bx, by];
-        }
-      }
-      laid([...trail.cells.values()].map((c) => `${c.x / CELL},${c.y / CELL},${1010 - c.t}`).join(" "));
-    });
-  }
-  render() { return div(); }
-}
-"#,
-    )
-    .unwrap();
-    let left = RefCell::new(drawings.iter().map(|d| to_host(&json!(d))).collect::<std::collections::VecDeque<_>>());
-    let squares = Rc::new(RefCell::new(Vec::new()));
-    let kept = squares.clone();
-    let policy = Policy::new()
-        .with_capabilities(Capabilities::new().read_roots([staged.0.clone()]))
-        .with_host_module(module(values_with(props()), Rc::default()))
-        .unwrap()
-        .with_host_module(HostModule::new("fixture").function("drawing", move |_| Ok(left.borrow_mut().pop_front().unwrap_or(HostValue::Null))).function("laid", move |a| {
-            // A square off the grid is no whole number and fails here.
-            let numbers = |square: &str| square.split(',').map(|n| n.parse::<i32>().unwrap_or_else(|e| panic!("{square}: {e}"))).collect::<Vec<_>>();
-            let all = a.string(0)?.split_whitespace().map(numbers).map(|n| (n[0], n[1], n[2])).collect::<Vec<_>>();
-            kept.borrow_mut().push(all);
-            Ok(HostValue::Null)
-        }))
-        .unwrap();
-    let window = cx.add_window(|_, _| Empty);
-    let session = window
-        .update(cx, |_, window, cx| DescriptionSession::load(ShellRuntime::new_isolated().unwrap(), staged.0.clone(), policy, window, cx))
-        .unwrap()
-        .unwrap();
-    advance(cx, 50 * (drawings.len() as u64 + 2));
-    window.update(cx, |_, window, _| window.remove_window()).unwrap();
-    cx.run_until_parked();
-    drop(session);
-    let squares = squares.take();
-    assert_eq!(squares.len(), drawings.len(), "every drawing was laid");
-    squares
-}
-
-// The squares of the path among `squares`.
-fn on_path(squares: &[(i32, i32, i32)]) -> HashSet<(i32, i32)> {
-    squares.iter().filter(|s| s.2 <= 10).map(|s| (s.0, s.1)).collect()
-}
-
 #[gpui::test]
-fn welcome_pixel_line_has_no_gaps_keeps_its_caps_and_ends_within_700_ms(cx: &mut TestAppContext) {
+fn welcome_violet_follows_the_lightness_of_the_window_in_every_colour_form(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
-    let cell = |(x, y): (f64, f64)| ((x / 4.0).floor() as i32, (y / 4.0).floor() as i32);
-    // One fast move each.
-    let mut moves = Vec::new();
-    for (x, y) in [(300.5, 300.25), (0.0, 0.0), (-37.0, -90.5)] {
-        for (dx, dy) in [
-            (400.0, 0.0), (-400.0, 0.0), (0.0, 400.0), (0.0, -400.0), (300.0, 300.0), (-300.0, -300.0), (300.0, -300.0), (-300.0, 300.0),
-            (400.0, 37.0), (-41.0, 400.0), (-333.0, -100.0), (3.0, -1.0),
-        ] {
-            moves.push(((x, y), (x + dx, y + dy)));
-        }
-    }
-    let jumps = [(600.0, 0.0), (5000.0, 5000.0), (-1e6, 3.0), (1e9, -1e9)];
-    let drawings: Vec<Drawing> = moves.iter().copied().chain(jumps.map(|to| ((0.0, 0.0), to))).map(|(from, to)| (vec![vec![from, to]], f64::MAX)).collect();
-    let squares = welcome_squares(cx, &drawings);
-    for ((from, to), squares) in moves.iter().zip(&squares) {
-        let (path, what) = (on_path(squares), format!("{from:?} to {to:?}"));
-        assert!(path.contains(&cell(*from)) && path.contains(&cell(*to)), "{what}: from end to end");
-        assert!(one_piece(&path), "{what}: in one piece");
-        let across = |axis: fn(&(i32, i32, i32)) -> i32| squares.iter().map(axis).collect::<HashSet<_>>().len();
-        assert!(from.1 != to.1 || across(|s| s.1) <= 2, "{what}: over 8 px high");
-        assert!(from.0 != to.0 || across(|s| s.0) <= 2, "{what}: over 8 px wide");
-    }
-    // However far the jump, at most 150 are alive: the end of the path, whole.
-    for (to, squares) in jumps.iter().zip(&squares[moves.len()..]) {
-        let end: HashSet<(i32, i32)> = squares.iter().filter(|s| s.2 == 0).map(|s| (s.0, s.1)).collect();
-        assert!(squares.len() <= 150, "{to:?}: {} alive", squares.len());
-        assert!(end.len() > 75 && end.contains(&cell(*to)) && one_piece(&end), "{to:?}: the end of the path is whole");
-    }
-
     let tree = welcome_checks(
         cx,
         r###"
-// The same point twice is one place, as new; a square never gets older than it was.
-{
-  const trail = fresh();
-  layTrail(trail, 9, 9, 1000);
-  const size = trail.cells.size;
-  layTrail(trail, 9, 9, 1100);
-  check(trail.cells.size === size && trail.cells.get("2,2").t === 1100, "the same point twice");
-  laySquare(trail.cells, 2, 2, 500);
-  check(trail.cells.get("2,2").t === 1100, "an older stray made it older");
-}
-// Leaving, or 200 ms of silence, breaks the path; 199 ms does not.
-for (const [wait, left, joined] of [[10, true, false], [200, false, false], [199, false, true]]) {
-  const trail = fresh();
-  layTrail(trail, 0, 0, 1000);
-  if (left) trail.from = null;
-  layTrail(trail, 200, 0, 1000 + wait);
-  check(trail.cells.has("25,0") === joined && trail.cells.has("50,0"), `after ${wait} ms, left ${left}`);
-}
-// Positions that are no numbers lay nothing, and the line goes on after them.
-for (const [x, y] of [[NaN, 5], [5, NaN], [NaN, NaN]]) {
-  const trail = fresh();
-  layTrail(trail, 0, 0, 1000);
-  const size = trail.cells.size;
-  layTrail(trail, x, y, 1010);
-  check(trail.cells.size === size, `${x},${y}: laid something`);
-  layTrail(trail, 100, 100, 1020);
-  layTrail(trail, 140, 100, 1030);
-  check([...trail.cells.values()].filter((c) => c.t === 1030).length === 10, `${x},${y}: the line stopped`);
-}
-// Gone at LIFE, and the tick after it still comes by 700 ms.
-{
-  const trail = fresh();
-  layTrail(trail, 0, 0, 1000);
-  pruneTrail(trail, 1000 + LIFE - 1);
-  check(trail.cells.has("0,0"), "dropped early");
-  pruneTrail(trail, 1000 + LIFE);
-  check(trail.cells.size === 0, "still there");
-  check(LIFE + TICK <= 700, `${LIFE + TICK} ms`);
-}
-// The clock set back: squares laid "later" than now are gone, and the next one starts afresh.
-{
-  const trail = fresh();
-  layTrail(trail, 0, 0, 100000);
-  layTrail(trail, 200, 0, 100010);
-  pruneTrail(trail, 100009);
-  check(!trail.cells.has("50,0") && trail.cells.has("0,0"), "only those from later go");
-  layTrail(trail, 400, 0, 5000);
-  check(trail.cells.has("100,0") && trail.cells.size <= 2 && [...trail.cells.values()].every((c) => c.t <= 5000), `${trail.cells.size} after the clock went back`);
-}
 // The violet: by the lightness of the window's face, in every form a theme can draw; never an error on one it can not.
 for (const [face, want] of [
   ["#ffffff", "#7a2cff"], ["#FFFFFF", "#7a2cff"], ["#ffffff80", "#7a2cff"], ["#c0c0c0", "#7a2cff"], ["#808080", "#7a2cff"], ["#00ff00", "#7a2cff"],
@@ -596,109 +440,14 @@ for (const face of ["ffffff", " #ffffff ", "##ffffff", "+fffff", "", "red"]) {
     assert!(tree.contains("FAILED  END"), "{tree}");
 }
 
-#[gpui::test]
-fn welcome_pixel_line_is_one_piece_and_two_squares_across_at_every_angle_and_turn(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
-    // The measuring sees what it must: a step with its corner square and a stray under it (the old line), and a gap.
-    let (sin, cos) = 15_f64.to_radians().sin_cos();
-    let step = [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (5, 1)];
-    assert!(across(&step, cos, sin) <= 8.5 && one_piece(&step.into()));
-    assert!(across(&[&step[..], &[(3, 0), (3, 2)]].concat(), cos, sin) > 12.0);
-    assert!(!one_piece(&[(0, 0), (1, 1), (3, 1)].into()));
-
-    // A straight path at every angle: at most 8 px and the slant of a square across, faint squares included.
-    let (mut angles, mut drawings) = (Vec::new(), Vec::<Drawing>::new());
-    for (x, y) in [(300.5, 300.25), (-37.0, -90.5)] {
-        for angle in (0..360).step_by(5) {
-            let (uy, ux) = f64::from(angle).to_radians().sin_cos();
-            for step in [1.0, 3.0, 7.0, 200.0] {
-                let long = step * (48.0_f64 / step).ceil();
-                angles.push((format!("{angle} degrees from {x},{y} by {step} px"), ux, uy));
-                drawings.push((vec![vec![(x, y), (x + ux * long, y + uy * long)]], step));
-            }
-        }
-    }
-    // Turning back, zigzags and circles.
-    let circle = |r: f64| (0..145).map(|i| (f64::from(i) * std::f64::consts::PI / 36.0).sin_cos()).map(|(y, x)| (r * x, r * y)).collect::<Vec<_>>();
-    let mut turns = Vec::new();
-    for (name, corners) in [
-        ("back", vec![(0.0, 0.0), (120.0, 0.0), (0.0, 0.0)]),
-        ("slanted back", vec![(0.0, 0.0), (110.0, 70.0), (0.0, 0.0)]),
-        ("zigzag", vec![(0.0, 0.0), (20.0, 30.0), (40.0, 0.0), (60.0, 30.0), (80.0, 0.0), (100.0, 30.0)]),
-        ("sharp zigzag", vec![(0.0, 0.0), (60.0, 8.0), (0.0, 16.0), (60.0, 24.0), (0.0, 32.0)]),
-        ("6 px circle", circle(6.0)),
-        ("10 px circle", circle(10.0)),
-    ] {
-        for (right, down) in [(0.0, 0.0), (2.0, 2.0), (3.0, 1.5)] {
-            for step in [1.0, 2.0] {
-                turns.push(format!("{name} from {right},{down} by {step} px"));
-                drawings.push((vec![corners.iter().map(|(x, y)| (x + right, y + down)).collect()], step));
-            }
-        }
-    }
-    // Flat lines, across and down: a long one; a lower one; that one and then one just above, whose strays would fall on it.
-    for flip in [false, true] {
-        let line = |to: f64, side: f64| [(2.0, side), (to, side)].map(|(a, b)| if flip { (b, a) } else { (a, b) }).to_vec();
-        drawings.extend([vec![line(398.0, 2.0)], vec![line(198.0, 6.0)], vec![line(198.0, 6.0), line(198.0, 2.0)]].map(|lines| (lines, 2.0)));
-    }
-    // A stroke, and after leaving another that starts at its corner.
-    drawings.push((vec![vec![(2.0, 2.0), (6.0, 2.0)], vec![(6.0, 6.0)]], 1.0));
-
-    let all = welcome_squares(cx, &drawings);
-    for ((what, ux, uy), squares) in angles.iter().zip(&all) {
-        let wide = across(&squares.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), *ux, *uy);
-        assert!(wide <= 8.5, "{what}: {wide:.2} px across");
-        assert!(one_piece(&on_path(squares)), "{what}: a gap");
-    }
-    let all = &all[angles.len()..];
-    for (what, squares) in turns.iter().zip(all) {
-        assert!(one_piece(&on_path(squares)) && squares.len() <= 150, "{what}: {squares:?}");
-    }
-    let all = &all[turns.len()..];
-    for (flip, lines) in [false, true].into_iter().zip(all.chunks(3)) {
-        let stray: Vec<i32> = lines[0].iter().filter(|s| s.2 > 10).map(|s| if flip { s.0 } else { s.1 }).collect();
-        assert!(!stray.is_empty() && stray.iter().all(|side| *side == 1), "strays, flip {flip}: {stray:?}");
-        assert_eq!(on_path(&lines[0]).len(), 100, "flip {flip}");
-        let lower = on_path(&lines[1]);
-        assert!(lower.len() == 50 && on_path(&lines[2]).is_superset(&lower), "flip {flip}: a stray on a path square");
-    }
-    assert_eq!(on_path(&all[6]), HashSet::from([(0, 0), (1, 0), (1, 1)]), "the old corner stays");
-}
-
-// A counter stops an endless loop, so a wrong script fails here instead of hanging the run.
-#[gpui::test]
-fn welcome_pixel_line_does_not_hang_on_an_endless_or_enormous_jump(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
-    let tree = welcome_checks(
-        cx,
-        r#"
-for (const [x, y] of [[Infinity, 5], [5, -Infinity], [Infinity, Infinity], [-Infinity, Infinity], [1e300, 1e300], [Infinity, NaN]]) {
-  let laid = 0;
-  const cells = new Map(), set = cells.set.bind(cells);
-  cells.set = (key, c) => { if (++laid > 10000) throw new Error("endless"); return set(key, c); };
-  const trail = { cells, from: null };
-  try {
-    layTrail(trail, 0, 0, 1000);
-    layTrail(trail, x, y, 1010);
-    layTrail(trail, 100, 100, 1020);
-    check(cells.size <= MOST, `${x},${y}: ${cells.size} alive`);
-  } catch (e) { check(false, `${x},${y}: ${e.message}`); }
-}
-"#,
-    );
-    assert!(tree.contains("FAILED  END"), "{tree}");
-}
-
-// The welcome in a real window: `Date.now` is the test's (`t.now`, each call counted in `t.asked`) and a timer keeps its state in `t.state`.
+// The welcome in a real window: a timer keeps its state in `t.state`.
 const LIVE_WELCOME: &str = r#"
 import Real from './frame/welcome/main.js';
-import { setShared, shared } from 'h0x';
-let asked = 0;
-Date.now = () => { setShared('t.asked', ++asked); return shared('t.now'); };
+import { setShared } from 'h0x';
 export default class Scenario extends Real {
   init(props, cx) {
     super.init(props, cx);
-    cx.timer.every(10, () => setShared('t.state', { page: this.page, cells: this.trail.cells.size, ticking: this.ticker !== null }));
+    cx.timer.every(10, () => setShared('t.state', { page: this.page }));
   }
 }
 "#;
@@ -714,18 +463,13 @@ impl gpui::Render for Behind {
 }
 
 #[gpui::test]
-fn welcome_clicks_keys_scrolling_and_dragging_work_while_the_line_is_alive_and_its_timer_ends(cx: &mut TestAppContext) {
+fn welcome_clicks_keys_scrolling_and_dragging_work_in_a_real_window(cx: &mut TestAppContext) {
     use gpui::{Modifiers, MouseButton, VisualTestContext, point, px};
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     std::fs::write(staged.0.join("main.js"), LIVE_WELCOME).unwrap();
     let values = values_with(props());
-    let settings = values["settings"].clone();
     let calls = Rc::new(RefCell::new(Calls::default()));
-    let put = |key: &str, value: Value| {
-        calls.borrow_mut().shared.insert(key.into(), value);
-    };
-    put("t.now", json!(1_000_000));
     gpui_shell::policy::set_default(
         Policy::new()
             .with_storage_path(staged.0.join("live-welcome.json"))
@@ -752,16 +496,13 @@ fn welcome_clicks_keys_scrolling_and_dragging_work_while_the_line_is_alive_and_i
         files_wait(visual, 10);
         calls.borrow().shared["t.state"].clone()
     };
-    // A fast move through the header: 100 px are 25 squares and the first.
-    let sweep = |visual: &mut VisualTestContext, y: f32| {
+    assert_eq!(state(visual), json!({"page": 1}));
+    let pointer = |visual: &mut VisualTestContext, y: f32| {
         for x in [100., 200.] {
             visual.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::default());
         }
     };
-    assert_eq!(state(visual), json!({"page": 1, "cells": 0, "ticking": false}), "a still pointer starts nothing");
-    sweep(visual, 24.);
-    let alive = state(visual);
-    assert!(alive["cells"].as_u64().unwrap() >= 25 && alive["ticking"] == true, "{alive}");
+    pointer(visual, 24.);
 
     // A press on the header reaches the window behind, one on the page does not.
     draw(visual);
@@ -771,7 +512,7 @@ fn welcome_clicks_keys_scrolling_and_dragging_work_while_the_line_is_alive_and_i
         assert_eq!(*presses.borrow(), want, "pressed at {y}");
     }
 
-    // The page scrolls, and stays where it was when the squares change. The security points have a violet edge.
+    // The page scrolls, and stays where it was when the pointer moves. The security points have a violet edge.
     let edge = |visual: &mut VisualTestContext| {
         draw(visual);
         let violets = ["#7a2cff", "#a57eff"].map(|c| crate::settings::parse_hex(c).unwrap());
@@ -791,93 +532,37 @@ fn welcome_clicks_keys_scrolling_and_dragging_work_while_the_line_is_alive_and_i
     });
     let scrolled = edge(visual);
     assert!((before - scrolled - 40.).abs() < 1., "scrolled from {before} to {scrolled}");
-    sweep(visual, 200.);
+    pointer(visual, 200.);
     files_wait(visual, 50);
     assert!((edge(visual) - scrolled).abs() < 1., "the page jumped to {}", edge(visual));
 
-    // Next, with a repaint and fewer squares between the press and the release.
+    // Next, with a repaint between the press and the release.
     let next = point(px(630.), px(573.));
     visual.simulate_mouse_move(next, None, Modifiers::default());
     draw(visual);
     visual.simulate_mouse_down(next, MouseButton::Left, Modifiers::default());
-    put("t.now", json!(1_000_500));
     files_wait(visual, 50);
     draw(visual);
     visual.simulate_mouse_up(next, MouseButton::Left, Modifiers::default());
-    let now = state(visual);
-    assert!(now["page"] == 2 && now["cells"].as_u64().unwrap() > 0, "{now}");
+    assert_eq!(state(visual)["page"], 2);
     for (keys, page) in [("left", 1), ("enter", 2), ("right", 3), ("left", 2)] {
-        sweep(visual, 24.);
+        pointer(visual, 24.);
         files_keys(visual, keys);
         let now = state(visual);
-        assert!(now["page"] == page && now["ticking"] == true, "{keys}: {now}");
+        assert!(now["page"] == page, "{keys}: {now}");
     }
 
-    // The timer ends by itself once the last squares are old, and also when the clock is set back.
-    let none = json!({"page": 2, "cells": 0, "ticking": false});
-    for now in [1_002_000, 500_000] {
-        sweep(visual, 24.);
-        assert_eq!(state(visual)["ticking"], true);
-        put("t.now", json!(now));
-        files_wait(visual, 50);
-        assert_eq!(state(visual), none, "at {now}");
-    }
-
-    // Reduced motion, switched on: the living squares go at once, no new ones come, and the timer ends.
-    sweep(visual, 24.);
-    assert_eq!(state(visual)["ticking"], true);
-    let mut reduced = settings.clone();
-    reduced["reduce_motion"] = json!(true);
-    put("fixture.settings", reduced);
-    // One tick repaints, which drops the squares; the next finds none and ends the timer.
-    for _ in 0..2 {
-        files_wait(visual, 50);
-        draw(visual);
-    }
-    assert_eq!(state(visual), none, "the living squares are gone");
-    sweep(visual, 24.);
-    assert_eq!(state(visual), none, "reduced motion lays nothing and starts no timer");
-    // Off again: a new path, not one from where the pointer was (one square, perhaps one beside it).
-    put("fixture.settings", settings);
-    visual.simulate_mouse_move(point(px(600.), px(24.)), None, Modifiers::default());
-    let again = state(visual);
-    assert!((1..=2).contains(&again["cells"].as_u64().unwrap()), "{again}");
-
-    // Escape still closes; then the window goes with squares alive, and no timer of the line is left.
-    sweep(visual, 24.);
+    // Escape closes.
     files_keys(visual, "escape");
     assert_eq!(calls.borrow().shared["frame.welcomed"], json!("skipped"));
     assert!(calls.borrow().effects.iter().any(|(name, args)| name == "closeOverlay" && args[0] == "o1"), "{:?}", calls.borrow().effects);
-    let still = state(visual);
-    assert!(still["ticking"] == true && still["cells"].as_u64().unwrap() > 0, "{still}");
     visual.update(|window, _| window.remove_window());
     visual.run_until_parked();
-    let asked = calls.borrow().shared["t.asked"].clone();
-    for _ in 0..20 {
-        files_wait(visual, 50);
-    }
-    assert_eq!(calls.borrow().shared["t.asked"], asked, "the line's timer ran after the window closed");
     assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
 }
 
 #[gpui::test]
-fn welcome_draws_no_squares_at_all_with_reduced_motion_even_ones_laid_before(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
-    let staged = Staged::new();
-    // Laid an hour "later" than now, as after the clock was set back: still no stronger than 1.
-    let setup = "this.trail.cells.set('1,1', { x: 4, y: 4, t: Date.now() + 3600000 });";
-    for (reduced, squares) in [(false, 1), (true, 0)] {
-        let mut values = values_with(props());
-        values.get_mut("settings").unwrap()["reduce_motion"] = json!(reduced);
-        let tree = describe_with_values(cx, &staged, "frame/welcome", values, Some(setup)).unwrap();
-        let drawn: Vec<&str> = tree.lines().filter(|l| l.contains(".size[Number(4.0)]")).collect();
-        assert_eq!(drawn.len(), squares, "reduced motion {reduced}: {tree}");
-        assert!(drawn.iter().all(|l| l.contains(".opacity[Number(1.0)]")), "{drawn:?}");
-    }
-}
-
-#[gpui::test]
-fn settings_tell_scripts_about_reduced_motion_and_keep_everything_else(cx: &mut TestAppContext) {
+fn settings_give_scripts_every_one_of_the_apps_settings(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     std::fs::write(
@@ -903,15 +588,9 @@ fn settings_tell_scripts_about_reduced_motion_and_keep_everything_else(cx: &mut 
         .unwrap()
         .unwrap();
     let want = from_host(&to_host(&serde_json::to_value(&*crate::settings::get()).unwrap()));
-    assert!(want.as_object().unwrap().len() > 10 && want.get("reduce_motion").is_none(), "{want}");
-    for reduced in [false, true, false] {
-        cx.update(|app| app.set_reduce_motion(reduced));
-        notes.borrow_mut().clear();
-        window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap();
-        let mut got = notes.borrow().last().cloned().expect("the script asked");
-        assert_eq!(got.as_object_mut().unwrap().remove("reduce_motion"), Some(json!(reduced)));
-        assert_eq!(got, want, "everything else as before");
-    }
+    assert!(want.as_object().unwrap().len() > 10, "{want}");
+    window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap();
+    assert_eq!(notes.borrow().last(), Some(&want), "the script asked and got them all");
     window.update(cx, |_, window, _| window.remove_window()).unwrap();
     cx.run_until_parked();
 }

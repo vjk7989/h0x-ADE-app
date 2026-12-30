@@ -24,6 +24,7 @@ const FADE_OUT: Duration = Duration::from_millis(140);
 pub(super) const DIM: f32 = 0.75;
 /// The line of keys as it usually is: with words there, it is not shown.
 const USUAL_KEYS: &str = "Enter sends · Esc cancels";
+const GEAR: &[u8] = include_bytes!("../../defaults/mods/workspace-chrome/settings.svg");
 
 /// What the pill says, kept while it fades out.
 enum Face {
@@ -811,19 +812,38 @@ impl AppWindow {
             .line_height(settings::z(18.0))
             .text_color(c("foreground"));
 
-        // Over the end of the words, while the pointer is over the bar.
-        let mut change = None;
+        // The gear at the right end. While a recording's bar has none to press, its room stays, so the words stay put.
+        let mut gear = None;
         let (address, pill) = match face {
             Face::Live { address, said, dim_from, status, dots, hint, asking, change: may_change } => {
-                if live && *may_change {
-                    change = Some(
-                        strip_button("voice-shortcut", "Change shortcut").on_click(cx.listener(|this, _, window, cx| {
+                // 28 to press; the negative margin puts it 13 from the bar's edge.
+                let room = div().flex_none().size(settings::z(28.0)).mr(settings::z(-7.0));
+                gear = Some(if live && *may_change {
+                    room.id("voice-settings")
+                        .debug_selector(|| "voice-settings".to_owned())
+                        .group("voice-settings")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(bar_surface().blend(c("foreground").opacity(0.1))))
+                        .child(svg().data(GEAR).size(settings::z(16.0)).text_color(faint(DIM)).group_hover("voice-settings", |s| s.text_color(c("foreground"))))
+                        .tooltip(|_, cx| cx.new(|_| GearTip).into())
+                        // No drag of the bar, and the keyboard stays where it is.
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
                             // As a second press: the words are still typed.
                             this.voice_stop(cx);
                             this.run("app.settings", json!({ "section": "voice" }), window, cx);
-                        })),
-                    );
-                }
+                        }))
+                        .into_any_element()
+                } else {
+                    room.into_any_element()
+                });
                 let words = if said.is_empty() {
                     div().text_color(faint(DIM)).child(*status)
                 } else {
@@ -901,9 +921,8 @@ impl AppWindow {
         // Taken by the pointer only while it is more than a picture: nothing under it
         // gets a press, and the keyboard stays where it is.
         let held = self.voice_bar_drag().is_some();
-        let pill = pill.relative().when(live, |d| {
-            d.group("voice-bar")
-                .block_mouse_except_scroll()
+        let pill = pill.when(live, |d| {
+            d.block_mouse_except_scroll()
                 .cursor(if held { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
                 .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     window.prevent_default();
@@ -935,12 +954,9 @@ impl AppWindow {
                 // A place of its own is in the window, and so is its width: the same over any pane.
                 let within = if dragged.is_some() || place.is_some() { viewport.width } else { area.size.width };
                 let width = settings::z(460.0).min(within - settings::z(32.0));
-                // Narrower, it would cover most of the words.
-                let change = change.filter(|_| width >= settings::z(450.0)).map(|button| {
-                    let at = div().absolute().top_0().bottom_0().right(settings::z(13.0)).flex().items_center();
-                    at.invisible().group_hover("voice-bar", |s| s.visible()).child(button)
-                });
-                let mut over = pill.w(width).children(change).into_any_element();
+                // Narrower, less than 120 would be left for the words.
+                let gear = gear.filter(|_| width >= settings::z(243.0));
+                let mut over = pill.w(width).children(gear).into_any_element();
                 let bar = over.layout_as_root(size(AvailableSpace::Definite(viewport.width), AvailableSpace::MinContent), window, cx);
                 let free = size(viewport.width - bar.width, viewport.height - bar.height);
                 let at = dragged.or_else(|| place.map(|share| point(free.width * share.x, free.height * share.y)));
@@ -964,8 +980,26 @@ fn bar_surface() -> Hsla {
     if c("popover").l > 0.5 { c("popover") } else { c("popover").blend(c("foreground").opacity(0.1)) }
 }
 
+/// What the gear is for, shown when the pointer rests on it.
+struct GearTip;
+
+impl Render for GearTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .m(settings::z(4.0))
+            .px(settings::z(8.0))
+            .py(settings::z(2.0))
+            .bg(bar_surface())
+            .text_color(c("foreground"))
+            .text_size(settings::z(12.0))
+            .border_1()
+            .border_color(c("border"))
+            .rounded(settings::z(6.0))
+            .child("Voice typing settings")
+    }
+}
+
 /// A button's look, without a hard border: on the bar's surface, one step off it again.
-/// Opaque, so the words it lies over do not show through.
 fn quiet_pill(label: &'static str) -> Div {
     div()
         .flex_none()

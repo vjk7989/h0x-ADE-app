@@ -11,9 +11,6 @@ all-features = true
 unmaintained = "workspace"
 # A version its author withdrew fails.
 yanked = "deny"
-# cargo-deny does not look at our own copy of zbus: zbus 5.19.0 in vendor/zbus
-# carries the fix of RUSTSEC-2026-0724, proven by tests/dbus_unknown_header.rs.
-# Drop both when nothing needs zbus 5 any more.
 ignore = [
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; the text stack (gpui) depends on it, no replacement yet" },
 ]

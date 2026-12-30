@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.55] - 2026-12-30
+
+Sessions side by side: what an agent starts opens beside it. More speech models, and a clean uninstall. Bundles h0x-core 0.1.33.
+
 ### Added
 
 - A session that an agent starts opens beside it: the main session on the left, the others in a column on the right, from the fourth on as tabs. The keyboard, the zoom and the tab on screen stay as they are, and a session opens as a tab if a pane would be narrower than 50 columns or lower than 10 rows. Such a pane closes 10 seconds after its session has finished and reported, unless you have used it; the session keeps running and stays in the list. Ctrl+Shift+S (Cmd+Shift+S on a Mac) shows only the main session and brings the others back. Settings has switches for the split and for closing, and a choice of layout: main on the left, equal grid or columns.
@@ -13,8 +17,9 @@
 
 ### Changed
 
+- The voice typing bar has a settings gear at its right end, always in sight, in place of the "Change shortcut" button that showed only under the pointer. Settings > 0x Modes has the same gear beside the voice typing switch.
 - Mods can no longer import `crypto`. The mods' FPS overlay (`gpui-fps`) and six rare image formats (EXR, DDS, QOI, farbfeld, HDR, TGA) are gone too, so the app uses fewer third-party libraries.
-- The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
+- The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode.
 - Crash and failure reports are sent in the form PostHog's error tracking reads, so the same error is counted together. They carry the same content as before, and their error text now also loses e-mail addresses, the private parts of links, and your user name.
 
 ### Fixed
@@ -24,6 +29,13 @@
 - Linux and Mac: installing the app again also updates an older h0x-core, and on a Mac it finds a copy in either Applications folder.
 - Windows: the app's update of h0x works when the app was started from an h0x pane, and says why it failed.
 - Voice typing now hears very quiet speech with the Moonshine and Cohere models.
+- Fixed a crash when a pane gets wider.
+- Windows: install and update work with user names outside the system's language.
+- Windows: with the mouse wheel set to scroll one screen at a time, scrolling in a terminal no longer freezes the app.
+- A power cut can no longer leave a settings or layout file empty.
+- On Linux, a message from another program can no longer cut the app off from D-Bus or use up its memory (RUSTSEC-2026-0740).
+- Double-clicking a tab renames it, instead of sometimes closing it and ending its terminal.
+- A file with a very long line no longer freezes the editor; the end of such a line is shown without colors.
 - One wrong value in settings.json no longer makes the app drop the whole file and ask for the Terms at every start: only that setting is at its default. If the file cannot be read at all, the first screen says so and where it is.
 - Settings → Info → Send feedback opens the feedback form.
 - The Windows 98 start screen goes away if you change the layout while it is starting.
@@ -31,6 +43,7 @@
 - The Install and How to use buttons in Settings have their normal width, and the Profile page fits a small window at large zoom.
 - Pointing at a web link now shows its address.
 - Being offline no longer counts as a failed update in failure reports, and the same update failure is sent at most once a day.
+- While the app waits for the browser sign-in you can copy the link, open it again or skip, the wait is now 15 minutes, and Settings > Profile says in plain words why a sign-in failed.
 
 ## [0.1.54] - 2026-12-29
 

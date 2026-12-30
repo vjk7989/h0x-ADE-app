@@ -31,7 +31,6 @@ mod macos;
 mod mods;
 mod mod_files;
 mod os_notice;
-mod pixel_line;
 mod process_cwd;
 mod programs;
 mod remote_shell;

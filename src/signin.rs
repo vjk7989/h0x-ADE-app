@@ -2,7 +2,7 @@
 //! skipped once (auth.rs keeps the marker). The browser does the signing in; this window only
 //! waits for it. Then the main window opens.
 //!
-//! The look: solid cards on a page, a dot-matrix mark, falling code in the margins and a pixel line at the pointer.
+//! The look: solid cards on a page, a dot-matrix mark and falling code in the margins.
 //! Colors are this screen's own fixed palette, light or dark, read as theme tokens (`settings::color`).
 
 use crate::mods::Request;
@@ -49,6 +49,10 @@ const SKIP_NOTE: [&str; 2] = ["You can skip this for now.", "Sign in later in Se
 const SIGN_IN_NOTE: &str = "Opens pavii.tech. Use Google, GitHub or email.";
 const WAITING_TITLE: &str = "Finish signing in using your browser";
 const WAITING_BODY: &str = "Then come back to this window.";
+const LINK_HINT: &str = "If the page did not open, use this link.";
+const COPY_LINK: &str = "Copy link";
+const COPIED: &str = "Copied";
+const OPEN_AGAIN: &str = "Open again";
 const TERMS_URL: &str = "https://pavii.tech/hyperox/terms";
 const PRIVACY_URL: &str = "https://pavii.tech/hyperox/privacy";
 /// "I agree to the {Terms} and {Privacy Policy}": the two links' words and where they go.
@@ -84,8 +88,8 @@ fn decide(bypass: bool, done: impl FnOnce() -> bool, agreed: impl FnOnce() -> bo
     !bypass && !(done() && agreed())
 }
 
-/// What to tell the person about a failed sign-in.
-fn friendly(error: &str) -> &'static str {
+/// What to tell the person about a failed sign-in (also on Settings > Profile).
+pub(crate) fn friendly(error: &str) -> &'static str {
     if error == "cancelled" {
         CANCELLED
     } else if error == "timeout" {
@@ -110,6 +114,8 @@ pub struct SignIn {
     state: State,
     /// Bumped by every attempt and by Cancel: a result from an older attempt is ignored.
     attempt: u64,
+    /// This attempt's link is on the clipboard.
+    copied: bool,
     core: Option<Arc<crate::core_link::Core>>,
     requests: Option<async_channel::Receiver<Request>>,
     focus: FocusHandle,
@@ -213,6 +219,7 @@ pub fn open(core: Arc<crate::core_link::Core>, requests: async_channel::Receiver
         let view = cx.new(|_| SignIn {
             state: State::Idle,
             attempt: 0,
+            copied: false,
             core: Some(core),
             requests: Some(requests),
             focus,
@@ -274,14 +281,17 @@ impl SignIn {
         self.record_consent();
         self.attempt += 1;
         let attempt = self.attempt;
+        self.copied = false;
         self.state = State::Waiting;
         // The button that was clicked is gone now: the keys (Esc, Tab) go to the screen again.
         self.focus_main(window, cx);
         cx.notify();
+        // Numbered here: a Cancel, Skip or close right after this finds it, however late its thread starts.
+        let browser = crate::auth::begin_sign_in();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { crate::auth::sign_in(|url| crate::links::open(&crate::links::Target::Url(url.to_string()))) })
+                .spawn(async move { browser.run(|url| crate::links::open(&crate::links::Target::Url(url.to_string()))) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.attempt != attempt {
@@ -319,11 +329,16 @@ impl SignIn {
 
     /// Opens the main window signed out, the way a successful sign-in does (minus `identify`).
     fn skip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A browser sign-in in flight must finish or be cancelled first.
-        if matches!(self.state, State::Waiting) || blocked(self.ask, self.agreed) {
+        if blocked(self.ask, self.agreed) {
             return;
         }
         let (Some(core), Some(requests)) = (self.core.take(), self.requests.take()) else { return };
+        // A browser sign-in in flight is given up, as Cancel does.
+        if matches!(self.state, State::Waiting) {
+            crate::auth::cancel_sign_in();
+            self.attempt += 1;
+            self.state = State::Idle;
+        }
         self.record_consent();
         self.hand_over();
         if let Err(e) = crate::auth::skip_screen() {
@@ -405,6 +420,13 @@ impl SignIn {
         cx.notify();
     }
 
+    fn copy_link(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = crate::auth::sign_in_link() else { return };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+        self.copied = true;
+        cx.notify();
+    }
+
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
             "enter" => match enter_action(self.state, self.skip_focus.is_focused(window), blocked(self.ask, self.agreed)) {
@@ -438,12 +460,12 @@ fn consent_event(version: &str) -> serde_json::Value {
     serde_json::json!({ "version": version, "$set": { "consent_version": version } })
 }
 
-/// What Enter does: nothing while waiting or until the terms are ticked, Skip when Skip has focus, else sign in.
+/// What Enter does: nothing until the terms are ticked, Skip when Skip has focus, else sign in (not while waiting).
 fn enter_action(state: State, skip_focused: bool, blocked: bool) -> Action {
     match state {
-        State::Waiting => Action::None,
         _ if blocked => Action::None,
         _ if skip_focused => Action::Skip,
+        State::Waiting => Action::None,
         _ => Action::Start,
     }
 }
@@ -487,7 +509,7 @@ enum Status {
 fn content(state: State) -> Content {
     match state {
         State::Idle => Content { status: None, primary: Some(SIGN_IN), secondary: None, note: Some(SIGN_IN_NOTE), skip: true },
-        State::Waiting => Content { status: Some(Status::Waiting), primary: None, secondary: Some("Cancel"), note: None, skip: false },
+        State::Waiting => Content { status: Some(Status::Waiting), primary: None, secondary: Some("Cancel"), note: None, skip: true },
         State::Failed(e) => Content { status: Some(Status::Error(e)), primary: Some(TRY_AGAIN), secondary: None, note: None, skip: true },
     }
 }
@@ -690,8 +712,6 @@ struct RainPaint {
     rain: Option<((usize, usize), Rain)>,
     lines: HashMap<(u8, u8), ShapedLine>,
     cell_w: Option<f32>,
-    /// The pointer's pixel line.
-    line: crate::pixel_line::Shared,
 }
 
 fn paint_rain(state: &Rc<RefCell<RainPaint>>, tiles: &[(f32, f32, f32, f32)], light: bool, frame: u64, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -837,9 +857,8 @@ fn veil(light: bool, dark: f32, lite: f32) -> Hsla {
     if light { black().opacity(lite) } else { white().opacity(dark) }
 }
 
-/// A card: a solid face, a 1 px edge and a soft shadow, which the face hides where it lies under it. `line` paints the
-/// pointer's line over the face, below the content.
-fn card(id: &'static str, radius: f32, s: f32, light: bool, line: impl IntoElement) -> Stateful<Div> {
+/// A card: a solid face, a 1 px edge and a soft shadow, which the face hides where it lies under it.
+fn card(id: &'static str, radius: f32, s: f32, light: bool) -> Stateful<Div> {
     let mut card = div().id(id).relative().rounded(z(radius, s)).border_1().border_color(c("border")).bg(c("popover"));
     card.style().box_shadow = Some(if light {
         vec![
@@ -849,7 +868,7 @@ fn card(id: &'static str, radius: f32, s: f32, light: bool, line: impl IntoEleme
     } else {
         vec![BoxShadow::new(px(0.0), z(18.0, s), black().opacity(0.80)).blur_radius(z(40.0, s)).spread_radius(z(-12.0, s))]
     });
-    card.child(line)
+    card
 }
 
 /// A duotone icon: its soft fill layer under its line layer, one tint at two strengths.
@@ -1054,9 +1073,9 @@ fn spinner() -> Div {
 }
 
 /// A feature tile: an icon on a soft fill, then the name and what it does at the bottom.
-fn feature(i: usize, s: f32, compact: bool, light: bool, line: impl IntoElement) -> Stateful<Div> {
+fn feature(i: usize, s: f32, compact: bool, light: bool) -> Stateful<Div> {
     let (pad, icon_box, icon, name, name_lh, benefit, benefit_lh) = if compact { (14.0, 32.0, 20.0, 13.0, 17.0, 11.5, 15.0) } else { (18.0, 44.0, 24.0, 14.0, 19.0, 12.5, 17.0) };
-    card(PERK_IDS[i], 22.0, s, light, line)
+    card(PERK_IDS[i], 22.0, s, light)
         .flex()
         .flex_col()
         .px(z(pad, s))
@@ -1086,10 +1105,11 @@ impl Render for SignIn {
         let (light, tint) = (light(), tint());
         let view = if self.only { content_only() } else { content(self.state) };
         let idle = matches!(self.state, State::Idle);
+        // The link and its buttons need room: the gaps above and below them are smaller while waiting.
+        let waiting = matches!(self.state, State::Waiting);
+        // A short window has no room for a Skip section under the link: Skip joins the buttons, without its note.
+        let skip_in_row = waiting && compact;
         let off = blocked(self.ask, self.agreed);
-        let trail = self.rain.borrow().line.clone();
-        let line_color: Hsla = rgb(if light { 0x7a2cff } else { 0xa57eff }).into();
-        let line = || crate::pixel_line::layer(trail.clone(), line_color);
         let status = view.status.map(|status| {
             let (title, body, tone) = match &status {
                 Status::Waiting => (WAITING_TITLE, Some(WAITING_BODY), c("accent")),
@@ -1119,18 +1139,23 @@ impl Render for SignIn {
                             Some(_) => div().text_size(px(13.5)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(c("foreground")).child(title),
                             None => div().text_size(px(12.5)).line_height(px(20.0)).text_color(c("foreground")).child(title),
                         })
-                        .when_some(body, |d, body| d.child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(c("muted")).child(body))),
+                        .when_some(body, |d, body| {
+                            let line = |text: &'static str| div().text_size(px(13.0)).line_height(px(20.0)).text_color(c("muted")).child(text);
+                            d.child(line(body)).child(line(LINK_HINT))
+                        }),
                 )
         });
 
-        // The hero: title, what the app is, the sign-in action and, until a sign-in is under way, Skip.
+        // The hero: title, what the app is, the sign-in action and Skip.
         let (pad_x, pad_top, pad_bottom, title, title_lh) = if compact { (26.0, 24.0, 20.0, 26.0, 32.0) } else { (32.0, 30.0, 26.0, 32.0, 38.0) };
-        let hero = card("signin-card", if compact { 22.0 } else { 26.0 }, s, light, line())
+        let skip = view.skip.then(|| quiet_button("signin-skip", SKIP, s, off).track_focus(&self.skip_focus).on_click(cx.listener(|this, _, w, cx| this.skip(w, cx))));
+        let (row_skip, section_skip) = if skip_in_row { (skip, None) } else { (None, skip) };
+        let hero = card("signin-card", if compact { 22.0 } else { 26.0 }, s, light)
             .flex()
             .flex_col()
             .px(z(pad_x, s))
             .pt(z(pad_top, s))
-            .pb(z(pad_bottom, s))
+            .pb(z(if skip_in_row { 16.0 } else { pad_bottom }, s))
             .when(compact, |d| d.w_full())
             .when(!compact, |d| d.flex_none().w(z(2.0 * COL + GAP, s)).h(z(HERO_H, s)))
             // 650: GPUI has no letter spacing, and a touch more weight keeps the large title as dense as the mock-up's.
@@ -1138,7 +1163,7 @@ impl Render for SignIn {
             .child(div().mt(z(8.0, s)).max_w(z(470.0, s)).text_size(z(14.5, s)).line_height(z(22.0, s)).text_color(c("muted")).child(TAGLINE))
             .child(
                 div()
-                    .mt(z(26.0, s))
+                    .mt(z(if skip_in_row { 10.0 } else if waiting { 12.0 } else { 26.0 }, s))
                     .flex()
                     .flex_col()
                     .items_start()
@@ -1149,7 +1174,23 @@ impl Render for SignIn {
                         let id = if idle { "signin" } else { "retry" };
                         d.child(primary_button(id, label, s, off, opens_browser(label)).track_focus(&self.primary_focus).on_click(cx.listener(|this, _, w, cx| this.start(w, cx))))
                     })
-                    .when_some(view.secondary, |d, label| d.child(quiet_button("cancel", label, s, false).on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx)))))
+                    .when_some(view.secondary, |d, label| {
+                        let copy = if self.copied { COPIED } else { COPY_LINK };
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(z(10.0, s))
+                                .child(quiet_button("copy-link", copy, s, false).on_click(cx.listener(|this, _, _, cx| this.copy_link(cx))))
+                                .child(quiet_button("open-again", OPEN_AGAIN, s, false).on_click(|_, _, _| {
+                                    if let Some(url) = crate::auth::sign_in_link() {
+                                        crate::links::open(&crate::links::Target::Url(url));
+                                    }
+                                }))
+                                .child(quiet_button("cancel", label, s, false).on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx))))
+                                .children(row_skip),
+                        )
+                    })
                     .when_some(view.note, |d, note| {
                         let row = div().flex().text_size(z(12.5, s)).line_height(z(18.0, s)).text_color(c("muted"));
                         d.child(match note.split_once(TEAM_DOMAIN) {
@@ -1162,7 +1203,7 @@ impl Render for SignIn {
                     }),
             )
             .when(view.skip && !compact, |d| d.child(div().flex_1()))
-            .when(view.skip, |d| {
+            .when_some(section_skip, |d, skip| {
                 d.child(
                     div()
                         .self_stretch()
@@ -1172,11 +1213,11 @@ impl Render for SignIn {
                         .child(div().h(px(1.0)).self_stretch().bg(veil(light, 0.08, 0.07)))
                         .child(
                             div()
-                                .pt(z(16.0, s))
+                                .pt(z(if waiting { 10.0 } else { 16.0 }, s))
                                 .flex()
                                 .items_center()
                                 .gap(z(14.0, s))
-                                .child(quiet_button("signin-skip", SKIP, s, off).track_focus(&self.skip_focus).on_click(cx.listener(|this, _, w, cx| this.skip(w, cx))))
+                                .child(skip)
                                 .child(div().id("signin-skip-note").text_size(z(12.5, s)).line_height(z(18.0, s)).text_color(c("muted")).children(SKIP_NOTE.map(|line| div().child(line)))),
                         ),
                 )
@@ -1186,7 +1227,7 @@ impl Render for SignIn {
         let team = link_row("team", GLOBE_FILL, GLOBE_LINE, TEAM_DOMAIN, TEAM_NOTE, TEAM_URL, s, light);
         let partner = link_row("partner", CHAIN_FILL, CHAIN_LINE, PARTNER_DOMAIN, PARTNER_NOTE, PARTNER_URL, s, light);
         let mark = if compact {
-            card("signin-mark", 22.0, s, light, line())
+            card("signin-mark", 22.0, s, light)
                 .w_full()
                 .h(px(56.0))
                 .flex()
@@ -1195,7 +1236,7 @@ impl Render for SignIn {
                 .child(div().w(px(1.0)).h(px(32.0)).flex_none().bg(veil(light, 0.07, 0.06)))
                 .child(partner.flex_1().min_w(px(0.0)))
         } else {
-            card("signin-mark", 22.0, s, light, line())
+            card("signin-mark", 22.0, s, light)
                 .flex_none()
                 .w(z(COL, s))
                 .h(z(HERO_H, s))
@@ -1234,7 +1275,7 @@ impl Render for SignIn {
 
         // "Coming soon" and the two features.
         let features = (0..2).map(|i| {
-            let tile = feature(i, s, compact, light, line());
+            let tile = feature(i, s, compact, light);
             if compact { tile.flex_1().min_w(px(0.0)).h(px(122.0)) } else { tile.flex_none().w(z(FEATURE_W, s)).h(z(FEATURE_H, s)) }
         });
         let gap = if compact { 10.0 } else { GAP };
@@ -1310,7 +1351,6 @@ impl Render for SignIn {
                     .size_full(),
                 ),
             )
-            .child(crate::pixel_line::page(trail.clone(), line_color))
             .child(
                 div()
                     .absolute()
@@ -1800,11 +1840,11 @@ mod tests {
     }
 
     #[test]
-    fn waiting_shows_the_spinner_and_only_cancel() {
+    fn waiting_shows_the_spinner_with_cancel_and_skip() {
         let c = content(State::Waiting);
         assert_eq!((c.primary, c.secondary, c.note), (None, Some("Cancel"), None));
         assert_eq!(c.status, Some(Status::Waiting));
-        assert!(!c.skip, "a browser sign-in is in flight: no Skip");
+        assert!(c.skip, "Skip gives up the wait");
     }
 
     #[test]
@@ -1842,9 +1882,9 @@ mod tests {
     }
 
     #[test]
-    fn enter_signs_in_at_the_root_skips_on_skip_and_does_nothing_while_waiting() {
+    fn enter_signs_in_at_the_root_and_skips_on_skip_even_while_waiting() {
         assert_eq!(enter_action(State::Waiting, false, false), Action::None);
-        assert_eq!(enter_action(State::Waiting, true, false), Action::None);
+        assert_eq!(enter_action(State::Waiting, true, false), Action::Skip);
         assert_eq!(enter_action(State::Idle, false, false), Action::Start);
         assert_eq!(enter_action(State::Idle, true, false), Action::Skip);
         assert_eq!(enter_action(State::Failed(CANCELLED), false, false), Action::Start);
@@ -2034,6 +2074,7 @@ mod tests {
             SignIn {
                 state: State::Idle,
                 attempt: 0,
+                copied: false,
                 core: None,
                 requests: None,
                 focus: cx.focus_handle(),
@@ -2132,14 +2173,13 @@ mod tests {
     }
 
     #[test]
-    fn enter_follows_the_skip_focus_after_every_failure_and_never_acts_while_waiting() {
+    fn enter_follows_the_skip_focus_after_every_failure_and_only_skips_while_waiting() {
         for error in [CANCELLED, TIMEOUT, REJECTED, OTHER, UNREACHABLE] {
             assert_eq!(enter_action(State::Failed(error), false, false), Action::Start, "{error}");
             assert_eq!(enter_action(State::Failed(error), true, false), Action::Skip, "{error}");
         }
-        for skip_focused in [false, true] {
-            assert_eq!(enter_action(State::Waiting, skip_focused, false), Action::None);
-        }
+        assert_eq!(enter_action(State::Waiting, false, false), Action::None);
+        assert_eq!(enter_action(State::Waiting, true, false), Action::Skip);
     }
 
     #[test]
@@ -2198,8 +2238,8 @@ mod tests {
         for state in states {
             let shown = content(state).skip;
             assert_eq!(enter_action(state, true, false) == Action::Skip, shown, "{:?}", content(state).status);
-            // While waiting, a sign-in is in flight: no Skip shown, and Enter does nothing at all.
-            if !shown {
+            // While waiting, a sign-in is in flight: Enter away from Skip does nothing.
+            if matches!(state, State::Waiting) {
                 assert_eq!(enter_action(state, false, false), Action::None);
             }
         }
@@ -2453,6 +2493,7 @@ mod tests {
             SignIn {
                 state: State::Idle,
                 attempt: 0,
+                copied: false,
                 core: None,
                 requests: None,
                 focus: cx.focus_handle(),
@@ -2539,22 +2580,25 @@ mod tests {
 
     // ---- the controls, clicked where they are drawn ----
     // Not clicked here: the main button with the terms agreed (a real browser sign-in that waits
-    // up to 5 minutes), Skip with the terms agreed (it opens the main window), and the Terms,
+    // up to 15 minutes), and the Terms,
     // Privacy and link-row links (`crate::links::open` starts the system browser; `open_with`
     // is checked above).
 
     /// Runs `signin::tests::<name>` alone in a test process of its own, on a fresh app home: a
     /// cancel reaches every sign-in in the process (`auth::cancel_sign_in`).
     fn in_own_process(name: &str) {
+        own_process(name, |_, _| {});
+    }
+
+    /// `in_own_process`, after `prepare` changed the command (it also gets the app home).
+    fn own_process(name: &str, prepare: impl FnOnce(&mut std::process::Command, &std::path::Path)) {
         let temp = if cfg!(target_os = "linux") { std::path::PathBuf::from("/var/tmp") } else { std::env::temp_dir() };
         let home = temp.join(format!("h0x-signin-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("signin::tests::{name}"), "--nocapture", "--test-threads=1"])
-            .env("H0X_ADE_HOME", &home)
-            .env("H0X_ADE_TEST_WINDOW", name)
-            .output()
-            .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", &format!("signin::tests::{name}"), "--nocapture", "--test-threads=1"]).env("H0X_ADE_HOME", &home).env("H0X_ADE_TEST_WINDOW", name);
+        prepare(&mut child, &home);
+        let out = child.output().unwrap();
         let _ = std::fs::remove_dir_all(&home);
         let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && log.contains("1 passed"), "{log}");
@@ -2564,31 +2608,34 @@ mod tests {
         std::env::var("H0X_ADE_TEST_WINDOW").as_deref() == Ok(name)
     }
 
-    /// The full sign-in screen at its regular 842 x 684 size (scale 1).
-    fn screen(cx: &mut gpui::TestAppContext, state: State, ask: bool, core: Option<std::sync::Arc<crate::core_link::Core>>) -> (gpui::Entity<super::SignIn>, &mut gpui::VisualTestContext) {
+    fn sign_in_view(window: &mut gpui::Window, cx: &mut gpui::Context<super::SignIn>, state: State, ask: bool, core: Option<std::sync::Arc<crate::core_link::Core>>) -> super::SignIn {
         use std::{cell::RefCell, rc::Rc};
         let requests = core.as_ref().map(|_| async_channel::unbounded().1);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            let primary_focus = cx.focus_handle().tab_stop(true);
-            window.focus(&primary_focus, cx);
-            super::SignIn {
-                state,
-                attempt: 0,
-                core,
-                requests,
-                focus: cx.focus_handle(),
-                primary_focus,
-                skip_focus: cx.focus_handle().tab_stop(true),
-                consent_focus: cx.focus_handle().tab_stop(true),
-                damaged: None,
-                ask,
-                agreed: false,
-                only: false,
-                held: Vec::new(),
-                frame: 0,
-                rain: Rc::new(RefCell::new(super::RainPaint::default())),
-            }
-        });
+        let primary_focus = cx.focus_handle().tab_stop(true);
+        window.focus(&primary_focus, cx);
+        super::SignIn {
+            state,
+            attempt: 0,
+            copied: false,
+            core,
+            requests,
+            focus: cx.focus_handle(),
+            primary_focus,
+            skip_focus: cx.focus_handle().tab_stop(true),
+            consent_focus: cx.focus_handle().tab_stop(true),
+            damaged: None,
+            ask,
+            agreed: false,
+            only: false,
+            held: Vec::new(),
+            frame: 0,
+            rain: Rc::new(RefCell::new(super::RainPaint::default())),
+        }
+    }
+
+    /// The full sign-in screen at its regular 842 x 684 size (scale 1).
+    fn screen(cx: &mut gpui::TestAppContext, state: State, ask: bool, core: Option<std::sync::Arc<crate::core_link::Core>>) -> (gpui::Entity<super::SignIn>, &mut gpui::VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| sign_in_view(window, cx, state, ask, core));
         cx.simulate_resize(gpui::size(gpui::px(842.0), gpui::px(684.0)));
         (view, cx)
     }
@@ -2625,6 +2672,8 @@ mod tests {
                     boxes.push(center);
                 }
             }
+            // In reading order: a focused button is painted last.
+            quiet.sort_by(|a: &gpui::Point<gpui::Pixels>, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
             (main, quiet, boxes)
         })
     }
@@ -2672,7 +2721,7 @@ mod tests {
         in_own_process("cancel_click");
     }
 
-    /// `cancel`: while the browser is awaited it is the only button; a click cancels (the attempt
+    /// `cancel`: while the browser is awaited, a click cancels (the attempt
     /// moves on, the screen says cancelled and offers Try again and Skip); a second press at the
     /// same place starts nothing.
     #[gpui::test]
@@ -2682,9 +2731,9 @@ mod tests {
         }
         let (view, cx) = screen(cx, State::Waiting, false, None);
         let (main, quiet, boxes) = controls(cx);
-        assert!(main.is_empty() && boxes.is_empty(), "only Cancel while waiting");
-        assert_eq!(quiet.len(), 1, "Cancel");
-        let cancel = quiet[0];
+        assert!(main.is_empty() && boxes.is_empty(), "no main button and no box while waiting");
+        assert_eq!(quiet.len(), 4, "Copy link, Open again, Cancel and Skip");
+        let cancel = quiet[2];
         click(cx, cancel);
         let (state, attempt) = view.read_with(cx, |v, _| (v.state, v.attempt));
         assert!(matches!(state, State::Failed(m) if m == CANCELLED), "the wait is cancelled");
@@ -2719,6 +2768,255 @@ mod tests {
         assert!(crate::auth::screen_needed(), "the skip is not remembered");
         click(cx, boxes[0]);
         assert!(view.read_with(cx, |v, _| v.agreed && !super::blocked(v.ask, v.agreed)), "the box unlocks Sign in and Skip");
+    }
+
+    /// A PATH that holds only an `open` and `xdg-open` that write the link they get to `<home>/opened`.
+    #[cfg(unix)]
+    fn fake_openers(child: &mut std::process::Command, home: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for opener in ["open", "xdg-open"] {
+            std::fs::write(bin.join(opener), "#!/bin/sh\necho \"$1\" >> \"$H0X_ADE_HOME/opened\"\n").unwrap();
+            std::fs::set_permissions(bin.join(opener), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        child.env("PATH", bin);
+    }
+
+    /// A real sign-in, waiting for a browser that never comes: its thread and its link.
+    #[cfg(unix)]
+    fn waiting_attempt() -> (std::thread::JoinHandle<Result<crate::auth::Account, String>>, String) {
+        let (tx, opened) = std::sync::mpsc::channel();
+        let attempt = std::thread::spawn(move || crate::auth::sign_in(|url| tx.send(url.to_owned()).unwrap()));
+        (attempt, opened.recv_timeout(std::time::Duration::from_secs(10)).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_link_and_open_again_use_the_link_of_the_waiting_attempt() {
+        own_process("waiting_link_clicks", fake_openers);
+    }
+
+    /// `copy-link` and `open-again`: exactly the waiting attempt's link, and no new attempt; with nothing waiting
+    /// they do nothing.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn waiting_link_clicks(cx: &mut gpui::TestAppContext) {
+        if !running_alone("waiting_link_clicks") {
+            return;
+        }
+        let opened = || std::fs::read_to_string(crate::mods::app_dir().join("opened")).unwrap_or_default();
+        let (view, cx) = screen(cx, State::Waiting, false, None);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        let clipboard = |cx: &gpui::VisualTestContext| cx.read_from_clipboard().and_then(|c| c.text());
+        let (_, idle, _) = controls(cx);
+        click(cx, idle[0]);
+        click(cx, idle[1]);
+        assert_eq!((clipboard(cx).as_deref(), view.read_with(cx, |v, _| v.copied)), (Some("before"), false), "no link, nothing copied");
+
+        let (attempt, url) = waiting_attempt();
+        let (_, quiet, _) = controls(cx);
+        click(cx, quiet[0]);
+        assert_eq!(clipboard(cx), Some(url.clone()), "exactly the link");
+        assert!(view.read_with(cx, |v, _| v.copied));
+        let (_, quiet, _) = controls(cx);
+        assert!(quiet[1].x < idle[1].x, "the shorter Copied is drawn in place of Copy link");
+        click(cx, quiet[1]);
+        click(cx, quiet[1]);
+        for _ in 0..1000 {
+            if opened().lines().count() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(opened(), format!("{url}\n{url}\n"), "the same link each time, and none before there was one");
+        assert_eq!(crate::auth::sign_in_link(), Some(url), "still the same attempt");
+        assert!(view.read_with(cx, |v, _| matches!(v.state, State::Waiting) && v.attempt == 0));
+
+        click(cx, quiet[2]);
+        assert_eq!(attempt.join().unwrap(), Err("cancelled".to_string()));
+        assert_eq!(crate::auth::sign_in_link(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skip_while_waiting_gives_up_the_wait_and_opens_the_main_window_once() {
+        own_process("skip_while_waiting", fake_openers);
+    }
+
+    /// `signin-skip` while the browser is awaited: held back until the terms are agreed; then Enter on it and a click
+    /// (twice) in the same moment open one main window, and the browser finishing late signs nobody in.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn skip_while_waiting(cx: &mut gpui::TestAppContext) {
+        use std::io::{Read, Write};
+        if !running_alone("skip_while_waiting") {
+            return;
+        }
+        // An empty layout: the shipped mods run programs, which the test executor refuses.
+        let home = crate::mods::app_dir();
+        crate::mods::write_workspace().unwrap();
+        std::fs::create_dir_all(home.join("layouts")).unwrap();
+        std::fs::write(home.join("layouts/test.json"), r#"{ "id": "root", "type": "split", "children": [] }"#).unwrap();
+        cx.update(crate::mods::init);
+        let _requests = crate::mods::install_policy();
+        crate::mods::set_shared("layout".into(), serde_json::json!("test"));
+        crate::mods::set_shared("frame.welcomed".into(), serde_json::json!("test"));
+
+        let (attempt, url) = waiting_attempt();
+        let (view, cx) = screen(cx, State::Waiting, true, Some(crate::core_link::offline()));
+        let (_, quiet, _) = controls(cx);
+        click(cx, quiet[3]);
+        assert!(view.read_with(cx, |v, _| v.core.is_some() && matches!(v.state, State::Waiting)), "the terms are not agreed");
+        assert_eq!(crate::auth::sign_in_link().as_ref(), Some(&url), "still waiting");
+        assert!(crate::auth::screen_needed());
+
+        let enter = gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("enter").unwrap(), is_held: false, prefer_character_input: false };
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.agreed = true;
+                window.focus(&v.skip_focus, cx);
+                v.key_down(&enter, window, cx);
+                v.skip(window, cx);
+                v.skip(window, cx);
+                v.start(window, cx);
+                assert_eq!(v.attempt, 1, "a late result of the given-up attempt is ignored, and none was started");
+            });
+        });
+        assert_eq!(attempt.join().unwrap(), Err("cancelled".to_string()));
+        assert_eq!(crate::auth::sign_in_link(), None);
+        cx.run_until_parked();
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 1, "the sign-in window is gone and one window opened");
+        assert!(windows[0].downcast::<crate::window::AppWindow>().is_some(), "the main window");
+        assert!(!crate::auth::screen_needed(), "the skip is remembered");
+        assert!(crate::settings::load_person().unwrap().consent_current(), "the agreement is saved");
+
+        // The browser finishes late, with the right state.
+        let part = |key: &str| url.split(['?', '&']).find_map(|p| p.strip_prefix(key)).unwrap();
+        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", part("port=").parse::<u16>().unwrap())) {
+            let body = format!("state={}&refresh_token=late", part("state="));
+            let _ = write!(s, "POST /callback HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let mut page = String::new();
+            let _ = s.read_to_string(&mut page);
+            assert!(!page.contains("result=ok"), "{page}");
+        }
+        assert!(crate::auth::accounts().is_empty() && !home.join("accounts.json").exists(), "nobody is signed in");
+        assert!(!home.join("opened").exists(), "no browser");
+    }
+
+    #[test]
+    fn a_wait_that_ran_out_says_so_with_skip_and_try_again() {
+        let c = content(State::Failed(friendly("timeout")));
+        assert_eq!((c.status, c.primary, c.skip), (Some(Status::Error(TIMEOUT)), Some(TRY_AGAIN), true));
+        assert_eq!(enter_action(State::Failed(TIMEOUT), false, false), Action::Start);
+    }
+
+    #[test]
+    fn everything_on_the_waiting_screen_is_inside_the_window_at_every_size() {
+        own_process("waiting_layout", |_, _| {});
+    }
+
+    /// The test text system with letters about as wide as Geist's (0.51 em; Geist's are 0.42 to 0.54 em here): with its
+    /// own 0.6 em the line under the title takes two lines, which it does not on a screen.
+    struct GeistWide(gpui::NoopTextSystem);
+
+    impl gpui::PlatformTextSystem for GeistWide {
+        fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            self.0.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            self.0.all_font_names()
+        }
+        fn font_id(&self, font: &gpui::Font) -> anyhow::Result<gpui::FontId> {
+            self.0.font_id(font)
+        }
+        fn font_metrics(&self, font: gpui::FontId) -> gpui::FontMetrics {
+            self.0.font_metrics(font)
+        }
+        fn typographic_bounds(&self, font: gpui::FontId, glyph: gpui::GlyphId) -> anyhow::Result<gpui::Bounds<f32>> {
+            self.0.typographic_bounds(font, glyph)
+        }
+        fn advance(&self, font: gpui::FontId, glyph: gpui::GlyphId) -> anyhow::Result<gpui::Size<f32>> {
+            self.0.advance(font, glyph)
+        }
+        fn glyph_for_char(&self, font: gpui::FontId, c: char) -> Option<gpui::GlyphId> {
+            self.0.glyph_for_char(font, c)
+        }
+        fn glyph_raster_bounds(&self, params: &gpui::RenderGlyphParams) -> anyhow::Result<gpui::Bounds<gpui::DevicePixels>> {
+            self.0.glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(&self, params: &gpui::RenderGlyphParams, bounds: gpui::Bounds<gpui::DevicePixels>) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+            self.0.rasterize_glyph(params, bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: gpui::Pixels, runs: &[gpui::FontRun]) -> gpui::LineLayout {
+            self.0.layout_line(text, font_size * 0.85, runs)
+        }
+        fn recommended_rendering_mode(&self, font: gpui::FontId, size: gpui::Pixels) -> gpui::TextRenderingMode {
+            self.0.recommended_rendering_mode(font, size)
+        }
+    }
+
+    /// The waiting screen: the title, the status, the link row, Cancel and Skip are inside the window and do not touch.
+    /// The screen does not scroll, so what is outside the window cannot be reached.
+    #[test]
+    fn waiting_layout() {
+        use super::{Mode, layout};
+        use gpui::{AppContext as _, px, size};
+        if !running_alone("waiting_layout") {
+            return;
+        }
+        let mut cx = gpui::HeadlessAppContext::new(std::sync::Arc::new(GeistWide(gpui::NoopTextSystem)));
+        let mut problems = Vec::new();
+        // The smallest window (620 x 460), a short and a narrow one, either side of the regular layout, the default and a large one.
+        for (w, h) in [(620.0, 460.0), (842.0, 460.0), (620.0, 684.0), (839.0, 679.0), (840.0, 680.0), (842.0, 684.0), (1600.0, 950.0)] {
+            let lay = layout(w, h);
+            let (s, compact) = (lay.scale, lay.mode == Mode::Compact);
+            let window = cx.open_window(size(px(w), px(h)), |window, cx| cx.new(|cx| sign_in_view(window, cx, State::Waiting, false, None))).unwrap();
+            // Every bordered box: (corner, left, top, right, bottom).
+            let boxes = cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    let scale = window.scale_factor();
+                    let mut boxes: Vec<[f32; 5]> = Vec::new();
+                    for q in window.painted_quads() {
+                        let (x, y) = (q.bounds.origin.x.0 / scale, q.bounds.origin.y.0 / scale);
+                        let found = [q.corner_radii.top_left.0 / scale, x, y, x + q.bounds.size.width.0 / scale, y + q.bounds.size.height.0 / scale];
+                        if q.border_widths.top.0 > 0.0 && !boxes.iter().any(|b| b.iter().zip(&found).all(|(a, b)| (a - b).abs() < 0.6)) {
+                            boxes.push(found);
+                        }
+                    }
+                    boxes
+                })
+                .unwrap();
+            let near = |a: f32, b: f32| (a - b).abs() < 0.6;
+            let mut buttons: Vec<[f32; 5]> = boxes.iter().filter(|b| near(b[0], 10.0 * s) && near(b[4] - b[2], 34.0 * s) && b[3] - b[1] > 35.0 * s).copied().collect();
+            buttons.sort_by(|a, b| (a[2], a[1]).partial_cmp(&(b[2], b[1])).unwrap());
+            let status = boxes.iter().find(|b| near(b[0], 12.0) && b[3] - b[1] > 200.0).copied().expect("the status");
+            let hero = boxes.iter().find(|b| b[0] > 21.0 && b[1] < status[1] && b[2] < status[2] && b[4] > status[4]).copied().expect("the hero card");
+            let (pad, line) = if compact { (24.0, 32.0) } else { (30.0, 38.0 * s) };
+            let title = [0.0, hero[1], hero[2] + 1.0 + pad * s, hero[3], hero[2] + 1.0 + pad * s + line];
+            let numbers = format!("{w}x{h}: hero {:.1}..{:.1}, title {:.1}..{:.1}, status {:.1}..{:.1}, buttons {:?}", hero[2], hero[4], title[2], title[4], status[2], status[4], buttons.iter().map(|b| format!("x {:.0}..{:.0} y {:.1}..{:.1}", b[1], b[3], b[2], b[4])).collect::<Vec<_>>());
+            println!("{numbers}");
+            let mut wrong = Vec::new();
+            if buttons.len() != 4 {
+                wrong.push("not 4 buttons (Copy link, Open again, Cancel, Skip)");
+            }
+            let parts: Vec<[f32; 5]> = [title, status].into_iter().chain(buttons).collect();
+            if parts.iter().any(|p| p[1] < 0.0 || p[2] < 0.0 || p[3] > w || p[4] > h - 36.0) {
+                wrong.push("a part is outside the window or under the footer");
+            }
+            if parts.iter().any(|p| p[4] > hero[4] || p[3] > hero[3]) {
+                wrong.push("a part sticks out of the card");
+            }
+            if parts.iter().enumerate().any(|(i, a)| parts[..i].iter().any(|b| a[1] < b[3] && b[1] < a[3] && a[2] < b[4] && b[2] < a[4])) {
+                wrong.push("two parts overlap");
+            }
+            if !wrong.is_empty() {
+                problems.push(format!("{}: {numbers}", wrong.join(", ")));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
     #[test]

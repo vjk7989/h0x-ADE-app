@@ -6,7 +6,7 @@ import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
 import { VoicePage, voiceModes } from "./voice.js";
-import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
+import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSignInLink, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -1789,6 +1789,7 @@ export default class Settings extends View {
   }
 
   signIn(cx) {
+    this.linkCopied = false;
     this.accountDo(() => accountSignIn(), cx, "signingIn");
   }
 
@@ -1835,13 +1836,18 @@ export default class Settings extends View {
       "chevrons-up-down");
   }
 
-  // What to do while the browser sign-in is open, and Cancel.
+  // What to do while the browser sign-in is open, Cancel, and the link for a page that did not open.
   waitingLine(t) {
-    return h_flex().gap(12).items_center()
+    return v_flex().gap(8)
+      .child(h_flex().gap(12).items_center()
+        .child(h_flex().gap(8).items_center()
+          .child(svg(I("refresh-cw")).size(16).text_color(t.accent))
+          .child(div().text_size(13).font_medium().text_color(t.foreground).child("Finish signing in using your browser")))
+        .child(this.button(t, "st-prof-cancel", "Cancel", (_e, cx) => { accountCancelSignIn(); cx.notify(); })))
+      .child(div().text_size(12.5).line_height("18px").text_color(t.muted).child("If the page did not open, use this link."))
       .child(h_flex().gap(8).items_center()
-        .child(svg(I("refresh-cw")).size(16).text_color(t.accent))
-        .child(div().text_size(13).font_medium().text_color(t.foreground).child("Finish signing in using your browser")))
-      .child(this.button(t, "st-prof-cancel", "Cancel", (_e, cx) => { accountCancelSignIn(); cx.notify(); }));
+        .child(this.button(t, "st-prof-copy-link", this.linkCopied ? "Copied" : "Copy link", (_e, cx) => { if (accountSignInLink(false)) this.linkCopied = true; cx.notify(); }))
+        .child(this.button(t, "st-prof-open-again", "Open again", () => { accountSignInLink(true); })));
   }
 
   // The Switch menu, open under the page header.

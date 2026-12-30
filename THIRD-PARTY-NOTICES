@@ -2,15 +2,15 @@ Hyper-0x third-party notices
 =========================
 Regenerate with just notices. See licenses/README.md.
 
-Input-SHA256: b369bb89b341a0aa44f10cfa36961c85a73df3d19db1ad41d5d7aaa2d07e9c88 Cargo.lock
-Input-SHA256: 7b0d0373010360375bfa34550b64b8490c21cec4420398afe0e3719b040fa12b Cargo.toml
+Input-SHA256: 5e5cda680eb27bdefd996c00b71ef5f1c9c4e423ee07b42f79a082a1948fc1e3 Cargo.lock
+Input-SHA256: 505823eda2d52e2d63cb79fe7a7ddd9a32159b3899b782db30136a781b4676e1 Cargo.toml
 Input-SHA256: c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 LICENSE
 Input-SHA256: e58cb0de2dde300bcda769ca993fde2737f42c0274082f038621ab22975a49e2 about.toml
 Input-SHA256: 84a7a98c82140fb12c37fe42b93805baa16024cb3e5acc599b7ffe612c55d847 assets/fonts/LICENSE-SymbolsNerdFont.txt
 Input-SHA256: 30f0c136e3c88e422d0791acd97238870f9054a9729bc34cf2ff0d4ed8cac4ad assets/fonts/OFL-JetBrainsMono.txt
 Input-SHA256: e5e56b793839774266243b8dd89c618f2962f098a2076757a5f2839c27eaaabd assets/fonts/OFL.txt
 Input-SHA256: 9ccb6b1a96db08162bbeea238747fcf1e6d08537260f92529ae2eebe74d0f1b3 crates/ghostty-sys/Cargo.toml
-Input-SHA256: 7c9859c26bfa5ade67c721fd8841fe4256eac44847f8a8881de51679e14a6701 crates/ghostty-sys/build.rs
+Input-SHA256: 6a69b8fb16b59e6b6bfb81e1d8c490b8f0116427b1cfecebc2219a04a0b7d5e2 crates/ghostty-sys/build.rs
 Input-SHA256: e51058064ec7b3f20089da0d9372712a83370c8affd416d4098a9b1fb1973218 crates/voice/Cargo.toml
 Input-SHA256: add9d7531d1b21646317a8958e38fc727506fa39d24bdecb44154d943c82753a defaults/icons/LICENSE-LobeHub.txt
 Input-SHA256: b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57 defaults/icons/LICENSE-Lucide.txt
@@ -31,7 +31,7 @@ Input-SHA256: 5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177 l
 Input-SHA256: 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d licenses/ggml.txt
 Input-SHA256: d25e82e26acd42ca3ccc9993622631163425b869b9e16284226d534cff6470f2 licenses/highway-BSD3.txt
 Input-SHA256: 43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1 licenses/highway.txt
-Input-SHA256: 4799191e7ac7623068887fcef1f077381a775c65c2de6ce4faf65cc13b5c96aa licenses/inventory.json
+Input-SHA256: 4ca27664751b0bf877db7096255fbf8de55f1503c60bd09c3a3d36495faf55c7 licenses/inventory.json
 Input-SHA256: 7a5e15a60e6fbbf30c2e376d904dcda5e02fffe6473ecb465819393f3a547a0f licenses/llamafile.txt
 Input-SHA256: 6f20fa7672b00e2e975c291df737cf227addf3ad32e36fef3fe0f416e4664d3d licenses/miniz.txt
 Input-SHA256: f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af licenses/musl.txt
@@ -79,8 +79,6 @@ Input-SHA256: b5f726d2bd6269550f37f6c87697958ed7f43d18c104350211a7b3a6cedcf5d7 v
 Input-SHA256: f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a vendor/taffy/LICENSE
 Input-SHA256: 93059b01326498fe3a5636f9abbd01ff7e72c08fa394889182c7222b40ed1e28 vendor/tinyasr/Cargo.toml
 Input-SHA256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 vendor/tinyasr/LICENSE
-Input-SHA256: 86d134315b3bc354382445d340fc7587f84367f7ea862c967f8b61c3c0e56358 vendor/zbus/Cargo.toml
-Input-SHA256: 260e4ff3fc493695880c90774283eb1e3d018f898fabe655bbd52dd2cbd2fcad vendor/zbus/LICENSE
 
 Cargo dependencies
 ==================
@@ -503,7 +501,7 @@ Apache License 2.0 (Apache-2.0)
 
 ----------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
-  h0x-ade 0.1.54
+  h0x-ade 0.1.55
   tinyasr 0.1.0 — https://github.com/dkaraush/tinyasr
   as-raw-xcb-connection 1.0.1 — https://github.com/psychon/as-raw-xcb-connection
   clang-sys 1.9.1 — https://github.com/KyleMayes/clang-sys
@@ -2748,7 +2746,7 @@ Apache License 2.0 (Apache-2.0)
 
 ----------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
-  h0x-ade 0.1.54
+  h0x-ade 0.1.55
 
                                  Apache License
                            Version 2.0, January 2004
@@ -2954,7 +2952,7 @@ Apache License 2.0 (Apache-2.0)
 
 ----------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
-  h0x-ade 0.1.54
+  h0x-ade 0.1.55
   audioadapter-buffers 5.2.0 — https://github.com/HEnquist/audioadapter-buffers-rs
   audioadapter-sample 5.2.0 — https://github.com/HEnquist/audioadapter-sample-rs
   audioadapter 5.0.0 — https://github.com/HEnquist/audioadapter-rs
@@ -11526,12 +11524,12 @@ limitations under the License.
 
 ----------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
-  h0x-ade 0.1.54
-  h0x-ade 0.1.54
-  h0x-ade 0.1.54
-  h0x-ade 0.1.54
-  h0x-ade 0.1.54
-  h0x-ade 0.1.54
+  h0x-ade 0.1.55
+  h0x-ade 0.1.55
+  h0x-ade 0.1.55
+  h0x-ade 0.1.55
+  h0x-ade 0.1.55
+  h0x-ade 0.1.55
   gpui-pre 0.3.8 — https://github.com/zed-industries/zed
   gpui-pre-apple 0.3.8 — https://github.com/zed-industries/zed
   gpui-pre-linux 0.3.8 — https://github.com/zed-industries/zed
@@ -11781,8 +11779,8 @@ Apache License
 
 ----------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
-  h0x-ade 0.1.54
-  h0x-ade 0.1.54
+  h0x-ade 0.1.55
+  h0x-ade 0.1.55
   gpui-base 0.7.1 — https://github.com/longbridge/gpui-kit
 
 Copyright 2024 - 2026 Longbridge <https://longbridge.com>
@@ -14985,11 +14983,11 @@ THE SOFTWARE.
 
 ----------------------------------------------------------------------
 MIT License (MIT)
-  zbus 5.19.0 — https://github.com/z-galaxy/zbus/
-  zbus_macros 5.19.0 — https://github.com/z-galaxy/zbus/
+  zbus 5.19.2 — https://github.com/z-galaxy/zbus/
+  zbus_macros 5.19.2 — https://github.com/z-galaxy/zbus/
   zbus_names 4.3.4 — https://github.com/z-galaxy/zbus/
   zbus_xml 5.2.1 — https://github.com/z-galaxy/zbus/
-  zvariant 5.15.0 — https://github.com/z-galaxy/zbus/
+  zvariant 5.15.2 — https://github.com/z-galaxy/zbus/
   zvariant_derive 5.15.0 — https://github.com/z-galaxy/zbus/
 
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
@@ -16204,7 +16202,7 @@ MIT License (MIT)
   zbus-lockstep-macros 0.5.2 — https://github.com/luukvanderduim/zbus-lockstep
   zbus-lockstep 0.5.2 — https://github.com/luukvanderduim/zbus-lockstep
   zmij 1.0.23 — https://github.com/dtolnay/zmij
-  zvariant_utils 4.2.0 — https://github.com/z-galaxy/zbus/
+  zvariant_utils 4.2.1 — https://github.com/z-galaxy/zbus/
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -18575,38 +18573,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-
-----------------------------------------------------------------------
-zbus
-https://github.com/z-galaxy/zbus/tree/zbus-5.19.0
-
---- vendor/zbus/LICENSE ---
-Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 
 ----------------------------------------------------------------------
