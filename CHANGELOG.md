@@ -17,7 +17,7 @@ Sessions side by side: what an agent starts opens beside it. More speech models,
 
 ### Changed
 
-- The voice typing bar has a settings gear at its right end, always in sight, in place of the "Change shortcut" button that showed only under the pointer.
+- The voice typing bar has a settings gear at its right end, always in sight, in place of the "Change shortcut" button that showed only under the pointer. Settings > 0x Modes has the same gear beside the voice typing switch.
 - Mods can no longer import `crypto`. The mods' FPS overlay (`gpui-fps`) and six rare image formats (EXR, DDS, QOI, farbfeld, HDR, TGA) are gone too, so the app uses fewer third-party libraries.
 - The first screen and the welcome window have clear, solid cards and stronger text, and the first screen is dark in dark mode. A thin line of pixels follows the pointer; it is off when the system asks for less motion.
 - Crash and failure reports are sent in the form PostHog's error tracking reads, so the same error is counted together. They carry the same content as before, and their error text now also loses e-mail addresses, the private parts of links, and your user name.

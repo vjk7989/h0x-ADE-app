@@ -1229,6 +1229,9 @@ fn settings_0x_modes_and_voice_link_to_each_other(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let (trees, calls) = Page::settings("modes").press(cx, &staged, &["st-voice-open"]);
+    let modes = trees.first().unwrap();
+    assert_eq!(modes.matches("workspace-chrome/settings.svg").count(), 1, "one gear, beside the switch: {modes}");
+    assert!(!modes.contains("Shortcut and models"), "{modes}");
     assert!(trees.last().unwrap().contains("\"st-s-voice\"") && !trees.last().unwrap().contains("0X MODES"), "{}", trees.last().unwrap());
     assert!(actions(&calls).is_empty());
     let (trees, calls) = Page::voice(json!([])).press(cx, &staged, &["st-voice-modes"]);

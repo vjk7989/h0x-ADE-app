@@ -1,0 +1,101 @@
+# Temporary: real pictures of Settings > 0x Modes. Never merged, publishes nothing.
+name: pictures-gear
+on: { push: { branches: [ci/pictures-gear] } }
+permissions: { contents: read }
+concurrency: { group: pictures-gear, cancel-in-progress: true }
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  # h0x-wt's own toolchain (core's h0x-wt/rust-toolchain.toml).
+  WT_RUST_TOOLCHAIN: 1.96.1
+  ZIG_VERSION: 0.17.0
+  ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_INCREMENTAL: "0"
+  CC_x86_64_unknown_linux_musl: musl-gcc
+
+jobs:
+  pictures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      # The last one installed is the default: the app's and the core's.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-musl
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      # main's caches, restored only.
+      - name: Restore build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ci-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-pictures
+          restore-keys: ci-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
+      - name: Restore Zig packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-pkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ hashFiles('vendor/ghostty/**/build.zig.zon') }}
+      - name: Fetch Zig packages
+        timeout-minutes: 20
+        run: |
+          scripts/zig-fetch vendor/ghostty
+      - name: Build and screen dependencies
+        timeout-minutes: 10
+        run: |
+          apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          sudo apt-get $apt update
+          sudo apt-get $apt install -y --no-install-recommends \
+            pkg-config clang libclang-dev musl-tools \
+            libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev \
+            xserver-xorg-core xserver-xorg-video-dummy openbox picom x11-xserver-utils xdotool imagemagick dbus \
+            tesseract-ocr tesseract-ocr-eng
+      - name: Keep unchanged sources fresh
+        run: scripts/ci-sources restore
+      - name: Build the app
+        timeout-minutes: 35
+        run: cargo build --locked --config 'profile.dev.package."*".opt-level=0' --bin h0x-ade
+      - name: Get the released core
+        run: |
+          mkdir -p "$RUNNER_TEMP/core"
+          curl -fsSL --retry 3 https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v0.1.32/h0x-core-linux-x86_64.tar.gz | tar xz -C "$RUNNER_TEMP/core"
+          find "$RUNNER_TEMP/core" -maxdepth 2
+      - name: Take the pictures
+        timeout-minutes: 20
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" -q install pillow
+          printf 'Section "Device"\n Identifier "d"\n Driver "dummy"\n VideoRam 256000\nEndSection\nSection "Monitor"\n Identifier "m"\n HorizSync 5-1000\n VertRefresh 5-200\n Modeline "1600x1000" 132.25 1600 1696 1864 2128 1000 1003 1009 1038\nEndSection\nSection "Screen"\n Identifier "s"\n Device "d"\n Monitor "m"\n DefaultDepth 24\n SubSection "Display"\n  Depth 24\n  Modes "1600x1000"\n  Virtual 1600 1000\n EndSubSection\nEndSection\n' > "$RUNNER_TEMP/x.conf"
+          sudo Xorg :9 -config "$RUNNER_TEMP/x.conf" -noreset -ac +extension Composite > "$RUNNER_TEMP/x.log" 2>&1 &
+          xpid=$!
+          sleep 4
+          export DISPLAY=:9
+          # No frames: xdotool's window position is off by a frame's size, and pointer positions are counted from it.
+          mkdir -p ~/.config/openbox
+          sed 's|<applications>|&<application class="*"><decor>no</decor></application>|' /etc/xdg/openbox/rc.xml > ~/.config/openbox/rc.xml
+          openbox & wm=$!
+          picom --backend xrender --no-fading-openclose & compositor=$!
+          sleep 2
+          xsetroot -solid '#30343c'
+          code=0
+          dbus-run-session "$RUNNER_TEMP/v/bin/python" scripts/pictures-gear.py target/debug/h0x-ade "$(find "$RUNNER_TEMP/core" -name h0x-core -type f | head -1)" || code=$?
+          kill "$compositor" "$wm" || true
+          sudo kill "$xpid" || true
+          exit "$code"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: pictures-gear, path: out, retention-days: 3 }
