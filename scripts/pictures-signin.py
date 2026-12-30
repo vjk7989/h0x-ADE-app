@@ -179,10 +179,12 @@ def scene(mode):
         run.front()
         note(mode, "the window opened at", run.client()[2:])
         run.both("1-idle")
-        # Focus starts on Sign in: back one to the box, tick it, forward again.
-        press("shift", "tab")
+        # Focus starts on Sign in: back over the two links to the box, tick it, forward again.
+        for _ in range(3):
+            press("shift", "tab")
         press("space")
-        press("tab")
+        for _ in range(3):
+            press("tab")
         run.shot("1b-ticked")
         press("enter")
         time.sleep(8)
