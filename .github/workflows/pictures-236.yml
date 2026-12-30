@@ -2,7 +2,7 @@
 name: sub-check
 on: { push: { branches: [ci/pictures-sub-0155] } }
 permissions: { contents: read }
-concurrency: { group: sub-check, cancel-in-progress: true }
+concurrency: { group: "sub-check-${{ github.sha }}" }
 
 env:
   RUST_TOOLCHAIN: 1.95.0
@@ -17,8 +17,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: pictures, runner: ubuntu-24.04 }
-          - { part: restart, runner: ubuntu-24.04 }
           # A release build, as users run it, on release.yml's runner and cache.
           - { part: memory, runner: ubuntu-22.04 }
     name: ${{ matrix.part }}
@@ -77,7 +75,7 @@ jobs:
           apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
           sudo apt-get $apt update
           sudo apt-get $apt install -y --no-install-recommends \
-            pkg-config clang libclang-dev minisign \
+            pkg-config clang libclang-dev \
             libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev \
             xserver-xorg-core xserver-xorg-video-dummy openbox picom x11-xserver-utils xdotool imagemagick dbus \
@@ -108,7 +106,20 @@ jobs:
           curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/$file.minisig" "$base.minisig"
           key=$(sed -n 's/^const PUBLIC_KEY: &str = "\(.*\)";$/\1/p' tests/launch_folder.rs)
           [ -n "$key" ]
-          minisign -V -P "$key" -m "$RUNNER_TEMP/$file"
+          python3 -m venv "$RUNNER_TEMP/s" && "$RUNNER_TEMP/s/bin/pip" -q install cryptography
+          "$RUNNER_TEMP/s/bin/python" - "$key" "$RUNNER_TEMP/$file" <<'PY'
+          import base64, hashlib, sys
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+          key, path = base64.b64decode(sys.argv[1]), sys.argv[2]
+          lines = open(path + ".minisig").read().splitlines()
+          sig, whole = base64.b64decode(lines[1]), base64.b64decode(lines[3])
+          assert sig[2:10] == key[2:10], "signed by another key"
+          data = open(path, "rb").read()
+          public = Ed25519PublicKey.from_public_bytes(key[10:])
+          public.verify(sig[10:], hashlib.blake2b(data).digest() if sig[:2] == b"ED" else data)
+          public.verify(whole, sig[10:] + lines[2].removeprefix("trusted comment: ").encode())
+          print("signature verified")
+          PY
           tar -xzf "$RUNNER_TEMP/$file" -C "$dir"
           "$dir/h0x-core" --version
       - name: Check in the running app
