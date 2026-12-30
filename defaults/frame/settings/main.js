@@ -2002,7 +2002,7 @@ export default class Settings extends View {
           .on_click((_e, cx) => { this.analyticsAbout = !this.analyticsAbout; cx.notify(); })
           .child(svg(I("info")).size(12).text_color(this.analyticsAbout ? t.accent : t.dim)))
         .child(this.toggle(t, "st-analytics", on, (_e, cx) => this.change((p) => { if (on) p.share_analytics = false; else delete p.share_analytics; }, cx), true)))
-      .child(para("Usage, agent and prompt data with secrets removed, plus failure reports. Tap i for details."))
+      .child(para("Usage, agent and prompt data with secrets removed. Failure reports are always sent. Tap i for details."))
       .when(Boolean(this.analyticsAbout), (el) => el.child(v_flex().w_full().gap(8).p(12).rounded(6).border_1().border_color(t.border).bg(t.background)
         .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("How Hyper-0x handles your data (beta)"))
         .child(para("During the beta, Hyper-0x sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email."))

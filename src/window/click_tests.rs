@@ -690,3 +690,48 @@ fn titlebar_press(cx: &mut TestAppContext) {
         cx.simulate_mouse_up(at, MouseButton::Left, none());
     }
 }
+
+#[test]
+fn the_feedback_window_is_never_larger_than_the_app_and_cancel_closes_it() {
+    in_own_process("feedback_size");
+}
+
+/// The feedback window (window.rs app.feedback, render_overlays): 680 x 650 where that fits, else
+/// as large as the app's window, with Cancel in it.
+#[gpui::test]
+fn feedback_size(cx: &mut TestAppContext) {
+    if !running_alone("feedback_size") {
+        return;
+    }
+    let (view, cx) = open(cx, plain());
+    let z = zoom();
+    let near = |a: Pixels, b: f32| (f32::from(a) - b).abs() < 1.5;
+    for (w, h) in [(1000.0, 700.0), (680.0, 650.0), (800.0, 500.0), (480.0, 320.0)] {
+        cx.simulate_resize(size(px(w), px(h)));
+        frame(cx);
+        view.update_in(cx, |this, window, cx| this.run("app.feedback", json!({}), window, cx));
+        for _ in 0..3 {
+            frame(cx);
+        }
+        let ids = overlay_ids(&view, cx);
+        assert_eq!(ids.len(), 1, "{w}x{h}: {ids:?}");
+        let b = bounds_of(&view, cx, &format!("overlay:{}", ids[0]));
+        assert!(near(b.size.width, w.min(680.0 * z)) && near(b.size.height, h.min(650.0 * z)), "{w}x{h}: {b:?}");
+        assert!(b.left() >= px(-0.5) && b.top() >= px(-0.5) && b.right() <= px(w + 0.5) && b.bottom() <= px(h + 0.5), "{w}x{h}: {b:?}");
+        // Bottom right, inside the 1 px border: Open issue, and Cancel 10 to its left.
+        let shown = quads(cx);
+        let button = |right: f32| {
+            let bottom = f32::from(b.bottom()) - 1.0 - 16.0 * z;
+            shown
+                .iter()
+                .map(|(b, _)| *b)
+                .find(|q| near(q.right(), right) && near(q.bottom(), bottom) && q.size.width < px(200.0 * z))
+                .unwrap_or_else(|| panic!("{w}x{h}: no button ends at {right}, {bottom} in {b:?}: {shown:?}"))
+        };
+        let send = button(f32::from(b.right()) - 1.0 - 24.0 * z);
+        // Only Cancel is pressed: Open issue would open the browser.
+        click(cx, button(f32::from(send.left()) - 10.0 * z).center());
+        frame(cx);
+        assert!(overlay_ids(&view, cx).is_empty(), "{w}x{h}: Cancel closes it");
+    }
+}
