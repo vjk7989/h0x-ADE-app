@@ -4273,7 +4273,7 @@ impl AppWindow {
                     return self.fail("from must be person or agent");
                 }
                 // A window, not a dialog: the app stays usable behind it (copy an error, paste it in).
-                let spec = json!({ "mod": "frame-feedback", "kind": "window", "key": "feedback", "width": 680,
+                let spec = json!({ "mod": "frame-feedback", "kind": "window", "key": "feedback", "width": 680, "height": 650,
                     "props": { "message": Self::owned(a, "message").unwrap_or_default(), "from": from, "layout": self.layout_name } });
                 self.open_overlay(mods::new_overlay_id(), spec, window, cx);
                 return;
@@ -5558,6 +5558,8 @@ impl AppWindow {
                 .when(o.layout.is_none() && o.kind.modal_keys(), |d| d.key_context("Overlay"))
                 .when(sized(o.size.width), |d| d.w(w))
                 .when(sized(o.size.height), |d| if o.fit { d.max_h(h) } else { d.h(h) })
+                // A window is never larger than the app's own.
+                .when(o.kind == OverlayKind::Window, |d| d.max_w(viewport.width).max_h(viewport.height))
                 .when(!o.bare, |d| d.bg(c("popover")).border_1().border_color(c("border")).rounded(settings::z(8.0)).shadow_lg())
                 .overflow_hidden()
                 .when(o.kind == OverlayKind::Toast && !fit_toast, |d| d.flex_none())
@@ -5763,10 +5765,11 @@ impl AppWindow {
         }
     }
 
-    /// The app and core versions downloaded and waiting for a restart.
+    /// The app version downloaded and waiting for a restart, and the core version waiting for a click:
+    /// with automatic updates on it goes in by itself (update.rs `apply_when_idle`), so it is only named once that failed.
     fn update_versions() -> (Option<String>, Option<String>) {
         let core = crate::update::core();
-        (crate::update::ready(), core.ready.filter(|_| !core.updating && core.managed.is_none()))
+        (crate::update::ready(), core.ready.filter(|_| !core.updating && core.managed.is_none() && (core.error.is_some() || !crate::update::automatic())))
     }
 
     fn render_update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

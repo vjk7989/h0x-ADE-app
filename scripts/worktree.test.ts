@@ -282,7 +282,7 @@ function dialog(action: string, { folder, answer, platform = "linux", on = null,
   };
   worktree.init({}, cx);
   const press = async (key: string, modifiers: Record<string, boolean> = {}) => { worktree.key({ key, modifiers }, cx); await pending; };
-  return { worktree, calls, events, closedOverlays, cx, ready: () => pending, press, text: () => textOf(worktree.render({}).node) };
+  return { worktree, snapshot, calls, events, closedOverlays, cx, ready: () => pending, press, text: () => textOf(worktree.render({}).node) };
 }
 
 const answers = (list: unknown, other: (args: string[]) => unknown = () => json({})) => (args: string[]) => args[1] === "list" ? list : other(args);
@@ -443,6 +443,53 @@ test("a merge conflict shows the files and leaves the space and dialog as they w
   expect(d.text()).toContain("Nothing was changed");
 });
 
+// The core merges first and removes the folder after: a failed removal leaves the merge in.
+const still = "Merged into main, but the worktree folder is still there: ";
+const inUse = `${still}a session is still running in it. End it, then press Enter again.`;
+const busy = "could not remove the worktree: folder in use";
+const winPath = "C:/Users/me/wt/topic";
+const list = (path: string, integrated: string | null) => json(listing(wt(path, "topic", { ahead: 1, integrated })));
+const lists = ["core list", "core merge", "core list"];
+// `pane`: a terminal's folder, in the merged worktree's own space ("mine") or in one on another machine ("other").
+for (const { name, on = null, path = "/wt/topic", pane, refusal = refuse("failed", busy), after = list(path, "ancestor"), said, events = lists, closes = true } of [
+  { name: "with a session in its folder", pane: ["mine", "/wt/topic"], said: inUse },
+  { name: "with a session in a folder below it", pane: ["mine", "/wt/topic/src"], said: inUse },
+  { name: "with a session in it on Windows", path: winPath, pane: ["mine", "C:\\Users\\me\\wt\\topic\\src"], said: inUse },
+  { name: "with a session in it on a machine", on: "box", pane: ["mine", "/wt/topic"], said: inUse },
+  { name: "with no session", said: still + busy },
+  { name: "with a session in a sibling of the same prefix", pane: ["mine", "/wt/topic2"], said: still + busy, closes: false },
+  { name: "with a session in the sibling on Windows", path: winPath, pane: ["mine", "C:\\Users\\me\\wt\\topic2"], said: still + busy, closes: false },
+  { name: "here, with a session at the same path on a machine", pane: ["other", "/wt/topic"], said: still + busy },
+  { name: "on a machine, with a session at the same path here", on: "box", pane: ["other", "/wt/topic"], said: still + busy },
+  { name: "after an unreadable reply", refusal: json(null), said: `${still}h0x-core answered something unreadable.` },
+  { name: "that is not in main", pane: ["mine", "/wt/topic"], after: list("/wt/topic", null), said: busy },
+  { name: "whose folder is gone from the list", pane: ["mine", "/wt/topic"], after: json(listing()), said: busy },
+  { name: "whose second list fails", pane: ["mine", "/wt/topic"], after: refuse("not_git", "not a git repository"), said: busy },
+  { name: "whose second list has no worktrees", pane: ["mine", "/wt/topic"], after: json({}), said: busy },
+  { name: "with a conflict", pane: ["mine", "/wt/topic"], refusal: refuse("conflict", "merge conflict in: a.rs"), said: "Can't merge: merge conflict in: a.rs. Nothing was changed.", events: lists.slice(0, 2) },
+  { name: "with the core unavailable", pane: ["mine", "/wt/topic"], refusal: refuse("unavailable", "no core"), said: "no core", events: lists.slice(0, 2) },
+] as { name: string; on?: string | null; path?: string; pane?: [string, string]; refusal?: any; after?: any; said: string; events?: string[]; closes?: boolean }[]) {
+  test(`a failed merge ${name} says what happened, and Enter tries again`, async () => {
+    const replies = [list(path, null), refusal, ...(events.length === 3 ? [after] : []), json({ target: "main", merged: true })];
+    const d = dialog("merge", { folder: path, on, answer: () => replies.shift() });
+    await d.ready();
+    d.snapshot(
+      [{ id: "target", folder: path, machine: on, tabs: [{ id: "mine" }] }, { id: "elsewhere", folder: path, machine: on ? null : "box", tabs: [{ id: "other" }] }],
+      pane ? [{ tab: pane[0], cwd: pane[1] }, { tab: "mine", cwd: null }] : [],
+    );
+    await d.press("enter");
+    expect(d.worktree.error).toBe(said);
+    expect(d.text()).toContain(said);
+    expect(d.events).toEqual(events);
+    if (events.length === 3) expect(d.calls[2]).toEqual(["worktree", "list", "--json", ...(on ? ["--on", on] : []), "--", "/repos/main"]);
+    expect(d.closedOverlays).toEqual([]);
+    await d.press("enter");
+    expect(d.worktree.error).toBe("");
+    expect(d.events).toEqual([...events, "core merge", ...(closes ? ["space.close target"] : [])]);
+    expect(d.closedOverlays).toEqual(["dialog"]);
+  });
+}
+
 test("a dirty worktree is not merged", async () => {
   const d = dialog("merge", { folder: "/wt/topic", answer: answers(json(listing(wt("/wt/topic", "topic", { dirty: true })))) });
   await d.ready();
@@ -523,7 +570,7 @@ test("an unreadable reply to merge, create or remove leaves everything as it was
     await m.ready();
     await m.press("enter");
     expect(m.worktree.error).toBe("h0x-core answered something unreadable.");
-    expect(m.events).toEqual(["core list", "core merge"]);
+    expect(m.events).toEqual(["core list", "core merge", "core list"]);
     expect(m.closedOverlays).toEqual([]);
     const r = dialog("remove", { folder: "/wt/topic", answer: answers(topic(), () => ok(stdout)) });
     await r.ready();
@@ -635,7 +682,7 @@ test("dirty from the core on merge (it changed since the list) changes nothing",
   await d.ready();
   await d.press("enter");
   expect(d.worktree.error).toBe("/wt/topic has uncommitted changes");
-  expect(d.events).toEqual(["core list", "core merge"]);
+  expect(d.events).toEqual(["core list", "core merge", "core list"]);
   expect(d.closedOverlays).toEqual([]);
 });
 

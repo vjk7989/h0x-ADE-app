@@ -411,11 +411,11 @@ fn set_app_error(result: &Result<Option<String>, String>) {
     set_app_error_kind("download", result);
 }
 
-/// For window tests: an app update waiting for a restart (`ready`) and the core's last update error.
+/// For window tests: an app update waiting for a restart (`ready`) and what is known of the core.
 #[cfg(test)]
-pub(crate) fn set_for_test(ready: Option<String>, core_error: Option<String>) {
+pub(crate) fn set_for_test(ready: Option<String>, core: CoreInfo) {
     *READY.lock().unwrap() = ready;
-    CORE.lock().unwrap().error = core_error;
+    *CORE.lock().unwrap() = core;
 }
 
 /// The core the app runs, from its `server.status`, and a newer release waiting.
@@ -442,6 +442,11 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 /// "Check for updates automatically" (settings.json `check_updates`): when off,
 /// only "Check now" looks.
 static AUTO: AtomicBool = AtomicBool::new(true);
+
+/// Whether updates are looked for, and the core's put in, without being asked.
+pub fn automatic() -> bool {
+    AUTO.load(Ordering::Relaxed)
+}
 
 /// On a first run the schedule waits until the welcome screen is dismissed, so
 /// no check goes out before the person has seen the update setting. "Check now"

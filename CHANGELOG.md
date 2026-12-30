@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.1.56] - 2026-12-31
+
+Clearer messages, small windows, and no question about the core after an install. Bundles h0x-core 0.1.34.
+
+### Fixed
+
+- Merging a worktree while a session still runs in it now says that the merge is done, that its folder is still there and why. Before, it only said that the folder could not be removed.
+- Send feedback fits in a small window: Cancel and Open issue stay in sight and the text between scrolls. No window inside the app opens larger than the app itself.
+- A fresh install no longer says that a newer h0x-core is ready: with automatic updates on it goes in by itself, without a question.
+- Settings > Info says the same thing in both places: the switch is for usage data, failure reports are always sent.
+
 ## [0.1.55] - 2026-12-30
 
 Sessions side by side: what an agent starts opens beside it. More speech models, and a clean uninstall. Bundles h0x-core 0.1.33.

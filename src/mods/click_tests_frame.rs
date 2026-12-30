@@ -775,6 +775,94 @@ fn feedback_body_keeps_its_presses_from_the_window_and_does_nothing_else(cx: &mu
     assert!(p.effects("sendFeedback").is_empty());
 }
 
+// At the size the app opens it at and in two smaller windows: the title and the buttons stay, only the middle scrolls.
+#[gpui::test]
+fn feedback_keeps_its_title_and_buttons_in_view_at_every_window_size(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point, px};
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), "import Real from './frame/feedback/main.js'; export default class Scenario extends Real {}").unwrap();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    // Each send is refused, so the form stays and can be sent again.
+    let host = feedback_host(vec![json!("Could not open your browser."); 3], vec![]);
+    gpui_shell::policy::set_default(
+        Policy::new()
+            .with_storage_path(staged.0.join("live-feedback.json"))
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(host(module(values_with(props()), calls.clone()), &calls))
+            .unwrap(),
+    );
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Behind(runtime.try_load(&staged.0, window, cx).unwrap(), Rc::default()));
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let draw = |visual: &mut VisualTestContext| {
+        files_wait(visual, 50);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    // The fields and buttons (all have corners of 7) as left, top, right, bottom.
+    let boxes = |visual: &mut VisualTestContext| -> Vec<[f32; 4]> {
+        draw(visual);
+        visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads().into_iter().filter(|q| (q.corner_radii.top_left.0 / scale - 7.).abs() < 0.5);
+            quads
+                .map(|q| {
+                    let (x, y) = (q.bounds.origin.x.0 / scale, q.bounds.origin.y.0 / scale);
+                    [x, y, x + q.bounds.size.width.0 / scale, y + q.bounds.size.height.0 / scale]
+                })
+                .collect()
+        })
+    };
+    // The box that ends at (right, bottom): a button, narrower than any field.
+    let button = |boxes: &[[f32; 4]], right: f32, bottom: f32| {
+        boxes
+            .iter()
+            .copied()
+            .find(|b| (b[2] - right).abs() < 1. && (b[3] - bottom).abs() < 1. && b[2] - b[0] < 200.)
+            .unwrap_or_else(|| panic!("no button ends at {right}, {bottom}: {boxes:?}"))
+    };
+    let press = |visual: &mut VisualTestContext, b: [f32; 4]| {
+        let at = point(px((b[0] + b[2]) / 2.), px((b[1] + b[3]) / 2.));
+        visual.simulate_mouse_move(at, None, Modifiers::default());
+        visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        draw(visual);
+    };
+    let count = |name: &str| calls.borrow().effects.iter().filter(|(n, _)| n == name).count();
+    for (i, (w, h)) in [(680., 650.), (800., 500.), (480., 320.)].into_iter().enumerate() {
+        visual.simulate_resize(gpui::size(px(w), px(h)));
+        draw(visual);
+        // In the bottom right corner: 24 from the right, 16 from the bottom, 10 apart.
+        let shown = boxes(visual);
+        let send = button(&shown, w - 24., h - 16.);
+        let cancel = button(&shown, send[0] - 10., h - 16.);
+        assert!(cancel[0] > 0. && send[1] > 0., "{w}x{h}: {cancel:?} {send:?}");
+        press(visual, send);
+        assert_eq!(count("sendFeedback"), i + 1, "{w}x{h}: Open issue");
+        press(visual, cancel);
+        assert_eq!(count("closeOverlay"), i + 1, "{w}x{h}: Cancel");
+        // The message box is the first field: the title and a label are above it.
+        let field = |boxes: &[[f32; 4]]| boxes.iter().filter(|b| b[2] - b[0] > w / 2.).map(|b| b[1]).fold(f32::MAX, f32::min);
+        let top = field(&boxes(visual));
+        assert!(top > 60. && top < h, "{w}x{h}: the message box starts at {top}");
+        if h < 400. {
+            visual.simulate_event(gpui::ScrollWheelEvent {
+                position: point(px(100.), px(top - 15.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                ..Default::default()
+            });
+            let scrolled = boxes(visual);
+            assert!((top - field(&scrolled) - 40.).abs() < 1., "scrolled from {top} to {}", field(&scrolled));
+            assert_eq!(button(&scrolled, w - 24., h - 16.), send, "the buttons do not scroll");
+        }
+    }
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+}
+
 // ---------------------------------------------------------------- consent
 
 #[gpui::test]

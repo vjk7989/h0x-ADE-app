@@ -206,7 +206,19 @@ export default class Worktree extends View {
     const c = this.merging;
     if (c.dirty) return "It has uncommitted changes. Commit or stash them first.";
     const r = await ask(this.on, "merge", this.squash ? [] : ["--no-squash"], [c.path]);
-    if (r.error) return fail(r.error, this.on);
+    if (r.error) {
+      const why = fail(r.error, this.on);
+      if (["conflict", "usage", "missing_tool", "unavailable"].includes(r.error.kind)) return why;
+      // The core merges, then removes the folder: the removal can fail with the merge already in.
+      const listing = await ask(this.on, "list", [], [this.repo.main]);
+      if (!listing.worktrees?.some((w) => w.path === c.path && w.integrated)) return why;
+      const tabs = new Set(spaces().filter((s) => (s.machine ?? null) === (this.on ?? null)).flatMap((s) => (s.tabs ?? []).map((t) => t.id)));
+      const inUse = panes().some((p) => {
+        const at = tabs.has(p.tab) && p.cwd?.replace(/\\/g, "/");
+        return at && (at === c.path || at.startsWith(c.path + "/"));
+      });
+      return `Merged into ${this.defaultBranch ?? "the default branch"}, but the worktree folder is still there: ${inUse ? "a session is still running in it. End it, then press Enter again." : why}`;
+    }
     const s = spaceOf(c.path, this.list, this.on, spaces(), panes());
     if (s?.id) run("space.close", { id: s.id, confirmed: true });
     return "";
