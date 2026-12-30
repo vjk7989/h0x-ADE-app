@@ -19,15 +19,18 @@ limit() {
 
 # translate_c takes this package from codeberg.org, which is often down. GitHub has the
 # same commit, and Zig finds packages by content hash, so with this copy in the cache it
-# never asks codeberg.org. curl, because Zig's own download can hang. If this fails, the
-# fetch below still tries the original address.
+# never asks codeberg.org. curl, because Zig's own download can hang. Packed again without
+# the top folder: Zig 0.17 keeps that folder in its cache and then rejects its own copy.
+# If this fails, the fetch below still tries the original address.
 arocc=d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fetch_arocc() {
   curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 40 --retry 3 --retry-all-errors \
     -o "$tmp/arocc.tar.gz" "https://github.com/Vexu/arocc/archive/$arocc.tar.gz" &&
-    limit 120 "${ZIG:-zig}" fetch "$tmp/arocc.tar.gz"
+    mkdir -p "$tmp/arocc" && tar -xzf "$tmp/arocc.tar.gz" -C "$tmp/arocc" --strip-components 1 &&
+    tar -czf "$tmp/flat.tar.gz" -C "$tmp/arocc" . &&
+    limit 120 "${ZIG:-zig}" fetch "$tmp/flat.tar.gz"
 }
 have_arocc=
 
