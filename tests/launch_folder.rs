@@ -5,7 +5,7 @@
 //! on Linux and macOS the launch exits at once while the window runs on in its own
 //! session, with no terminal (LF-QUIET, LF-DETACH).
 //!
-//! It runs the real app, so it needs a desktop and h0x-core: CI's `launch-e2e` job
+//! It runs the real app, so it needs a desktop and h0x-core: CI's `platform-tests` job
 //! sets `H0X_E2E=1` and `H0X_E2E_CORE_ARCHIVE` (the h0x-core release archive, its
 //! `.minisig` beside it). The archive is checked against the release key before
 //! anything in it runs. Run by hand only with an isolated machine in mind:
@@ -333,7 +333,7 @@ fn not_from_shell(env: &Isolated, dir: &Path) -> (Option<ExitStatus>, String) {
 }
 
 #[test]
-#[ignore = "runs the real app on a desktop with h0x-core: H0X_E2E=1 and H0X_E2E_CORE_ARCHIVE (CI's launch-e2e job)"]
+#[ignore = "runs the real app on a desktop with h0x-core: H0X_E2E=1 and H0X_E2E_CORE_ARCHIVE (CI's platform-tests job)"]
 fn a_shell_launch_opens_hyperox_in_its_folder() {
     #[cfg(windows)]
     if std::env::var_os(DETACHED).is_some() {
