@@ -43,6 +43,7 @@ Sessions side by side: what an agent starts opens beside it. More speech models,
 - The Install and How to use buttons in Settings have their normal width, and the Profile page fits a small window at large zoom.
 - Pointing at a web link now shows its address.
 - Being offline no longer counts as a failed update in failure reports, and the same update failure is sent at most once a day.
+- While the app waits for the browser sign-in you can copy the link, open it again or skip, the wait is now 15 minutes, and Settings > Profile says in plain words why a sign-in failed.
 
 ## [0.1.54] - 2026-12-29
 
