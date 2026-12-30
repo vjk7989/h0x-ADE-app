@@ -17,8 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: pictures, runner: ubuntu-24.04 }
-          - { part: restart, runner: ubuntu-24.04 }
+          # The memory job's runner and build, only the window compared with the screen.
+          - { part: screen, runner: ubuntu-22.04 }
     name: ${{ matrix.part }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -38,7 +38,7 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
       # main's caches, restored only.
       - name: Restore build cache
-        if: matrix.part != 'memory'
+        if: matrix.part != 'screen'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -49,7 +49,7 @@ jobs:
           key: ci-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-sub-check
           restore-keys: ci-v2-linux-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-
       - name: Restore release build cache
-        if: matrix.part == 'memory'
+        if: matrix.part == 'screen'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -85,7 +85,7 @@ jobs:
       - name: Build the app
         timeout-minutes: 45
         run: |
-          if [ "${{ matrix.part }}" = memory ]; then
+          if [ "${{ matrix.part }}" = screen ]; then
             cargo build --release --locked --bin h0x-ade
             echo "APP=target/release/h0x-ade" >> "$GITHUB_ENV"
           else

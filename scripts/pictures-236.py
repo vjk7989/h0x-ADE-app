@@ -221,6 +221,9 @@ class Run:
         subprocess.run(["import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", "+repage", str(path)], check=True, timeout=30)
         screen = Image.open(path).convert("RGB")
         differ = ImageStat.Stat(ImageChops.difference(screen, shot.crop((0, 0, *screen.size))).convert("L")).mean[0]
+        if differ >= 8:
+            screen.save(OUT / f"screen-at-origin-{self.name}.png")
+            shot.save(OUT / f"shot-at-origin-{self.name}.png")
         check(differ < 8, self.mode, f"window origin {left},{top} (screen against shot differs by {differ:.1f})")
 
     def move(self, x, y):
@@ -856,6 +859,9 @@ def narrow_windows(run):
 
 if PART == "restart":
     one("light", "restart", Run.restarts)
+elif PART == "screen":
+    for mode in ("light", "dark"):
+        one(mode, "screen-" + mode, lambda run: run.size(WIDE))
 elif PART == "memory":
     one("dark", "memory", Run.memory)
 else:
