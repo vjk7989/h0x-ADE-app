@@ -6,6 +6,7 @@
 use super::OverlayKind;
 use super::tests::{open_window, running_alone};
 use crate::layout::{Align, Edge};
+use crate::update::CoreInfo;
 use gpui::{Bounds, Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
 use serde_json::{Value, json};
 
@@ -286,7 +287,7 @@ fn core_update_error(cx: &mut TestAppContext) {
     }
     // Settings reads its files on std threads, which wake the window from outside the test scheduler.
     cx.executor().allow_parking();
-    crate::update::set_for_test(None, Some("disk full".into()));
+    crate::update::set_for_test(None, CoreInfo { error: Some("disk full".into()), ..Default::default() });
     let (view, cx) = open(cx, plain());
     let viewport = cx.update(|window, _| window.viewport_size());
     let z = zoom();
@@ -339,7 +340,7 @@ fn update_pill(cx: &mut TestAppContext) {
     }
     // Settings reads its files on std threads, which wake the window from outside the test scheduler.
     cx.executor().allow_parking();
-    crate::update::set_for_test(Some("9.9.9".into()), None);
+    crate::update::set_for_test(Some("9.9.9".into()), CoreInfo::default());
     let (view, cx) = open(cx, plain());
     view.update(cx, |this, cx| {
         this.update_versions = (Some("9.9.9".into()), None);
@@ -379,6 +380,67 @@ fn update_pill(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn a_waiting_core_is_announced_only_with_automatic_updates_off() {
+    in_own_process("core_update_pill");
+}
+
+/// The update pill (window.rs update_versions, through the real `poll`): with automatic updates on the core goes in
+/// by itself, so only an app update is announced; off, both are. A core being updated or owned by a package manager never is.
+#[gpui::test]
+fn core_update_pill(cx: &mut TestAppContext) {
+    if !running_alone("core_update_pill") {
+        return;
+    }
+    // Settings reads its files on std threads, which wake the window from outside the test scheduler.
+    cx.executor().allow_parking();
+    let (view, cx) = open(cx, plain());
+    let waiting = CoreInfo { ready: Some("8.8.8".into()), ..Default::default() };
+    let updating = CoreInfo { updating: true, ..waiting.clone() };
+    let managed = CoreInfo { managed: Some("homebrew".into()), ..waiting.clone() };
+    let failed = CoreInfo { error: Some("disk full".into()), ..waiting.clone() };
+    let app = Some("9.9.9");
+    let app_only = Some("Hyper-0x ADE 9.9.9 is ready");
+    let core_only = Some("h0x-core 8.8.8 is ready");
+    let both = Some("Hyper-0x ADE 9.9.9 and h0x-core 8.8.8 are ready");
+    // In this order, in one window: the setting is turned on and off while the same core waits.
+    for (step, (auto, app, core, label)) in [
+        (true, None, &waiting, None),
+        (false, None, &waiting, core_only),
+        (true, None, &waiting, None),
+        (false, None, &waiting, core_only),
+        (false, app, &waiting, both),
+        (true, app, &waiting, app_only),
+        (false, None, &updating, None),
+        (false, app, &updating, app_only),
+        (true, app, &updating, app_only),
+        (true, None, &updating, None),
+        (false, app, &managed, app_only),
+        (false, None, &managed, None),
+        (true, app, &managed, app_only),
+        (true, None, &managed, None),
+        // A failed one is not tried again by itself: named, whatever the setting.
+        (true, None, &failed, core_only),
+        (true, app, &failed, both),
+        (false, None, &failed, core_only),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = format!("step {step}: automatic {auto}, app {app:?}, core updating {}, managed {:?}", core.updating, core.managed);
+        let core_told = label.is_some_and(|l| l.contains("h0x-core")).then(|| "8.8.8".to_owned());
+        view.update_in(cx, |this, window, cx| {
+            crate::update::set_auto(auto);
+            crate::update::set_for_test(app.map(str::to_owned), core.clone());
+            assert_eq!(super::AppWindow::update_versions(), (app.map(str::to_owned), core_told), "{case}");
+            this.poll(window, cx);
+            assert_eq!(this.update_ready.as_deref(), label, "{case}");
+        });
+        frame(cx);
+        assert_eq!(pill(cx).is_some(), label.is_some(), "{case}: the pill");
+    }
+}
+
+#[test]
 fn after_an_update_what_changed_opens_updates_and_retires_the_pill() {
     in_own_process("updated_pill");
 }
@@ -392,7 +454,7 @@ fn updated_pill(cx: &mut TestAppContext) {
     }
     // Settings reads its files on std threads, which wake the window from outside the test scheduler.
     cx.executor().allow_parking();
-    crate::update::set_for_test(None, None);
+    crate::update::set_for_test(None, CoreInfo::default());
     let (view, cx) = open(cx, plain());
     view.update(cx, |this, cx| {
         this.update_success = true;
@@ -423,7 +485,7 @@ fn updated_pill_place(cx: &mut TestAppContext) {
     if !running_alone("updated_pill_place") {
         return;
     }
-    crate::update::set_for_test(None, None);
+    crate::update::set_for_test(None, CoreInfo::default());
     // The fixture stands in for the Changes panel.
     let layout = json!({"id": "root", "type": "row", "toast": "changes", "children": [{"id": "main", "type": "block", "content": {"mod": "changes"}}]});
     let (view, cx) = open_window(cx, "changes", FIXTURE, layout);

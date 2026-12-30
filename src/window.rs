@@ -5765,10 +5765,11 @@ impl AppWindow {
         }
     }
 
-    /// The app and core versions downloaded and waiting for a restart.
+    /// The app version downloaded and waiting for a restart, and the core version waiting for a click:
+    /// with automatic updates on it goes in by itself (update.rs `apply_when_idle`), so it is only named once that failed.
     fn update_versions() -> (Option<String>, Option<String>) {
         let core = crate::update::core();
-        (crate::update::ready(), core.ready.filter(|_| !core.updating && core.managed.is_none()))
+        (crate::update::ready(), core.ready.filter(|_| !core.updating && core.managed.is_none() && (core.error.is_some() || !crate::update::automatic())))
     }
 
     fn render_update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
