@@ -58,12 +58,21 @@ jobs:
       - name: Build the app
         timeout-minutes: 40
         run: cargo build --locked --config 'profile.dev.package."*".opt-level=0' --bin h0x-ade
+      # For a second round on this branch.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ci-v2-windows-x86_64-${{ env.RUST_TOOLCHAIN }}-zig${{ env.ZIG_VERSION }}-pictures
       - name: Get the released core
         run: |
           mkdir -p core
           version=$(tr -d '[:space:]' < distribution/core-version)
           curl -fsSL --retry 3 -o core.zip "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v$version/h0x-core-windows-x86_64.zip"
-          unzip -q core.zip -d core
+          7z x -bso0 -ocore core.zip
           find core -maxdepth 2
       - name: Take the pictures
         timeout-minutes: 15
