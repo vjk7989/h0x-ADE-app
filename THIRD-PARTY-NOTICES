@@ -31,7 +31,7 @@ Input-SHA256: 5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177 l
 Input-SHA256: 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d licenses/ggml.txt
 Input-SHA256: d25e82e26acd42ca3ccc9993622631163425b869b9e16284226d534cff6470f2 licenses/highway-BSD3.txt
 Input-SHA256: 43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1 licenses/highway.txt
-Input-SHA256: 0307cc2a9b849c61dc65486c98a62a800b241c61478501a078c40eee3653a880 licenses/inventory.json
+Input-SHA256: f9a9b89bfa72ea7c84d3dd3a24b3c0ed18b152acae08ea5cfa3a8e6ad4b1504b licenses/inventory.json
 Input-SHA256: 7a5e15a60e6fbbf30c2e376d904dcda5e02fffe6473ecb465819393f3a547a0f licenses/llamafile.txt
 Input-SHA256: 6f20fa7672b00e2e975c291df737cf227addf3ad32e36fef3fe0f416e4664d3d licenses/miniz.txt
 Input-SHA256: f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af licenses/musl.txt
@@ -21579,7 +21579,7 @@ Apache License
 
 ----------------------------------------------------------------------
 Pavii Memory
-https://github.com/pavii-tech/pavii-memory/tree/0a8f32d
+https://github.com/pavii-tech/pavii-memory/tree/v0.1.1
 
 --- vendor/pavii-memory/LICENSE ---
 Apache License
