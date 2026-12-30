@@ -1654,12 +1654,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("revision", |_| Ok(HostValue::Number(snapshot_revision())))
         .function("windowVisible", |_| Ok(HostValue::Bool(window_visible())))
         .function("theme", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null))))
-        .function("settings", |_| {
-            let mut settings = serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null);
-            // The system's "reduce motion", for mods that animate.
-            settings["reduce_motion"] = json!(gpui_shell::with_current_app(|cx| cx.reduce_motion()) == Some(true));
-            Ok(to_host(&settings))
-        })
+        .function("settings", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null))))
         .function("keys", |_| {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))

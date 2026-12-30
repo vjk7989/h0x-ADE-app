@@ -2,7 +2,7 @@
 //! skipped once (auth.rs keeps the marker). The browser does the signing in; this window only
 //! waits for it. Then the main window opens.
 //!
-//! The look: solid cards on a page, a dot-matrix mark, falling code in the margins and a pixel line at the pointer.
+//! The look: solid cards on a page, a dot-matrix mark and falling code in the margins.
 //! Colors are this screen's own fixed palette, light or dark, read as theme tokens (`settings::color`).
 
 use crate::mods::Request;
@@ -690,8 +690,6 @@ struct RainPaint {
     rain: Option<((usize, usize), Rain)>,
     lines: HashMap<(u8, u8), ShapedLine>,
     cell_w: Option<f32>,
-    /// The pointer's pixel line.
-    line: crate::pixel_line::Shared,
 }
 
 fn paint_rain(state: &Rc<RefCell<RainPaint>>, tiles: &[(f32, f32, f32, f32)], light: bool, frame: u64, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -837,9 +835,8 @@ fn veil(light: bool, dark: f32, lite: f32) -> Hsla {
     if light { black().opacity(lite) } else { white().opacity(dark) }
 }
 
-/// A card: a solid face, a 1 px edge and a soft shadow, which the face hides where it lies under it. `line` paints the
-/// pointer's line over the face, below the content.
-fn card(id: &'static str, radius: f32, s: f32, light: bool, line: impl IntoElement) -> Stateful<Div> {
+/// A card: a solid face, a 1 px edge and a soft shadow, which the face hides where it lies under it.
+fn card(id: &'static str, radius: f32, s: f32, light: bool) -> Stateful<Div> {
     let mut card = div().id(id).relative().rounded(z(radius, s)).border_1().border_color(c("border")).bg(c("popover"));
     card.style().box_shadow = Some(if light {
         vec![
@@ -849,7 +846,7 @@ fn card(id: &'static str, radius: f32, s: f32, light: bool, line: impl IntoEleme
     } else {
         vec![BoxShadow::new(px(0.0), z(18.0, s), black().opacity(0.80)).blur_radius(z(40.0, s)).spread_radius(z(-12.0, s))]
     });
-    card.child(line)
+    card
 }
 
 /// A duotone icon: its soft fill layer under its line layer, one tint at two strengths.
@@ -1054,9 +1051,9 @@ fn spinner() -> Div {
 }
 
 /// A feature tile: an icon on a soft fill, then the name and what it does at the bottom.
-fn feature(i: usize, s: f32, compact: bool, light: bool, line: impl IntoElement) -> Stateful<Div> {
+fn feature(i: usize, s: f32, compact: bool, light: bool) -> Stateful<Div> {
     let (pad, icon_box, icon, name, name_lh, benefit, benefit_lh) = if compact { (14.0, 32.0, 20.0, 13.0, 17.0, 11.5, 15.0) } else { (18.0, 44.0, 24.0, 14.0, 19.0, 12.5, 17.0) };
-    card(PERK_IDS[i], 22.0, s, light, line)
+    card(PERK_IDS[i], 22.0, s, light)
         .flex()
         .flex_col()
         .px(z(pad, s))
@@ -1087,9 +1084,6 @@ impl Render for SignIn {
         let view = if self.only { content_only() } else { content(self.state) };
         let idle = matches!(self.state, State::Idle);
         let off = blocked(self.ask, self.agreed);
-        let trail = self.rain.borrow().line.clone();
-        let line_color: Hsla = rgb(if light { 0x7a2cff } else { 0xa57eff }).into();
-        let line = || crate::pixel_line::layer(trail.clone(), line_color);
         let status = view.status.map(|status| {
             let (title, body, tone) = match &status {
                 Status::Waiting => (WAITING_TITLE, Some(WAITING_BODY), c("accent")),
@@ -1125,7 +1119,7 @@ impl Render for SignIn {
 
         // The hero: title, what the app is, the sign-in action and, until a sign-in is under way, Skip.
         let (pad_x, pad_top, pad_bottom, title, title_lh) = if compact { (26.0, 24.0, 20.0, 26.0, 32.0) } else { (32.0, 30.0, 26.0, 32.0, 38.0) };
-        let hero = card("signin-card", if compact { 22.0 } else { 26.0 }, s, light, line())
+        let hero = card("signin-card", if compact { 22.0 } else { 26.0 }, s, light)
             .flex()
             .flex_col()
             .px(z(pad_x, s))
@@ -1186,7 +1180,7 @@ impl Render for SignIn {
         let team = link_row("team", GLOBE_FILL, GLOBE_LINE, TEAM_DOMAIN, TEAM_NOTE, TEAM_URL, s, light);
         let partner = link_row("partner", CHAIN_FILL, CHAIN_LINE, PARTNER_DOMAIN, PARTNER_NOTE, PARTNER_URL, s, light);
         let mark = if compact {
-            card("signin-mark", 22.0, s, light, line())
+            card("signin-mark", 22.0, s, light)
                 .w_full()
                 .h(px(56.0))
                 .flex()
@@ -1195,7 +1189,7 @@ impl Render for SignIn {
                 .child(div().w(px(1.0)).h(px(32.0)).flex_none().bg(veil(light, 0.07, 0.06)))
                 .child(partner.flex_1().min_w(px(0.0)))
         } else {
-            card("signin-mark", 22.0, s, light, line())
+            card("signin-mark", 22.0, s, light)
                 .flex_none()
                 .w(z(COL, s))
                 .h(z(HERO_H, s))
@@ -1234,7 +1228,7 @@ impl Render for SignIn {
 
         // "Coming soon" and the two features.
         let features = (0..2).map(|i| {
-            let tile = feature(i, s, compact, light, line());
+            let tile = feature(i, s, compact, light);
             if compact { tile.flex_1().min_w(px(0.0)).h(px(122.0)) } else { tile.flex_none().w(z(FEATURE_W, s)).h(z(FEATURE_H, s)) }
         });
         let gap = if compact { 10.0 } else { GAP };
@@ -1310,7 +1304,6 @@ impl Render for SignIn {
                     .size_full(),
                 ),
             )
-            .child(crate::pixel_line::page(trail.clone(), line_color))
             .child(
                 div()
                     .absolute()
