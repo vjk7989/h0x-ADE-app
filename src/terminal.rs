@@ -1195,20 +1195,21 @@ impl TerminalView {
         let mut line = None;
         // A remote pane's files are not on this machine: no link, and never a stat here.
         let remote = self.address.contains('/');
+        let cwd = self.cwd.as_deref().filter(|_| !remote);
         let hit = g.vt.link_at(col as u16, row as u16, |text, at, joined| {
-            if !remote && let Some((range, link, l)) = links::drive_file(text, at, self.cwd.as_deref()) {
+            if !remote && let Some((range, link, l)) = links::drive_file(text, at, cwd) {
                 target = Some(LinkTarget::External(link));
                 line = l;
                 return Some(range);
             }
-            if !remote && let Some((range, link, l)) = links::quoted_file(text, at, self.cwd.as_deref()) {
+            if !remote && let Some((range, link, l)) = links::quoted_file(text, at, cwd) {
                 target = Some(LinkTarget::External(link));
                 line = l;
                 return Some(range);
             }
             // In lines joined back together only a file that exists proves the join right.
             if let Some(range) = links::find(text, at)
-                && let Some((link, l)) = links::resolve_with_line(&text[range.clone()], self.cwd.as_deref())
+                && let Some((link, l)) = links::resolve_with_line(&text[range.clone()], cwd)
                 && !(remote && matches!(link, links::Target::File(_)))
                 && (!joined || matches!(link, links::Target::File(_)))
             {
@@ -1220,7 +1221,7 @@ impl TerminalView {
                 return None;
             }
             if !remote
-                && let Some((range, link, l)) = links::bare_file_line(text, at, self.cwd.as_deref())
+                && let Some((range, link, l)) = links::bare_file_line(text, at, cwd)
             {
                 target = Some(LinkTarget::External(link));
                 line = l;
@@ -1233,7 +1234,7 @@ impl TerminalView {
         })?;
         // OSC 8 links bypass text detection.
         let target = target.or_else(|| {
-            let (link, l) = links::resolve_with_line(&hit.target, self.cwd.as_deref())?;
+            let (link, l) = links::resolve_with_line(&hit.target, cwd)?;
             line = l;
             Some(LinkTarget::External(link))
         })?;

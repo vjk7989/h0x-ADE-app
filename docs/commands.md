@@ -107,6 +107,7 @@ Split a pane (default: the focused one) "right" or "down" with a new terminal, o
 | `direction` | yes |
 | `pane` | no |
 | `argv` | no |
+| `folder` | no |
 | `mod` | no |
 | `props` | no |
 

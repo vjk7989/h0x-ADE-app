@@ -168,7 +168,7 @@ pub fn resolve_with_line(link: &str, cwd: Option<&Path>) -> Option<(Target, Opti
         && link.split_once(':').is_some_and(|(name, rest)| {
             rest.split(':').count() <= 2
                 && rest.split(':').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                && cwd.is_some_and(|c| c.join(name).is_file() || git_root(c).is_some_and(|r| r.join(name).is_file()))
+                && cwd.is_some_and(|c| !network(c) && (c.join(name).is_file() || git_root(c).is_some_and(|r| r.join(name).is_file())))
         });
     if scheme && !file_and_line {
         return Some((Target::Url(link.to_owned()), None));

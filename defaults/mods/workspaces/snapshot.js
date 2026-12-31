@@ -460,8 +460,8 @@ async function grow(cx, node, pane, start) {
     const at = await start(first(child));
     const seen = new Set(panes().map((p) => p.pane));
     const tab = panes().find((p) => p.pane === ids.at(-1))?.tab;
-    run("pane.focus", { pane: ids.at(-1) });
-    run("terminal.open", { ...at, place: node.split });
+    // Names its pane: one closed meanwhile starts nothing.
+    run("pane.split", { ...at, direction: node.split, pane: ids.at(-1) });
     const id = await until(cx, () => panes().find((p) => p.tab === tab && !seen.has(p.pane))?.pane);
     if (!id) return false;
     ids.push(id);
