@@ -245,7 +245,7 @@
     },
     {
       "name": "Pavii Memory",
-      "source": "https://github.com/pavii-tech/pavii-memory/tree/v0.1.1",
+      "source": "https://github.com/pavii-tech/pavii-memory/tree/v0.1.2",
       "files": [
         "vendor/pavii-memory/LICENSE",
         "vendor/pavii-memory/NOTICE"

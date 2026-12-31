@@ -1,6 +1,6 @@
 {
   "name": "pavii-memory",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Memory for AI coding agents",
   "license": "Apache-2.0",
   "private": true,

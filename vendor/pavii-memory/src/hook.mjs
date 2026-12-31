@@ -4,20 +4,19 @@
 //   transcript is now: its earlier history is never uploaded.
 // - Never fails the session: any error exits 0 with no output.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bankFor, config, NAME } from "./config.mjs";
-import { lineCount, loadState, saveState } from "./saver.mjs";
+import { lineCount, loadState, saveState, unsavedClosed } from "./saver.mjs";
 import { ACTIVITY, ensureServer, serverUp } from "./start.mjs";
 
 const SAVER = fileURLToPath(new URL("./saver.mjs", import.meta.url));
 const START = fileURLToPath(new URL("./start.mjs", import.meta.url));
 const STARTED = Date.now(); // before the pause check
-const CRASH_AGE_MS = 15 * 60_000; // a session with unsaved turns and no transcript change for this long is closed
 
-function flushDetached(id, force) {
-  const c = spawn(process.execPath, [SAVER, "flush", id, ...(force ? ["--force"] : [])], { detached: true, stdio: "ignore", windowsHide: true, env: process.env });
+function saverDetached(...args) {
+  const c = spawn(process.execPath, [SAVER, ...args], { detached: true, stdio: "ignore", windowsHide: true, env: process.env });
   c.unref();
 }
 
@@ -30,20 +29,6 @@ const resumedSinceStart = () => { try { return Number(readFileSync(join(config.h
 function startTracking(id, ev, fresh = false) {
   const transcript = ev.transcript_path;
   if (!loadState(id) && transcript) saveState(id, { transcript, bank: bankFor(ev.cwd || process.cwd()), saved: fresh && !resumedSinceStart() ? 0 : lineCount(transcript), startedAt: Date.now(), pieces: 0 });
-}
-
-// Sessions that ended without a SessionEnd (crash, closed window): save what they left.
-function recoverClosed(selfId) {
-  const dir = join(config.home, "sessions");
-  if (!existsSync(dir)) return;
-  for (const f of readdirSync(dir).filter((n) => n.endsWith(".json"))) {
-    const id = f.slice(0, -5);
-    if (id === selfId) continue;
-    const st = loadState(id);
-    try {
-      if (st && lineCount(st.transcript) > st.saved && Date.now() - statSync(st.transcript).mtimeMs > CRASH_AGE_MS) flushDetached(id, true);
-    } catch {}
-  }
 }
 
 // A prompt never waits for a start: after an idle stop the server comes back for a later one.
@@ -95,9 +80,9 @@ async function main() {
   const ev = JSON.parse(readFileSync(0, "utf8") || "{}");
   const id = String(ev.session_id || "").replace(/[^A-Za-z0-9_-]/g, "");
   if (!id) return;
-  if (phase === "sessionstart") { startTracking(id, ev, ev.source === "startup" || ev.source === "clear"); await ensureServer(); recoverClosed(id); }
-  else if (phase === "stop") { if (loadState(id)) flushDetached(id, false); else startTracking(id, ev); }
-  else if (phase === "sessionend") { if (loadState(id)) flushDetached(id, true); }
+  if (phase === "sessionstart") { startTracking(id, ev, ev.source === "startup" || ev.source === "clear"); await ensureServer(); if (unsavedClosed(id).length) saverDetached("recover", id); }
+  else if (phase === "stop") { if (loadState(id)) saverDetached("flush", id); else startTracking(id, ev); }
+  else if (phase === "sessionend") { if (loadState(id)) saverDetached("flush", id, "--force"); }
   else if (phase === "prompt") { startTracking(id, ev); process.stdout.write(await promptMemory(ev.prompt, loadState(id)?.bank || bankFor(ev.cwd || process.cwd()))); }
 }
 

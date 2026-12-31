@@ -5,13 +5,15 @@
 //   sessions' reports; long pastes are cut
 // - masks well-known secret patterns before anything is sent (cannot catch everything)
 // - daily token cap: when reached, nothing is sent and a line is logged; the unsaved part waits, it is not lost
-// CLI: node src/saver.mjs flush <sessionId> [--force]
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+// CLI: node src/saver.mjs flush <sessionId> [--force] | recover [selfId]
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { config } from "./config.mjs";
+import { serverUp } from "./start.mjs";
 
 const USER_MAX = 3000, USER_KEEP = 1200, ASSISTANT_MAX = 1500;
+const CRASH_AGE_MS = 15 * 60_000; // a session with unsaved turns and no transcript change for this long is closed
 const CONTEXT = "Part of a conversation between the user and the coding agent. User turns are the user's words and decisions; "
   + "assistant turns are the agent's. When the agent says something is fixed or works, record it as the agent's claim. "
   + "Prefer the user's decisions, preferences and facts about the project. Text shown as [MASKED] was a secret.";
@@ -130,6 +132,44 @@ export async function flush(id, force = false) {
   } finally { unlock(); }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv[2] === "flush") {
-  flush(process.argv[3], process.argv.includes("--force")).then((r) => { console.log(r); process.exit(0); });
+// Sessions that ended without saving everything (crash, closed window), longest ended first.
+export function unsavedClosed(selfId) {
+  if (!existsSync(STATE)) return [];
+  const found = [];
+  for (const f of readdirSync(STATE).filter((n) => n.endsWith(".json"))) {
+    const id = f.slice(0, -5);
+    if (id === selfId) continue;
+    const st = loadState(id);
+    try {
+      const changed = statSync(st.transcript).mtimeMs;
+      if (Date.now() - changed > CRASH_AGE_MS && lineCount(st.transcript) > st.saved) found.push({ id, changed });
+    } catch {}
+  }
+  return found.sort((a, b) => a.changed - b.changed).map((s) => s.id);
+}
+
+// One at a time, and one recovery at a time: many ended sessions must not flood the server.
+async function recover(selfId) {
+  const name = ".recover"; // no session id has a dot
+  const unlock = lock(name);
+  if (!unlock) return;
+  try {
+    // the session start that asked for this may have only just started the server: up to 3 minutes
+    for (let i = 0; i < 36 && !(await serverUp()); i++) await new Promise((r) => setTimeout(r, 5000));
+    for (const id of unsavedClosed(selfId)) {
+      if (!(await serverUp())) break;
+      const now = new Date();
+      utimesSync(join(STATE, `${name}.lock`), now, now); // all of them can take longer than a lock stays fresh
+      const r = await flush(id, true);
+      if (r === "limit" || existsSync(PAUSE)) break;
+    }
+    const left = unsavedClosed(selfId).length;
+    if (left && !existsSync(PAUSE)) log(`${left} closed sessions are not fully saved yet; a later session start goes on with them`); // after a pause, resume drops them
+  } finally { unlock(); }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [command, id] = process.argv.slice(2);
+  if (command === "flush") flush(id, process.argv.includes("--force")).then((r) => { console.log(r); process.exit(0); });
+  else if (command === "recover") recover(id).then(() => process.exit(0));
 }

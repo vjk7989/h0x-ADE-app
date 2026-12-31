@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { config, DISPLAY_NAME, NAME } from "./config.mjs";
-import { loadState, spentToday } from "./saver.mjs";
+import { loadState, spentToday, unsavedClosed } from "./saver.mjs";
 import { ensureServer, serverState, serverUp, stopServer } from "./start.mjs";
 
 const USAGE = `usage: ${NAME} <command>   (${DISPLAY_NAME})
@@ -81,6 +81,7 @@ async function status() {
   const s = spentToday();
   console.log(`tokens today: ${s.input + s.output} / ${config.dailyTokens}`);
   console.log(`paused: ${existsSync(PAUSE) ? "yes" : "no"}`);
+  console.log(`unsaved closed sessions: ${unsavedClosed().length}`);
 }
 
 async function forgetSession(id, bank) {

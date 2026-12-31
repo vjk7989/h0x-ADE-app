@@ -31,7 +31,7 @@ Input-SHA256: 5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177 l
 Input-SHA256: 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d licenses/ggml.txt
 Input-SHA256: d25e82e26acd42ca3ccc9993622631163425b869b9e16284226d534cff6470f2 licenses/highway-BSD3.txt
 Input-SHA256: 43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1 licenses/highway.txt
-Input-SHA256: f9a9b89bfa72ea7c84d3dd3a24b3c0ed18b152acae08ea5cfa3a8e6ad4b1504b licenses/inventory.json
+Input-SHA256: 71f36c10c76c7d07968e6353103b08a7e7d2d92043e663f41edbb1630ac20741 licenses/inventory.json
 Input-SHA256: 7a5e15a60e6fbbf30c2e376d904dcda5e02fffe6473ecb465819393f3a547a0f licenses/llamafile.txt
 Input-SHA256: 6f20fa7672b00e2e975c291df737cf227addf3ad32e36fef3fe0f416e4664d3d licenses/miniz.txt
 Input-SHA256: f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af licenses/musl.txt
@@ -75,7 +75,7 @@ Input-SHA256: 7275f24c4071aa63f152bffea14e15f9a42ff902b8f6aa34f661bbb9d3a86c01 v
 Input-SHA256: 752daf2fb234ca4a1fa372c073fe127f44b7b90fd2529ae44273a64f9d53da7a vendor/gpui-pre/LICENSE-APACHE
 Input-SHA256: c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 vendor/pavii-memory/LICENSE
 Input-SHA256: e2f174bf8a8e984cb8ac416bfa2a313e5943cfb6bbdeffe1fa9376d1abe7a1b4 vendor/pavii-memory/NOTICE
-Input-SHA256: 063c7086de47b0d2d0698be4e9ff5adb9ed2b285e021f97ce70182d89e0b0205 vendor/pavii-memory/package.json
+Input-SHA256: 0dc18163d9d33447ca778d6818932191f96e613f7e2b6167fe64a81cca0e4850 vendor/pavii-memory/package.json
 Input-SHA256: 2096fb8da47b5d216ad22ee259ee1bf5128ffc00f23f44050fdb66d42958ed98 vendor/quickjs-jit-runtime/Cargo.toml
 Input-SHA256: 976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70 vendor/quickjs-jit-runtime/LICENSE
 Input-SHA256: b5f726d2bd6269550f37f6c87697958ed7f43d18c104350211a7b3a6cedcf5d7 vendor/taffy/Cargo.toml
@@ -21579,7 +21579,7 @@ Apache License
 
 ----------------------------------------------------------------------
 Pavii Memory
-https://github.com/pavii-tech/pavii-memory/tree/v0.1.1
+https://github.com/pavii-tech/pavii-memory/tree/v0.1.2
 
 --- vendor/pavii-memory/LICENSE ---
 Apache License
