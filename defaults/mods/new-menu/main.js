@@ -71,6 +71,7 @@ export default class NewMenu extends View {
         .children(choices.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,
           () => run("tab.new", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (a.slot ? shortcut(`agent.new:${a.slot}`) : "") : "not installed", a.installed)))
         .child(this.row("add-agent", div().w(14).child("+"), "Add agent…", () => run("app.settings", { section: "agents" })))
+        .when(this.failed && this.agents.length > 0, el => el.child(div().px(9).py(6).text_size(11).text_color(t.dim).child("Couldn't check now; these were found last time")))
         .when(this.agents.length === 0, el => el.child(div().px(9).py(6).text_color(t.dim).child(this.failed ? "Could not load agents" : "Checking installed agents…"))))
       .child(div().h(1).mx(4).my(5).bg(t.border))
       .child(this.row("space", div().w(14).child("+"), "New space", () => run("space.new"), shortcut("space.new")))

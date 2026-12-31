@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -1141,40 +1140,17 @@ fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Dura
 }
 
 fn run_once(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<Run, String> {
-    use std::io::Read;
     let mut cmd = crate::spawn::command(command);
-    cmd.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home));
     // The chosen core's folder first, for mods' `core()`, without touching this process's PATH.
     if let Some(path) = crate::core_bin::path_with_core() {
         cmd.env("PATH", path);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("cannot run {command}: {e}"))?;
-    // Bounded: a chatty command can't fill memory; the rest is drained and dropped.
-    let drain = |r: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut r = r;
-            let _ = (&mut r).take(EXEC_OUTPUT).read_to_end(&mut buf);
-            let _ = std::io::copy(&mut r, &mut std::io::sink());
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    };
-    let out = drain(Box::new(child.stdout.take().unwrap()));
-    let err = drain(Box::new(child.stderr.take().unwrap()));
-    let start = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if start.elapsed() > limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{command} took longer than {} s and was stopped", limit.as_secs_f64()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    Ok((status.code().unwrap_or(-1), out.join().unwrap_or_default(), err.join().unwrap_or_default()))
+    let out = crate::spawn::output_within(&mut cmd, limit, EXEC_OUTPUT as usize)
+        .map_err(|e| format!("cannot run {command}: {e}"))?
+        .ok_or_else(|| format!("{command} took longer than {} s and was stopped", limit.as_secs_f64()))?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    Ok((out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr)))
 }
 
 /// Runs a program on another machine through the core's exec: its exact output.
@@ -1206,8 +1182,8 @@ fn run_remote_with_limit(machine: &str, command: &str, args: &[String], cwd: Opt
 }
 
 /// A program's output here, if it ran (for the app's own checks).
-pub fn run_here(command: &str, args: &[String]) -> Option<String> {
-    run_blocking(command, args, None, EXEC_LIMIT).ok().map(|(_, out, _)| out)
+pub fn run_here(command: &str, args: &[String]) -> Result<String, String> {
+    run_blocking(command, args, None, EXEC_LIMIT).map(|(_, out, _)| out)
 }
 
 /// What `openFile` does with a local file.
@@ -1276,21 +1252,25 @@ pub fn forget_known_agents() {
 
 /// Whether the agent `key` of `list` (`programs::startable()`) can start on a machine: asked
 /// of the same once-a-minute check as `knownAgents()`. Blocks on a shell: not for the window thread.
-pub fn agent_installed(on: Option<String>, list: Vec<Value>, key: &str) -> bool {
-    known_agents(on, list).as_array().is_some_and(|a| a.iter().any(|v| v["key"] == key && v["installed"] == true))
+pub fn agent_installed(on: Option<String>, list: Vec<Value>, key: &str) -> Result<bool, String> {
+    Ok(known_agents(on, list)?.as_array().is_some_and(|a| a.iter().any(|v| v["key"] == key && v["installed"] == true)))
 }
 
-fn known_agents(on: Option<String>, list: Vec<Value>) -> Value {
+/// Err: the machine could not be asked, which says nothing about its agents and is not remembered.
+fn known_agents(on: Option<String>, list: Vec<Value>) -> Result<Value, String> {
     let commands: Vec<String> = list.iter().filter_map(|a| a["run"][0].as_str().map(str::to_owned)).collect();
     let cached = SEEN.lock().ok().and_then(|s| s.as_ref()?.get(&on).filter(|(at, checked, _)| at.elapsed().as_secs() < 60 && checked == &commands).map(|(_, _, v)| v.clone()));
-    let have = cached.unwrap_or_else(|| {
-        let found = crate::programs::installed(&commands, on.as_deref());
-        if let Ok(mut s) = SEEN.lock() {
-            s.get_or_insert_with(std::collections::HashMap::new).insert(on.clone(), (std::time::Instant::now(), commands, found.clone()));
+    let have = match cached {
+        Some(have) => have,
+        None => {
+            let found = crate::programs::installed(&commands, on.as_deref())?;
+            if let Ok(mut s) = SEEN.lock() {
+                s.get_or_insert_with(std::collections::HashMap::new).insert(on.clone(), (std::time::Instant::now(), commands, found.clone()));
+            }
+            found
         }
-        found
-    });
-    Value::Array(
+    };
+    Ok(Value::Array(
         list.into_iter()
             .map(|mut a| {
                 let run = a["run"][0].as_str().unwrap_or_default().to_owned();
@@ -1298,7 +1278,7 @@ fn known_agents(on: Option<String>, list: Vec<Value>) -> Value {
                 a
             })
             .collect(),
-    )
+    ))
 }
 
 /// `powershell.exe` arguments that print a regular file's first bytes, at most one over the preview limit. The script travels as
@@ -1590,7 +1570,10 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             std::thread::spawn(move || {
                 let _ = tx.send_blocking(known_agents(on, list));
             });
-            Ok(async move { Ok(to_host(&rx.recv().await.unwrap_or(Value::Array(Vec::new())))) })
+            Ok(async move {
+                let known = rx.recv().await.unwrap_or_else(|_| Err("the check for agents stopped".into()));
+                known.map(|v| to_host(&v)).map_err(HostError::new)
+            })
         })
         .function("installOpenCode", move |_| {
             if !welcome_frame { return Err(HostError::new(INSTALL_REFUSED)); }
@@ -3401,11 +3384,11 @@ mod tests {
     #[test]
     fn known_agents_uses_snapshot_and_refreshes_changed_commands() {
         let snapshot = vec![json!({"key": "claude", "run": ["h0x_issue57_not_installed"]})];
-        let first = std::thread::spawn(move || known_agents(None, snapshot)).join().unwrap();
+        let first = std::thread::spawn(move || known_agents(None, snapshot)).join().unwrap().unwrap();
         assert_eq!(first[0]["run"], json!(["h0x_issue57_not_installed"]));
         assert_eq!(first[0]["installed"], false);
         let snapshot = vec![json!({"key": "claude", "run": ["printf"]}), json!({"key": "claude-alt", "run": ["printf"]})];
-        let next = std::thread::spawn(move || known_agents(None, snapshot)).join().unwrap();
+        let next = std::thread::spawn(move || known_agents(None, snapshot)).join().unwrap().unwrap();
         assert_eq!(next.as_array().unwrap().len(), 2);
         assert_eq!(next[0]["installed"], true);
         assert_eq!(next[1]["key"], "claude-alt");

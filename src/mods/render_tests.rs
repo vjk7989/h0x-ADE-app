@@ -11251,16 +11251,19 @@ fn sessions_resume_all_agents_replaces_each_stale_agent_pane_once_per_session(cx
         {"pane":"p9", "terminal":"t9", "tab":"elsewhere", "cwd":"C:\\Users\\me\\proj"}
     ]));
     values.insert("terminals".into(), json!([
-        {"address":"t1", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":shell},
+        {"address":"t1", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "foreground":{"argv":["pwsh"]}, "program":shell},
         {"address":"t2", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":agent},
         {"address":"t3", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"exited", "program":agent},
         {"address":"t4", "argv":["pwsh"], "labels":{}, "state":"live", "program":shell},
-        {"address":"t9", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":shell}
+        {"address":"t9", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "foreground":{"argv":["pwsh"]}, "program":shell}
     ]));
     let argv = json!(["claude", "--resume", "x"]);
     let host = sessions_host(&[("list", session_list()), ("resume", core_ok(json!({"argv":argv})))], &[]);
-    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &host, "this.resumeAll(cx);");
+    let before = sessions_host(&[("list", session_list())], &[]);
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &before, "");
     assert!(tree.contains("Resume all agents"), "{tree}");
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &host, "this.resumeAll(cx);");
+    assert!(!tree.contains("Resume all agents"), "all of them run again: {tree}");
     assert_eq!(runs(&host), vec![
         json!(["pane.split", {"direction":"right", "pane":"p1", "argv":argv}]),
         json!(["pane.close", {"pane":"p1"}]),

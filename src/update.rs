@@ -144,6 +144,11 @@ fn untrusted(url: &str) -> String {
 /// most 5 redirects and prints the URL it landed on after the body (stdout).
 pub(crate) const CURL_LANDED: [&str; 4] = ["--max-redirs", "5", "--write-out", r"\n%{url_effective}"];
 
+/// Gives up when nothing arrives for a minute; a slow download that moves goes on.
+const CURL_MOVES: [&str; 6] = ["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60"];
+/// The longest a release download may take, in seconds.
+const DOWNLOAD_LIMIT: &str = "3600";
+
 /// Splits curl's stdout (run with `CURL_LANDED`) at its last newline into the
 /// body and the final URL; a final URL that is not trusted is refused.
 pub(crate) fn landed(stdout: &[u8]) -> Result<&[u8], String> {
@@ -167,7 +172,7 @@ pub(crate) fn download(url: &str, file: &Path, max_time: &str) -> Result<Vec<u8>
     let mut curl = crate::spawn::command(system("curl"));
     // The file is named relative to its folder: a Windows curl may read its arguments in
     // the ANSI code page, which cannot spell every user name.
-    curl.current_dir(dir).args(["-fsSL", "--max-time", max_time]).args(curl_flags(url)).args(CURL_LANDED).arg("-o").arg(name).arg(url);
+    curl.current_dir(dir).args(["-fsSL", "--max-time", max_time]).args(CURL_MOVES).args(curl_flags(url)).args(CURL_LANDED).arg("-o").arg(name).arg(url);
     let out = curl.stdin(Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -497,6 +502,7 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
         && !newer(ready, have)
     {
         c.ready = None;
+        c.error = None;
     }
     c.version = version;
     c.managed = managed;
@@ -664,7 +670,13 @@ fn check_core() -> Result<(), String> {
     let Some(have) = have else { return Ok(()) };
     let latest = latest_core()?;
     let same = latest.generation == Some(crate::core_link::GENERATION);
-    CORE.lock().unwrap().ready = (same && newer(&latest.version, &have)).then_some(latest.version);
+    let ready = (same && newer(&latest.version, &have)).then_some(latest.version);
+    let mut c = CORE.lock().unwrap();
+    // A failure belongs to the version it was for: another one is tried.
+    if c.ready != ready {
+        c.ready = ready;
+        c.error = None;
+    }
     Ok(())
 }
 
@@ -957,7 +969,7 @@ fn asset_file(work: &Path) -> PathBuf {
 /// Downloads the runtime release `asset` (checked: checksum and release signature) into `work`
 /// and returns the `h0x` executable in it (on Windows `COMPANIONS` are beside it).
 fn unpack_runtime(asset: &runtime::Asset, work: &Path) -> Result<PathBuf, String> {
-    let bytes = download(&asset.url, &asset_file(work), "600")?;
+    let bytes = download(&asset.url, &asset_file(work), DOWNLOAD_LIMIT)?;
     if sha256(&bytes) != asset.sha.to_ascii_lowercase() {
         return Err("the download is damaged (checksum mismatch)".into());
     }
@@ -1368,7 +1380,7 @@ fn ensure_space_with(free: Option<u64>, work: &Path, version: &str) -> Result<()
 /// Downloads, checks and unpacks a release into `work`; returns the app inside.
 fn unpack(url: &str, sha: &str, work: &Path) -> Result<PathBuf, String> {
     let tarball = work.join("app.tar.gz");
-    let bytes = download(url, &tarball, "600")?;
+    let bytes = download(url, &tarball, DOWNLOAD_LIMIT)?;
     if sha256(&bytes) != sha.to_ascii_lowercase() {
         return Err("the download is damaged (checksum mismatch)".into());
     }
@@ -2429,6 +2441,9 @@ pub fn after_update(connected: std::sync::Arc<crate::core_link::Core>) {
                 tracing::warn!("h0x-core update: {e}");
                 if !unheard {
                     report_failure("core_update_failed", "after_update", &e);
+                }
+                if newer(target, have.trim_start_matches("h0x-core ")) {
+                    core.ready = Some(target.to_owned());
                 }
                 core.error = Some(e);
             }

@@ -261,6 +261,37 @@ esac''')
         step = self.pascal("CurUninstallStepChanged")
         self.assertLess(step.index("if CurUninstallStep <> usPostUninstall then Exit;"), step.index("RemoveUpdateLeftovers;"))
 
+    def test_windows_setup_installs_every_file_of_the_core_package(self):
+        iss = (ROOT / "distribution/windows/h0x-ade.iss").read_text(encoding="utf-8")
+        sources = re.findall(r'^Source: "\{#CoreDir\}\\([^"]+)"; DestDir: "\{localappdata\}\\Programs\\h0x-core(?:\\([^"]+))?"; Flags: ([^;]+); Check: (\w+)$', iss, re.M)
+        self.assertEqual(len(sources), iss.count('Source: "{#CoreDir}'), "a line this test cannot read")
+
+        def target(path):
+            for source, folder, flags, check in sources:
+                parent, _, name = source.rpartition("\\")
+                rest = path[len(parent) + 1:] if parent else path
+                if path.startswith(parent) and fnmatch.fnmatchcase(rest, name) and ("\\" not in rest or "recursesubdirs" in flags):
+                    return (folder + "\\" if folder else "") + rest, check
+            return None
+
+        # The h0x-core Windows package; the release's smoke test compares the real one, file by file.
+        for path in ("h0x-core.exe", "conpty\\conpty.dll", "conpty\\x64\\OpenConsole.exe", "THIRD-PARTY-NOTICES\\h0x-core.txt",
+                     "THIRD-PARTY-NOTICES\\Microsoft.Windows.Console.ConPTY-LICENSE.txt",
+                     "THIRD-PARTY-NOTICES\\Microsoft.Windows.Console.ConPTY-NOTICE.md"):
+            with self.subTest(path=path):
+                self.assertEqual(target(path), (path, "InstallCore"))
+        self.assertEqual(target("LICENSE"), ("THIRD-PARTY-NOTICES\\LICENSE", "InstallCore"))
+        self.assertEqual(target("h0x-core-tools\\h0x-wt.exe"), ("h0x-core-tools\\h0x-wt.exe", "InstallTools"))
+        self.assertIsNone(target("new-file.exe"))
+        # A core an earlier Setup installed without its tools gets them; both answers are fixed before the first copy.
+        setup = self.pascal("InitializeSetup")
+        self.assertIn("NewTools := NewCore or (FileExists(CoreDirPath + '\\h0x-core.exe') and not FileExists(CoreDirPath + '\\h0x-core-tools\\h0x-wt.exe'));", setup)
+        self.assertLess(setup.index("NewCore :="), setup.index("NewTools :="))
+        self.assertIn("Result := NewTools;", self.pascal("InstallTools"))
+        # The uninstall takes them out again.
+        script = (ROOT / "distribution/install.ps1").read_text(encoding="utf-8")
+        self.assertRegex(script, r'foreach \(\$name in [^)]*"h0x-core-tools\\h0x-wt\.exe"\) \{ Remove-Ours')
+
     def test_windows_setup_refuses_a_folder_with_other_files_in_silent_mode_too(self):
         refused = self.pascal("FolderRefused")
         # Ours already, new, or empty: accepted. Any other entry: refused, naming the folder.

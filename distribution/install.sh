@@ -502,7 +502,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-curl -fsSL --proto "$proto" --proto-redir "$proto" "$releases/latest/download/latest.json" -o "$tmp/latest.json" || fail "cannot reach $releases"
+curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --proto "$proto" --proto-redir "$proto" "$releases/latest/download/latest.json" -o "$tmp/latest.json" || fail "cannot reach $releases"
 # Read without jq: the manifest is flat enough for sed once spaces are gone.
 flat=$(tr -d '\n ' < "$tmp/latest.json")
 entry=$(printf '%s' "$flat" | sed -n "s/.*\"$target\":{\([^}]*\)}.*/\1/p")
@@ -527,7 +527,7 @@ archive="$tmp/$asset"
 # get PROTO URL OUT SITE: https only, redirects too; unless SITE (a test site)
 # is set, the URL it ended up at must be on GitHub as well.
 get() {
-  final=$(curl -fsSL --proto "$1" --proto-redir "$1" -w '%{url_effective}' -o "$3" "$2") || return 1
+  final=$(curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --proto "$1" --proto-redir "$1" -w '%{url_effective}' -o "$3" "$2") || return 1
   [ -n "$4" ] && return 0
   case $final in
     '' | https://github.com/* | https://objects.githubusercontent.com/* | https://release-assets.githubusercontent.com/*) ;;

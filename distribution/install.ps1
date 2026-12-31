@@ -57,7 +57,7 @@ function Get-File($url, $out, $protocol, $check) {
     # From inside the folder: a curl.exe may read its arguments in the ANSI code
     # page, so a path fails for a user name with letters outside it.
     Push-Location -LiteralPath (Split-Path $out)
-    try { $final = curl.exe -fsSL --proto $protocol --proto-redir $protocol -w "%{url_effective}" -o (Split-Path -Leaf $out) $url } finally { Pop-Location }
+    try { $final = curl.exe -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --proto $protocol --proto-redir $protocol -w "%{url_effective}" -o (Split-Path -Leaf $out) $url } finally { Pop-Location }
     if ($LASTEXITCODE) { return $false }
     if ($final) { & $check $final }
     return $true
@@ -468,7 +468,7 @@ try {
     $manifest = "$releases/latest/download/latest.json"
     Check $manifest
     Push-Location -LiteralPath $tmp
-    try { curl.exe -fsSL --proto $proto --proto-redir $proto $manifest -o latest.json } finally { Pop-Location }
+    try { curl.exe -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --proto $proto --proto-redir $proto $manifest -o latest.json } finally { Pop-Location }
     if ($LASTEXITCODE) { Fail "cannot reach $releases" }
     $m = Get-Content -Raw "$tmp\latest.json" | ConvertFrom-Json
     $t = $m.targets.$target

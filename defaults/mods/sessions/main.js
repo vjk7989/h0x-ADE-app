@@ -84,13 +84,35 @@ const shell = (argv) => argv.map((w) => (w === "" || /[\s"'$`\\]/.test(w) ? JSON
 
 const used = (agent, id) => `${agent}\n${id}`;
 
-// Gives each agent pane the newest session of its agent in its folder (`base`
-// when it has none) that no earlier pane took, else null. Known limit: two
-// panes of one agent in one folder may get each other's sessions.
+const SHELLS = ["zsh", "bash", "fish", "sh", "dash", "nu", "pwsh", "powershell", "cmd", "elvish", "xonsh", "tcsh", "csh", "ksh", "ion"];
+const stem = (p) => p.split(/[\\/]/).pop().replace(/\.exe$/i, "").toLowerCase();
+
+// Options that start a plain shell; any other word may carry a command.
+const PLAIN = ["-l", "-i", "-il", "-li", "--login", "--interactive", "-nologo", "-noprofile"];
+
+// Whether we know only a shell waits in a terminal, so closing it stops nothing. `foreground` null: the core could not
+// read it. No `foreground` key: an older core, which only says what the terminal started with.
+function atShell(r) {
+  const fg = r?.foreground;
+  if (fg === null) return false;
+  const [first, ...rest] = fg ? fg.argv ?? [] : r?.argv ?? [];
+  if (!SHELLS.includes(stem(first ?? "").replace(/^-/, ""))) return false;
+  // PowerShell as the app starts it is back at its prompt after its command.
+  return rest.every((w) => PLAIN.includes(w.toLowerCase())) || (Boolean(fg) && rest.some((w) => /^-noexit$/i.test(w)));
+}
+
+// The conversation a terminal has (its label h0x.session, `<agent>:<id>`), else null.
+const conversation = (r) => (r?.state === "live" && r.labels?.["h0x.session"]?.replace(":", "\n")) || null;
+// The conversations that are open now: no second agent may write to one.
+const held = () => terminals().filter((r) => !atShell(r)).map(conversation).filter(Boolean);
+
+// Gives each agent pane without a session of its own the newest one of its agent
+// in its folder (`base` when it has none) that no terminal has, else null.
 async function assign(on, base, items) {
   const lists = new Map();
-  const taken = new Set();
+  const taken = new Set([...terminals().map(conversation).filter(Boolean), ...items.filter((x) => x.session).map((x) => used(x.agent, x.session))]);
   for (const item of items) {
+    if (item.session) continue;
     const folder = item.cwd || base;
     if (!lists.has(folder)) {
       const r = await ask(on, "list", folder ? [folder] : []);
@@ -103,13 +125,14 @@ async function assign(on, base, items) {
 }
 
 // What an agent pane starts: its session's resume argv, once per session id;
-// else (no session, gone, an older core) `fresh`.
-async function launch(on, item, fresh, started) {
+// else (no session, gone, an older core) `fresh`, and `lost` gets its agent.
+async function launch(on, item, fresh, started, lost) {
   if (item.session && !started.has(used(item.agent, item.session))) {
     started.add(used(item.agent, item.session));
     const r = await ask(on, "resume", [item.agent, item.session]);
     if (!r.error && Array.isArray(r.argv) && r.argv.length) return r.argv;
   }
+  lost.push(item.agent);
   return fresh?.length ? fresh : undefined;
 }
 
@@ -250,7 +273,13 @@ export default class Sessions extends View {
 
   // In this tab: beside the focused pane. Either way in the folder it ran in.
   resume(x, newTab, cx) {
-    const { id, folder } = this.space ?? {};
+    const { id, folder, on } = this.space ?? {};
+    // Open already: a second agent on one conversation would write over the first.
+    const kept = terminals().find((r) => conversation(r) === used(x.agent, x.id) && !atShell(r) && (r.address.includes("/") ? r.address.split("/")[0] : null) === (on ?? null));
+    if (kept) {
+      const pane = panes().find((p) => p.terminal === kept.address);
+      return pane ? run("pane.focus", { pane: pane.pane }) : run("agent.focus", { terminal: kept.address });
+    }
     this.withArgv(x, cx, (argv) => {
       const at = folder ? { folder } : {};
       if (newTab) run("tab.new", { space: id, ...at, argv });
@@ -318,7 +347,7 @@ export default class Sessions extends View {
   }
 
   // The shown space's kept agent panes whose agent no longer runs (a reboot
-  // left a shell, or it ended).
+  // left a shell, or it ended) and where nothing else runs now.
   stale() {
     const s = spaces().find((x) => x.active);
     const tabs = new Set((s?.tabs ?? []).map((t) => t.id));
@@ -326,11 +355,13 @@ export default class Sessions extends View {
     return panes().flatMap((p) => {
       const t = tabs.has(p.tab) && p.terminal ? ts.find((x) => x.address === p.terminal) : null;
       const agent = t?.labels?.["h0x.agent"];
-      return agent && (t.state !== "live" || !t.program?.agent) ? [{ pane: p.pane, agent, cwd: p.cwd, argv: this.program({ agent })?.run ?? t.argv }] : [];
+      if (!agent || (t.state === "live" && (t.program?.agent || !atShell(t)))) return [];
+      const own = t.labels["h0x.session"];
+      return [{ pane: p.pane, tab: p.tab, terminal: p.terminal, agent, session: own?.startsWith(`${agent}:`) ? own.slice(agent.length + 1) : null, cwd: p.cwd, argv: this.program({ agent })?.run ?? t.argv }];
     });
   }
 
-  // Each stale pane gives way to its agent resumed in its place.
+  // Each stale pane gives way to its agent resumed in its place, once that is there.
   resumeAll(cx) {
     const s = spaces().find((x) => x.active);
     const items = this.stale();
@@ -338,13 +369,21 @@ export default class Sessions extends View {
     const on = s.machine ?? null;
     cx.spawn(async (cx) => {
       await assign(on, s.folder || (on ? "" : home()), items);
-      const started = new Set();
+      const started = new Set(held());
+      const lost = [];
       for (const item of items) {
-        const argv = await launch(on, item, item.argv, started);
+        const argv = await launch(on, item, item.argv, started, lost);
         if (!argv) continue;
+        const seen = new Set(panes().map((p) => p.pane));
         run("pane.split", { direction: "right", pane: item.pane, argv });
-        run("pane.close", { pane: item.pane });
+        // The command applies after run() returns.
+        const up = () => panes().some((p) => p.tab === item.tab && !seen.has(p.pane));
+        for (let i = 0; i < 200 && !up(); i++) await cx.sleep(50);
+        if (!up()) return this.fail("Couldn't resume all agents", "One did not start. Its pane is still there: try again.");
+        const now = terminals().find((x) => x.address === item.terminal);
+        if (now?.state !== "live" || atShell(now)) run("pane.close", { pane: item.pane });
       }
+      if (lost.length) notify({ title: "Not every conversation came back", body: `Started without an earlier one: ${lost.map((agent) => this.program({ agent })?.name ?? agent).join(", ")}.`, level: "warning" });
       cx.notify();
     });
   }

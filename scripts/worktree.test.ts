@@ -332,35 +332,66 @@ for (const [where, top, on, platform, first] of [
     const d = dialog("remove", { folder: top, on, platform, answer: answers(json(listing(wt(top, "topic"))), () => json({ path: top })) });
     await d.ready();
     await d.press("enter");
-    expect(d.events).toEqual(first ? ["core list", "space.close target", "core remove"] : ["core list", "core remove", "space.close target"]);
-    expect(d.calls[1]).toEqual(["worktree", "remove", "--json", ...(on ? ["--on", on] : []), "--", top]);
+    expect(d.events).toEqual(first ? ["core list", "core list", "space.close target", "core remove"] : ["core list", "core remove", "space.close target"]);
+    expect(d.calls[first ? 2 : 1]).toEqual(["worktree", "remove", "--json", ...(on ? ["--on", on] : []), "--", top]);
     expect(d.closedOverlays).toEqual(["dialog"]);
   });
 }
 
-test("a dirty checkout is shown as such and removed with --force on the first Enter", async () => {
-  const d = dialog("remove", { folder: "/wt/topic", answer: answers(json(listing(wt("/wt/topic", "topic", { dirty: true })))) });
+test("a dirty checkout is shown as such and removed with --force on the first Enter, after a check without it", async () => {
+  const d = dialog("remove", { folder: "/wt/topic", answer: answers(json(listing(wt("/wt/topic", "topic", { dirty: true }))), args => args.includes("--force") ? json({}) : refuse("dirty", "uncommitted changes")) });
   await d.ready();
   expect(d.text()).toContain("It has uncommitted changes");
   await d.press("enter");
-  expect(d.calls[1]).toEqual(["worktree", "remove", "--json", "--force", "--", "/wt/topic"]);
+  expect(d.calls[1]).toEqual(["worktree", "remove", "--json", "--", "/wt/topic"]);
+  expect(d.calls[2]).toEqual(["worktree", "remove", "--json", "--force", "--", "/wt/topic"]);
+  expect(d.closedOverlays).toEqual(["dialog"]);
+});
+
+test("a dirty checkout with unpushed submodules names both before anything goes", async () => {
+  for (const platform of ["linux", "windows"]) {
+    const d = dialog("remove", { folder: "/wt/topic", platform, answer: answers(json(listing(wt("/wt/topic", "topic", { dirty: true }))), args => args.includes("--force") ? json({}) : refuse("unpushed", "submodules with unpushed commits: libs/a")) });
+    await d.ready();
+    await d.press("enter");
+    expect(d.text()).toContain("It has uncommitted changes");
+    expect(d.text()).toContain("Submodule libs/a has commits");
+    expect(d.calls.flat()).not.toContain("--force");
+    expect(d.events).not.toContain("space.close target");
+    await d.press("enter");
+    expect(d.calls.at(-1)).toContain("--force");
+    expect(d.closedOverlays).toEqual(["dialog"]);
+  }
+});
+
+test("a new local worktree starts its program here while another computer is shown", async () => {
+  const w: any = harness(null, { core: async () => json({ path: "/wt/x" }), props: () => ({ overlay: "overlay", argv: ["claude"], tab: "t1" }) });
+  const far = { id: "far", machine: "box", active: true, tabs: [{ id: "f" }] };
+  const near = { id: "near", machine: null, active: true, tabs: [{ id: "n" }] };
+  const steps = [
+    () => w.snapshot([{ ...far, active: false }, near], [{ tab: "n", pane: "shell" }]),
+    () => w.snapshot([{ ...far, active: false }, near], [{ tab: "n", pane: "shell" }, { tab: "n", pane: "agent" }]),
+  ];
+  w.snapshot([far], []);
+  Object.assign(w.worktree, { text: "x", repo: { name: "repo", main: "/repo", top: "/repo" } });
+  expect(await w.worktree.create({ sleep: async () => steps.shift()?.() })).toBe("");
+  expect(w.writes).toEqual([
+    ["space.new", { folder: "/wt/x", machine: "", tab: "t1", argv: undefined }],
+    ["pane.split", { folder: "/wt/x", argv: ["claude"], direction: "right", pane: "shell" }],
+    ["pane.close", { pane: "shell" }],
+  ]);
 });
 
 test("a checkout that became dirty asks once more, then removes with --force", async () => {
-  let refused = false;
-  const d = dialog("remove", { folder: "/wt/topic", answer: answers(json(listing(wt("/wt/topic", "topic"))), () => {
-    if (refused) return json({});
-    refused = true;
-    return refuse("dirty", "uncommitted changes");
-  }) });
+  const d = dialog("remove", { folder: "/wt/topic", answer: answers(json(listing(wt("/wt/topic", "topic"))), args => args.includes("--force") ? json({}) : refuse("dirty", "uncommitted changes")) });
   await d.ready();
   await d.press("enter");
   expect(d.worktree.error).toBe("It changed since this opened. Enter again removes it anyway.");
   expect(d.events).toEqual(["core list", "core remove"]);
   expect(d.closedOverlays).toEqual([]);
   await d.press("enter");
-  expect(d.calls[2]).toContain("--force");
-  expect(d.events).toEqual(["core list", "core remove", "core remove", "space.close target"]);
+  expect(d.calls[2]).not.toContain("--force");
+  expect(d.calls[3]).toContain("--force");
+  expect(d.events).toEqual(["core list", "core remove", "core remove", "core remove", "space.close target"]);
 });
 
 test("unpushed submodules are named, and one more Enter removes anyway", async () => {
@@ -376,7 +407,8 @@ test("unpushed submodules are named, and one more Enter removes anyway", async (
   expect(d.worktree.unpushed).toEqual(["libs/a", "b"]);
   expect(d.text()).toContain("they will be lost");
   await d.press("enter");
-  expect(d.calls[2]).toContain("--force");
+  expect(d.events).toEqual(["core list", "core remove", "core list", "core remove", "space.close target"]);
+  expect(d.calls[3]).toContain("--force");
   expect(d.closedOverlays).toEqual(["dialog"]);
 });
 
