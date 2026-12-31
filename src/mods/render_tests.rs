@@ -187,7 +187,7 @@ pub(super) fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<
         ("themes".into(), json!([{"name":"graphite", "colors": &*crate::settings::theme()}])),  ("fonts".into(), json!(["Monospace", "Sans"])),
         ("updates".into(), update),
         ("voice".into(), json!({"models": [], "shortcut": "Ctrl+Shift+M", "problem": null})),
-        ("memory".into(), json!({"state": "off", "setUp": false, "size": 0, "tokensToday": 0, "dailyTokens": 0, "model": null, "projects": null})),
+        ("memory".into(), json!({"state": "off", "setUp": false, "size": 0, "tokensToday": 0, "dailyTokens": 0, "model": null, "projects": null, "problem": null, "canStop": false, "saveFailed": false, "installed": false})),
         // Signed in by default, so the pairing buttons are live; a test signs out by replacing it.
         ("account".into(), account_value(&[("u1", "google.com", "vijay")], Some("u1"))),
         ("window".into(), json!({"platform":"linux","titlebar":"none","buttons":true,"maximized":false,"fullscreen":false,"active":true})),

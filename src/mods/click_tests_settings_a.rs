@@ -759,14 +759,15 @@ fn settings_0x_modes_refresh_asks_the_core_once_and_shows_the_answer(cx: &mut Te
 // 0x Modes: Pavii Memory ----------------------------------------------
 
 // 0x Modes with a stand-in for the app's `memory()` and `memoryAction()`, and `pavii_memory` in the file. With
-// `fails`, every action is refused.
+// `fails`, every action is refused: "set-model" with the key in its words, the others in words for the person.
 fn memory_page(now: Value, on: bool, fails: bool) -> Page {
     let file = if on { r#"{"zoom":2,"pavii_memory":true}"# } else { r#"{"zoom":2}"# };
     Page::settings("modes").settings_file(Some(file)).host(move |host, calls| {
         host.function("memory", move |_| Ok(super::to_host(&now))).function("memoryAction", move |a| {
-            let args = (0..2).filter_map(|i| a.get(i).map(super::from_host)).filter(|v| !v.is_null()).collect();
+            let args: Vec<Value> = (0..2).filter_map(|i| a.get(i).map(super::from_host)).filter(|v| !v.is_null()).collect();
+            let why = if args.first() == Some(&json!("set-model")) { "refused sk-marker" } else { "It is still in use" };
             calls.borrow_mut().effects.push(("memoryAction".into(), args));
-            if fails { Err(HostError::new("refused sk-marker")) } else { Ok(HostValue::Null) }
+            if fails { Err(HostError::new(why)) } else { Ok(HostValue::Null) }
         })
     })
 }
@@ -811,13 +812,13 @@ fn settings_0x_modes_memory_each_state_shows_its_text_and_buttons(cx: &mut TestA
         ("resting", "Ready. It starts with your next agent.", &["projects"]),
         ("waiting-memory", "Waiting for free memory (1.5 GB).", &[]),
         ("model-problem", "The model did not answer.", &["model", "retry"]),
-        ("failed", "The memory engine did not start.", &["retry"]),
+        ("failed", "The memory engine did not start.", &["model", "retry"]),
     ];
     for (state, shown, buttons) in states {
         let (trees, calls) = memory_page(memory_now(state), true, false).press(cx, &staged, &[]);
         let tree = trees.last().unwrap();
         assert!(tree.contains(shown), "{state}: {tree}");
-        for id in ["node", "check", "setup", "not-now", "cancel", "retry", "save", "projects", "model", "remove"] {
+        for id in ["node", "check", "setup", "not-now", "cancel", "retry", "save", "projects", "model", "remove", "stop"] {
             assert_eq!(tree.contains(&format!("\"st-memory-{id}\"")), buttons.contains(&id), "{state} {id}: {tree}");
         }
         assert!(effects(&calls, "memoryAction").is_empty(), "{state}: showing starts nothing");
@@ -1026,7 +1027,41 @@ fn settings_0x_modes_memory_cancel_deletes_nothing_and_a_double_click_deletes_on
         let (trees, calls) = page(true).press_twice(cx, &staged, &[&ask, &yes]);
         let tree = trees.last().unwrap();
         assert_eq!(effects(&calls, "memoryAction"), [action], "{ask}: once, also when refused");
-        assert!(tree.contains("That didn't work. Try again.") && !tree.contains("sk-marker") && !tree.contains(&yes), "{ask}: {tree}");
+        assert!(tree.contains("It is still in use") && !tree.contains("That didn't work.") && !tree.contains(&yes), "{ask}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn settings_0x_modes_memory_shows_a_problem_a_failed_save_and_what_is_left_to_remove(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for on in [false, true] {
+        let mut now = memory_now(if on { "on" } else { "off" });
+        (now["problem"], now["canStop"]) = (json!("It still runs."), json!(true));
+        let (_, calls) = memory_page(now.clone(), on, false).press_twice(cx, &staged, &["st-memory-stop"]);
+        assert_eq!(effects(&calls, "memoryAction"), [json!(["stop"])], "on: {on}");
+        let (trees, _) = memory_page(now.clone(), on, true).press(cx, &staged, &["st-memory-stop"]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains(&text("It still runs.")) && tree.contains("It is still in use"), "on: {on}: {tree}");
+        now["canStop"] = json!(false);
+        let (trees, _) = memory_page(now, on, false).press(cx, &staged, &[]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains(&text("It still runs.")) && !tree.contains("\"st-memory-stop\""), "on: {on}: {tree}");
+    }
+
+    // Also with today's limit reached, and never while off.
+    let mut now = memory_now("on");
+    (now["saveFailed"], now["tokensToday"]) = (json!(true), json!(150_000));
+    for on in [true, false] {
+        let (trees, _) = memory_page(now.clone(), on, false).press(cx, &staged, &[]);
+        assert_eq!(trees.last().unwrap().contains("the last notes could not be saved"), on, "{}", trees.last().unwrap());
+    }
+
+    for (set_up, installed) in [(true, true), (false, true), (false, false)] {
+        let mut now = memory_now("off");
+        (now["setUp"], now["installed"]) = (json!(set_up), json!(installed));
+        let (trees, _) = memory_page(now, false, false).press(cx, &staged, &[]);
+        assert_eq!(trees.last().unwrap().contains("\"st-memory-remove\""), installed, "set up: {set_up}");
     }
 }
 
@@ -1099,9 +1134,19 @@ fn settings_0x_modes_memory_change_model_keeps_the_saved_key_only_for_its_own_pr
         assert!(trees.iter().all(|t| !t.contains("sk-marker")), "{providers:?}: the key is never in the page tree");
         assert!(calls.borrow().writes.is_empty(), "{providers:?}: nor in settings.json");
     }
-    let (trees, _) = memory_page(now, true, true).press(cx, &staged, &["st-memory-model", "st-memory-save"]);
-    let tree = trees.last().unwrap();
-    assert!(tree.contains("\"st-memory-form\"") && tree.contains("Try again."), "a refused change stays open: {tree}");
+    // Also where the engine did not start, which the model may be the reason for.
+    for state in ["on", "failed"] {
+        now["state"] = json!(state);
+        for fails in [false, true] {
+            let page = memory_page(now.clone(), true, fails).setup("this.memory.key.set_value('sk-marker');");
+            let (trees, calls) = page.press(cx, &staged, &["st-memory-model", "st-memory-save"]);
+            assert_eq!(effects(&calls, "memoryAction"), sent("anthropic", "sk-marker"), "{state}");
+            let tree = trees.last().unwrap();
+            assert_eq!(tree.contains("\"st-memory-form\""), fails, "{state}: a refused change stays open: {tree}");
+            assert_eq!(tree.contains("That didn't work. Try again."), fails, "{state}: {tree}");
+            assert!(trees.iter().all(|t| !t.contains("sk-marker")), "{state}: nor in a refusal");
+        }
+    }
 }
 
 #[gpui::test]

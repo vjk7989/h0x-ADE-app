@@ -752,7 +752,7 @@ export default class Probe extends View {
             return;
         }
         // Before the window, which would make the real one.
-        let engine = Arc::new(crate::memory::tests::Stand::of_this_process("closing"));
+        let engine = Arc::new(crate::memory::tests::Stand::of_this_process("closing", cx));
         let calls = Calls::default();
         let seen = Arc::downgrade(&engine);
         let agreeing = core(&calls, &BOTH, move |method, params| {
@@ -772,12 +772,14 @@ export default class Probe extends View {
         view.update(cx, |this, _| this.core = refusing);
         run(&view, "app.quit", json!({ "terminals": "close" }), true, cx);
         assert!(gone(cx) && engine.calls().is_empty(), "the terminals may still run");
+        assert!(!engine.takes_mark());
 
         // The stand-in leaves server.pid: a failed stop.
         view.update(cx, |this, _| (this.core, this.sleep) = (agreeing, State::default()));
         run(&view, "app.quit", json!({ "terminals": "close" }), true, cx);
         assert!(gone(cx), "the app goes on closing");
         assert_eq!(engine.calls(), ["stop"]);
+        assert!(engine.takes_mark(), "for the next start");
 
         let hang = engine.flag("stop.hang");
         view.update(cx, |this, _| (this.person.on_close, this.sleep) = (OnClose::Close, State::default()));
@@ -785,11 +787,13 @@ export default class Probe extends View {
         run(&view, "app.quit", json!({}), true, cx);
         assert!(gone(cx) && started.elapsed() < Duration::from_secs(25), "{:?}", started.elapsed());
         assert_eq!(engine.calls(), ["stop"], "remembered");
+        assert!(engine.takes_mark());
         assert_eq!(named(&calls, "terminal.sleep").len(), 3);
 
         std::fs::remove_file(engine.server_pid()).unwrap();
         std::fs::remove_file(hang).unwrap();
         assert_eq!(crate::memory::stop_for_close(), Ok(()), "after the one that hung");
+        assert!(!engine.takes_mark());
     }
 
     #[test]

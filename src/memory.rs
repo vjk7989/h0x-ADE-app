@@ -24,6 +24,8 @@ const SEEN: Duration = Duration::from_secs(12);
 /// How often the engine is asked how it is, while the page shows it and while only an agent works.
 const SHOWN_EVERY: Duration = Duration::from_secs(5);
 const AGENT_EVERY: Duration = Duration::from_secs(30);
+/// The mark a failed stop at close leaves in the memory folder.
+const NOT_STOPPED: &str = "not-stopped";
 
 /// One for the process: a second window starts no second engine or setup.
 static MEMORY: OnceLock<Arc<Memory>> = OnceLock::new();
@@ -66,7 +68,27 @@ pub fn stop_for_close() -> Result<(), String> {
     std::thread::spawn(move || {
         let _ = send.send(shared().engine.stop_for_close());
     });
-    receive.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|_| Err("The memory engine did not stop in time".into()))
+    let stopped = receive.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|_| Err("The memory engine did not stop in time".into()));
+    if stopped.is_err() {
+        // Read at the next start: nobody sees this one's end.
+        let _ = std::fs::write(root(&shared().app_dir).join(NOT_STOPPED), "");
+    }
+    stopped
+}
+
+/// What to tell outside Settings, from `view`; None while nothing is wrong.
+pub fn trouble(view: &Value) -> Option<String> {
+    if let Some(words) = view["problem"].as_str() {
+        return Some(words.to_owned());
+    }
+    let words = match view["state"].as_str()? {
+        "model-problem" => "The model did not answer.",
+        "failed" => "The memory engine did not start.",
+        "setup-failed" => "Setup stopped.",
+        _ if view["saveFailed"] == true => "The last notes could not be saved.",
+        _ => return None,
+    };
+    Some(words.to_owned())
 }
 
 /// How an action ended.
@@ -83,6 +105,7 @@ enum Action {
     Forget(String),
     DeleteAll,
     Remove,
+    Stop,
 }
 
 /// The errors are fixed words: the name or an argument could be the key.
@@ -105,6 +128,7 @@ fn parse(name: &str, args: &Value) -> Result<Action, String> {
         "projects" => Action::Projects,
         "delete-all" => Action::DeleteAll,
         "remove" => Action::Remove,
+        "stop" => Action::Stop,
         _ => return Err("There is no such memory action".into()),
     };
     if args.is_null() { Ok(bare) } else { Err(wrong()) }
@@ -116,6 +140,12 @@ struct Ticks {
     switch: Option<bool>,
     setting_up: bool,
     asked: Option<Instant>,
+}
+
+/// What went wrong, in words for the person. `stop`: the engine was to stop and may still run.
+struct Problem {
+    words: String,
+    stop: bool,
 }
 
 struct Memory {
@@ -140,6 +170,7 @@ struct Memory {
     projects: Mutex<Option<Vec<Project>>>,
     /// One turning on or off at a time, so that the last switch wins.
     switching: Mutex<()>,
+    problem: Mutex<Option<Problem>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -165,11 +196,16 @@ impl Memory {
             seen: Mutex::default(),
             projects: Mutex::default(),
             switching: Mutex::default(),
+            problem: Mutex::default(),
         }
     }
 
     fn set_up(&self) -> bool {
         self.set_up.load(Ordering::Relaxed)
+    }
+
+    fn tell(&self, words: impl Into<String>, stop: bool) {
+        *locked(&self.problem) = Some(Problem { words: words.into(), stop });
     }
 
     fn view(&self, on: bool) -> Value {
@@ -178,6 +214,10 @@ impl Memory {
         let projects = locked(&self.projects).as_ref().map(|list| {
             list.iter().map(|p| json!({ "bank": p.bank, "name": p.name, "notes": p.notes, "last": p.last })).collect::<Vec<_>>()
         });
+        let (problem, can_stop) = match &*locked(&self.problem) {
+            Some(problem) => (Some(problem.words.clone()), problem.stop),
+            None => (None, false),
+        };
         let mut view = json!({
             "state": "off",
             "setUp": set_up,
@@ -186,6 +226,10 @@ impl Memory {
             "dailyTokens": status.daily_tokens,
             "model": status.model.map(|(provider, name)| json!({ "provider": provider, "name": name })),
             "projects": projects,
+            "problem": problem,
+            "canStop": can_stop,
+            "saveFailed": false,
+            "installed": root(&self.app_dir).exists(),
         });
         if !on {
             return view;
@@ -208,6 +252,7 @@ impl Memory {
             _ => "not-set-up",
         };
         view["state"] = state.into();
+        view["saveFailed"] = status.save_failed.into();
         view
     }
 
@@ -222,8 +267,19 @@ impl Memory {
         match ticks.switch.replace(on) {
             // The app's start. With the switch off this runs no node and creates nothing.
             None => self.background(move |memory| {
+                let root = root(&memory.app_dir);
+                let marked = std::fs::remove_file(root.join(NOT_STOPPED)).is_ok();
+                let left = root.join("data").join("server.pid").exists();
                 if let Err(e) = setup::refresh_app(&memory.app_dir) {
                     tracing::warn!("Pavii Memory: {e}");
+                    if on {
+                        memory.tell(e, false);
+                    }
+                }
+                if on && marked && left {
+                    memory.tell("The memory engine did not stop when you closed the app. It may still run.", true);
+                } else if !on && left {
+                    memory.apply_switch();
                 }
                 if on && !memory.set_up() {
                     memory.look_for_node();
@@ -272,6 +328,7 @@ impl Memory {
                 });
             }
         }
+        locked(&self.problem).take_if(|problem| problem.stop && self.engine.stopped(on));
         self.view(on)
     }
 
@@ -280,13 +337,21 @@ impl Memory {
         let _one = locked(&self.switching);
         if !self.on.load(Ordering::Relaxed) {
             self.setup.stop();
-            if let Err(e) = self.engine.off() {
-                tracing::warn!("Pavii Memory: {e}");
+            match self.engine.off() {
+                Ok(()) => *locked(&self.problem) = None,
+                Err(e) => {
+                    tracing::warn!("Pavii Memory: {e}");
+                    self.tell("Pavii Memory could not be turned off completely. Its engine may still run.", true);
+                }
             }
-        } else if self.set_up() {
+            return;
+        }
+        *locked(&self.problem) = None;
+        if self.set_up() {
             // It may have been off since before an app update.
             if let Err(e) = setup::refresh_app(&self.app_dir) {
                 tracing::warn!("Pavii Memory: {e}");
+                self.tell(e, false);
             }
             self.engine.on();
         } else {
@@ -300,7 +365,7 @@ impl Memory {
 
     fn act(self: &Arc<Self>, on: bool, name: &str, args: &Value) -> Result<Receiver<Done>, String> {
         let action = parse(name, args)?;
-        if !on && !matches!(action, Action::Cancel | Action::Remove) {
+        if !on && !matches!(action, Action::Cancel | Action::Remove | Action::Stop) {
             return Err("Pavii Memory is off".into());
         }
         let needs_setup = matches!(action, Action::Start | Action::Projects | Action::SetModel { .. } | Action::Forget(_) | Action::DeleteAll);
@@ -380,6 +445,14 @@ impl Memory {
             Action::Start => {
                 self.engine.start();
                 Ok(())
+            }
+            Action::Stop => {
+                let _one = locked(&self.switching);
+                let stopped = if self.on.load(Ordering::Relaxed) { self.engine.halt() } else { self.engine.off() };
+                if stopped.is_ok() {
+                    *locked(&self.problem) = None;
+                }
+                stopped
             }
             Action::Projects => self.list_projects(),
             Action::SetModel { provider, model, key } => self.engine.set_model(&provider, &model, &key),
@@ -739,6 +812,183 @@ pub(crate) mod tests {
         assert!(stand.fake.calls().is_empty(), "nothing is refreshed once removed");
     }
 
+    #[gpui::test]
+    fn memory_an_engine_left_at_close_is_told_once_at_the_next_start_and_off_is_tried_again(cx: &mut TestAppContext) {
+        let told = "The memory engine did not stop when you closed the app. It may still run.";
+        let not_off = "Pavii Memory could not be turned off completely. Its engine may still run.";
+        let (none, both): (&[&str], &[&str]) = (&[], &["pause", "stop"]);
+        for (i, (on, marked, left, want, calls)) in [
+            (true, true, true, Some(told), none),
+            (true, true, false, None, none),
+            (true, false, true, None, none),
+            (false, true, false, None, none),
+            (false, true, true, Some(not_off), both),
+            (false, false, true, Some(not_off), both),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stand = Stand::new(&format!("left {i}"), true);
+            let memory = &stand.memory;
+            if marked {
+                std::fs::write(root(&stand.home).join(NOT_STOPPED), "").unwrap();
+            }
+            if left {
+                std::fs::write(stand.server_pid(), "1").unwrap();
+            }
+            stand.tick(on, cx);
+            let view = memory.view(on);
+            assert_eq!((&view["problem"], &view["canStop"]), (&json!(want), &json!(want.is_some())), "{i}");
+            assert_eq!(stand.fake.calls(), calls, "{i}");
+            assert!(!stand.takes_mark(), "{i}: read once");
+            if want != Some(told) {
+                continue;
+            }
+
+            // The stand-in keeps server.pid: the button fails, and the row goes on saying it.
+            assert_eq!(stand.act(true, "stop", Value::Null), Err("The memory engine could not be stopped".into()));
+            stand.tick(true, cx);
+            assert_eq!(memory.view(true)["problem"], told);
+            assert_eq!(stand.fake.calls(), ["stop"]);
+            // The start after that.
+            stand.has_problem(None);
+            *locked(&memory.ticks) = Ticks::default();
+            stand.tick(true, cx);
+            assert_eq!(memory.view(true)["problem"], Value::Null);
+            // It ended by itself while the row said so.
+            stand.has_problem(Some((told, true)));
+            std::fs::remove_file(stand.server_pid()).unwrap();
+            stand.tick(true, cx);
+            assert_eq!(memory.view(true)["problem"], Value::Null);
+            assert!(stand.fake.calls().is_empty());
+        }
+    }
+
+    #[gpui::test]
+    fn memory_a_failed_off_stays_shown_until_it_has_stopped_and_stop_never_pauses_while_on(cx: &mut TestAppContext) {
+        let stand = Stand::new("stop", true);
+        let memory = &stand.memory;
+        stand.tick(true, cx);
+        std::fs::write(stand.server_pid(), "1").unwrap();
+        let fail = stand.flag("stop.fail");
+        stand.tick(false, cx);
+        let shown = || {
+            let view = memory.view(false);
+            assert_eq!((&view["state"], &view["canStop"]), (&json!("off"), &json!(view["problem"].is_string())));
+            view["problem"].as_str().map(str::to_owned)
+        };
+        let problem = shown().unwrap();
+        assert_eq!(problem, "Pavii Memory could not be turned off completely. Its engine may still run.");
+        assert_eq!(stand.act(false, "stop", Value::Null), Err("Memory could not be turned off completely".into()));
+        assert_eq!(stand.fake.calls(), ["pause", "stop", "pause", "stop"]);
+
+        // What the files say: stopped is not enough, the hooks must be paused too.
+        std::fs::remove_file(stand.server_pid()).unwrap();
+        stand.tick(false, cx);
+        assert_eq!(shown().as_deref(), Some(&*problem));
+        let paused = root(&stand.home).join("data").join("disabled");
+        std::fs::write(&paused, "").unwrap();
+        stand.tick(false, cx);
+        assert_eq!(shown(), None);
+        assert!(stand.fake.calls().is_empty());
+
+        std::fs::remove_file(&paused).unwrap();
+        stand.tick(true, cx);
+        stand.fake.calls();
+        assert_eq!(stand.act(true, "stop", Value::Null), Err("The memory engine could not be stopped".into()));
+        std::fs::remove_file(&fail).unwrap();
+        assert_eq!(stand.act(true, "stop", Value::Null), Ok(()));
+        assert_eq!(stand.fake.calls(), ["stop", "stop"]);
+        assert_eq!(memory.view(true)["state"], "resting");
+
+        stand.flag("stop.fail");
+        stand.tick(false, cx);
+        assert_eq!(shown().as_deref(), Some(&*problem));
+        std::fs::remove_file(&fail).unwrap();
+        assert_eq!(stand.act(false, "stop", Value::Null), Ok(()));
+        assert_eq!(shown(), None);
+    }
+
+    #[gpui::test]
+    fn memory_files_that_cannot_be_renewed_are_told_while_on(cx: &mut TestAppContext) {
+        let stand = Stand::new("not renewed", true);
+        let src = root(&stand.home).join("app").join("src");
+        // Neither replaced nor written.
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::File::options().read(true).share_mode(0).open(src.join("cli.mjs")).unwrap()
+        };
+        #[cfg(unix)]
+        let mode = |mode| std::fs::set_permissions(&src, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        #[cfg(unix)]
+        mode(0o555);
+        for when in ["at the start", "turned on"] {
+            stand.tick(true, cx);
+            let view = stand.memory.view(true);
+            let words = view["problem"].as_str().unwrap_or_else(|| panic!("{when}: {view}"));
+            assert!(words.starts_with("Pavii Memory's files could not be written (") && !words.contains("h0x-ade"), "{when}: {words}");
+            assert_eq!(view["canStop"], false, "{when}");
+            stand.tick(false, cx);
+            assert_eq!(stand.memory.view(false)["problem"], Value::Null, "{when}");
+        }
+        #[cfg(unix)]
+        mode(0o755);
+    }
+
+    #[test]
+    fn memory_trouble_is_one_sentence_for_each_state_that_needs_a_person_the_problem_first() {
+        for (state, want) in [
+            ("model-problem", Some("The model did not answer.")),
+            ("failed", Some("The memory engine did not start.")),
+            ("setup-failed", Some("Setup stopped.")),
+            ("off", None),
+            ("needs-node", None),
+            ("not-set-up", None),
+            ("setting-up", None),
+            ("needs-model", None),
+            ("starting", None),
+            ("on", None),
+            ("resting", None),
+            ("waiting-memory", None),
+        ] {
+            let mut view = json!({"state": state, "problem": null, "saveFailed": false, "reason": "of its own"});
+            assert_eq!(trouble(&view).as_deref(), want, "{state}");
+            view["saveFailed"] = true.into();
+            assert_eq!(trouble(&view).as_deref(), want.or(Some("The last notes could not be saved.")), "{state}");
+            view["problem"] = "It still runs.".into();
+            assert_eq!(trouble(&view).as_deref(), Some("It still runs."), "{state}");
+        }
+        assert_eq!(trouble(&Value::Null), None);
+    }
+
+    #[gpui::test]
+    fn memory_remove_can_be_tried_again_when_the_key_stays_and_after_a_cancelled_setup(cx: &mut TestAppContext) {
+        let stand = Stand::new("key kept", true);
+        let shown = |stand: &Stand| {
+            let view = stand.memory.view(false);
+            (view["installed"] == true, view["setUp"] == true)
+        };
+        stand.tick(false, cx);
+        // A folder in the place of the key's file, which cannot be deleted as a file.
+        let key = std::fs::read_dir(stand.home.join("secrets")).unwrap().next().unwrap().unwrap().path();
+        std::fs::remove_file(&key).unwrap();
+        std::fs::create_dir(&key).unwrap();
+        assert_eq!(stand.act(false, "remove", Value::Null), Err("The key could not be removed".into()));
+        assert!(root(&stand.home).join("app").exists());
+        assert_eq!(shown(&stand), (true, true));
+        std::fs::remove_dir(&key).unwrap();
+        std::fs::write(&key, "key").unwrap();
+        assert_eq!(stand.act(false, "remove", Value::Null), Ok(()));
+        assert!(!key.exists() && !root(&stand.home).exists());
+        assert_eq!(shown(&stand), (false, false));
+
+        let cancelled = Stand::new("half set up", false);
+        assert_eq!(shown(&cancelled), (true, false));
+        assert_eq!(cancelled.act(false, "remove", Value::Null), Ok(()));
+        assert_eq!(shown(&cancelled), (false, false));
+    }
+
     /// A home nothing has touched.
     fn memory(tag: &str) -> (PathBuf, Arc<Memory>) {
         let home = std::env::temp_dir().join(format!("h0x-ade memory app {tag} {}", std::process::id()));
@@ -749,7 +999,8 @@ pub(crate) mod tests {
     #[test]
     fn memory_says_what_the_page_reads_and_creates_nothing() {
         let (home, memory) = memory("view");
-        let mut want = json!({"state": "off", "setUp": false, "size": setup::SIZE, "tokensToday": 0, "dailyTokens": 0, "model": null, "projects": null});
+        let mut want = json!({"state": "off", "setUp": false, "size": setup::SIZE, "tokensToday": 0, "dailyTokens": 0, "model": null, "projects": null,
+            "problem": null, "canStop": false, "saveFailed": false, "installed": false});
         assert_eq!(memory.view(false), want);
         want["state"] = "not-set-up".into();
         assert_eq!(memory.view(true), want);
@@ -776,6 +1027,8 @@ pub(crate) mod tests {
             ("on", Value::Null),
             ("setup", json!(KEY)),
             ("remove", json!({})),
+            ("stop", json!({})),
+            ("stop", json!(KEY)),
             ("forget", Value::Null),
             ("forget", json!({"bank": 1})),
             ("forget", json!({"bank": "b", "key": KEY})),
@@ -786,7 +1039,7 @@ pub(crate) mod tests {
             let error = memory.act(true, name, &args).err().unwrap();
             assert!(!error.contains(KEY), "{error}");
         }
-        // Off, only `cancel` and `remove` run.
+        // Off, only `cancel`, `remove` and `stop` run.
         for (name, args) in [("check", Value::Null), ("setup", Value::Null), ("start", Value::Null), ("set-model", model.clone())] {
             assert_eq!(memory.act(false, name, &args).err().unwrap(), "Pavii Memory is off", "{name}");
         }
@@ -848,9 +1101,11 @@ pub(crate) mod tests {
     }
 
     impl Stand {
-        /// Makes a stand-in the one `Memory` of this process, with an engine running.
-        pub(crate) fn of_this_process(tag: &str) -> Self {
+        /// Makes a stand-in the one `Memory` of this process, with an engine running. The app's start is over: with
+        /// the switch off, that would stop the engine.
+        pub(crate) fn of_this_process(tag: &str, cx: &mut TestAppContext) -> Self {
             let stand = Stand::new(tag, false);
+            stand.tick(false, cx);
             assert!(MEMORY.set(stand.memory.clone()).is_ok(), "nothing asked for it before");
             std::fs::write(stand.server_pid(), "1").unwrap();
             stand
@@ -858,6 +1113,15 @@ pub(crate) mod tests {
 
         pub(crate) fn server_pid(&self) -> PathBuf {
             root(&self.home).join("data").join("server.pid")
+        }
+
+        /// Whether a failed stop left its mark, which goes.
+        pub(crate) fn takes_mark(&self) -> bool {
+            std::fs::remove_file(root(&self.home).join(NOT_STOPPED)).is_ok()
+        }
+
+        pub(crate) fn has_problem(&self, problem: Option<(&str, bool)>) {
+            *locked(&self.memory.problem) = problem.map(|(words, stop)| Problem { words: words.into(), stop });
         }
 
         /// The commands since the last look.
@@ -937,6 +1201,20 @@ pub(crate) mod tests {
         assert_eq!(stand.act(true, "set-model", model("openai", "small")), Ok(()));
         assert!(!memory.view(true).to_string().contains(MODEL_KEY));
 
+        // The hooks' log may hold what a provider answered.
+        let data = root(&stand.home).join("data");
+        std::fs::create_dir_all(data.join("logs")).unwrap();
+        std::fs::write(data.join("server.pid"), "1").unwrap();
+        std::fs::write(data.join("logs").join("saver.log"), format!("2027-01-01T10:00:00.000Z save error for s1: {MODEL_KEY}\n")).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options().write(true).open(data.join("logs").join("saver.log")).unwrap().set_modified(later).unwrap();
+        stand.fake.server("up");
+        assert_eq!(stand.act(true, "check", Value::Null), Ok(()));
+        let view = memory.view(true);
+        assert!(view["saveFailed"] == true && !view.to_string().contains(MODEL_KEY));
+        assert_eq!(trouble(&view).as_deref(), Some("The last notes could not be saved."));
+        assert_eq!(memory.view(false)["saveFailed"], false);
+
         // Every tool repeats the key and fails, and the engine cannot be ended.
         for command in ["status", "start", "stop", "pause", "resume", "projects", "forget"] {
             stand.fake.says(command, &format!("bad key {MODEL_KEY}"));
@@ -967,7 +1245,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn memory_off_and_never_set_up_runs_nothing_creates_nothing_and_refuses_all_but_cancel_and_remove(cx: &mut TestAppContext) {
+    fn memory_off_and_never_set_up_runs_nothing_creates_nothing_and_refuses_all_but_cancel_stop_and_remove(cx: &mut TestAppContext) {
         let stand = Stand::new("bare", false);
         let memory = &stand.memory;
         std::fs::remove_dir_all(root(&stand.home)).unwrap();
@@ -989,7 +1267,7 @@ pub(crate) mod tests {
             assert_eq!(memory.act(false, name, &args).unwrap_err(), "Pavii Memory is off", "{name}");
         }
         assert_eq!(Arc::strong_count(memory), 1, "a refused action starts no thread");
-        for name in ["cancel", "remove", "remove"] {
+        for name in ["cancel", "stop", "remove", "remove"] {
             assert_eq!(stand.act(false, name, Value::Null), Ok(()), "{name}");
         }
         // Turned on it looks for Node, and still writes nothing.

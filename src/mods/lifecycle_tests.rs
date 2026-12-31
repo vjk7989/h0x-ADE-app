@@ -827,7 +827,7 @@ const KEY = "THE-KEY";
 const model = { provider: "openai", model: "m", key: KEY };
 const wrong = [
   [], [undefined], [null], [1], [true], [["setup"]], [{ name: "setup" }], [""], [KEY], [KEY.repeat(50000)], ["Setup"], ["setup "],
-  ["setup", 0], ["setup", 1], ["setup", false], ["setup", ""], ["setup", KEY], ["setup", []], ["setup", {}], ["remove", { all: undefined }],
+  ["setup", 0], ["setup", 1], ["setup", false], ["setup", ""], ["setup", KEY], ["setup", []], ["setup", {}], ["remove", { all: undefined }], ["stop", {}], ["stop", KEY],
   ["set-model"], ["set-model", undefined], ["set-model", null], ["set-model", 1], ["set-model", KEY], ["set-model", [model]], ["set-model", {}],
   ["set-model", { ...model, url: KEY }], ["set-model", { ...model, url: undefined }], ["set-model", { ...model, key: undefined }],
   ["set-model", { ...model, key: null }], ["set-model", { ...model, key: 7 }], ["set-model", { ...model, key: [KEY] }], ["set-model", { ...model, provider: { KEY } }],
@@ -868,7 +868,7 @@ export default class extends View {
         let _root = window.update(cx, |_, window, cx| runtime.try_load(&fixture.0, window, cx).unwrap()).unwrap();
         cx.run_until_parked();
         let notes = notes.borrow();
-        assert_eq!(notes.len(), 43 + 9 + 1, "{name}: every call is answered: {notes:?}");
+        assert_eq!(notes.len(), 45 + 9 + 1, "{name}: every call is answered: {notes:?}");
         for (kind, i, said) in notes.iter() {
             assert!(!said.contains(KEY), "{name} {kind} {i} repeats what it was given");
             let callback = said.contains("callback");

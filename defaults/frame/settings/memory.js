@@ -63,9 +63,9 @@ function act(page, name, args, cx, done) {
     try {
       await memoryAction(name, args);
       done?.();
-    } catch {
-      // Not the thrown text: it could repeat what was sent.
-      m.error = "That didn't work. Try again.";
+    } catch (e) {
+      // A "set-model" error is not shown: it could repeat what was sent.
+      m.error = (name !== "set-model" && e?.message) || "That didn't work. Try again.";
     }
     delete m.busy[id];
     cx.notify();
@@ -96,9 +96,11 @@ function words(now) {
     case "setup-failed": return `Setup stopped: ${String(now.reason || "unknown reason").replace(/\.$/, "")}. What arrived is kept.`;
     case "needs-model": return "Choose the AI model that writes the notes: your own API key or a model on this computer.";
     case "starting": return "Getting ready. The first time takes about a minute.";
-    case "on": return now.dailyTokens && now.tokensToday >= now.dailyTokens
-      ? "Today's limit is reached. New notes are saved tomorrow."
-      : `On. ${count(now.tokensToday)} of ${count(now.dailyTokens)} tokens used today. New Claude tabs use it.`;
+    case "on":
+      if (now.saveFailed) return "On, but the last notes could not be saved. They are kept, and the next save tries again.";
+      return now.dailyTokens && now.tokensToday >= now.dailyTokens
+        ? "Today's limit is reached. New notes are saved tomorrow."
+        : `On. ${count(now.tokensToday)} of ${count(now.dailyTokens)} tokens used today. New Claude tabs use it.`;
     case "resting": return "Ready. It starts with your next agent.";
     case "waiting-memory": return "Waiting for free memory (1.5 GB). It starts by itself.";
     case "model-problem": return "The model did not answer. Check the key, or start your local model.";
@@ -128,7 +130,7 @@ function buttons(page, t, on, now) {
     cx.notify();
   });
   if (!on) {
-    return now.setUp ? [button("st-memory-remove", "Remove from this computer", (_e, cx) => { m.ask = "remove"; cx.notify(); }, "danger")] : [];
+    return now.setUp || now.installed ? [button("st-memory-remove", "Remove from this computer", (_e, cx) => { m.ask = "remove"; cx.notify(); }, "danger")] : [];
   }
   switch (now.state) {
     case "needs-node": return [
@@ -147,7 +149,7 @@ function buttons(page, t, on, now) {
     case "on": return [list(), change()];
     case "resting": return [list()];
     case "model-problem": return [change(), action("st-memory-retry", "Try again", "start")];
-    case "failed": return [action("st-memory-retry", "Try again", "start")];
+    case "failed": return [change(), action("st-memory-retry", "Try again", "start")];
     default: return [];
   }
 }
@@ -233,13 +235,16 @@ export function memoryModes(page, t) {
   const toggle = page.toggle(t, "st-memory", on, (_e, cx) => save(page, !on, cx));
   const about = v_flex().gap(3)
     .child(div().child(on ? words(now) : ABOUT))
+    .when(Boolean(now.problem), (el) => el.child(div().text_color(t.blocked).child(now.problem)))
     .when(Boolean(m.error), (el) => el.child(div().text_color(t.blocked).child(m.error)));
-  const controls = h_flex().gap(8).items_center().children(buttons(page, t, on, now)).child(toggle);
+  const controls = h_flex().gap(8).items_center().children(buttons(page, t, on, now))
+    .when(Boolean(now.canStop), (el) => el.child(page.button(t, "st-memory-stop", "Stop engine", (_e, cx) => act(page, "stop", undefined, cx))))
+    .child(toggle);
   return v_flex()
     .w_full()
     .child(page.row(t, "Pavii Memory", about, controls).id("st-memory-row"))
     .when(!on && m.ask === "remove", (el) => el.child(confirm(page, t, "st-memory-remove",
       "Remove the engine, models, notes and key from this computer?", "Remove", (cx) => act(page, "remove", undefined, cx))))
-    .when(state === "needs-model" || (m.change && (state === "on" || state === "model-problem")), (el) => el.child(form(page, t, now)))
+    .when(state === "needs-model" || (m.change && (state === "on" || state === "model-problem" || state === "failed")), (el) => el.child(form(page, t, now)))
     .when(m.open && state === "on", (el) => el.child(projects(page, t, now.projects)));
 }

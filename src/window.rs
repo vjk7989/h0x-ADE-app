@@ -561,6 +561,8 @@ pub struct AppWindow {
     voice_states: Vec<crate::voice::download::State>,
     /// Pavii Memory as mods last saw it.
     memory_view: Value,
+    /// The memory trouble last shown in a toast.
+    memory_told: Option<String>,
     /// A model downloading to be used (`voice.download` with `choose`), and the one chosen then.
     voice_pick: Option<(&'static crate::voice::models::Model, Option<String>)>,
     /// Voice typing's shortcut, strip and timer.
@@ -688,6 +690,7 @@ impl AppWindow {
             update_status_key: None,
             voice_states: crate::voice::states(),
             memory_view: crate::memory::view(),
+            memory_told: None,
             voice_pick: None,
             talk: voice_strip::Talk::new(window, cx),
             focus: cx.focus_handle(),
@@ -5212,6 +5215,12 @@ impl AppWindow {
         }
         let memory = crate::memory::tick(cx);
         if memory != self.memory_view {
+            let trouble = crate::memory::trouble(&memory);
+            if let Some(words) = trouble.as_deref().filter(|_| trouble != self.memory_told) {
+                let body = format!("{}. See Settings, 0x Modes.", words.trim_end_matches('.'));
+                self.error_toast("Pavii Memory", &body, window, cx);
+            }
+            self.memory_told = trouble;
             self.memory_view = memory;
             self.refresh_mods(cx);
         }
@@ -6998,6 +7007,41 @@ mod tests {
         let shown = toasts(cx);
         cx.update(|window, cx| view.update(cx, |this, cx| this.notice_answered(&answer("t9", Some("yes")), window, cx)));
         assert_eq!(toasts(cx), shown);
+    }
+
+    #[test]
+    fn a_memory_trouble_makes_one_toast_until_it_went_and_came_back() {
+        in_own_process("memory_toast");
+    }
+
+    #[gpui::test]
+    fn memory_toast(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("memory_toast") {
+            return;
+        }
+        // Before the window, which would make the real one.
+        let memory = crate::memory::tests::Stand::of_this_process("toast", cx);
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        for (problem, shown) in [
+            (None, 0),
+            (Some(("It still runs.", false)), 1),
+            (Some(("It still runs.", false)), 1),
+            // The page has something new, the trouble is the same.
+            (Some(("It still runs.", true)), 1),
+            (None, 1),
+            (Some(("It still runs.", true)), 2),
+            (Some(("Another one.", true)), 3),
+        ] {
+            memory.has_problem(problem);
+            cx.update(|window, cx| view.update(cx, |this, cx| this.poll(window, cx)));
+            let told: Vec<String> = view.update(cx, |this, _| {
+                let toasts = this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).map(|o| &this.copies[&o.slot].inst.props);
+                toasts.filter(|props| props["title"] == "Pavii Memory").map(|props| props["body"].as_str().unwrap().to_owned()).collect()
+            });
+            let words = "It still runs. See Settings, 0x Modes.";
+            assert_eq!(told, [words, words, "Another one. See Settings, 0x Modes."][..shown], "{problem:?}");
+        }
     }
 
     #[test]

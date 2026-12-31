@@ -3,13 +3,13 @@
 //! `new`, `status` and `agent_launched` return at once. Everything else blocks: call it on a background thread.
 
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -73,6 +73,8 @@ pub struct Status {
     pub daily_tokens: u64,
     /// `(provider, name)`.
     pub model: Option<(String, String)>,
+    /// The last save the hooks tried, in this run of the engine, failed.
+    pub save_failed: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -101,12 +103,15 @@ struct Work {
     model: Option<(String, String)>,
     tokens_today: u64,
     daily_tokens: u64,
+    save_failed: bool,
     /// Starts that never came up.
     failures: u32,
     /// When the start not yet seen up was made.
     started: Option<Instant>,
     /// Not before this, after low memory.
     next_try: Option<Instant>,
+    /// When `data/activity` was last touched as "Stop engine" was pressed: that activity starts nothing again.
+    halted: Option<SystemTime>,
 }
 
 impl Work {
@@ -129,7 +134,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(app_dir: PathBuf) -> Self {
-        let shown = Status { state: State::Resting, tokens_today: 0, daily_tokens: 0, model: None };
+        let shown = Status { state: State::Resting, tokens_today: 0, daily_tokens: 0, model: None, save_failed: false };
         Engine { app_dir, node: "node".into(), port: PORT, work: Mutex::default(), shown: Mutex::new(shown), wanted: AtomicBool::new(false) }
     }
 
@@ -180,7 +185,7 @@ impl Engine {
         work.off = true;
         work.forget_starts();
         self.wanted.store(false, Ordering::Relaxed);
-        if !self.cli().is_file() {
+        if !self.cli().is_file() && self.stopped(true) {
             return Ok(());
         }
         let paused = self.command(&["pause"]);
@@ -210,6 +215,25 @@ impl Engine {
         }
         let stopped = self.command(&["stop"]);
         if stopped && !self.engine_left() { Ok(()) } else { Err("The memory engine could not be stopped".into()) }
+    }
+
+    /// The "Stop engine" button while memory is on: `stop` without `pause`.
+    pub fn halt(&self) -> Result<(), String> {
+        let mut work = self.lock();
+        work.forget_starts();
+        self.wanted.store(false, Ordering::Relaxed);
+        if !self.command(&["stop"]) || self.engine_left() {
+            return Err("The memory engine could not be stopped".into());
+        }
+        work.halted = modified(&root(&self.app_dir).join("data").join("activity"));
+        self.show(&work, State::Resting);
+        Ok(())
+    }
+
+    /// Whether the files alone say that a stop has happened after all; with the switch off, the pause too.
+    pub fn stopped(&self, on: bool) -> bool {
+        let data = root(&self.app_dir).join("data");
+        !data.join("server.pid").exists() && (on || data.join("disabled").exists() || !data.exists())
     }
 
     /// Saves the model and, while memory is on, restarts the engine with it; an engine that cannot be stopped is an
@@ -303,11 +327,15 @@ impl Engine {
     /// Removes engine, models, notes and the key.
     pub fn remove(&self) -> Result<(), String> {
         let mut work = self.lock();
-        if let Some(root) = real_folder(root(&self.app_dir))? {
+        let folder = real_folder(root(&self.app_dir))?;
+        if folder.is_some() {
             self.stop_for_delete()?;
+        }
+        // Before the folder: once that is gone, no button is left to try the key again.
+        crate::secret::del(&self.app_dir, SECRET).map_err(|_| "The key could not be removed".to_owned())?;
+        if let Some(root) = folder {
             delete(&root)?;
         }
-        crate::secret::del(&self.app_dir, SECRET).map_err(|_| "The key could not be removed".to_owned())?;
         *work = Work { off: work.off, ..Work::default() };
         self.wanted.store(false, Ordering::Relaxed);
         self.show(&work, State::Resting);
@@ -319,7 +347,8 @@ impl Engine {
     }
 
     fn show(&self, work: &Work, state: State) {
-        let status = Status { state, tokens_today: work.tokens_today, daily_tokens: work.daily_tokens, model: work.model.clone() };
+        let save_failed = work.save_failed && matches!(state, State::On | State::ModelProblem);
+        let status = Status { state, tokens_today: work.tokens_today, daily_tokens: work.daily_tokens, model: work.model.clone(), save_failed };
         *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = status;
     }
 
@@ -370,6 +399,7 @@ impl Engine {
             Some("up") => {
                 work.forget_starts();
                 self.wanted.store(false, Ordering::Relaxed);
+                work.save_failed = self.save_failed();
                 if self.model_refused() { State::ModelProblem } else { State::On }
             }
             Some("starting") => {
@@ -388,7 +418,7 @@ impl Engine {
                     return State::Failed;
                 }
                 let activity = root(&self.app_dir).join("data").join("activity");
-                if recent(&activity) {
+                if recent(&activity) && modified(&activity) != work.halted {
                     self.wanted.store(true, Ordering::Relaxed);
                 }
                 if !self.wanted.load(Ordering::Relaxed) {
@@ -443,6 +473,31 @@ impl Engine {
         let mut head = Vec::new();
         let _ = std::fs::File::open(log).and_then(|file| file.take(1 << 20).read_to_end(&mut head));
         String::from_utf8_lossy(&head).contains("LLM connection verification failed")
+    }
+
+    /// Only the kind of the last save's line in the hooks' log is looked at; its text is never shown or logged.
+    fn save_failed(&self) -> bool {
+        let data = root(&self.app_dir).join("data");
+        let log = data.join("logs").join("saver.log");
+        // Not newer than server.pid: from an earlier run of the engine.
+        if !matches!((modified(&log), modified(&data.join("server.pid"))), (Some(log), Some(pid)) if log > pid) {
+            return false;
+        }
+        let mut tail = Vec::new();
+        let _ = std::fs::File::open(log).and_then(|mut file| {
+            let start = file.metadata()?.len().saturating_sub(64 << 10);
+            file.seek(SeekFrom::Start(start))?;
+            file.take(64 << 10).read_to_end(&mut tail)
+        });
+        let failed = String::from_utf8_lossy(&tail).lines().rev().find_map(|line| {
+            let what = line.split_once(' ')?.1;
+            if what.starts_with("saved ") {
+                Some(false)
+            } else {
+                (what.starts_with("save failed ") || what.starts_with("save error ")).then_some(true)
+            }
+        });
+        failed == Some(true)
     }
 
     /// Whether an engine is there: server.pid, which `stop` keeps when it could not end the process it names
@@ -563,8 +618,12 @@ fn folder(bank: &str) -> &str {
         .map_or(bank, |(name, _)| name)
 }
 
+fn modified(file: &Path) -> Option<SystemTime> {
+    std::fs::metadata(file).and_then(|m| m.modified()).ok()
+}
+
 fn recent(file: &Path) -> bool {
-    let Ok(modified) = std::fs::metadata(file).and_then(|m| m.modified()) else { return false };
+    let Some(modified) = modified(file) else { return false };
     // Err: written a moment "after now", by the file system's clock.
     modified.elapsed().unwrap_or_else(|e| e.duration()) < ACTIVE
 }
@@ -1169,6 +1228,73 @@ pub(in crate::memory) mod tests {
         std::fs::write(fake.root().join("data").join("server.pid"), "1").unwrap();
         assert!(fake.engine.off().is_err());
         assert_eq!(fake.calls(), ["pause", "stop"]);
+        // Nor is it off because cli.mjs is gone.
+        std::fs::remove_dir_all(fake.root().join("app")).unwrap();
+        assert!(fake.engine.off().is_err());
+    }
+
+    #[test]
+    fn a_failed_save_is_known_from_the_last_save_in_a_log_of_this_run() {
+        let fake = Fake::new("saves");
+        fake.server("up");
+        fake.engine.set_model("ollama", "llama", "").unwrap();
+        let data = fake.root().join("data");
+        let (pid, log) = (data.join("server.pid"), data.join("logs").join("saver.log"));
+        std::fs::create_dir_all(data.join("logs")).unwrap();
+        let started = std::time::SystemTime::now() - Duration::from_secs(600);
+        let stamp = |file: &Path, at| std::fs::File::options().write(true).open(file).unwrap().set_modified(at).unwrap();
+        let failed = || {
+            let status = fake.engine.refresh();
+            assert_eq!(status.state, State::On);
+            assert!(!format!("{status:?}").contains(KEY));
+            status.save_failed
+        };
+        std::fs::write(&pid, "1").unwrap();
+        stamp(&pid, started);
+        assert!(!failed(), "no log");
+
+        let line = |what: &str| format!("2027-01-01T10:00:00.000Z {what}\n");
+        let saved = line("saved s1 piece 2: 3 turns, 900 chars, tokens in 10 out 5 (today 15)");
+        let refused = line("save failed for s1: HTTP 500");
+        let error = line(&format!("save error for s1: {KEY} at C:/Users/x\nand a second line"));
+        let limit = line("daily limit reached (9 tokens); session s1 keeps 2 unsaved turns for later");
+        let odd = [b"2027-01-01T10:00:00.000Z save error for s1: \xff\xfe".as_slice(), "\u{e9}\n".as_bytes()].concat();
+        let long = saved.repeat(1000);
+        assert!(long.len() > 64 << 10);
+        // Over 64 KB in one line of two-byte letters: what is read starts inside it.
+        let cut = line(&format!("save error for s1: {}", "\u{e9}".repeat(40_000)));
+        for (what, text, want) in [
+            ("empty", Vec::new(), false),
+            ("saved", saved.clone().into_bytes(), false),
+            ("refused", [&*saved, &*refused].concat().into_bytes(), true),
+            ("saved again", [&*refused, &*error, &*saved].concat().into_bytes(), false),
+            ("error", [&*saved, &*error].concat().into_bytes(), true),
+            ("the limit after a failure", [&*refused, &*limit].concat().into_bytes(), true),
+            ("the limit after a save", [&*refused, &*saved, &*limit].concat().into_bytes(), false),
+            ("not UTF-8", odd, true),
+            ("failed before a long log", [&*refused, &*long].concat().into_bytes(), false),
+            ("failed after a long log", [&*long, &*refused].concat().into_bytes(), true),
+            ("saved after a cut line", [&*cut, &*saved].concat().into_bytes(), false),
+            ("failed after a cut line", [&*cut, &*refused].concat().into_bytes(), true),
+        ] {
+            std::fs::write(&log, text).unwrap();
+            stamp(&log, started + Duration::from_secs(60));
+            assert_eq!(failed(), want, "{what}");
+        }
+
+        // The log still ends with a failure.
+        fake.server("stopped");
+        let status = fake.engine.refresh();
+        assert_eq!((status.state, status.save_failed), (State::Resting, false));
+        fake.server("up");
+        for (what, at) in [("an earlier run", started - Duration::from_secs(60)), ("the same time", started)] {
+            stamp(&log, at);
+            assert!(!failed(), "{what}");
+        }
+        stamp(&log, started + Duration::from_secs(60));
+        assert!(failed());
+        std::fs::remove_file(&pid).unwrap();
+        assert!(!failed(), "no server.pid");
     }
 
     #[test]
@@ -1194,6 +1320,25 @@ pub(in crate::memory) mod tests {
         let refused = "The memory engine could not be stopped, so setup did not start";
         assert_eq!(fake.engine.stop_for_setup(), Err(refused.into()));
         assert_eq!(fake.calls(), ["stop"]);
+    }
+
+    #[test]
+    fn a_pressed_stop_lasts_until_an_agent_works_again() {
+        let fake = Fake::new("halt");
+        fake.engine.set_model("ollama", "llama", "").unwrap();
+        let activity = fake.root().join("data").join("activity");
+        let touched = |ago| {
+            std::fs::write(&activity, "").unwrap();
+            std::fs::File::options().write(true).open(&activity).unwrap().set_modified(SystemTime::now() - Duration::from_secs(ago)).unwrap();
+        };
+        touched(60);
+        fake.engine.halt().unwrap();
+        fake.calls();
+        assert_eq!(fake.engine.refresh().state, State::Resting);
+        assert_eq!(fake.calls(), ["status --json"], "the activity before the stop");
+        touched(5);
+        assert_eq!(fake.engine.refresh().state, State::Starting);
+        assert_eq!(fake.calls(), ["status --json", "start"]);
     }
 
     #[test]
