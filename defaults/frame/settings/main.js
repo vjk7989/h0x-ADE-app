@@ -1036,12 +1036,26 @@ export default class Settings extends View {
     return false;
   }
 
+  commandLine(t, id, command) {
+    return h_flex().gap(8).items_center()
+      .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command))
+      .child(this.button(t, id, this.copiedLogin === command ? "Copied" : "Copy", (_e, cx) => {
+        cx.write_to_clipboard(command);
+        this.copiedLogin = command;
+        cx.notify();
+      }));
+  }
+
   machineRow(t, m, localVersion) {
     const busy = this.machineBusy[m.name];
     const edit = this.machineEdit?.machine === m.name ? this.machineEdit : null;
     const state = String(m.state ?? "unknown").replace(/[_-]/g, " ");
     const color = ["connected", "online"].includes(m.state) ? t.ansi2 : ["connecting", "reconnecting"].includes(m.state) ? t.working : t.blocked;
     const result = this.machineResults[m.name];
+    const kex = m.ssh_kex ? `${m.ssh_kex}, ${/^(mlkem|sntrup)/.test(m.ssh_kex) ? "quantum-safe" : "standard"}` : "not known";
+    const encryption = m.state !== "connected" || !m.encryption ? null
+      : m.encryption === "quantum-safe" ? `Quantum-safe key exchange · ssh: ${kex}`
+      : `SSH only · ssh: ${kex}. Updating h0x-core there adds a quantum-safe key exchange.`;
     const controls = h_flex().gap(6).items_center();
     if (busy) controls.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child(busy === "update" ? "Updating…" : busy === "rename" ? "Renaming…" : "Removing…"));
     else {
@@ -1064,19 +1078,21 @@ export default class Settings extends View {
         .child(div().w(7).h(7).flex_none().rounded(4).bg(color))
         .child(v_flex().flex_1().min_w(0).gap(3)
           .child(div().text_size(14).text_color(t.foreground).child(m.name))
-          .child(div().text_size(12.5).text_color(t.dim).child(`${m.target ?? ""} · ${state} · ${m.version ? `h0x-core ${m.version}` : "h0x-core version unknown"}`)))
+          .child(div().text_size(12.5).text_color(t.dim).child(`${m.target ?? ""} · ${state} · ${m.version ? `h0x-core ${m.version}` : "h0x-core version unknown"}`))
+          .when(Boolean(encryption), (el) => el.child(div().text_size(12.5).line_height("18px").text_color(t.dim).child(encryption))))
         .child(controls.flex_none()));
     if (m.state === "needs_login") {
-      const command = `h0x-core machine login ${m.name}`;
       row.child(v_flex().gap(5)
         .child(div().text_size(12.5).text_color(t.blocked).child("needs a login: run"))
-        .child(h_flex().gap(8).items_center()
-          .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command))
-          .child(this.button(t, `st-m-login-copy-${m.name}`, this.copiedLogin === command ? "Copied" : "Copy", (_e, cx) => {
-            cx.write_to_clipboard(command);
-            this.copiedLogin = command;
-            cx.notify();
-          }))));
+        .child(this.commandLine(t, `st-m-login-copy-${m.name}`, `h0x-core machine login ${m.name}`)));
+    }
+    if (m.state === "unreachable" && m.why) {
+      // Built here, never read out of the reason: that may carry words from the other side.
+      const fix = m.why.startsWith(`${m.name} has another key than before`) ? "rm"
+        : m.why.startsWith(`${m.name} runs an older h0x-core`) ? "update" : null;
+      row.child(v_flex().gap(5)
+        .child(div().w_full().text_size(12.5).line_height("18px").text_color(t.muted).child(m.why))
+        .when(Boolean(fix), (el) => el.child(this.commandLine(t, `st-m-why-copy-${m.name}`, `h0x-core machine ${fix} ${m.name}`))));
     }
     if (busy === "update") row.child(div().text_size(12.5).text_color(t.dim).child("Copying this computer's h0x-core. Its terminals keep running."));
     if (edit && !busy) {

@@ -1155,6 +1155,57 @@ fn spaces_rebuilt_machine_connect_replaces_it_and_a_failure_shows_why_and_is_ret
 }
 
 #[gpui::test]
+fn spaces_machines_refused_for_their_key_or_layer_offer_no_connect_and_no_removal(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Each is one reason of h0x-core, message and hint joined.
+    let whys = [
+        "cloud has another key than before, so it was not connected; if h0x-core was reinstalled there: `h0x-core machine rm cloud`, then `h0x-core machine add host --name cloud`; otherwise someone may be in between",
+        "cloud runs an older h0x-core without the encryption used before; update h0x-core there: `h0x-core machine update cloud`; if it is not older, someone may be in between",
+    ];
+    for (px, why) in whys.iter().flat_map(|w| [(268.0, w), (44.0, w)]) {
+        let mut values = fixture(false, props(), updates("current", "current"));
+        values.insert(
+            "spaces".into(),
+            json!([space("s1", "Local", Value::Null, true)]),
+        );
+        sidebar(&mut values, px);
+        let replies = [
+            (
+                "machine ls",
+                machines(
+                    json!([{"name":"cloud","state":"unreachable","why":why,"target":"host"}]),
+                ),
+            ),
+            ("git rev-parse", not_git()),
+        ];
+        // Folded and opened again.
+        let steps = [("machine-cloud", "click"), ("machine-cloud", "click")];
+        let (trees, calls) = press(cx, &staged, "mods/spaces", values, &replies, &[], &steps);
+        pressed(trees.last().unwrap(), &steps);
+        for tree in trees.iter().filter(|t| t.contains("\"machine-cloud\"")) {
+            for offer in ["machine-connect-", "rebuilt", "\"Connect\""] {
+                assert!(!tree.contains(offer), "{px}: {offer}: {tree}");
+            }
+        }
+        assert!(
+            trees.last().unwrap().contains("unreachable"),
+            "{px}: {}",
+            trees.last().unwrap()
+        );
+        let c = calls.borrow();
+        assert!(
+            c.cores.iter().all(|a| a.first().map(String::as_str) != Some("machine")
+                || a.get(1).map(String::as_str) == Some("ls")),
+            "{px}: only read: {:?}",
+            c.cores
+        );
+    }
+}
+
+#[gpui::test]
 fn spaces_keep_sixty_long_names_cut_in_a_scrolling_list(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
