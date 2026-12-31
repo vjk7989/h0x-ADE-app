@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.1.57] - 2026-12-31
+## [0.1.61] - 2026-12-31
 
 One window, even after a fast double start.
 
@@ -10,6 +10,8 @@ One window, even after a fast double start.
 
 - Starting the app twice within a moment opens one window and brings it to the front. Before, two windows could open.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
+- Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
+- Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
 
 ## [0.1.56] - 2026-12-31
 
