@@ -209,7 +209,7 @@ async function launch(on, item, fresh, started, lost) {
 // (the app wraps it anew); anything that is not exactly one of these forms is returned as it is.
 const PS_QUOTES = ["'", "‘", "’", "‚", "‛"];
 const PS_START = "& { $PSNativeCommandArgumentPassing = 'Legacy'; $p = ";
-const PS_END = "); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\\r?\\n', ' ' }; & $p @a }";
+const PS_END = "); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\\r\\n?|\\n', ' '; if ($w[0] -ne '\"') { $w = '\"' + ($w -replace '\\\\+$', '$0$0') + '\"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }";
 const SHELLS = ["zsh", "bash", "fish", "sh", "dash", "nu", "pwsh", "powershell", "cmd", "elvish", "xonsh", "tcsh", "csh", "ksh", "ion"];
 const stem = (p) => p.split(/[\\/]/).pop().replace(/\.exe$/i, "").toLowerCase();
 
@@ -290,14 +290,15 @@ function psLine(cmd) {
   return `${PS_START}${psQuote(cmd[0])}; $a = @(${cmd.slice(1).map((a) => psQuote(windowsArg(a))).join(", ")}${PS_END}`;
 }
 
-// The words of a `powershell_line`, or null.
+// The words of a `powershell_line`, or null. Only the two ends are matched: an earlier version's line differs between.
 function psWords(line) {
-  if (!line.startsWith(PS_START) || !line.endsWith(PS_END)) return null;
-  const first = psWord(line.slice(PS_START.length, line.length - PS_END.length));
+  const tail = "; & $p @a }";
+  if (!line.startsWith(PS_START) || !line.endsWith(tail)) return null;
+  const first = psWord(line.slice(PS_START.length, line.length - tail.length));
   if (!first || !first[1].startsWith("; $a = @(")) return null;
   const words = [first[0]];
   let rest = first[1].slice("; $a = @(".length);
-  while (rest) {
+  while (!rest.startsWith(")")) {
     if (words.length > 1) {
       if (!rest.startsWith(", ")) return null;
       rest = rest.slice(2);

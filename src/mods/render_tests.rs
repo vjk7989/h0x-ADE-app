@@ -10055,7 +10055,7 @@ fn workspaces_restore_unwraps_the_windows_shell_wrapper_to_the_program_inside(cx
     let line = format!(
         "{}{}{}",
         "& { $PSNativeCommandArgumentPassing = 'Legacy'; $p = 'ping'; $a = @('-t', '\"a b\"'",
-        r"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\r?\n', ' ' }; & $p @a }",
+        r#"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\r\n?|\n', ' '; if ($w[0] -ne '"') { $w = '"' + ($w -replace '\\+$', '$0$0') + '"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }"#,
         ""
     );
     let wrapped = json!(["pwsh.exe", "-NoExit", "-Command", line]);
@@ -10722,7 +10722,7 @@ pub(super) fn ps_line(words: &[&str]) -> String {
     format!(
         "& {{ $PSNativeCommandArgumentPassing = 'Legacy'; $p = '{}'; $a = @({args}{}",
         words[0],
-        r"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\r?\n', ' ' }; & $p @a }"
+        r#"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\r\n?|\n', ' '; if ($w[0] -ne '"') { $w = '"' + ($w -replace '\\+$', '$0$0') + '"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }"#
     )
 }
 
