@@ -9,6 +9,7 @@ mod floats;
 mod movable;
 mod pane_drag;
 mod pane_size;
+mod sleep;
 mod titlebar;
 mod voice_strip;
 #[cfg(test)]
@@ -466,6 +467,7 @@ pub struct AppWindow {
     written_where: HashMap<String, String>,
     /// `h0x.seen` turns written but not yet back from the core.
     written_seen: HashMap<String, u64>,
+    sleep: sleep::State,
     /// Agents the person is looking at, and the turn they were shared as seen at.
     looked: HashMap<String, u64>,
     watched: Watched,
@@ -607,6 +609,7 @@ impl AppWindow {
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
+            sleep: Default::default(),
             looked: HashMap::new(),
             watched: Watched::default(),
             live: HashMap::new(),
@@ -680,10 +683,17 @@ impl AppWindow {
                 cx.hide();
                 return false;
             }
-            let _ = closing.update(cx, |this, cx| {
+            let asking = closing.update(cx, |this, cx| {
+                if !this.may_leave(None, true, window, cx) {
+                    return true;
+                }
                 this.drain_documents(window, cx);
                 this.close_mods_now(std::time::Instant::now() + Duration::from_millis(250), window, cx);
+                false
             });
+            if asking.unwrap_or(false) {
+                return false;
+            }
             crate::place::save(window, cx);
             true
         });
@@ -1591,6 +1601,7 @@ impl AppWindow {
                 TerminalEvent::OpenFile(path, line) => this.open_in_files(path.clone(), *line, window, cx),
                 TerminalEvent::TitleChanged => this.publish(cx),
                 TerminalEvent::Ended => this.terminal_ended(&block, window, cx),
+                TerminalEvent::Wake => this.wake(vec![addr.clone()], window, cx),
                 TerminalEvent::ContextMenu(at) => {
                     this.open_menu("pane", json!({ "pane": block.trim_end_matches(SWAP), "terminal": addr }), Some(*at), window, cx)
                 }
@@ -1690,6 +1701,7 @@ impl AppWindow {
             self.model.mark_seen(&visible);
         }
         self.share_seen(cx);
+        self.wake_shown(window, cx);
         self.publish(cx);
         self.save();
         cx.notify();
@@ -1914,7 +1926,9 @@ impl AppWindow {
                 // The branch of the terminal the space shows first.
                 let first = p.active_tab().and_then(|c| c.focused_pane()).and_then(|pane| m.address_of(&pane));
                 let branch = first.and_then(|a| m.folder_info.get(&a)).and_then(|f| f.branch.clone());
-                model::space_json(m, p, i, branch.as_deref(), &home)
+                let mut space = model::space_json(m, p, i, branch.as_deref(), &home);
+                self.mark_asleep(p, &mut space);
+                space
             })
             .collect();
         // A window's terminal with the keyboard first, then a layout terminal block.
@@ -1952,7 +1966,10 @@ impl AppWindow {
                             .count());
                     }
                     panes.push(info);
-                    let Some(status) = m.status(addr) else { continue };
+                    // A sleeping agent stays in the list.
+                    let asleep = self.live.get(addr).is_some_and(sleep::is_asleep);
+                    let kept = || (asleep && self.live.get(addr).is_some_and(|r| r.pointer("/labels/h0x.agent").is_some())).then_some("idle");
+                    let Some(status) = m.status(addr).or_else(kept) else { continue };
                     agents.push(json!({
                         "address": addr, "pane": p.id, "space": pr.id, "space_name": m.space_name(pr, &home),
                         "tab": ctx.id, "tab_index": ci + 1, "tab_name": Model::tab_name(pr, ctx),
@@ -1962,6 +1979,9 @@ impl AppWindow {
                         "pinned": self.live.get(addr).and_then(|r| r.pointer("/labels/h0x.pinned")).and_then(Value::as_str).is_some_and(|v| !v.is_empty()),
                         "focused": m.active.as_deref() == Some(pr.id.as_str()) && focused_pane.as_deref() == Some(p.id.as_str()),
                     }));
+                    if asleep && let Some(agent) = agents.last_mut() {
+                        agent["asleep"] = json!(true);
+                    }
                 }
             }
         }
@@ -2105,6 +2125,7 @@ impl AppWindow {
     pub fn drain_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draining { return; }
         self.save();
+        self.save_use_order();
         self.draining = true;
         QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
         while let Some(address) = self.pending_terminals.keys().next().cloned() {
@@ -2242,10 +2263,12 @@ impl AppWindow {
         let cwd = self.cwds.get(addr).map(std::path::PathBuf::from);
         let to_program = self.live.get(addr).and_then(|r| r.pointer("/labels/h0x.right-click")).and_then(Value::as_str) == Some("program");
         let quoting = crate::terminal::Quoting::of(&self.program(addr));
-        view.update(cx, |v, _| {
+        let asleep = self.asleep_card(addr);
+        view.update(cx, |v, cx| {
             v.cwd = cwd;
             v.quoting = quoting;
             v.right_click_to_program = to_program;
+            v.set_asleep(asleep, self.core.clone(), cx);
         });
     }
 
@@ -2391,6 +2414,7 @@ impl AppWindow {
         } else if listed {
             self.publish(cx);
         }
+        self.wake_shown(window, cx);
     }
 
     /// Counts for the daily usage event: sizes and program names only.
@@ -2658,6 +2682,9 @@ impl AppWindow {
     /// Whether `addr` finished a turn and reported it, nothing it started still
     /// works or needs the person, and its pane can be changed now.
     fn task_done(&self, addr: &str) -> bool {
+        if self.live.get(addr).is_some_and(sleep::is_asleep) {
+            return false;
+        }
         let busy = |r: &Value| matches!(r["status"].as_str(), Some("working" | "blocked" | "error"));
         let Some(rec) = self.live.get(addr) else { return false };
         // An older core sends no `last_report`: never done.
@@ -2856,6 +2883,8 @@ impl AppWindow {
     fn track_folders(&mut self, cx: &mut Context<Self>) {
         let home = mods::home().to_string_lossy().into_owned();
         let mut todo: HashMap<(Option<String>, String), Vec<String>> = HashMap::new();
+        // A sleeping terminal keeps the folder its pane last saw.
+        let asleep_in = |addr: &str| self.model.pane_of(addr).and_then(|p| self.model.pane_folders.get(&p).cloned());
         let mut moved = false;
         for (addr, rec) in &self.live {
             // Core's live folder of what runs there (any machine), else the shell's (local).
@@ -2866,6 +2895,7 @@ impl AppWindow {
                 .map(str::to_owned)
                 // (a pid on another machine means nothing here)
                 .or_else(|| rec.get("pid").and_then(Value::as_u64).filter(|_| !addr.contains('/')).and_then(crate::process_cwd::read).map(|p| p.to_string_lossy().into_owned()))
+                .or_else(|| sleep::is_asleep(rec).then(|| asleep_in(addr)).flatten())
                 .or_else(|| rec.get("cwd").and_then(Value::as_str).map(str::to_owned));
             let Some(cwd) = cwd else { continue };
             let busy = busy(rec);
@@ -2918,6 +2948,10 @@ impl AppWindow {
     }
 
     fn terminal_ended(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A terminal put to sleep keeps its pane.
+        if self.draining || self.terms.get(block).and_then(|t| self.live.get(&t.address)).is_some_and(sleep::is_asleep) {
+            return;
+        }
         if let Some(pane) = block.strip_suffix(SWAP) {
             self.swapped.remove(pane);
             self.focused_pane = None;
@@ -4343,7 +4377,22 @@ impl AppWindow {
                 Ok(on) => self.write_person(|p| p.start_at_login = on, window, cx),
                 Err(e) => return self.fail(e),
             },
-            "app.quit" => cx.quit(),
+            "app.quit" => {
+                let choice = match Self::arg(a, "terminals") {
+                    Some("close") => Some(settings::OnClose::Close),
+                    Some("keep") => Some(settings::OnClose::Keep),
+                    None => None,
+                    Some(other) => return self.fail(format!("app.quit terminals is close or keep, not {other:?}")),
+                };
+                if let Some(choice) = choice
+                    && a.get("remember").and_then(Value::as_bool) == Some(true)
+                {
+                    self.write_person(|p| p.on_close = choice, window, cx);
+                }
+                if self.may_leave(choice, person, window, cx) {
+                    cx.quit();
+                }
+            }
             "app.update" => {
                 // A running voice helper is a program in the folder being replaced.
                 crate::voice::cancel();
@@ -4359,6 +4408,7 @@ impl AppWindow {
                 crate::update::relaunch();
                 cx.quit();
             }
+            "window.close" if !cfg!(target_os = "macos") && !self.may_leave(None, person, window, cx) => {}
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
             "voice.toggle" => {
                 match self.voice_toggle(window, cx) {
@@ -6537,6 +6587,7 @@ impl Render for AppWindow {
             .child(tree)
             .children(voice_strip)
             .children(overlays)
+            .children(self.closing().then(sleep::closing_veil))
             .children(tracker)
             .children(win_tracker)
             .child(pane_drag)

@@ -187,6 +187,13 @@ impl EventLines {
             "labels" => set(&["labels"]),
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
+            "asleep" => {
+                set(&["asleep"]);
+                if data["asleep"] == true {
+                    t["pid"] = Value::Null;
+                    t.as_object_mut().map(|r| r.remove("foreground"));
+                }
+            }
             "foreground" => t["foreground"] = data.clone(),
             _ => return false,
         }
@@ -454,6 +461,10 @@ impl Core {
     }
 
     /// Resolves once the connection to the core is gone.
+    pub fn is_lost(&self) -> bool {
+        self.routes.lock().unwrap().closed
+    }
+
     pub async fn closed(&self) {
         let _ = self.lost.recv().await;
     }

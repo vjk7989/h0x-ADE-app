@@ -134,6 +134,8 @@ export interface TabInfo {
   settled_at: number | null;
   /** Left out of tab bars by `team.only`; still open. */
   hidden: boolean;
+  /** All its terminals sleep (closed with the app; they start when shown). */
+  asleep?: boolean;
   /** When something in it last changed state (null: nothing since the app started). */
   changed_at: number | null;
   /** Since when an agent in it has been working, or null. */
@@ -159,6 +161,8 @@ export interface SpaceInfo {
   /** Most urgent agent status in it (blocked > done > working > idle), or null. */
   status: Status | null;
   tabs: TabInfo[];
+  /** All its terminals sleep. */
+  asleep?: boolean;
 }
 
 /** Machines' layout documents on this connection. Null names this computer.
@@ -215,6 +219,8 @@ export interface AgentInfo {
   /** Pinned with `terminal.pin`, on any Hyper-0x client. */
   pinned: boolean;
   focused: boolean;
+  /** Its terminal sleeps; focusing it starts it. */
+  asleep?: boolean;
 }
 
 /** Terminals whose program reports a status (agents), in space, tab, pane order. Live. */

@@ -482,6 +482,9 @@ pub struct Person {
     /// Open the HyperOx window when the person logs in to the computer. Off unless set.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "bool_or_false")]
     pub start_at_login: bool,
+    /// What closing the app does with this computer's terminals.
+    #[serde(skip_serializing_if = "OnClose::is_ask", deserialize_with = "on_close_or_ask")]
+    pub on_close: OnClose,
     /// The welcome's one-time "How did you find HyperOx?": the choice, or "skip". Set means asked.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "string_or_none")]
     pub found_via: Option<String>,
@@ -511,6 +514,29 @@ pub struct Person {
     /// for the code they had then (ADR-048).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub mods: BTreeMap<String, ModChoice>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnClose {
+    #[default]
+    Ask,
+    Close,
+    Keep,
+}
+
+impl OnClose {
+    fn is_ask(&self) -> bool {
+        *self == Self::Ask
+    }
+}
+
+fn on_close_or_ask<'de, D: serde::Deserializer<'de>>(d: D) -> Result<OnClose, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)?.as_str() {
+        Some("close") => OnClose::Close,
+        Some("keep") => OnClose::Keep,
+        _ => OnClose::Ask,
+    })
 }
 
 /// The person's answer for one mod's code (`mods::trust`).
@@ -703,6 +729,7 @@ impl Default for Person {
             sessions_layout: SessionsLayout::MainLeft,
             sessions_close_when_done: true,
             start_at_login: false,
+            on_close: OnClose::Ask,
             found_via: None,
             consent: None,
             pane_scrollbars: true,

@@ -105,7 +105,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.zoom_reset", &[], "Back to normal size."),
     cmd("app.start_at_login", &[req("on")], "Open the Hyper-0x ADE window when you log in to the computer (on true) or not (false). Off by default; a failure to set it leaves the setting as it was."),
     cmd("app.update", &[], "Restart into the update Hyper-0x ADE downloaded (your terminals keep running)."),
-    cmd("app.quit", &[], "Quit the app."),
+    cmd("app.quit", &[opt("terminals"), opt("remember")], "Quit the app. With terminals running on this computer it asks what to do with them; terminals \"close\" or \"keep\" answers, and remember true keeps that answer. A script is never asked."),
     cmd("app.hide", &[], "Hide the app (macOS)."),
     cmd("app.hide_others", &[], "Hide other apps (macOS)."),
     cmd("app.show_all", &[], "Show all apps (macOS)."),

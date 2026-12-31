@@ -251,6 +251,10 @@ export default class Sessions extends View {
   // In this tab: beside the focused pane. Either way in the folder it ran in.
   resume(x, newTab, cx) {
     const { id, folder } = this.space ?? {};
+    // A sleeping terminal already has this conversation: going there starts it.
+    const kept = terminals().find((t) => t.asleep && t.labels?.["h0x.session"] === `${x.agent}:${x.id}`);
+    const pane = kept && panes().find((p) => p.terminal === kept.address);
+    if (pane) return run("pane.focus", { pane: pane.pane });
     this.withArgv(x, cx, (argv) => {
       const at = folder ? { folder } : {};
       if (newTab) run("tab.new", { space: id, ...at, argv });
@@ -326,7 +330,7 @@ export default class Sessions extends View {
     return panes().flatMap((p) => {
       const t = tabs.has(p.tab) && p.terminal ? ts.find((x) => x.address === p.terminal) : null;
       const agent = t?.labels?.["h0x.agent"];
-      return agent && (t.state !== "live" || !t.program?.agent) ? [{ pane: p.pane, agent, cwd: p.cwd, argv: this.program({ agent })?.run ?? t.argv }] : [];
+      return agent && !t.asleep && (t.state !== "live" || !t.program?.agent) ? [{ pane: p.pane, agent, cwd: p.cwd, argv: this.program({ agent })?.run ?? t.argv }] : [];
     });
   }
 
@@ -338,7 +342,8 @@ export default class Sessions extends View {
     const on = s.machine ?? null;
     cx.spawn(async (cx) => {
       await assign(on, s.folder || (on ? "" : home()), items);
-      const started = new Set();
+      // A sleeping terminal keeps its conversation.
+      const started = new Set(terminals().filter((t) => t.asleep).map((t) => String(t.labels?.["h0x.session"]).replace(":", "\n")));
       for (const item of items) {
         const argv = await launch(on, item, item.argv, started);
         if (!argv) continue;
