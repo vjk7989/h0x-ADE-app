@@ -1591,7 +1591,8 @@ impl Vt {
         if self.mode(BRACKETED_PASTE) {
             // Removing only the end marker would let `ESC[20` + marker + `1~` rebuild it, so every control but tab and line ends goes.
             let clean: String = text.chars().filter(|&c| !c.is_control() || matches!(c, '\t' | '\r' | '\n')).collect();
-            [b"\x1b[200~".as_slice(), clean.as_bytes(), b"\x1b[201~"].concat()
+            // A Windows clipboard's CRLF is one line end, as without bracketed paste.
+            [b"\x1b[200~".as_slice(), clean.replace("\r\n", "\r").as_bytes(), b"\x1b[201~"].concat()
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
         }
@@ -2014,8 +2015,8 @@ mod tests {
             let out = vt.paste_bytes(text);
             assert!(out.starts_with(b"\x1b[200~") && out.ends_with(b"\x1b[201~"), "{text:?}");
             let inner = std::str::from_utf8(&out[6..out.len() - 6]).unwrap();
-            // Only the two escapes go; every other character, newlines included, arrives as typed.
-            let want: String = text.chars().filter(|c| !matches!(c, '\x1b' | '\u{9b}')).collect();
+            // Only the two escapes go and CRLF is one line end; every other character arrives as typed.
+            let want = text.chars().filter(|c| !matches!(c, '\x1b' | '\u{9b}')).collect::<String>().replace("\r\n", "\r");
             assert_eq!(inner, want, "{text:?}");
         }
         // Without bracketed paste the text is passed as before, escapes and all.

@@ -1183,7 +1183,12 @@ impl TerminalView {
         let any = !g.buttons_down.is_empty();
         let bytes = g.vt.encode_mouse(action, b, mouse_mods(mods), x, y, size, any);
         if let Some(ch) = g.channel {
-            g.core.input(ch, &bytes);
+            // A pointer only passing over must not take a shared terminal's size.
+            if action == GHOSTTY_MOUSE_ACTION_MOTION && button.is_none() {
+                g.core.automatic_input(ch, &bytes);
+            } else {
+                g.core.input(ch, &bytes);
+            }
         }
         true
     }
@@ -2055,6 +2060,10 @@ fn key_bytes(vt: &mut vt::Vt, ev: &KeyDownEvent) -> Option<Vec<u8>> {
     if vt.win32.on && vt.kitty_keyboard_flags() == 0 {
         if k.key == "enter" && (m.shift || m.control || m.alt) {
             return Some(crate::win32_keys::enter(m.shift, m.control, m.alt));
+        }
+        // As a plain LF, ConPTY hands console programs Ctrl+Enter, so Ctrl+J goes as its key events.
+        if k.key == "j" && m.control && !m.shift && !m.alt && !m.platform {
+            return Some(b"\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_".to_vec());
         }
         // ConPTY combines a bare Escape with the next key as an Alt chord.
         if k.key == "escape" {
@@ -2931,6 +2940,11 @@ impl Render for TerminalView {
                     g.core.resize(ch, g.vt.cols, g.vt.rows);
                 }
                 drop(g);
+                // A click that only brings the window forward is not the program's. Not on Linux:
+                // Wayland also flags the first click after keyboard focus came back.
+                if ev.first_mouse && !cfg!(target_os = "linux") {
+                    return;
+                }
                 if link_mods(&ev.modifiers)
                     && let Some((target, _)) = this.link_at(ev.position)
                 {
