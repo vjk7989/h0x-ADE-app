@@ -1070,6 +1070,115 @@ fn confirm_remember_goes_with_the_chosen_button_only(cx: &mut TestAppContext) {
     assert!(!p.trees[0].contains("Remember my choice"), "{}", p.trees[0]);
 }
 
+// The shipped confirm alone in a real window, with the app's own Tab bindings; `keys` are pressed and released one by one.
+fn confirm_keys(cx: &mut TestAppContext, staged: &Staged, extra: Value, keys: &str) -> Rc<RefCell<Calls>> {
+    use gpui::{KeyUpEvent, Keystroke, VisualTestContext};
+    std::fs::write(staged.0.join("main.js"), "import Real from './mods/confirm/main.js'; export default class Scenario extends Real {}").unwrap();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    gpui_shell::policy::set_default(
+        Policy::new()
+            .with_capabilities(Capabilities::new().read_roots([staged.0.clone()]))
+            .with_host_module(module(with_props(extra), calls.clone()))
+            .unwrap(),
+    );
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Behind(runtime.try_load(&staged.0, window, cx).unwrap(), Rc::default()));
+    cx.update(|cx| crate::keys::install(vec![], cx));
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.update(|window, _| window.activate_window());
+    files_wait(&mut visual, 50);
+    for key in keys.split_whitespace() {
+        files_keys(&mut visual, key);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.simulate_event(KeyUpEvent { keystroke: Keystroke::parse(key).unwrap() });
+        visual.run_until_parked();
+    }
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+    calls
+}
+
+// What the keys did, in order: "closed", or the command with its arguments.
+fn confirm_did(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
+    let calls = calls.borrow();
+    calls.effects.iter().map(|(name, a)| if name == "run" { format!("{} {}", a[0].as_str().unwrap(), a[1]) } else { assert_eq!((name.as_str(), &a[0]), ("closeOverlay", &json!("o1"))); "closed".into() }).collect()
+}
+
+fn confirm_two(remember: bool, primary: bool) -> Value {
+    json!({"title": "Close?", "detail": "1 terminal is open.", "remember": remember, "buttons": [
+        {"label": "Close them", "primary": primary, "command": {"name": "app.quit", "args": {"terminals": "close"}}},
+        {"label": "Keep them", "command": {"name": "app.quit", "args": {"terminals": "keep"}}}
+    ]})
+}
+
+#[gpui::test]
+fn confirm_tab_goes_round_the_box_and_every_button_both_ways(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (close, keep) = (r#"app.quit {"terminals":"close"}"#, r#"app.quit {"terminals":"keep"}"#);
+    for remember in [false, true] {
+        // What each stop does; the box only ticks.
+        let mut stops: Vec<Vec<&str>> = vec![vec!["closed"], vec!["closed", close], vec!["closed", keep]];
+        if remember { stops.insert(0, vec![]); }
+        for press in ["space", "enter"] {
+            for tabs in 1..=2 * stops.len() + 1 {
+                for (key, at) in [("tab", (tabs - 1) % stops.len()), ("shift-tab", (stops.len() - tabs % stops.len()) % stops.len())] {
+                    let keys = format!("{} {press}", vec![key; tabs].join(" "));
+                    assert_eq!(confirm_did(&confirm_keys(cx, &staged, confirm_two(remember, true), &keys)), stops[at], "box {remember}: {keys}");
+                }
+            }
+        }
+        let back = "tab tab tab shift-tab shift-tab enter";
+        assert_eq!(confirm_did(&confirm_keys(cx, &staged, confirm_two(remember, true), back)), stops[0], "box {remember}: {back}");
+    }
+}
+
+#[gpui::test]
+fn confirm_enter_esc_and_space_with_nothing_focused(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let own = json!({});
+    let none = json!({"buttons": []});
+    let cases: [(Value, &str, &[&str]); 11] = [
+        (own.clone(), "enter", &["closed", r#"space.rename {"id":"s1"}"#]),
+        (own.clone(), "escape", &["closed"]),
+        (own.clone(), "tab tab enter", &["closed", r#"space.rename {"id":"s1"}"#]),
+        (own, "space", &[]),
+        (confirm_two(true, true), "enter", &["closed", r#"app.quit {"terminals":"close"}"#]),
+        (confirm_two(true, true), "space", &[]),
+        (confirm_two(true, false), "enter", &[]),
+        (confirm_two(true, false), "escape", &["closed"]),
+        (confirm_two(false, false), "tab tab enter", &["closed", r#"app.quit {"terminals":"close"}"#]),
+        (none.clone(), "enter", &[]),
+        (none, "tab tab enter", &["closed"]),
+    ];
+    for (extra, keys, want) in cases {
+        assert_eq!(confirm_did(&confirm_keys(cx, &staged, extra.clone(), keys)), want, "{keys}: {extra}");
+    }
+}
+
+#[gpui::test]
+fn confirm_a_ticked_box_goes_with_a_choice_made_by_key_and_never_with_a_cancel(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (close, keep) = (r#"app.quit {"terminals":"close","remember":true}"#, r#"app.quit {"terminals":"keep","remember":true}"#);
+    let cases: [(&str, &[&str]); 8] = [
+        ("tab space tab tab enter", &["closed", close]),
+        ("tab enter tab tab tab space", &["closed", keep]),
+        ("shift-tab shift-tab shift-tab shift-tab space shift-tab enter", &["closed", keep]),
+        // Ticked and unticked again.
+        ("tab space space tab tab enter", &["closed", r#"app.quit {"terminals":"close"}"#]),
+        ("tab space enter tab tab enter", &["closed", r#"app.quit {"terminals":"close"}"#]),
+        ("tab space escape", &["closed"]),
+        ("tab space tab space", &["closed"]),
+        ("tab space tab enter", &["closed"]),
+    ];
+    for (keys, want) in cases {
+        assert_eq!(confirm_did(&confirm_keys(cx, &staged, confirm_two(true, true), keys)), want, "{keys}");
+    }
+}
+
 #[gpui::test]
 fn prompt_cancel_only_closes_and_save_runs_the_command_with_the_text_as_its_name(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);

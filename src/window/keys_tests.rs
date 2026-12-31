@@ -231,3 +231,161 @@ fn keys_program_ended(cx: &mut gpui::TestAppContext) {
     let got = keys_go_to(&view, cx);
     assert!(got.is_empty(), "{got:?}");
 }
+
+/// Opens a stand-in for the welcome in the top left corner; like the real one, it takes the keyboard.
+fn keys_welcome(view: &TeamView, cx: &mut gpui::VisualTestContext) {
+    view.update_in(cx, |this, window, cx| {
+        this.remove_overlay(super::WELCOME, window, cx);
+        this.open_overlay(super::WELCOME.into(), serde_json::json!({"mod": "greeter", "kind": "window", "width": 300, "height": 200, "at": {"x": 20, "y": 20}}), window, cx);
+        assert_eq!(this.copies["overlay:frame-welcome"].error, None);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(keys_in(view, super::WELCOME, cx), "it takes the keyboard");
+}
+
+const GREETER: &str = r#"import { View, div } from "gpui-kit";
+export default class Greeter extends View {
+  init(_props, cx) { this.handle = cx.focus_handle(); this.handle.focus(); }
+  render() { return div().size_full().track_focus(this.handle); }
+}
+"#;
+
+/// Whether overlay `id` has the keyboard.
+fn keys_in(view: &TeamView, id: &str, cx: &mut gpui::VisualTestContext) -> bool {
+    view.update_in(cx, |this, window, cx| this.overlays.iter().find(|o| o.id == id).unwrap_or_else(|| panic!("{id} is not open")).focus.contains_focused(window, cx))
+}
+
+fn keys_open_greeter<'a>(cx: &'a mut gpui::TestAppContext) -> (TeamView, &'a mut gpui::VisualTestContext, Team) {
+    let (view, cx, team) = open_team_mod(cx, "greeter", GREETER, serde_json::json!({"id": "context", "type": "block", "content": {"tab": "active"}}), 1800.0, 900.0);
+    keys_layout(&view, "", &[], cx);
+    (view, cx, team)
+}
+
+#[test]
+fn a_terminal_that_arrives_under_the_welcome_waits_for_a_click_or_its_end() {
+    in_own_process("keys_welcome_late");
+}
+
+#[gpui::test]
+fn keys_welcome_late(cx: &mut gpui::TestAppContext) {
+    if !running_alone("keys_welcome_late") { return; }
+    let (view, cx, team) = keys_open_greeter(cx);
+    let one = [("sp1", &[("p1", "t1")][..])];
+    let two = [("sp1", &[("p1", "t1"), ("p2", "t2")][..])];
+    for click in [false, true] {
+        keys_layout(&view, "", &[], cx);
+        keys_welcome(&view, cx);
+        for late in [&one, &two] {
+            keys_layout(&view, "", late, cx);
+            team_list(&view, &team, &[team_rec("t1", None)], cx);
+            team_ticks(&view, 2, cx);
+            assert!(keys_go_to(&view, cx).is_empty(), "click {click}");
+            assert!(keys_in(&view, super::WELCOME, cx), "click {click}");
+        }
+        // Also when a script goes to another pane.
+        team_run(&view, "pane.focus", serde_json::json!({"pane": "p2"}), cx);
+        assert!(keys_go_to(&view, cx).is_empty() && keys_in(&view, super::WELCOME, cx), "click {click}");
+        if click {
+            keys_click(&view, "p1", cx);
+            assert_eq!(keys_go_to(&view, cx), ["t1"], "a click");
+            // From then on the keyboard follows the pane, as without the welcome.
+            team_run(&view, "pane.focus", serde_json::json!({"pane": "p2"}), cx);
+            assert_eq!(keys_go_to(&view, cx), ["t2"], "the keyboard was in a terminal");
+        }
+        team_run(&view, "overlay.close", serde_json::json!({}), cx);
+        assert!(view.update(cx, |this, _| this.overlays.is_empty()));
+        assert_eq!(keys_go_to(&view, cx), ["t2"], "it closed, click {click}");
+    }
+}
+
+#[test]
+fn the_welcome_closes_with_no_terminal_or_over_another_computers() {
+    in_own_process("keys_welcome_alone");
+}
+
+#[gpui::test]
+fn keys_welcome_alone(cx: &mut gpui::TestAppContext) {
+    if !running_alone("keys_welcome_alone") { return; }
+    let (view, cx, team) = keys_open_greeter(cx);
+    // Twice: opened again over itself, and again after its end.
+    for _ in 0..2 {
+        keys_welcome(&view, cx);
+        keys_welcome(&view, cx);
+        assert!(keys_go_to(&view, cx).is_empty());
+        team_run(&view, "overlay.close", serde_json::json!({}), cx);
+        assert!(keys_go_to(&view, cx).is_empty());
+        assert!(view.update_in(cx, |this, window, _| this.overlays.is_empty() && this.focus.is_focused(window)), "the window has the keyboard");
+    }
+    keys_layout(&view, "", &[("sp1", &[("p1", "t1")])], cx);
+    assert_eq!(keys_go_to(&view, cx), ["t1"], "the first terminal after it has the keyboard at once");
+    // Another computer's terminal took the place of the one in view: it still waits for a click.
+    team_with_remote(&view, &team, cx);
+    keys_layout(&view, "", &[], cx);
+    keys_welcome(&view, cx);
+    team_run(&view, "overlay.close", serde_json::json!({}), cx);
+    assert_eq!(keys_shown(&view, cx).as_deref(), Some("m/p1"));
+    assert!(keys_go_to(&view, cx).is_empty(), "another computer's");
+}
+
+#[test]
+fn a_dialog_or_menu_over_the_welcome_has_the_keyboard_until_it_closes() {
+    in_own_process("keys_welcome_under");
+}
+
+#[gpui::test]
+fn keys_welcome_under(cx: &mut gpui::TestAppContext) {
+    if !running_alone("keys_welcome_under") { return; }
+    let (view, cx, _team) = keys_open_greeter(cx);
+    for kind in ["dialog", "popup"] {
+        for welcome_first in [false, true] {
+            let case = format!("{kind}, the welcome closes first: {welcome_first}");
+            keys_layout(&view, "", &[], cx);
+            keys_welcome(&view, cx);
+            view.update_in(cx, |this, window, cx| this.open_overlay("ask".into(), serde_json::json!({"mod": "greeter", "kind": kind, "width": 300, "height": 200}), window, cx));
+            keys_layout(&view, "", &[("sp1", &[("p1", "t1")])], cx);
+            assert!(keys_go_to(&view, cx).is_empty() && keys_in(&view, "ask", cx), "{case}");
+            let order = if welcome_first { [super::WELCOME, "ask"] } else { ["ask", super::WELCOME] };
+            view.update_in(cx, |this, window, cx| this.close_overlay(order[0], window, cx));
+            if welcome_first {
+                assert!(keys_go_to(&view, cx).is_empty() && keys_in(&view, "ask", cx), "{case}");
+            } else {
+                assert_eq!(keys_go_to(&view, cx), ["t1"], "{case}: as before, a closed dialog hands the keyboard to the pane");
+            }
+            view.update_in(cx, |this, window, cx| this.close_overlay(order[1], window, cx));
+            assert_eq!(keys_go_to(&view, cx), ["t1"], "{case}");
+        }
+    }
+}
+
+#[test]
+fn keys_in_a_confirmation_never_reach_the_terminal_and_choose_once() {
+    in_own_process("keys_confirm");
+}
+
+#[gpui::test]
+fn keys_confirm(cx: &mut gpui::TestAppContext) {
+    if !running_alone("keys_confirm") { return; }
+    let shipped = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/defaults/mods/confirm/main.js")).unwrap();
+    let (view, cx, team) = open_team_mod(cx, "confirm", &shipped, serde_json::json!({"id": "context", "type": "block", "content": {"tab": "active"}}), 1800.0, 900.0);
+    let sent = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, cx| this.terms.values().map(|t| t.view.read(cx).sent.borrow().concat().len()).sum::<usize>());
+    for (keys, runs) in [("enter", 1), ("tab tab enter", 1), ("shift-tab space", 1), ("tab tab tab tab space", 1), ("tab enter", 0), ("escape", 0), ("tab escape", 0)] {
+        team_reset(&view, &team, cx);
+        assert_eq!(keys_go_to(&view, cx), ["t1"]);
+        let before = sent(cx);
+        view.update_in(cx, |this, window, cx| this.confirm("Open a tab?", "One more.", "tab.new", serde_json::json!({}), window, cx));
+        cx.run_until_parked();
+        for key in keys.split_whitespace() {
+            let id = view.update(cx, |this, _| this.overlays[0].id.clone());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(keys_in(&view, &id, cx), "{keys}: before {key}");
+            cx.simulate_keystrokes(key);
+            assert_eq!(sent(cx), before, "{keys}: {key} is not for the terminal");
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(key).unwrap() });
+            cx.run_until_parked();
+        }
+        assert!(view.update(cx, |this, _| this.overlays.is_empty()), "{keys} closes it");
+        assert_eq!(team.lock().unwrap().runs.len(), runs, "{keys}");
+    }
+}

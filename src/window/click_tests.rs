@@ -797,3 +797,176 @@ fn feedback_size(cx: &mut TestAppContext) {
         assert!(overlay_ids(&view, cx).is_empty(), "{w}x{h}: Cancel closes it");
     }
 }
+
+/// The confirm dialog as it was drawn; `detail` and `text` are none when there is no text.
+struct Confirmed {
+    dialog: Bounds<Pixels>,
+    detail: Option<Bounds<Pixels>>,
+    text: Option<Bounds<Pixels>>,
+    tick: Option<Bounds<Pixels>>,
+    buttons: Vec<Bounds<Pixels>>,
+}
+
+/// Opens the shipped confirm with `spec` and checks what is true of every one: the text, the box and
+/// the buttons follow each other inside the dialog, and the dialog is inside the window.
+fn confirmed(view: &Entity<super::AppWindow>, cx: &mut VisualTestContext, spec: Value, buttons: usize, case: &str) -> Confirmed {
+    view.update_in(cx, |this, window, cx| {
+        this.remove_overlay("ask", window, cx);
+        this.open_overlay("ask".into(), spec, window, cx);
+        assert_eq!(this.copies["overlay:ask"].error, None, "{case}");
+    });
+    for _ in 0..3 {
+        frame(cx);
+    }
+    let c = confirm_drawn(cx);
+    let window = cx.update(|window, _| window.viewport_size());
+    assert_eq!(c.buttons.len(), buttons, "{case}: {:?}", c.buttons);
+    let slack = px(0.6);
+    let within = |inner: &Bounds<Pixels>, outer: &Bounds<Pixels>| {
+        inner.left() >= outer.left() - slack && inner.right() <= outer.right() + slack && inner.top() >= outer.top() - slack && inner.bottom() <= outer.bottom() + slack
+    };
+    assert!(within(&c.dialog, &Bounds::new(point(px(0.0), px(0.0)), window)), "{case}: {:?} in {window:?}", c.dialog);
+    let mut above = c.detail.map_or(c.dialog.top(), |d| d.bottom());
+    for part in c.detail.iter().chain(&c.tick).chain(&c.buttons) {
+        assert!(within(part, &c.dialog), "{case}: {part:?} in {:?}", c.dialog);
+    }
+    if let Some(tick) = c.tick {
+        assert!(tick.top() >= above - slack, "{case}: the box {tick:?} is below {above:?}");
+        above = tick.bottom();
+    }
+    for button in &c.buttons {
+        assert!(button.top() >= above - slack, "{case}: {button:?} is below {above:?}");
+    }
+    for pair in c.buttons.windows(2) {
+        assert!(pair[0].right() <= pair[1].left() + slack, "{case}: {pair:?}");
+    }
+    c
+}
+
+fn confirm_drawn(cx: &mut VisualTestContext) -> Confirmed {
+    let (z, shown) = (zoom(), quads(cx));
+    let near = |a: f32, b: f32| (a - b * z).abs() < 0.6;
+    let all = |radius: f32| shown.iter().filter(move |(_, r)| near(*r, radius)).map(|(b, _)| *b).collect::<Vec<_>>();
+    let mut buttons: Vec<_> = all(8.0).into_iter().filter(|b| near(b.size.height.into(), 32.0)).collect();
+    buttons.sort_by(|a, b| a.left().partial_cmp(&b.left()).unwrap());
+    buttons.dedup();
+    Confirmed {
+        dialog: all(8.0).into_iter().max_by(|a, b| a.size.width.partial_cmp(&b.size.width).unwrap()).expect("a dialog"),
+        detail: all(3.0).first().copied(),
+        text: all(5.0).first().copied(),
+        tick: all(4.0).into_iter().find(|b| near(b.size.width.into(), 14.0) && near(b.size.height.into(), 14.0)),
+        buttons,
+    }
+}
+
+/// The shipped confirm; only its text and the text's frame get a background, so that they can be measured.
+fn open_confirm(cx: &mut TestAppContext) -> (Entity<super::AppWindow>, &mut VisualTestContext) {
+    let shipped = include_str!("../../defaults/mods/confirm/main.js");
+    let text = ".child(p.detail ?? \"\")";
+    assert_eq!(shipped.matches(text).count(), 1);
+    let source = shipped.replace(text, ".rounded(3).bg(t.raised).child(div().rounded(5).bg(t.raised).child(p.detail ?? \"\"))");
+    let (view, cx) = open_window(cx, "confirm", &source, json!({"id": "root", "type": "block", "content": {"agent": "focused"}}));
+    cx.simulate_resize(size(px(1000.0), px(700.0)));
+    frame(cx);
+    (view, cx)
+}
+
+fn confirm_props(detail: Value, remember: bool) -> Value {
+    json!({"title": "Close Hyper-0x ADE?", "detail": detail, "remember": remember, "buttons": [
+        {"id": "close-all", "label": "Close all terminals", "primary": true, "command": {"name": "app.help"}},
+        {"id": "keep-running", "label": "Keep them running", "command": {"name": "app.help"}}
+    ]})
+}
+
+#[test]
+fn a_confirmation_is_as_tall_as_its_text_and_a_long_text_scrolls() {
+    in_own_process("confirm_text");
+}
+
+#[gpui::test]
+fn confirm_text(cx: &mut TestAppContext) {
+    if !running_alone("confirm_text") {
+        return;
+    }
+    let (view, cx) = open_confirm(cx);
+    let z = zoom();
+    let tall = |b: Option<Bounds<Pixels>>| b.map_or(0.0, |b| f32::from(b.size.height));
+    for remember in [false, true] {
+        let mut show = |detail: Value, case: &str| {
+            let spec = json!({"mod": "confirm", "kind": "dialog", "width": 460, "props": confirm_props(detail, remember)});
+            let c = confirmed(&view, cx, spec, 3, case);
+            assert_eq!(c.tick.is_some(), remember, "{case}");
+            c
+        };
+        let one = show(json!("1 terminal is open."), "one line");
+        let line = tall(one.text);
+        assert!(line > 10.0 * z, "{:?}", one.text);
+        assert!((tall(one.detail) - line).abs() < 0.6, "{:?} holds {:?}", one.detail, one.text);
+        for (detail, lines) in [("a\nb\nc\nd\ne", 5.0), ("a\n\n\u{1f980} \u{5b57}", 3.0), ("C:\\Users\\me\\a\n\\\\server\\share\\b", 2.0)] {
+            let c = show(json!(detail), detail);
+            assert!((tall(c.text) - lines * line).abs() < 1.0 && (tall(c.detail) - tall(c.text)).abs() < 0.6, "{detail:?}: {:?} holds {:?}, one line is {line}", c.detail, c.text);
+            assert!((f32::from(c.dialog.size.height - one.dialog.size.height) - (lines - 1.0) * line).abs() < 1.5, "{detail:?}: the dialog grows with the text");
+        }
+        // Wrapped, in the narrower dialog "Close space?" has.
+        let wrapped = confirmed(&view, cx, json!({"mod": "confirm", "kind": "dialog", "width": 380, "props": {"title": "Close space?", "detail": "word ".repeat(40), "command": {"name": "app.help"}}}), 2, "wrapped");
+        assert!(tall(wrapped.text) > 2.5 * line && (tall(wrapped.detail) - tall(wrapped.text)).abs() < 0.6, "{:?} holds {:?}", wrapped.detail, wrapped.text);
+        let mut show = |detail: Value, case: &str| {
+            confirmed(&view, cx, json!({"mod": "confirm", "kind": "dialog", "width": 460, "props": confirm_props(detail, remember)}), 3, case)
+        };
+        for empty in [json!(""), Value::Null] {
+            let c = show(empty.clone(), "no text");
+            assert!(c.dialog.size.height <= one.dialog.size.height + px(0.6), "{empty}: {:?}", c.dialog);
+        }
+        let long = show(json!("one more line\n".repeat(200)), "long");
+        assert!((tall(long.detail) - 320.0 * z).abs() < 1.0, "{:?}", long.detail);
+        assert!(tall(long.text) > 1000.0 * z, "{:?}", long.text);
+        let at = long.detail.unwrap().center();
+        cx.simulate_mouse_move(at, None, none());
+        cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-100000.0))), ..Default::default() });
+        frame(cx);
+        let end = confirm_drawn(cx);
+        assert!((end.text.unwrap().bottom() - end.detail.unwrap().bottom()).abs() < px(1.5), "the last line is reached: {:?} in {:?}", end.text, end.detail);
+        assert_eq!((end.detail, end.buttons), (long.detail, long.buttons), "only the text moves");
+    }
+}
+
+#[test]
+fn a_confirmation_keeps_its_buttons_in_a_very_low_window_and_at_a_fixed_height() {
+    in_own_process("confirm_low_window");
+}
+
+#[gpui::test]
+fn confirm_low_window(cx: &mut TestAppContext) {
+    if !running_alone("confirm_low_window") {
+        return;
+    }
+    let (view, cx) = open_confirm(cx);
+    let lines = "one more line\n".repeat(200);
+    let session = |bin: &str| {
+        json!({"mod": "confirm", "kind": "dialog", "width": 460, "height": 210, "props": {
+            "title": "Delete session?",
+            "detail": format!("\u{201c}Fix the login page\u{201d}. Remove from Hyper-0x hides it here; the agent keeps it. Delete completely moves its files to {bin}."),
+            "buttons": [
+                {"label": "Remove from Hyper-0x", "command": {"name": "app.help"}, "primary": true},
+                {"label": "Delete completely", "command": {"name": "app.help"}}
+            ]
+        }})
+    };
+    for (w, h) in [(1000.0, 700.0), (500.0, 240.0)] {
+        cx.simulate_resize(size(px(w), px(h)));
+        frame(cx);
+        for detail in ["", "1 terminal is open.", "a\nb\nc\nd\ne\nf\ng\nh", lines.as_str()] {
+            for remember in [false, true] {
+                let case = format!("{w}x{h} {} letters, box {remember}", detail.len());
+                let c = confirmed(&view, cx, json!({"mod": "confirm", "kind": "dialog", "width": 460, "props": confirm_props(json!(detail), remember)}), 3, &case);
+                assert!(detail.is_empty() || c.detail.is_some_and(|d| d.size.height > px(8.0)), "{case}: some text is left: {:?}", c.detail);
+            }
+        }
+        for bin in ["the Trash", "the Recycle Bin or Trash on build-server-with-a-long-name"] {
+            let case = format!("{w}x{h} a session, {bin}");
+            let c = confirmed(&view, cx, session(bin), 3, &case);
+            let (detail, text) = (c.detail.unwrap(), c.text.unwrap());
+            assert!((detail.size.height - text.size.height).abs() < px(0.6), "{case}: all of the text shows: {detail:?} holds {text:?}");
+        }
+    }
+}

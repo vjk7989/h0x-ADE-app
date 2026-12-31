@@ -11344,4 +11344,107 @@ export default class Probe extends View { render() { return div().child("probe")
         assert_eq!(polls(Some(json!("No space left on device.")), cx), (2, 1));
         assert_eq!(polls(None, cx), (2, 2));
     }
+
+    /// The core's list of machines with this about damaged spaces; gives how many messages are on screen.
+    fn set_aside(view: &gpui::Entity<super::AppWindow>, said: Option<serde_json::Value>, cx: &mut gpui::VisualTestContext) -> usize {
+        let mut listed = serde_json::json!({ "machines": [] });
+        if let Some(said) = said {
+            listed["set_aside"] = said;
+        }
+        for _ in 0..2 {
+            cx.update(|window, cx| view.update(cx, |this, cx| {
+                this.documents_updated(Some(listed.clone()), vec![], window, cx);
+                // A round that brings no machines says nothing about it.
+                this.documents_updated(None, vec![], window, cx);
+            }));
+        }
+        told(view, "Your spaces could not be loaded", cx)
+    }
+
+    /// The text of the newest message.
+    fn set_aside_body(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) -> String {
+        view.update(cx, |this, _| this.copies[&this.overlays.last().unwrap().slot].inst.props["body"].as_str().unwrap().to_owned())
+    }
+
+    fn set_aside_window(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::AppWindow>, &mut gpui::VisualTestContext) {
+        open_window(cx, "unused", "", serde_json::json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }))
+    }
+
+    #[test]
+    fn damaged_spaces_are_told_once_per_file_even_after_a_restart_of_the_app() {
+        in_own_process("set_aside_restarts");
+    }
+
+    #[gpui::test]
+    fn set_aside_restarts(cx: &mut gpui::TestAppContext) {
+        use serde_json::{Value, json};
+        if !running_alone("set_aside_restarts") {
+            return;
+        }
+        let note = super::file(super::SET_ASIDE);
+        let first = "Saved spaces and tabs were damaged, so they start empty. The old file is kept at C:\\Users\\me\\docs.json.bad-1";
+        let second = first.replace("bad-1", "bad-2");
+        {
+            let (view, cx) = set_aside_window(cx);
+            assert_eq!(set_aside(&view, None, cx), 0);
+            assert!(!note.exists());
+            assert_eq!(set_aside(&view, Some(json!(first)), cx), 1);
+            let body = set_aside_body(&view, cx);
+            assert!(body.starts_with("Your terminals come back.") && body.ends_with("The old file is kept at C:\\Users\\me\\docs.json.bad-1"), "{body}");
+        }
+        {
+            let (view, cx) = set_aside_window(cx);
+            assert_eq!(set_aside(&view, Some(json!(first)), cx), 0, "the same file after a restart");
+            assert_eq!(set_aside(&view, Some(json!(second)), cx), 1, "another file");
+            assert!(set_aside_body(&view, cx).ends_with("bad-2"));
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), second);
+        }
+        // The core stops saying it in each way it can; then even the same file is told again.
+        for (n, nothing) in [None, Some(Value::Null), Some(json!("")), Some(json!(7))].into_iter().enumerate() {
+            let (view, cx) = set_aside_window(cx);
+            assert_eq!(set_aside(&view, Some(json!(second)), cx), 0, "{n}");
+            assert_eq!(set_aside(&view, nothing, cx), 0, "{n}");
+            assert!(!note.exists(), "{n}: the note is removed");
+            assert_eq!(set_aside(&view, Some(json!(second)), cx), 1, "{n}: told again");
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), second);
+        }
+    }
+
+    #[test]
+    fn damaged_spaces_are_told_when_the_note_cannot_be_kept_or_read() {
+        in_own_process("set_aside_no_note");
+    }
+
+    #[gpui::test]
+    fn set_aside_no_note(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("set_aside_no_note") {
+            return;
+        }
+        let home = crate::mods::app_dir();
+        let note = super::file(super::SET_ASIDE);
+        // A folder in its place: it can be neither read, written nor removed as a file.
+        std::fs::create_dir_all(note.join("kept")).unwrap();
+        {
+            let (view, cx) = set_aside_window(cx);
+            assert_eq!(set_aside(&view, Some(json!("The old file is kept at /h/1")), cx), 1, "once in this window all the same");
+            assert_eq!(set_aside(&view, None, cx), 1);
+            assert_eq!(set_aside(&view, Some(json!("The old file is kept at /h/1")), cx), 2);
+        }
+        assert!(note.join("kept").is_dir());
+        let left: Vec<_> = std::fs::read_dir(&home).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with("set-aside.txt.")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(&note).unwrap();
+        // Not text, as after a power cut or by hand.
+        std::fs::write(&note, [0xff, 0xfe, 0x00]).unwrap();
+        let (view, cx) = set_aside_window(cx);
+        assert_eq!(set_aside(&view, Some(json!("The old file is kept at /h/1")), cx), 1);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "The old file is kept at /h/1");
+        // Another core's words, without the part about the file.
+        for (n, words) in ["Spaces were damaged; see docs.json.bad", "\u{5b57}\u{1f980}", " "].into_iter().enumerate() {
+            assert_eq!(set_aside(&view, Some(json!(words)), cx), n + 2, "{words:?}");
+            let body = set_aside_body(&view, cx);
+            assert_eq!(body.trim_end(), "Your terminals come back. Only the names and layout of your spaces and tabs are lost.", "{words:?}");
+        }
+    }
 }
