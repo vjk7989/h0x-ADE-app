@@ -1075,7 +1075,8 @@ All of it is in `h0x.d.ts`. In short:
   appearance now), `keys()`, `voice()` (the speech models with their download state,
   the voice shortcut as shown and why it isn't bound), `voiceShortcutProblem(keys)`, `commands()` (every app
   command, its arguments and what it does), `layouts()` (the layout names).
-  `focused().agent` is the agent an agent block shows.
+  `focused().agent` is the agent an agent block shows. `focused().cwd_of` is the terminal
+  `cwd` was read from; with a `/` in it the folder is on that machine.
   `focused().space`/`tab` describe the current window context. With a layout terminal
   block focused, `pane` and `shown` are null; `terminal` and `cwd` describe that block,
   not its source pane. A terminal in a window (`openOverlay` with a `layout`) that has
