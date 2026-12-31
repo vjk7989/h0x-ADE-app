@@ -55,6 +55,10 @@ const BLOCK_ELEMENTS: [&str; 35] = [
 
 /// Parse HTML into AST Node.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
+    if super::tags_too_deep(source, &mut 0) {
+        return Ok(super::plain(source, cx));
+    }
+
     let opts = ParseOpts {
         ..Default::default()
     };

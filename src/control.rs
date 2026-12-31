@@ -366,7 +366,7 @@ pub fn aim_at_caller(model: &Model, name: &str, args: &mut Value, caller: &str) 
 }
 
 /// The parameters that are not text; any other value is taken as typed (`--name 1234`).
-const NOT_TEXT: &[&str] = &["argv", "props", "layout", "confirmed", "pinned", "on", "choose", "index", "px", "weight", "lines", "pages"];
+const NOT_TEXT: &[&str] = &["argv", "props", "layout", "confirmed", "pinned", "on", "choose", "remember", "index", "px", "weight", "lines", "pages"];
 
 /// `--name api --argv '["pi"]'` (numbers, booleans, lists and objects only where the
 /// parameter is not text), or one JSON object.

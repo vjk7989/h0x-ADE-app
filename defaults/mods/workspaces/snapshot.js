@@ -44,7 +44,7 @@ async function ask(on, verb, rest) {
 
 const first = (node) => (node.children ? first(node.children[0]) : node);
 export const leaves = (node) => (node.children ? node.children.flatMap(leaves) : [node]);
-const used = (agent, id) => `${agent}\n${id}`;
+const used = (on, agent, id) => `${on ?? ""}\n${agent}\n${id}`;
 
 // A tab's pane tree as a layout keeps it: a pane `leaf(terminal)` describes, or
 // { split: "right" | "down", children }. Mod panes are left out.
@@ -145,7 +145,7 @@ export function capture() {
     const r = ts.find((x) => x.address === address);
     const agent = r?.labels?.["h0x.agent"];
     const argv = Array.isArray(r?.argv) ? r.argv : [];
-    const own = r.labels["h0x.session"];
+    const own = r?.labels?.["h0x.session"];
     if (agent) return { agent, session: own?.startsWith(`${agent}:`) ? own.slice(agent.length + 1) : null, argv, cwd, terminal: address };
     // `program.shell` is false for a program started by itself (vim, a server): it starts again from its argv.
     return r?.program && !r.program.shell ? { cwd, argv, terminal: address, shell: false } : { cwd, argv, terminal: address };
@@ -169,23 +169,18 @@ export function capture() {
 // none) that no terminal has, else null. Answers how many could not be looked up.
 async function assign(on, folder, items) {
   const lists = new Map();
-  const taken = new Set([...terminals().map(conversation).filter(Boolean), ...items.filter((x) => x.session).map((x) => used(x.agent, x.session))]);
+  const taken = new Set([...terminals().map(conversation).filter(Boolean), ...items.filter((x) => x.session).map((x) => used(on, x.agent, x.session))]);
   let missed = 0;
   for (const item of items) {
     if (item.session) continue;
-
-    if (item.session) {
-      taken.add(used(item.agent, item.session));
-      continue;
-    }
     const where = item.cwd || folder;
     if (!lists.has(where)) {
       const r = await ask(on, "list", where ? [where] : []);
       lists.set(where, Array.isArray(r.sessions) ? r.sessions : null);
     }
     if (!lists.get(where)) missed += 1;
-    const x = lists.get(where)?.find((x) => x.agent === item.agent && !taken.has(used(x.agent, x.id)));
-    if (x) taken.add(used(x.agent, x.id));
+    const x = lists.get(where)?.find((x) => x.agent === item.agent && !taken.has(used(on, x.agent, x.id)));
+    if (x) taken.add(used(on, x.agent, x.id));
     item.session = x?.id ?? null;
   }
   return missed;
@@ -194,8 +189,8 @@ async function assign(on, folder, items) {
 // What an agent pane starts: its session's resume argv, once per session id;
 // else (no session, gone, an older core) `fresh`. `lost` gets the agent of a session that did not come back.
 async function launch(on, item, fresh, started, lost) {
-  if (item.session && !started.has(used(item.agent, item.session))) {
-    started.add(used(item.agent, item.session));
+  if (item.session && !started.has(used(on, item.agent, item.session))) {
+    started.add(used(on, item.agent, item.session));
     const r = await ask(on, "resume", [item.agent, item.session]);
     if (!r.error && Array.isArray(r.argv) && r.argv.length) return r.argv;
   }
@@ -227,8 +222,13 @@ function atShell(r) {
   return rest.every((w) => PLAIN.includes(w.toLowerCase())) || (Boolean(fg) && rest.some((w) => /^-noexit$/i.test(w)));
 }
 
+// The computer a terminal is on: the same session id on another one is another conversation.
+const computer = (address) => (address.includes("/") ? address.split("/")[0] : "");
 // The conversation a terminal has (its label h0x.session, `<agent>:<id>`), else null.
-const conversation = (r) => ((r?.asleep || r?.state === "live") && r.labels?.["h0x.session"]?.replace(":", "\n")) || null;
+const conversation = (r) => {
+  const label = (r?.asleep || r?.state === "live") && r.labels?.["h0x.session"];
+  return label ? `${computer(r.address)}\n${label.replace(":", "\n")}` : null;
+};
 // Whether its conversation is taken: an agent runs there, or sleeps and comes back with it.
 const holds = (r) => Boolean(conversation(r)) && (r.asleep || !atShell(r));
 // The conversations that are open now: no second agent may write to one.
@@ -702,7 +702,8 @@ export async function restore(cx, stored) {
       const folder = leaf.cwd || sp.folder;
       const own = known.find((p) => p.key === leaf.agent)?.run;
       // A saved command naming a conversation already held would start a second copy of it.
-      const copy = (w) => [...started].some((k) => k.startsWith(`${leaf.agent}\n`) && w.includes(k.slice(k.indexOf("\n") + 1)));
+      const prefix = used(on, leaf.agent, "");
+      const copy = (w) => [...started].some((k) => k.startsWith(prefix) && w.includes(k.slice(prefix.length)));
       const saved = leaf.argv?.length ? inside(leaf.argv) : own;
       const fresh = leaf.agent && saved?.some(copy) ? own : saved;
       // An agent resumes or restarts; a program that is not a shell starts from its argv; a plain shell is the default one.

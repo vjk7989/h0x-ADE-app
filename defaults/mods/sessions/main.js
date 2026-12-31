@@ -82,7 +82,7 @@ const LIMIT = 50;
 // Its words as a person would type them.
 const shell = (argv) => argv.map((w) => (w === "" || /[\s"'$`\\]/.test(w) ? JSON.stringify(w) : w)).join(" ");
 
-const used = (agent, id) => `${agent}\n${id}`;
+const used = (on, agent, id) => `${on ?? ""}\n${agent}\n${id}`;
 
 const SHELLS = ["zsh", "bash", "fish", "sh", "dash", "nu", "pwsh", "powershell", "cmd", "elvish", "xonsh", "tcsh", "csh", "ksh", "ion"];
 const stem = (p) => p.split(/[\\/]/).pop().replace(/\.exe$/i, "").toLowerCase();
@@ -101,8 +101,13 @@ function atShell(r) {
   return rest.every((w) => PLAIN.includes(w.toLowerCase())) || (Boolean(fg) && rest.some((w) => /^-noexit$/i.test(w)));
 }
 
+// The computer a terminal is on: the same session id on another one is another conversation.
+const computer = (address) => (address.includes("/") ? address.split("/")[0] : "");
 // The conversation a terminal has (its label h0x.session, `<agent>:<id>`), else null.
-const conversation = (r) => ((r?.asleep || r?.state === "live") && r.labels?.["h0x.session"]?.replace(":", "\n")) || null;
+const conversation = (r) => {
+  const label = (r?.asleep || r?.state === "live") && r.labels?.["h0x.session"];
+  return label ? `${computer(r.address)}\n${label.replace(":", "\n")}` : null;
+};
 // Whether its conversation is taken: an agent runs there, or sleeps and comes back with it.
 const holds = (r) => Boolean(conversation(r)) && (r.asleep || !atShell(r));
 // The conversations that are open now: no second agent may write to one.
@@ -112,7 +117,7 @@ const held = () => terminals().filter(holds).map(conversation);
 // in its folder (`base` when it has none) that no terminal has, else null.
 async function assign(on, base, items) {
   const lists = new Map();
-  const taken = new Set([...terminals().map(conversation).filter(Boolean), ...items.filter((x) => x.session).map((x) => used(x.agent, x.session))]);
+  const taken = new Set([...terminals().map(conversation).filter(Boolean), ...items.filter((x) => x.session).map((x) => used(on, x.agent, x.session))]);
   for (const item of items) {
     if (item.session) continue;
     const folder = item.cwd || base;
@@ -120,8 +125,8 @@ async function assign(on, base, items) {
       const r = await ask(on, "list", folder ? [folder] : []);
       lists.set(folder, Array.isArray(r.sessions) ? r.sessions : []);
     }
-    const x = lists.get(folder).find((x) => x.agent === item.agent && !taken.has(used(x.agent, x.id)));
-    if (x) taken.add(used(x.agent, x.id));
+    const x = lists.get(folder).find((x) => x.agent === item.agent && !taken.has(used(on, x.agent, x.id)));
+    if (x) taken.add(used(on, x.agent, x.id));
     item.session = x?.id ?? null;
   }
 }
@@ -129,8 +134,8 @@ async function assign(on, base, items) {
 // What an agent pane starts: its session's resume argv, once per session id;
 // else (no session, gone, an older core) `fresh`, and `lost` gets its agent.
 async function launch(on, item, fresh, started, lost) {
-  if (item.session && !started.has(used(item.agent, item.session))) {
-    started.add(used(item.agent, item.session));
+  if (item.session && !started.has(used(on, item.agent, item.session))) {
+    started.add(used(on, item.agent, item.session));
     const r = await ask(on, "resume", [item.agent, item.session]);
     if (!r.error && Array.isArray(r.argv) && r.argv.length) return r.argv;
   }
@@ -277,7 +282,7 @@ export default class Sessions extends View {
   resume(x, newTab, cx) {
     const { id, folder, on } = this.space ?? {};
     // Open already, or asleep: a second agent on one conversation would write over the first.
-    const kept = terminals().find((r) => conversation(r) === used(x.agent, x.id) && holds(r) && (r.address.includes("/") ? r.address.split("/")[0] : null) === (on ?? null));
+    const kept = terminals().find((r) => conversation(r) === used(on, x.agent, x.id) && holds(r));
     if (kept) {
       const pane = panes().find((p) => p.terminal === kept.address);
       if (pane) return run("pane.focus", { pane: pane.pane });

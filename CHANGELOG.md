@@ -13,6 +13,10 @@ One window, even after a fast double start. Closing can free your memory, and op
 
 ### Fixed
 
+- An agent conversation open on another computer no longer counts as open here: Resume all agents, saving a workspace and restoring one keep it.
+- Saving a workspace no longer fails while one of its terminals is not listed yet.
+- `app.quit --remember true` remembers the answer.
+- A very deeply nested text is shown as plain text at once, instead of holding the window while it is read.
 - On Windows, a task given to an agent that is a .cmd or .bat file arrives as written, with characters such as & and %. Line breaks still become spaces.
 - Running install.sh again checks the signature of h0x-core's installer before running it. An h0x-core older than 0.1.9 cannot check, so it is left as it is.
 - An update waiting to be installed, or an h0x runtime beside the app, is used only if your account or an administrator put it there.

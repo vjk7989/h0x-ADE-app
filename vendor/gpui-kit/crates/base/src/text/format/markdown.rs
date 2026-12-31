@@ -18,6 +18,9 @@ use crate::text::{
 
 /// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
+    if super::markdown_too_deep(source) {
+        return Ok(super::plain(source, cx));
+    }
     let options = cx.markdown_extensions.parse_options();
     let Some(mut root) = to_mdast(source, &options)? else {
         return Ok(super::plain(source, cx));

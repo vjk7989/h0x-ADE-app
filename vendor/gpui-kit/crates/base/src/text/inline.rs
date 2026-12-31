@@ -709,14 +709,15 @@ impl Inline {
         let mut y = origin.y;
         for line in &lines {
             let layout = &line.unwrapped_layout;
-            let mut row_start = 0;
+            let mut row_start = Pixels::ZERO;
+            // HyperOx: the boundary's glyph, not `x_for_index`, which walks the line from its start for every row.
             let row_ends = line
                 .wrap_boundaries
                 .iter()
-                .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index)
-                .chain([line.len()]);
+                .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].position.x)
+                .chain([layout.width]);
             for row_end in row_ends {
-                let mut width = layout.x_for_index(row_end) - layout.x_for_index(row_start);
+                let mut width = row_end - row_start;
                 row_ix += 1;
                 if row_ix < row_count {
                     width += line_height.half();
