@@ -69,7 +69,7 @@ pub fn theme() -> Theme {
     for (i, c) in palette16.iter_mut().enumerate() {
         *c = get(&format!("ansi{i}"));
     }
-    Theme { fg: get("terminal_foreground"), bg: get("background"), cursor: get("cursor"), selection_bg: get("selection"), palette16, minimum_contrast: crate::settings::get().minimum_contrast }
+    Theme { fg: get("terminal_foreground"), bg: get("terminal_background"), cursor: get("cursor"), selection_bg: get("selection"), palette16, minimum_contrast: crate::settings::get().minimum_contrast }
 }
 
 /// Whether output wipes or swaps the screen: erase display (`ESC[2J`, `ESC[3J`: `cls`, `clear`),
@@ -2054,7 +2054,8 @@ mod tests {
             "a\u{2028}b\u{2029}c\u{feff}\u{ad}",
             "\r\n\tif x:\r\n\t\ty\n\n",
         ] {
-            assert_eq!(inner(text), text, "{text:?}");
+            // A Windows line end is one line end.
+            assert_eq!(inner(text), text.replace("\r\n", "\r"), "{text:?}");
         }
         // Pieces of the end marker stay text whatever stood between them.
         for &c in controls.iter().filter(|c| !matches!(c, '\t' | '\n' | '\r')) {

@@ -171,6 +171,37 @@ const PREVIOUS_THEMES: &[(&str, &str)] = &[
   }
 }
 "##),
+    ("win98", r##"{
+  "background": "#ffffff",
+  "foreground": "#c0c0c0",
+  "selection": "#000080",
+  "cursor": "#c0c0c0",
+  "ansi": [
+    "#555555", "#aa0000", "#00aa00", "#aa5500", "#0000bb", "#aa00aa", "#00aaaa", "#aaaaaa",
+    "#555555", "#ff5555", "#55ff55", "#ffff55", "#5555ff", "#ff55ff", "#55ffff", "#ffffff"
+  ],
+  "colors": {
+    "background": "#000000",
+    "foreground": "#000000",
+    "surface": "#c0c0c0",
+    "popover": "#c0c0c0",
+    "raised": "#dfdfdf",
+    "hover": "#dfdfdf",
+    "border": "#808080",
+    "input": "#ffffff",
+    "muted": "#404040",
+    "dim": "#808080",
+    "accent": "#000080",
+    "accent_foreground": "#ffffff",
+    "ring": "#000000",
+    "working": "#808000",
+    "blocked": "#ff0000",
+    "done": "#0000ff",
+    "idle": "#808080",
+    "unknown": "#808080"
+  }
+}
+"##),
 ];
 
 pub fn install_themes() {
@@ -181,14 +212,14 @@ pub fn install_themes() {
 }
 
 fn install_theme(path: &std::path::Path, name: &str, text: &str) {
-    let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
+    let mut previous = PREVIOUS_THEMES.iter().filter(|(n, _)| *n == name);
     // A copy from before `wave` was added is still the shipped one.
     let before_wave: String = text.split_inclusive('\n').filter(|line| !line.starts_with("  \"wave\":")).collect();
     // A checkout or an editor may end lines with CRLF: that alone is no difference.
     let lf = |s: &str| s.replace("\r\n", "\n");
     let outdated = |s: String| {
         let s = lf(&s);
-        s != lf(text) && (previous.is_some_and(|p| s == lf(p)) || s == lf(&before_wave))
+        s != lf(text) && (previous.any(|(_, p)| s == lf(p)) || s == lf(&before_wave))
     };
     if !path.exists() || std::fs::read_to_string(path).ok().is_some_and(outdated) {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
@@ -429,6 +460,9 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
     for (k, v) in overrides {
         t.insert(k.clone(), v.clone());
     }
+    // Unless a theme gives terminals their own, they take the background.
+    let background = t["background"].clone();
+    t.entry("terminal_background".to_owned()).or_insert(background);
     t
 }
 
@@ -2667,7 +2701,7 @@ mod tests {
                 waved += 1;
                 assert_eq!(install(before.as_bytes()), current.as_bytes(), "{}", case("from before the wave"));
             }
-            if let Some((_, old)) = PREVIOUS_THEMES.iter().find(|(n, _)| n == name) {
+            for (_, old) in PREVIOUS_THEMES.iter().filter(|(n, _)| n == name) {
                 previous += 1;
                 assert_eq!(install(ending(old).as_bytes()), current.as_bytes(), "{}", case("a previous one"));
             }

@@ -93,7 +93,15 @@ impl WindowsWindowInner {
             // whichever window was active before the click. If that handler consumes the
             // press, `DefWindowProc` never sees it, so the window is never activated at all.
             // So, let's eagerly activate the window.
-            WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
+            WM_MOUSEACTIVATE => {
+                // HyperOx: the left press that brings the window forward is `first_mouse`, as on macOS.
+                let left_in_client = lparam.loword() as u32 == HTCLIENT
+                    && lparam.hiword() as u32 == WM_LBUTTONDOWN;
+                self.state
+                    .activating_press
+                    .set(left_in_client && unsafe { GetActiveWindow() } != handle);
+                Some(MA_ACTIVATE as isize)
+            }
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
@@ -368,6 +376,10 @@ impl WindowsWindowInner {
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE);
         self.restore_cursor_after_hide();
+        // HyperOx: the pointer moves with the button up: the activating press is not coming.
+        if !MODIFIERKEYS_FLAGS(wparam.loword() as u32).contains(MK_LBUTTON) {
+            self.state.activating_press.set(false);
+        }
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -493,6 +505,7 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
 
+        let first_mouse = button == MouseButton::Left && self.state.activating_press.take();
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
@@ -507,7 +520,7 @@ impl WindowsWindowInner {
             position: logical_point(x as f32, y as f32, scale_factor),
             modifiers: current_modifiers(),
             click_count,
-            first_mouse: false,
+            first_mouse,
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -818,6 +831,8 @@ impl WindowsWindowInner {
         let this = self.clone();
 
         if !activated {
+            // HyperOx: nor after the window lost focus again.
+            this.state.activating_press.set(false);
             this.state.cursor_visible.store(true, Ordering::Relaxed);
         }
 

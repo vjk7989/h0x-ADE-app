@@ -2474,12 +2474,22 @@ fn row_decorations(row: &[vt::Cell], ops: &mut Vec<RowOp>) {
     }
 }
 
+/// Ink for a note on a `raised` chip over the terminal: the terminal's own, unless the theme keeps
+/// terminals apart from the panels, whose ink it then takes.
+fn chip_ink() -> Hsla {
+    let theme = crate::settings::theme();
+    if theme.get("terminal_background") == theme.get("background") { hsla(vt::theme().fg) } else { crate::settings::color("foreground") }
+}
+
 /// The find field's editor colors, following the theme at open time.
 fn find_input_style() -> InputEditorStyle {
+    // A theme may use `input` as a strong border (neo-brutalism's black) that no text reads on.
+    let (popover, input) = (crate::settings::color("popover"), crate::settings::color("input"));
+    let readable = crate::window::contrast(crate::settings::color("foreground"), popover.blend(input)) >= 4.5;
     InputEditorStyle {
         foreground: crate::settings::color("foreground"),
         muted_foreground: crate::settings::color("muted"),
-        background: crate::settings::color("input"),
+        background: if readable { input } else { popover },
         border: crate::settings::color("border"),
         selection: crate::settings::color("selection"),
         caret: crate::settings::color("foreground"),
@@ -3237,7 +3247,7 @@ impl Render for TerminalView {
                         .py_1()
                         .rounded_md()
                         .bg(crate::settings::color("raised"))
-                        .text_color(hsla(vt::theme().fg))
+                        .text_color(chip_ink())
                         .text_xs()
                         .child(format!("[{why}]")),
                 )
@@ -3252,7 +3262,7 @@ impl Render for TerminalView {
                         .py_1()
                         .rounded_md()
                         .bg(crate::settings::color("raised"))
-                        .text_color(hsla(vt::theme().fg))
+                        .text_color(chip_ink())
                         .text_xs()
                         .child(*label),
                 )

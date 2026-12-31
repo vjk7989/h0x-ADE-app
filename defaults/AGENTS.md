@@ -362,7 +362,8 @@ layout's look and a block can differ:
   writing hex when a layout should work light and dark.
 - `themes/<name>.json`: `{ "background", "foreground", "selection",
   "cursor"?, "ansi": [16 colors], "colors"?: {...}, "wave"?: [5 colors] }`, all `#rrggbb`; panel
-  colors are derived from these, `colors` overrides them. `wave` colors the five
+  colors are derived from these, `colors` overrides them. `colors.terminal_background`
+  gives terminals a background apart from the panels'. `wave` colors the five
   bars of the voice typing wave; without it they take the accent color. Hyper-0x ships
   `atom-one-dark`, and the colour themes `amber-minimal`, `candyland`,
   `claymorphism`, `darkmatter` (dark), `soft-pop` and `neo-brutalism` (light). The original unedited Atom One Dark and Win98 theme files
@@ -1064,7 +1065,8 @@ All of it is in `h0x.d.ts`. In short:
   `agents()` (status, app, space, tab, pinned, focused; "done" turns "idle"
   once someone looks at it on any Hyper-0x client), `terminals()`
   (every core terminal), `focused()`, `layout()`, `theme()` (every color by
-  name: background (the terminals', cards), canvas (behind cards), chrome
+  name: background (panels, cards), terminal_background (the terminals';
+  `background` unless the theme sets it), canvas (behind cards), chrome
   (sidebars, bars), surface, popover, raised, hover, selected, border,
   input (a stronger border), foreground, muted, dim, accent,
   accent_foreground, solid and solid_foreground (a primary button),
