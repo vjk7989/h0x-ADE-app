@@ -168,7 +168,10 @@ pub fn resolve_with_line(link: &str, cwd: Option<&Path>) -> Option<(Target, Opti
         && link.split_once(':').is_some_and(|(name, rest)| {
             rest.split(':').count() <= 2
                 && rest.split(':').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                && cwd.is_some_and(|c| !network(c) && (c.join(name).is_file() || git_root(c).is_some_and(|r| r.join(name).is_file())))
+                && cwd.is_some_and(|c| {
+                    let file = |p: PathBuf| !linked_away(&p) && p.is_file();
+                    !network(c) && (file(c.join(name)) || git_root(c).is_some_and(|r| file(r.join(name))))
+                })
         });
     if scheme && !file_and_line {
         return Some((Target::Url(link.to_owned()), None));
@@ -210,7 +213,8 @@ pub fn resolve_with_line(link: &str, cwd: Option<&Path>) -> Option<(Target, Opti
 /// `:42` / `:42:7` naming a place in the file, with that line.
 fn existing(full: &Path) -> Option<(PathBuf, Option<u32>)> {
     // Windows ignores a trailing period when checking whether a path exists.
-    if !(cfg!(windows) && full.extension().is_some_and(|ext| ext.is_empty())) && full.exists() {
+    let there = |path: &Path| !linked_away(path) && path.exists();
+    if !(cfg!(windows) && full.extension().is_some_and(|ext| ext.is_empty())) && there(full) {
         return Some((full.to_path_buf(), None));
     }
     let mut bare = full.to_str()?.strip_suffix('.').unwrap_or(full.to_str()?);
@@ -224,7 +228,7 @@ fn existing(full: &Path) -> Option<(PathBuf, Option<u32>)> {
             _ => break,
         }
     }
-    Path::new(bare).exists().then(|| (PathBuf::from(bare), line))
+    there(Path::new(bare)).then(|| (PathBuf::from(bare), line))
 }
 
 /// The nearest folder above `cwd` (or itself) holding `.git`, a folder or a file. No git is run.
@@ -232,7 +236,7 @@ fn git_root(cwd: &Path) -> Option<PathBuf> {
     if network(cwd) {
         return None;
     }
-    cwd.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf)
+    cwd.ancestors().find(|a| !linked_away(&a.join(".git")) && a.join(".git").exists()).map(Path::to_path_buf)
 }
 
 /// Where a Windows drive path (`C:\a b\c.rs`, `C:/x/y.rs`) starts at or before byte `at`, and the
@@ -363,6 +367,61 @@ pub(crate) fn network(path: &Path) -> bool {
     unc_or_nt
 }
 
+/// Windows: a link's target or a folder that names another machine or a device. A drive or a
+/// volume written in full (`\\?\C:\…`) is this disk.
+pub(crate) fn elsewhere(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let text = path.as_os_str().to_string_lossy().replace('/', "\\");
+    match text.strip_prefix(r"\\?\").or_else(|| text.strip_prefix(r"\??\")) {
+        Some(rest) => !(rest.as_bytes().get(1) == Some(&b':') || rest.starts_with("Volume{")),
+        None => text.starts_with(r"\\"),
+    }
+}
+
+/// Windows: whether a link on the way to `path`, or `path` itself, leads to another machine.
+/// Targets are read, never followed, so nothing is sent there.
+pub(crate) fn linked_away(path: &Path) -> bool {
+    use std::path::Component;
+    if !cfg!(windows) {
+        return false;
+    }
+    let mut path = path.to_path_buf();
+    // Windows gives up after 63 links.
+    for _ in 0..64 {
+        let mut here = PathBuf::new();
+        let mut parts = path.components();
+        let target = loop {
+            let Some(part) = parts.next() else { return false };
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    here.pop();
+                }
+                Component::Normal(name) => {
+                    // `name:stream` is a stream of `name`.
+                    match name.to_str().and_then(|n| n.split_once(':')) {
+                        Some((file, _)) => here.push(file),
+                        None => here.push(name),
+                    }
+                    if let Ok(target) = std::fs::read_link(&here) {
+                        break target;
+                    }
+                }
+                root => here.push(root),
+            }
+        };
+        if elsewhere(&target) {
+            return true;
+        }
+        // A relative target starts in the link's folder; `join` keeps a full one.
+        here.pop();
+        path = here.join(target).join(parts.as_path());
+    }
+    true
+}
+
 /// Invisible and bidi format characters: they disguise where a link goes.
 pub(crate) fn hidden(c: char) -> bool {
     matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
@@ -381,6 +440,23 @@ fn web_or_mail(url: &str) -> bool {
         scheme.eq_ignore_ascii_case("mailto")
             || ((scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && rest.starts_with("//"))
     })
+}
+
+/// A `mailto:` link keeps only the fields of a message: some mail programs take others, such as
+/// a file to attach. Other links are left as they are.
+fn plain_mail(url: &str) -> String {
+    let mail = url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:"));
+    let Some((to, query)) = url.split_once('?').filter(|_| mail) else {
+        return url.to_owned();
+    };
+    let fields: Vec<&str> = query
+        .split('&')
+        .filter(|field| {
+            let name = field.split('=').next().unwrap_or_default();
+            ["to", "cc", "bcc", "subject", "body"].iter().any(|known| name.eq_ignore_ascii_case(known))
+        })
+        .collect();
+    if fields.is_empty() { to.to_owned() } else { format!("{to}?{}", fields.join("&")) }
 }
 
 /// Extensions that open in HyperOx's editor (scripts too: they are read, never run).
@@ -443,7 +519,7 @@ pub fn kind(path: &Path) -> Kind {
     }
     // Windows ignores a trailing dot or space, so `a.exe.` is `a.exe`.
     let trailing = path.file_name().and_then(|n| n.to_str()).is_none_or(|n| n.ends_with(['.', ' ']));
-    if trailing || path.is_dir() {
+    if trailing || linked_away(path) || path.is_dir() {
         return Kind::Reveal;
     }
     let kind = by_extension(path);
@@ -479,15 +555,15 @@ fn opener(target: &Target) -> Option<Opener> {
     match target {
         Target::Url(url) if web_or_mail(url) => {
             #[cfg(windows)]
-            return Some(Opener::Shell(url.clone()));
+            return Some(Opener::Shell(plain_mail(url)));
             #[cfg(not(windows))]
-            command.arg(url);
+            command.arg(plain_mail(url));
         }
         Target::Url(url) => {
             tracing::warn!("refusing to open link {url:?}: only http, https and mailto links open");
             return None;
         }
-        Target::File(path) if network(path) => {
+        Target::File(path) if network(path) || linked_away(path) => {
             tracing::warn!("refusing network path link {path:?}");
             return None;
         }
@@ -521,9 +597,32 @@ pub fn open(target: &Target) {
     }
 }
 
+/// [`open`] for a link that holds a sign-in value. macOS shows a program's arguments to other users,
+/// so there the link reaches the default browser through `osascript`'s input.
+pub fn open_private(url: &str) {
+    if !cfg!(target_os = "macos") || !web_or_mail(url) {
+        return open(&Target::Url(url.to_owned()));
+    }
+    let spawned = std::process::Command::new("osascript")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(mut child) => {
+            // `web_or_mail` lets no quote or backslash through.
+            if let Some(mut input) = child.stdin.take() {
+                let _ = std::io::Write::write_all(&mut input, format!("open location \"{url}\"\n").as_bytes());
+            }
+            drop(std::thread::spawn(move || child.wait()));
+        }
+        Err(e) => tracing::warn!("cannot run osascript: {e}"),
+    }
+}
+
 /// Opens a file in the system's default app. Only for known documents and text.
 pub fn open_default(path: &Path) {
-    if network(path) {
+    if network(path) || linked_away(path) {
         tracing::warn!("refusing network path link {path:?}");
         return;
     }
@@ -540,7 +639,7 @@ pub fn open_default(path: &Path) {
 /// A text file the editor may not read: the default app opens it when both its name and the file it
 /// leads to pass `default_app_reads`, otherwise it is shown in its folder.
 pub fn open_text_elsewhere(path: &Path) {
-    if default_app_reads(path) && std::fs::canonicalize(path).is_ok_and(|real| default_app_reads(&real)) {
+    if default_app_reads(path) && !linked_away(path) && std::fs::canonicalize(path).is_ok_and(|real| default_app_reads(&real)) {
         open_default(path);
     } else {
         open(&Target::File(path.to_path_buf()));
@@ -1245,6 +1344,34 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_link_leads_away_only_when_its_target_is_another_machine() {
+        for path in [r"\\host\share", "//host/share/a", r"\\?\UNC\host\share", r"\??\UNC\host\share", r"\\.\pipe\x"] {
+            assert!(elsewhere(Path::new(path)), "{path}");
+        }
+        for path in [r"C:\a", r"\\?\C:\a", r"\??\C:\a", r"\\?\Volume{0}\a", r"..\a", r"\a"] {
+            assert!(!elsewhere(Path::new(path)), "{path}");
+        }
+        let dir = std::env::temp_dir().join(format!("h0x-links-away-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real").join("a.txt"), "x").unwrap();
+        // Symbolic links need Developer Mode or elevation: skipped without. Making one opens nothing.
+        if std::os::windows::fs::symlink_dir(r"\\h0x.invalid\share", dir.join("away")).is_ok() {
+            std::os::windows::fs::symlink_dir("away", dir.join("chain")).unwrap();
+            for link in ["away", r"away\a.txt", r"away\a.txt:12", "chain", r"real\..\chain\a.txt"] {
+                assert!(linked_away(&dir.join(link)), "{link}");
+                assert_eq!(resolve(link, Some(&dir)), None, "{link}");
+                assert_eq!(kind(&dir.join(link)), Kind::Reveal, "{link}");
+            }
+            std::os::windows::fs::symlink_dir("real", dir.join("near")).unwrap();
+            assert!(!linked_away(&dir.join(r"near\a.txt")));
+        }
+        assert!(!linked_away(&dir.join(r"real\a.txt")));
+        assert!(!linked_away(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn network_paths_are_refused() {
         for path in [r"\\server\share\a.bat", "//server/share/a.bat", r"\\?\UNC\server\share\a.exe"] {
@@ -1843,5 +1970,63 @@ mod tests {
         let at = elsewhere.rfind("plan").unwrap();
         assert_eq!(bare_file(&elsewhere, at, Some(&sub)), None, "{elsewhere}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs itself again in child processes whose PATH holds only stand-ins, or nothing, so no browser opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_link_reaches_the_opener_whole_and_on_macos_never_as_an_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        const NAME: &str = "a_private_link_reaches_the_opener_whole_and_on_macos_never_as_an_argument";
+        const CHILD: &str = "H0X_TEST_LINKS_PRIVATE";
+        let url = "https://a.test/login/?client=x&port=51000&state=aZ0-_'$(id)%22#é";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            for refused in ["", "https://a.test/\"b", "https://a.test/\\b", "https://a.test/\nb", "https://a.test/\rb", "file:///a/b", "javascript:1", "a-b:c"] {
+                open_private(refused);
+            }
+            open_private(url);
+            // The stand-ins run on their own: wait for the valid link, then a little for any other.
+            let dir = PathBuf::from(dir);
+            for _ in 0..500 {
+                if !dir.join("bin/open").exists() || std::fs::read_to_string(dir.join("seen")).is_ok_and(|s| s.ends_with('\n')) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            return;
+        }
+        for present in [true, false] {
+            let dir = std::env::temp_dir().join(format!("h0x-links-private-{present}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            if present {
+                let first_argument = "printf '%s\\n' \"${0##*/} $# $1\" >> \"$H0X_TEST_LINKS_PRIVATE/seen\"";
+                let input = "IFS= read -r line; printf '%s\\n' \"${0##*/} $# $line\" >> \"$H0X_TEST_LINKS_PRIVATE/seen\"";
+                for (name, text) in [("open", first_argument), ("xdg-open", first_argument), ("osascript", input)] {
+                    let path = dir.join("bin").join(name);
+                    std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("links::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+                .env(CHILD, &dir)
+                .env("H0X_ADE_HOME", &dir)
+                .env("PATH", dir.join("bin"))
+                .output()
+                .unwrap();
+            let seen = std::fs::read_to_string(dir.join("seen")).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&dir);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            let want = match (present, cfg!(target_os = "macos")) {
+                (false, _) => String::new(),
+                (true, true) => format!("osascript 0 open location \"{url}\"\n"),
+                (true, false) => format!("xdg-open 1 {url}\n"),
+            };
+            assert_eq!(seen, want);
+        }
     }
 }

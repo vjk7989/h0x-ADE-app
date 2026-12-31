@@ -4416,11 +4416,15 @@ fn machines_page_offers_pair_phone_and_no_android_download_when_machines_fail_or
 }
 
 pub(super) const FOUND_VIA_QUESTION: &str = "How did you find Hyper-0x?";
-pub(super) const FOUND_VIA: [(&str, &str, &str); 6] = [
-    ("w-found-friend", "Friend", "friend"),
+pub(super) const FOUND_VIA: [(&str, &str, &str); 10] = [
     ("w-found-x", "X / Twitter", "x"),
+    ("w-found-linkedin", "LinkedIn", "linkedin"),
+    ("w-found-youtube", "YouTube", "youtube"),
+    ("w-found-substack", "Substack", "substack"),
+    ("w-found-medium", "Medium", "medium"),
     ("w-found-github", "GitHub", "github"),
     ("w-found-search", "Search", "search"),
+    ("w-found-friend", "Friend", "friend"),
     ("w-found-other", "Other", "other"),
     ("w-found-skip", "Skip", "skip"),
 ];
@@ -10051,7 +10055,7 @@ fn workspaces_restore_unwraps_the_windows_shell_wrapper_to_the_program_inside(cx
     let line = format!(
         "{}{}{}",
         "& { $PSNativeCommandArgumentPassing = 'Legacy'; $p = 'ping'; $a = @('-t', '\"a b\"'",
-        r"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\r?\n', ' ' }; & $p @a }",
+        r#"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\r\n?|\n', ' '; if ($w[0] -ne '"') { $w = '"' + ($w -replace '\\+$', '$0$0') + '"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }"#,
         ""
     );
     let wrapped = json!(["pwsh.exe", "-NoExit", "-Command", line]);
@@ -10718,7 +10722,7 @@ pub(super) fn ps_line(words: &[&str]) -> String {
     format!(
         "& {{ $PSNativeCommandArgumentPassing = 'Legacy'; $p = '{}'; $a = @({args}{}",
         words[0],
-        r"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\r?\n', ' ' }; & $p @a }"
+        r#"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\r\n?|\n', ' '; if ($w[0] -ne '"') { $w = '"' + ($w -replace '\\+$', '$0$0') + '"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }"#
     )
 }
 
@@ -19623,9 +19627,11 @@ fn sessions_resume_all_leaves_sleeping_agents_and_their_conversations_alone(cx: 
     let mut stale = asleep_with("t1", "claude:old");
     stale["asleep"] = json!(false);
     values.insert("terminals".into(), json!([stale, asleep_with("t2", "claude:a2")]));
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &host("x"), "");
+    assert!(tree.contains("Resume all agents"), "{tree}");
     let both = host("x");
     let tree = describe_sessions(cx, &staged, "mods/sessions", values, &both, "this.resumeAll(cx);");
-    assert!(tree.contains("Resume all agents"), "{tree}");
+    assert!(!tree.contains("Resume all agents"), "{tree}");
     assert!(!resumed(&both).contains(&"a2".to_owned()), "a2 belongs to t2");
     assert_eq!(run_names(&both), ["pane.split", "pane.close"], "t1 alone is replaced");
     assert!(runs(&both).iter().all(|r| r[1]["pane"] == "p1"), "{:?}", runs(&both));
@@ -19703,6 +19709,8 @@ fn agents_tabs_and_spaces_say_asleep_only_for_what_sleeps(cx: &mut TestAppContex
     for (entry, list) in [("mods/agents", "agents"), ("mods/tabs", "tabs"), ("mods/spaces", "spaces")] {
         for (asleep, times) in [(Value::Null, 0), (json!(false), 0), (json!(true), 1)] {
             let mut values = fixture(true, props(), updates("current", "current"));
+            // The row of a machine that is not connected says "asleep" too.
+            values.get_mut("spaces").unwrap().as_array_mut().unwrap().retain(|s| s["machine"].is_null());
             let first = match list {
                 "tabs" => &mut values.get_mut("spaces").unwrap()[0]["tabs"][0],
                 _ => &mut values.get_mut(list).unwrap()[0],

@@ -255,7 +255,7 @@ fn lock_or_raise(path: &std::path::Path, patience: Duration, mut raise: impl FnM
 /// The client side; returns the process exit code.
 pub fn client(args: &[String]) -> i32 {
     if args == ["commands"] {
-        println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
+        println!("{}", printable(&crate::commands::listing()));
         return 0;
     }
     let mut cmd = match args {
@@ -290,7 +290,7 @@ pub fn client(args: &[String]) -> i32 {
         Ok(s) => s,
         Err(_) if args.first().is_some_and(|v| v == "feedback") => {
             let body = crate::feedback::draft(&args[1], "", 0, "agent", "other");
-            println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+            println!("{}", printable(&body));
             eprintln!("Hyper-0x ADE must be open to review and send this feedback. Nothing was sent; core version and layout will reflect the open window.");
             return 1;
         }
@@ -311,9 +311,22 @@ pub fn client(args: &[String]) -> i32 {
         };
         println!("{path}");
     } else {
-        println!("{}", serde_json::to_string_pretty(&reply).unwrap_or_default());
+        println!("{}", printable(&reply));
     }
     if reply.get("error").is_some() { 1 } else { 0 }
+}
+
+/// Pretty JSON with U+007F to U+009F escaped too: serde_json leaves them raw, and a terminal may act on them.
+fn printable(value: &impl serde::Serialize) -> String {
+    let mut out = String::new();
+    for c in serde_json::to_string_pretty(value).unwrap_or_default().chars() {
+        if ('\u{7f}'..='\u{9f}').contains(&c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Fills the target a command from the terminal `caller` left out with that terminal's own pane,
@@ -662,6 +675,14 @@ mod tests {
                 assert!(!socket().exists(), "no socket in another user's folder");
             }
         }
+    }
+
+    #[test]
+    fn printed_json_escapes_the_upper_control_characters() {
+        let name = json!({ "name": "a\u{9b}2Jb\u{7f}" });
+        let printed = printable(&name);
+        assert!(printed.contains("a\\u009b2Jb\\u007f"), "{printed}");
+        assert_eq!(serde_json::from_str::<Value>(&printed).unwrap(), name);
     }
 
     #[test]

@@ -389,9 +389,10 @@ const PS_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B
 
 /// What `powershell_line` puts before the program.
 const PS_START: &str = "& { $PSNativeCommandArgumentPassing = 'Legacy'; $p = ";
-/// What `powershell_line` puts after the arguments: `.cmd`/`.bat` targets run in
-/// cmd.exe, which ends a command line at the first line break.
-const PS_END: &str = r"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\r?\n', ' ' }; & $p @a }";
+/// What `powershell_line` puts after the arguments. `.cmd`/`.bat` targets run in
+/// cmd.exe: unquoted, `&|<>^` are commands to it; `%name%` expands even in quotes
+/// (`%%cd:~,%` comes out as `%`); and a line break ends the command line.
+const PS_END: &str = r#"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\r\n?|\n', ' '; if ($w[0] -ne '"') { $w = '"' + ($w -replace '\\+$', '$0$0') + '"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }"#;
 
 /// A command for PowerShell's `-Command`: `prog` then its arguments, each word
 /// quoted. PowerShell hands a native program its arguments joined into one
@@ -469,11 +470,12 @@ pub(crate) fn powershell_quote(word: &str) -> String {
 
 /// The words back from `powershell_line`.
 fn powershell_words(line: &str) -> Option<Vec<String>> {
-    let rest = line.strip_prefix(PS_START)?.strip_suffix(PS_END)?;
+    // Only the two ends are matched: terminals and saved workspaces outlive an update that changes the middle.
+    let rest = line.strip_prefix(PS_START)?.strip_suffix("; & $p @a }")?;
     let (prog, rest) = powershell_word(rest)?;
     let mut rest = rest.strip_prefix("; $a = @(")?;
     let mut words = vec![prog];
-    while !rest.is_empty() {
+    while !rest.starts_with(')') {
         if words.len() > 1 {
             rest = rest.strip_prefix(", ")?;
         }
@@ -666,11 +668,14 @@ mod tests {
         assert_eq!(powershell_line(&["pi".into()]), format!("{PS_START}'pi'; $a = @({PS_END}"));
         assert_eq!(powershell_words(&powershell_line(&["pi".into()])), Some(vec!["pi".to_owned()]));
         assert_eq!(powershell_words("& 'pi' 'x'"), None);
+        // A line an earlier version built.
+        let old = format!("{PS_START}'pi'; $a = @('x'); if ($false) {{ }}; & $p @a }}");
+        assert_eq!(powershell_words(&old), Some(vec!["pi".to_owned(), "x".to_owned()]));
     }
 
     /// Tasks given to an agent at its start: quotes, line breaks and PowerShell
     /// syntax are text, never code.
-    const TASKS: [&str; 12] = [
+    const TASKS: [&str; 16] = [
         "a \"- [ ] \" b",
         "Fix these:\n- [ ] \"one\"\r\n- [ ] two\n",
         "it's \u{2018}curly\u{2019} \u{201C}double\u{201D} $(x) `$y $env:PATH %PATH% & calc | x > y; exit",
@@ -683,6 +688,10 @@ mod tests {
         "$(x)",
         "-",
         "",
+        "a&h0x_no_such_program",
+        "a|b>c<d^e",
+        "100% of %PATH% and %cd:~,%",
+        "h\u{e9}llo&\u{65e5}\u{672c}",
     ];
 
     #[test]
@@ -726,15 +735,27 @@ mod tests {
             assert_eq!(serde_json::to_string(&got).unwrap(), sent);
             return;
         }
-        let mut cmd: Vec<String> = [&*std::env::current_exe().unwrap().to_string_lossy(), "--exact", "--nocapture", "--test-threads=1", "--", NAME].map(String::from).to_vec();
-        cmd.extend(TASKS.map(String::from));
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &powershell_line(&cmd)])
-            .env("H0X_ADE_TEST_ARGS", &want)
-            .output()
-            .unwrap();
-        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        // A stand-in for an agent that is a batch file, as npm makes them.
+        let dir = std::env::temp_dir().join(format!("h0x shim {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("agent.cmd");
+        std::fs::write(&shim, "@\"%H0X_ADE_TEST_EXE%\" %*\r\n").unwrap();
+        // cmd.exe cannot carry a line break: a batch file gets a space for it.
+        let one_line = serde_json::to_string(&TASKS.map(|t| t.replace("\r\n", " ").replace('\n', " "))).unwrap();
+        for (program, want) in [(exe.clone(), want), (shim.to_string_lossy().into_owned(), one_line)] {
+            let mut cmd: Vec<String> = [&*program, "--exact", "--nocapture", "--test-threads=1", "--", NAME].map(String::from).to_vec();
+            cmd.extend(TASKS.map(String::from));
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &powershell_line(&cmd)])
+                .env("H0X_ADE_TEST_ARGS", &want)
+                .env("H0X_ADE_TEST_EXE", &exe)
+                .output()
+                .unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{program}: {log}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

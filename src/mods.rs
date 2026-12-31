@@ -604,7 +604,7 @@ pub fn local_space_folders() -> Vec<PathBuf> {
         s.borrow().spaces.as_array().into_iter().flatten()
             .filter(|p| p.get("machine").and_then(Value::as_str).is_none_or(str::is_empty))
             .filter_map(|p| p.get("folder")?.as_str().map(PathBuf::from))
-            .filter(|f| f.is_absolute())
+            .filter(|f| f.is_absolute() && !crate::links::elsewhere(f))
             .collect()
     })
 }
@@ -618,8 +618,10 @@ pub fn local_pane_folders() -> Vec<PathBuf> {
         let s = s.borrow();
         s.panes.as_array().into_iter().flatten().chain(std::iter::once(&s.focused))
             .filter(|p| p.get("terminal").and_then(Value::as_str).is_some_and(|t| !t.is_empty() && !t.contains('/')))
+            // A shown agent's folder is on the agent's machine, not the pane's.
+            .filter(|p| p.get("cwd_of").and_then(Value::as_str).is_none_or(|a| !a.contains('/')))
             .filter_map(|p| p.get("cwd")?.as_str().map(PathBuf::from))
-            .filter(|f| f.is_absolute())
+            .filter(|f| f.is_absolute() && !crate::links::elsewhere(f))
             .collect()
     })
 }
@@ -1217,7 +1219,7 @@ fn local_full_path(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.contains('\0') || !p.is_absolute() {
         return Err("needs a full path".into());
     }
-    if crate::links::network(&p) {
+    if crate::links::network(&p) || crate::links::linked_away(&p) {
         return Err("network paths are not opened".into());
     }
     Ok(p)
@@ -1620,7 +1622,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             // Numbered here: a cancel right after this call finds it, however late the thread starts.
             let browser = crate::auth::begin_sign_in();
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(browser.run(|url| crate::links::open(&crate::links::Target::Url(url.to_owned()))));
+                let _ = tx.send_blocking(browser.run(crate::links::open_private));
             });
             Ok(async move {
                 Ok(match rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) {
@@ -1639,7 +1641,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             if !account_ok { return Err(HostError::new(ACCOUNT_REFUSED)); }
             let Some(url) = crate::auth::sign_in_link() else { return Ok(HostValue::Bool(false)) };
             if a.get(0).map(from_host) == Some(Value::Bool(true)) {
-                crate::links::open(&crate::links::Target::Url(url));
+                crate::links::open_private(&url);
                 return Ok(HostValue::Bool(true));
             }
             let copied = gpui_shell::with_current_app(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(url)));
@@ -3056,6 +3058,8 @@ mod tests {
             for opener in ["open", "xdg-open"] {
                 script(&home.join("bin").join(opener), "echo \"$1\" >> \"$H0X_ADE_HOME/opened\"");
             }
+            // macOS is given the link on `osascript`'s input, as `open location "<link>"`.
+            script(&home.join("bin/osascript"), "read -r _ _ url; url=${url#?}; echo \"${url%?}\" >> \"$H0X_ADE_HOME/opened\"");
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &format!("mods::tests::{NAME}"), "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")

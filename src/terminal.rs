@@ -1838,6 +1838,10 @@ const PROMPT_COMMANDS: &[&str] = &[
 /// or inside an agent's `Bash(...)` header. None for anything else, and for a prompt alone.
 fn command_on_line(text: &str) -> Option<String> {
     let line = text.trim_end();
+    // A copy must hold nothing the pane does not show.
+    if line.chars().any(|c| (c.is_control() && c != '\t') || links::hidden(c)) {
+        return None;
+    }
     let t = line.trim_start();
     let indent = line.len() - t.len();
     let looks_like_command = |c: &str| c.chars().next().is_some_and(|ch| ch.is_alphabetic() || matches!(ch, '.' | '/' | '~' | '_' | '\\'));
@@ -2954,8 +2958,9 @@ impl Render for TerminalView {
         let found = hover.filter(|_| link_mods(&window.modifiers())).and_then(|pos| self.link_at(pos));
         let (link, spans) = found.unzip();
         self.link = link;
-        if self.link.is_some() {
-            self.link_hint = None;
+        // With the link key held, where the link goes is shown at once.
+        if link_mods(&window.modifiers()) {
+            self.link_hint = self.link.as_ref().map(|l| hint_text(l, cfg!(target_os = "macos")));
         }
         self.grid.borrow_mut().link_spans = spans.unwrap_or_default();
         let grid = self.grid.clone();

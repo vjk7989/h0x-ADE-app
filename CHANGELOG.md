@@ -13,10 +13,19 @@ One window, even after a fast double start. Closing can free your memory, and op
 
 ### Fixed
 
+- On Windows, a task given to an agent that is a .cmd or .bat file arrives as written, with characters such as & and %. Line breaks still become spaces.
+- Running install.sh again checks the signature of h0x-core's installer before running it. An h0x-core older than 0.1.9 cannot check, so it is left as it is.
+- An update waiting to be installed, or an h0x runtime beside the app, is used only if your account or an administrator put it there.
 - Starting the app twice within a moment opens one window and brings it to the front. Before, two windows could open.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- On Windows, a folder or file link that leads to a network share is no longer opened or looked into by the Files panel or by links in a terminal.
+- A folder on another computer is no longer treated as a folder of this one by the Files panel and by mods.
+- The note that tells an agent which files you edited leaves out invisible characters in their names.
+- A mail link opens with its recipients, subject and text only.
+- Holding Ctrl (Cmd on macOS) over a link shows where it goes.
+- A line with hidden or invisible text has no Copy button.
 - On Windows the app starts on a computer without Microsoft's Visual C++ package. Before, it did not open there.
 - With no space open, a new terminal or agent from the + menu, the command palette or a key starts a space. Before, it failed with "no space yet".
 - `h0x-ade do` run inside a terminal, without a target, acts on that terminal's own pane, tab or space. Before, `pane.close` could close the pane you were looking at.
@@ -33,6 +42,7 @@ One window, even after a fast double start. Closing can free your memory, and op
 - A change to your spaces, tabs or splits that can't be saved, on a full disk for example, stays on screen and is saved later. Before, it jumped back.
 - Workspaces says "Saved" only once the workspace is on the disk. A setting that can't be saved stays in use, says so, and is saved as soon as that works.
 - Changing the zoom keeps what you changed in settings.json by hand, and the settings of a newer version.
+- If your saved spaces and tabs are damaged, the app says so and where the old file is kept. Before, it opened empty without a word.
 - A damaged accounts, activity or shared data file is put aside, and the app says where. A mistake in settings.json, keys.json, programs.json or a layout is shown once.
 - If h0x-core can't save your terminals, the app says why, and again when it works.
 - Tokens and cost are not counted twice when the disk is full.
@@ -58,6 +68,18 @@ One window, even after a fast double start. Closing can free your memory, and op
 - A panel no longer waits for ever for an answer that cannot be read.
 - Files and Changes keep refreshing after a slow load was cut off, after a change of folder, and after many folders.
 - The tab bar no longer shows an error when there are many tabs.
+- An event message from h0x-core that never ends no longer fills memory: after 16 MB the app subscribes again.
+- Output for closed terminals is no longer kept in memory.
+- A burst of status changes plays one attention sound at a time, not one over another.
+- On Linux, the temporary sound folder is checked before each use and made again if its rights changed.
+- `h0x-ade ls` and `h0x-ade do` write unusual control characters in names as `\u00XX`, so your terminal does not act on them.
+
+### Changed
+
+- "How did you find Hyper-0x?" also offers LinkedIn, YouTube, Substack and Medium, each answer has a small icon, and they can be picked with the keyboard.
+- Failure reports blank folder paths more completely: paths with spaces, inside quotes or brackets, or after `@`, `:` or `file://`, and folders whose name only starts like your home folder's.
+- Sign-in: connections that send nothing no longer keep the browser's answer out, and a browser tab left over from an earlier attempt is told that the attempt has ended.
+- Sign-in on macOS: the sign-in link is given to the browser without appearing in the list of running programs.
 
 ## [0.1.56] - 2026-12-31
 

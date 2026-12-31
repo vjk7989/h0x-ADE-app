@@ -339,7 +339,7 @@ mod tests {
         let m = scrub_text("cannot open C:\\Users\\me\\a.txt: gone", "C:\\Users\\me");
         assert_eq!(m, "cannot open ~\\a.txt: gone");
         assert_eq!(scrub_text("failed at /home/me/x/y", ""), "failed at [path]");
-        assert_eq!(scrub_text("in /home/me.cfg", "/home/me"), "in ~.cfg");
+        assert_eq!(scrub_text("in /home/me.cfg", "/home/me"), "in [path]");
         assert_eq!(scrub_text("index out of bounds", "/home/me"), "index out of bounds");
         assert_eq!(scrub_text("", "/home/me"), "");
         assert_eq!(scrub_text("a\nb\tc", ""), "a b c");

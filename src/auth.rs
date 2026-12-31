@@ -8,12 +8,13 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The desktop API key of Firebase project pavii-ai3 ("HyperOx desktop"): public like any
@@ -772,13 +773,37 @@ fn respond(mut stream: TcpStream, status: &str, message: &str) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
+/// The connections being read, oldest first, each on its own thread so a slow one holds up nothing.
+#[derive(Default)]
+struct Conns(VecDeque<Weak<TcpStream>>);
+
+impl Conns {
+    /// Runs `job` on `stream`. With [`MAX_CONNS`] already open the oldest is closed, so a new one is always read.
+    fn run(&mut self, stream: TcpStream, job: impl FnOnce(TcpStream) + Send + 'static) {
+        self.0.retain(|open| open.strong_count() > 0);
+        if self.0.len() >= MAX_CONNS
+            && let Some(oldest) = self.0.pop_front().and_then(|open| open.upgrade())
+        {
+            let _ = oldest.shutdown(std::net::Shutdown::Both);
+        }
+        let Ok(handle) = stream.try_clone() else { return };
+        // Owned by its thread: a finished connection holds no file open.
+        let handle = Arc::new(handle);
+        self.0.push_back(Arc::downgrade(&handle));
+        std::thread::spawn(move || {
+            let _handle = handle;
+            job(stream);
+        });
+    }
+}
+
 /// Waits for the one valid callback. The browser's connection is returned open so the page can
 /// say how the sign-in ended.
 fn wait_for_callback(listener: &TcpListener, state: &str, wait: Duration, cancels: u64) -> Result<(TcpStream, Form), String> {
     listener.set_nonblocking(true).map_err(|e| format!("listener: {e}"))?;
     let deadline = Instant::now() + wait;
     let (tx, rx) = mpsc::channel();
-    let active = Arc::new(AtomicUsize::new(0));
+    let mut conns = Conns::default();
     loop {
         if CANCELS.load(Ordering::SeqCst) != cancels {
             return Err("cancelled".into());
@@ -790,17 +815,8 @@ fn wait_for_callback(listener: &TcpListener, state: &str, wait: Duration, cancel
         match listener.accept() {
             Ok((stream, _)) => {
                 idle = Duration::ZERO;
-                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                } else {
-                    // Each client is read on its own thread, so a slow one never holds up the
-                    // real callback, a cancel or the timeout.
-                    let (tx, active, state) = (tx.clone(), active.clone(), state.to_string());
-                    std::thread::spawn(move || {
-                        serve(stream, &state, cancels, &tx);
-                        active.fetch_sub(1, Ordering::SeqCst);
-                    });
-                }
+                let (tx, state) = (tx.clone(), state.to_string());
+                conns.run(stream, move |stream| serve(stream, &state, cancels, &tx));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(format!("listener: {e}")),
@@ -816,13 +832,39 @@ fn wait_for_callback(listener: &TcpListener, state: &str, wait: Duration, cancel
     }
 }
 
-/// Reads one client (at most [`CONN_DEADLINE`]); answers anything that is not the callback and
-/// hands a valid one to the waiting sign-in with its connection still open.
-fn serve(mut stream: TcpStream, state: &str, cancels: u64, tx: &mpsc::Sender<(TcpStream, Form)>) {
+/// Readies an accepted connection for [`read_request`]; returns when to give it up.
+fn limit(stream: &TcpStream) -> Instant {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let give_up = Instant::now() + CONN_DEADLINE;
+    Instant::now() + CONN_DEADLINE
+}
+
+const ENDED: &str = "This sign-in has ended. Start it again in Hyper-0x ADE.";
+
+/// Holds the port of an ended sign-in until the app exits, so that no other program can take it while a
+/// browser tab still has it, and tells whoever calls that the attempt is over.
+fn retire(listener: TcpListener) {
+    std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(false);
+        let mut conns = Conns::default();
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => conns.run(stream, |mut stream| {
+                    let give_up = limit(&stream);
+                    read_request(&mut stream, &|| Instant::now() >= give_up);
+                    respond(stream, "410 Gone", ENDED);
+                }),
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            }
+        }
+    });
+}
+
+/// Reads one client (at most [`CONN_DEADLINE`]); answers anything that is not the callback and
+/// hands a valid one to the waiting sign-in with its connection still open.
+fn serve(mut stream: TcpStream, state: &str, cancels: u64, tx: &mpsc::Sender<(TcpStream, Form)>) {
+    let give_up = limit(&stream);
     let stop = || CANCELS.load(Ordering::SeqCst) != cancels || Instant::now() >= give_up;
     match read_request(&mut stream, &stop) {
         Req::TooBig => respond(stream, "413 Payload Too Large", "Too large."),
@@ -834,7 +876,9 @@ fn serve(mut stream: TcpStream, state: &str, cancels: u64, tx: &mpsc::Sender<(Tc
             match parse_form(&body, state) {
                 Err(_) => respond(stream, "400 Bad Request", "Bad request."),
                 Ok(form) => {
-                    let _ = tx.send((stream, form));
+                    if let Err(mpsc::SendError((stream, _))) = tx.send((stream, form)) {
+                        respond(stream, "410 Gone", ENDED);
+                    }
                 }
             }
         }
@@ -858,7 +902,9 @@ fn sign_in_in(dir: &Path, open: impl FnOnce(&str), exchange: Exchange, wait: Dur
         return Err("cancelled".into());
     }
     open(&url);
-    let done = wait_for_callback(&listener, &state, wait, cancels).and_then(|(stream, form)| {
+    let answered = wait_for_callback(&listener, &state, wait, cancels);
+    retire(listener);
+    let done = answered.and_then(|(stream, form)| {
         let Form::Session { refresh_token } = form else { return Err("cancelled".into()) };
         let done = verify(&refresh_token, exchange).and_then(|(claims, refresh)| {
             if CANCELS.load(Ordering::SeqCst) != cancels {
@@ -1748,6 +1794,189 @@ pub(crate) mod tests {
         assert_eq!(result.unwrap_err(), "timeout");
         assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
         assert_eq!(load(&dir), Store::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client that connects and sends nothing.
+    fn silent(port: u16) -> TcpStream {
+        TcpStream::connect(("127.0.0.1", port)).unwrap()
+    }
+
+    /// True if the other side closes `stream` within `wait`.
+    fn closed_within(stream: &mut TcpStream, wait: Duration) -> bool {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        stream.set_read_timeout(Some(wait)).unwrap();
+        !matches!(stream.read(&mut [0; 512]), Err(e) if matches!(e.kind(), WouldBlock | TimedOut))
+    }
+
+    #[test]
+    fn with_every_place_taken_by_silent_clients_only_the_oldest_makes_room_for_the_real_callback() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("full");
+        let (result, _) = run_sign_in(&dir, &exchange_ok("u1"), Duration::from_secs(20), |port, state| {
+            let (soon, short) = (Duration::from_secs(2), Duration::from_millis(150));
+            let start = Instant::now();
+            let mut clients: Vec<TcpStream> = (0..MAX_CONNS).map(|_| silent(port)).collect();
+            assert!(!closed_within(&mut clients[0], short), "{MAX_CONNS} fit");
+            clients.push(silent(port));
+            assert!(closed_within(&mut clients[0], soon), "one more closes the oldest");
+            assert!(!closed_within(&mut clients[1], short), "and only that one");
+            let ok = post(port, "/callback", &format!("state={state}&refresh_token=rt0"));
+            assert!(ok.contains("303") && ok.contains("result=ok"), "{ok}");
+            assert!(closed_within(&mut clients[1], soon), "the callback took the place of the next oldest");
+            assert!(!closed_within(&mut clients[2], short));
+            assert!(start.elapsed() < CONN_DEADLINE, "nobody was let go for being slow");
+        });
+        assert_eq!(result.unwrap().uid, "u1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_and_timeout_work_with_more_silent_clients_than_places() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("full-end");
+        for (want, wait) in [("cancelled", Duration::from_secs(20)), ("timeout", Duration::from_millis(500))] {
+            // The clients stay connected until the sign-in has ended.
+            let (tx, rx) = mpsc::channel();
+            let start = Instant::now();
+            let (result, _) = run_sign_in(&dir, &exchange_ok("u1"), wait, move |port, _| {
+                tx.send((0..MAX_CONNS + 8).map(|_| silent(port)).collect::<Vec<_>>()).unwrap();
+                if want == "cancelled" {
+                    std::thread::sleep(Duration::from_millis(200));
+                    cancel_sign_in();
+                }
+            });
+            assert_eq!(result, Err(want.to_string()));
+            assert!(start.elapsed() < Duration::from_secs(3), "{want}: {:?}", start.elapsed());
+            drop(rx);
+        }
+        assert_eq!(load(&dir), Store::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const ENDED: &str = "This sign-in has ended. Start it again in Hyper-0x ADE.";
+
+    #[test]
+    fn an_ended_sign_in_keeps_its_port_and_tells_a_late_tab_while_a_new_one_works() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("ended");
+        let long = Duration::from_secs(20);
+        let mut old: Vec<(u16, String)> = Vec::new();
+        for (want, wait, body) in [("cancelled", long, "error=cancelled"), ("cancelled", long, ""), ("timeout", Duration::from_millis(200), ""), ("ok", long, "refresh_token=rt")] {
+            let start = Instant::now();
+            let (result, url) = run_sign_in(&dir, &exchange_ok("u1"), wait, move |port, state| {
+                if !body.is_empty() {
+                    post(port, "/callback", &format!("state={state}&{body}"));
+                } else if want == "cancelled" {
+                    cancel_sign_in();
+                }
+            });
+            assert!(start.elapsed() < Duration::from_secs(3), "{want}: {:?}", start.elapsed());
+            assert_eq!(result.map_or_else(|e| e, |_| "ok".into()), want);
+            let (port, state) = (url_part(&url, "port").parse::<u16>().unwrap(), url_part(&url, "state"));
+            assert!(old.iter().all(|(other, _)| *other != port), "a port of its own");
+            old.push((port, state));
+            let before = load(&dir);
+            for (port, state) in &old {
+                assert!(TcpListener::bind(("127.0.0.1", *port)).is_err(), "{want}: the port is still held");
+                let late = post(*port, "/callback", &format!("state={state}&refresh_token=late"));
+                assert!(late.starts_with("HTTP/1.1 410 Gone\r\n") && late.contains(ENDED), "{want}: {late}");
+            }
+            assert_eq!(load(&dir), before, "{want}: a late answer changes nothing");
+            assert_eq!(sign_in_link(), None);
+        }
+        assert_eq!(crate::secret::get(&dir, "account.u1").unwrap().as_deref(), Some("rt-new"));
+        // Silent clients do not keep the message from a late tab either.
+        let _clients: Vec<TcpStream> = (0..MAX_CONNS).map(|_| silent(old[0].0)).collect();
+        let start = Instant::now();
+        assert!(post(old[0].0, "/", "").contains(ENDED));
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_answer_during_the_check_of_the_first_is_told_the_sign_in_has_ended() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("second-answer");
+        let link = std::cell::RefCell::new(String::new());
+        let checked = std::cell::RefCell::new(Vec::new());
+        let answer = |url: &str, token: &str| {
+            let body = format!("state={}&refresh_token={token}", url_part(url, "state"));
+            post(url_part(url, "port").parse().unwrap(), "/callback", &body)
+        };
+        let exchange = |token: &str| {
+            checked.borrow_mut().push(token.to_string());
+            let late = answer(&link.borrow(), "late");
+            assert!(late.starts_with("HTTP/1.1 410 Gone\r\n") && late.contains(ENDED), "{late}");
+            exchange_ok("u1")(token)
+        };
+        let open = |url: &str| {
+            *link.borrow_mut() = url.to_string();
+            let url = url.to_string();
+            std::thread::spawn(move || answer(&url, "first"));
+        };
+        let result = sign_in_in(&dir, open, &exchange, Duration::from_secs(20));
+        assert_eq!(result.unwrap().uid, "u1");
+        assert_eq!(*checked.borrow(), ["first"]);
+        assert_eq!(crate::secret::get(&dir, "account.u1").unwrap().as_deref(), Some("first-new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tab_connected_before_the_time_limit_that_answers_after_it_is_told_the_sign_in_has_ended() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("late-tab");
+        let (tx, rx) = mpsc::channel();
+        let (result, _) = run_sign_in(&dir, &exchange_ok("u1"), Duration::from_millis(300), move |port, state| {
+            let mut tab = silent(port);
+            std::thread::sleep(Duration::from_millis(900));
+            let body = format!("state={state}&refresh_token=late");
+            let _ = write!(tab, "POST /callback HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let mut reply = String::new();
+            let _ = tab.read_to_string(&mut reply);
+            tx.send(reply).unwrap();
+        });
+        assert_eq!(result, Err("timeout".to_string()));
+        assert_eq!(load(&dir), Store::default());
+        let reply = rx.recv().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 410 Gone\r\n") && reply.contains(ENDED), "{reply:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_attempts_in_a_row_each_get_a_port_and_the_last_one_signs_in() {
+        // Every ended attempt keeps its port: in a process of its own, away from the other tests' open files.
+        const ALONE: &str = "H0X_ADE_TEST_MANY_SIGN_INS";
+        if std::env::var_os(ALONE).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "auth::tests::many_attempts_in_a_row_each_get_a_port_and_the_last_one_signs_in", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("many");
+        let mut ports = std::collections::HashSet::new();
+        for n in 0..60 {
+            let port = std::cell::Cell::new(0u16);
+            let open = |url: &str| {
+                port.set(url_part(url, "port").parse().unwrap());
+                cancel_sign_in();
+            };
+            let result = sign_in_in(&dir, open, &exchange_ok("u1"), Duration::from_secs(20));
+            assert_eq!(result, Err("cancelled".to_string()), "attempt {n}");
+            assert!(ports.insert(port.get()), "attempt {n} has a port of its own");
+        }
+        let (result, _) = run_sign_in(&dir, &exchange_ok("u1"), Duration::from_secs(20), |port, state| {
+            post(port, "/callback", &format!("state={state}&refresh_token=rt"));
+        });
+        assert_eq!(result.unwrap().uid, "u1");
+        for port in ports {
+            assert!(post(port, "/callback", "").contains(ENDED), "{port}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

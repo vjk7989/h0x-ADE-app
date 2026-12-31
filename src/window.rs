@@ -468,6 +468,8 @@ pub struct AppWindow {
     problems: BTreeMap<String, (String, String, bool)>,
     /// The core said that it can't save, and the person was told.
     core_unsaved: bool,
+    /// The core said that damaged spaces were put aside.
+    core_set_aside: bool,
     /// What the last command made or why it didn't (for callers that wait for it).
     reply: Option<Value>,
     /// The `where` label last written per terminal address.
@@ -622,6 +624,7 @@ impl AppWindow {
             saved_person: settings::Person::default(),
             problems: BTreeMap::new(),
             core_unsaved: false,
+            core_set_aside: false,
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
@@ -856,7 +859,8 @@ impl AppWindow {
                     let machines = if ask_machines || terminals { core.call("machine.list", json!({})).ok() } else { None };
                     let machines_changed = machines.as_ref().is_some_and(|m| m != &known_machines);
                     if let Some(m) = &machines { known_machines = m.clone(); }
-                    let listed = (terminals || machines_changed).then(|| event_lines.live_for(&core.hello, &known_machines));
+                    // Without a snapshot the list is unknown, not empty.
+                    let listed = (sub.is_some() && (terminals || machines_changed)).then(|| event_lines.live_for(&core.hello, &known_machines));
                     (sub, machines, refresh, listed, event_lines, known_machines)
                 }).await;
                 let watching = sub.is_some();
@@ -2127,9 +2131,10 @@ impl AppWindow {
                     "shown": null, "agent": self.shown_agent(), "cwd": self.cwds.get(address) }));
             }
             let pane = ctx.focused_pane()?;
-            let cwd = (if self.shows_agent() { self.shown_agent() } else { m.address_of(&pane) }).and_then(|a| self.cwds.get(&a).cloned());
+            let from = if self.shows_agent() { self.shown_agent() } else { m.address_of(&pane) };
+            let cwd = from.as_ref().and_then(|a| self.cwds.get(a).cloned());
             Some(json!({ "space": p.id, "tab": ctx.id, "terminal": m.address_of(&pane), "shown": self.swapped.get(&pane),
-                "pane": pane, "agent": self.shown_agent(), "cwd": cwd }))
+                "pane": pane, "agent": self.shown_agent(), "cwd": cwd, "cwd_of": from }))
         });
         let machines = self.documents.iter().map(|(name, slot)| json!({
             "name": (!name.is_empty()).then_some(name), "layout": slot.layout(),
@@ -2369,6 +2374,11 @@ impl AppWindow {
             }
         }
         if let Some(machines) = machines {
+            if let Some(aside) = machines["set_aside"].as_str()
+                && !std::mem::replace(&mut self.core_set_aside, true)
+            {
+                self.error_toast("Your spaces could not be loaded", aside, window, cx);
+            }
             let error = machines["save_error"].as_str();
             if error.is_some() != self.core_unsaved {
                 self.core_unsaved = error.is_some();
@@ -2566,7 +2576,7 @@ impl AppWindow {
             }
             self.tell_term(&t.view, &t.address, cx);
         }
-        self.listed_once = true;
+        self.listed_once |= listed;
         if changed {
             self.sync(window, cx);
         } else if listed {
@@ -7113,7 +7123,7 @@ mod tests {
         };
         away(cx);
         // The first listing is what was there before HyperOx started: no news.
-        tend(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(true, window, cx)));
         assert!(notices(cx).is_empty());
         // One block: one notice for t1 naming the agent.
         label(cx, "t1", "1");
@@ -7196,7 +7206,7 @@ mod tests {
         let tend = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(false, window, cx)));
         let notices = |cx: &mut gpui::VisualTestContext| cx.shown_system_notifications().into_iter().filter(|n| n.title.to_string() == "Safe agents blocked a call").count();
         let toasts = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count());
-        tend(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(true, window, cx)));
         let shown = toasts(cx);
         // The notice and the toast both come.
         label(cx, "1");
@@ -11305,6 +11315,12 @@ export default class Probe extends View { render() { return div().child("probe")
             (told(&view, "Hyper-0x can't save", cx), told(&view, "Saving works again", cx))
         };
         assert_eq!(polls(None, cx), (0, 0), "an older core, or nothing wrong");
+        assert_eq!(told(&view, "Your spaces could not be loaded", cx), 0);
+        let aside = "Saved spaces and tabs were damaged, so they start empty. The old file is kept at /h/docs.json.bad";
+        for _ in 0..3 {
+            cx.update(|window, cx| view.update(cx, |this, cx| this.documents_updated(Some(json!({ "machines": [], "set_aside": aside })), vec![], window, cx)));
+        }
+        assert_eq!(told(&view, "Your spaces could not be loaded", cx), 1, "once, though it stays in the list");
         assert_eq!(polls(Some(Value::Null), cx), (0, 0));
         assert_eq!(polls(Some(json!("No space left on device.")), cx), (1, 0));
         assert_eq!(polls(None, cx), (1, 1));

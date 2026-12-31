@@ -821,9 +821,11 @@ mod runtime {
     }
 
     /// Where a runtime may be, best first: `runtime/h0x` beside each given install folder (the
-    /// app's, the core's), then every absolute PATH entry holding `h0x`. Files only.
+    /// app's, the core's) unless another account made it, then every absolute PATH entry holding
+    /// `h0x`. Files only.
     pub fn candidates(path: &OsStr, installs: &[&Path]) -> Vec<PathBuf> {
-        let beside = installs.iter().filter(|dir| dir.is_absolute()).filter_map(|dir| Some(dir.parent()?.join("runtime")));
+        let beside = installs.iter().filter(|dir| dir.is_absolute()).filter_map(|dir| Some(dir.parent()?.join("runtime")))
+            .filter(|dir| super::ours(dir) && super::ours(&dir.join(program())));
         let on_path = std::env::split_paths(path).filter(|dir| dir.is_absolute());
         let mut found: Vec<PathBuf> = Vec::new();
         for bin in beside.chain(on_path).map(|dir| dir.join(program())).filter(|bin| bin.is_file()) {
@@ -1294,6 +1296,10 @@ fn download_update(root: &Path, releases: &str, manifest: &serde_json::Value) ->
     let work = beside(root, ".download");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    // One that was there and could not be removed.
+    if !ours(&work) {
+        return Err(format!("{}: another account made this folder", work.display()));
+    }
     let result = ensure_space(&work, version).and_then(|()| unpack(url, sha, &work)).and_then(|unpacked| {
         if version_of(&unpacked).as_deref() != Some(version) {
             return Err(format!("the download doesn't run as {version}"));
@@ -1561,11 +1567,55 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether this account or an administrator made `path`. An update is not run, nor a runtime
+/// beside the install, that another account could have put there.
+#[cfg(unix)]
+fn ours(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() })
+}
+
+#[cfg(windows)]
+fn ours(path: &Path) -> bool {
+    use windows_sys::Win32::Security::{IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    let Some(mut sid) = owner(path) else { return false };
+    let admin = |kind| !sid.is_empty() && unsafe { IsWellKnownSid(sid.as_mut_ptr().cast(), kind) } != 0;
+    // This account is whoever owns the running program or the app home. That also holds on a
+    // volume that stores no owners (all empty).
+    [WinBuiltinAdministratorsSid, WinLocalSystemSid].into_iter().any(admin)
+        || std::env::current_exe().ok().into_iter().chain([crate::mods::app_dir()]).any(|mine| owner(&mine).as_ref() == Some(&sid))
+}
+
+/// The owner's SID; empty where the volume stores none.
+#[cfg(windows)]
+fn owner(path: &Path) -> Option<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{GetFileSecurityW, GetLengthSid, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Aligned, and room for a descriptor that holds only the largest SID.
+    let mut descriptor = [0u64; 32];
+    let (mut needed, mut sid, mut defaulted) = (0, std::ptr::null_mut(), 0);
+    // SAFETY: `wide` is NUL-terminated, the size is that of `descriptor`, and `sid` points into it.
+    unsafe {
+        let pointer = descriptor.as_mut_ptr().cast();
+        if GetFileSecurityW(wide.as_ptr(), OWNER_SECURITY_INFORMATION, pointer, size_of_val(&descriptor) as u32, &mut needed) == 0 || GetSecurityDescriptorOwner(pointer, &mut sid, &mut defaulted) == 0 {
+            return None;
+        }
+        Some(if sid.is_null() { Vec::new() } else { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize).to_vec() })
+    }
+}
+
 /// A receipt is published only after the archive and its executable were verified.
 /// Legacy stages without one are left for the normal checker to download again.
 fn staged_version(root: &Path) -> Option<String> {
     let staged = beside(root, ".new");
     let receipt = beside(root, ".new.json");
+    // Another account's stage is left as it is, and never run.
+    if [&staged, &receipt, &exe_in(&staged)].into_iter().any(|path| path.symlink_metadata().is_ok() && !ours(path)) {
+        tracing::warn!("update: another account made the staged update; not using it");
+        return None;
+    }
     let version = std::fs::read(&receipt).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|value| value["version"].as_str().map(str::to_owned));
     let version = version?;
@@ -3427,6 +3477,19 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         std::fs::write(&receipt, r#"{"version":"0.1.8"}"#).unwrap();
         assert_eq!(staged_version(&root), None);
         assert!(!staged.exists());
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_what_this_account_or_an_administrator_made_is_ours() {
+        let work = std::env::temp_dir().join(format!("h0x-update-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("new.json"), "{}").unwrap();
+        assert!(ours(&work) && ours(&work.join("new.json")));
+        // Windows' own folders belong to TrustedInstaller: neither this account nor the administrators.
+        assert!(!ours(&PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")));
+        assert!(!ours(&work.join("missing")));
         std::fs::remove_dir_all(work).unwrap();
     }
 

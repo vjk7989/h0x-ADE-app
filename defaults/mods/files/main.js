@@ -22,7 +22,9 @@ function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
+  // A shown agent's folder is on the agent's machine.
+  const from = !pane?.cwd && f?.cwd ? f.cwd_of : null;
+  return { cwd: pane?.cwd || f?.cwd || space?.folder, on: from ? (from.includes("/") ? from.split("/")[0] : null) : on, space: space?.id };
 }
 const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
@@ -49,7 +51,9 @@ const BURST = 30000, LISTED = 5;
 // At most 120 UTF-16 units of the error; a character the cut would split is dropped whole.
 const reason = e => { const s = String((e !== null && typeof e === "object" ? e.message : e) || "unknown error").slice(0, 120); return /[\ud800-\udbff]$/.test(s) ? s.slice(0, -1) : s; };
 const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
-const noteName =name => [...name.replace(new RegExp(HIDDEN, "g"), "")].slice(0, 200).join("");
+// Also what has no look of its own, such as tag characters.
+const UNSEEN = /[\p{C}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu;
+const noteName = name => [...name.replace(UNSEEN, "")].slice(0, 200).join("");
 // A file is written back with the line endings it was read with: CRLF only when every line had it.
 const eol = text => /\r\n/.test(text) && !/(^|[^\r])\n/.test(text) ? "\r\n" : "\n";
 const text = doc => { const value = doc.state.value(); return doc.eol === "\r\n" ? value.replace(/\r?\n/g, "\r\n") : value; };
@@ -59,8 +63,9 @@ async function directory(path, on) {
     // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
     // Links keep directory attributes even when dangling; check their target.
     // Other reparse points (OneDrive's folders) have no LinkType and are folders.
+    // A link to a network share is a file here, never looked into.
     // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) function Near($q) { for ($i = 0; $i -lt 64; $i++) { $full = [IO.Path]::GetFullPath($q); $at = [IO.Path]::GetPathRoot($full); $names = $full.Substring($at.Length).Split([char[]]'\\/', [StringSplitOptions]::RemoveEmptyEntries); $next = $null; for ($n = 0; $n -lt $names.Length; $n++) { $dir = $at; $at = [IO.Path]::Combine($at, $names[$n]); $l = Get-Item -LiteralPath $at -Force -ErrorAction SilentlyContinue; if ($l.LinkType -and $l.Target -and ($l.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $t = @($l.Target)[0].Replace('/', '\\'); if ($t -match '^UNC\\\\' -or ($t -match '^\\\\\\\\' -and $t -notmatch '^\\\\\\\\\\?\\\\([A-Za-z]:|Volume\\{)')) { return $false }; $next = [IO.Path]::Combine($dir, $t); for ($r = $n + 1; $r -lt $names.Length; $r++) { $next = [IO.Path]::Combine($next, $names[$r]) }; break } }; if ($null -eq $next) { return $true }; $q = $next }; $false }; if (-not (Near $p)) { throw 'This folder leads to a network share' }; @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and (Near $_.FullName) -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
