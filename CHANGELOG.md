@@ -13,6 +13,9 @@ One window, even after a fast double start. Closing can free your memory, and op
 
 ### Fixed
 
+- On Windows, a task given to an agent that is a .cmd or .bat file arrives as written, with characters such as & and %. Line breaks still become spaces.
+- Running install.sh again checks the signature of h0x-core's installer before running it. An h0x-core older than 0.1.9 cannot check, so it is left as it is.
+- An update waiting to be installed, or an h0x runtime beside the app, is used only if your account or an administrator put it there.
 - Starting the app twice within a moment opens one window and brings it to the front. Before, two windows could open.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
