@@ -180,6 +180,7 @@ export default class Worktree extends View {
     run("space.new", { folder: r.path, machine: this.on ?? "", tab: p.tab, argv: away ? undefined : p.argv });
     if (!away) return "";
     const until = async (find) => {
+      // cx-safe: the cx of go()'s cx.spawn
       for (let i = 0; i < 200 && !find(); i++) await cx.sleep(50);
       return find();
     };
