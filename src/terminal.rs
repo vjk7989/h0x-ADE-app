@@ -1183,7 +1183,12 @@ impl TerminalView {
         let any = !g.buttons_down.is_empty();
         let bytes = g.vt.encode_mouse(action, b, mouse_mods(mods), x, y, size, any);
         if let Some(ch) = g.channel {
-            g.core.input(ch, &bytes);
+            // A pointer only passing over must not take a shared terminal's size.
+            if action == GHOSTTY_MOUSE_ACTION_MOTION && button.is_none() {
+                g.core.automatic_input(ch, &bytes);
+            } else {
+                g.core.input(ch, &bytes);
+            }
         }
         true
     }
@@ -2056,6 +2061,10 @@ fn key_bytes(vt: &mut vt::Vt, ev: &KeyDownEvent) -> Option<Vec<u8>> {
         if k.key == "enter" && (m.shift || m.control || m.alt) {
             return Some(crate::win32_keys::enter(m.shift, m.control, m.alt));
         }
+        // As a plain LF, ConPTY hands console programs Ctrl+Enter, so Ctrl+J goes as its key events.
+        if k.key == "j" && m.control && !m.shift && !m.alt && !m.platform {
+            return Some(b"\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_".to_vec());
+        }
         // ConPTY combines a bare Escape with the next key as an Alt chord.
         if k.key == "escape" {
             return Some(crate::win32_keys::escape(m.shift, m.control, m.alt));
@@ -2465,12 +2474,22 @@ fn row_decorations(row: &[vt::Cell], ops: &mut Vec<RowOp>) {
     }
 }
 
+/// Ink for a note on a `raised` chip over the terminal: the terminal's own, unless the theme keeps
+/// terminals apart from the panels, whose ink it then takes.
+fn chip_ink() -> Hsla {
+    let theme = crate::settings::theme();
+    if theme.get("terminal_background") == theme.get("background") { hsla(vt::theme().fg) } else { crate::settings::color("foreground") }
+}
+
 /// The find field's editor colors, following the theme at open time.
 fn find_input_style() -> InputEditorStyle {
+    // A theme may use `input` as a strong border (neo-brutalism's black) that no text reads on.
+    let (popover, input) = (crate::settings::color("popover"), crate::settings::color("input"));
+    let readable = crate::window::contrast(crate::settings::color("foreground"), popover.blend(input)) >= 4.5;
     InputEditorStyle {
         foreground: crate::settings::color("foreground"),
         muted_foreground: crate::settings::color("muted"),
-        background: crate::settings::color("input"),
+        background: if readable { input } else { popover },
         border: crate::settings::color("border"),
         selection: crate::settings::color("selection"),
         caret: crate::settings::color("foreground"),
@@ -2931,6 +2950,11 @@ impl Render for TerminalView {
                     g.core.resize(ch, g.vt.cols, g.vt.rows);
                 }
                 drop(g);
+                // A click that only brings the window forward is not the program's. Not on Linux:
+                // Wayland also flags the first click after keyboard focus came back.
+                if ev.first_mouse && !cfg!(target_os = "linux") {
+                    return;
+                }
                 if link_mods(&ev.modifiers)
                     && let Some((target, _)) = this.link_at(ev.position)
                 {
@@ -3223,7 +3247,7 @@ impl Render for TerminalView {
                         .py_1()
                         .rounded_md()
                         .bg(crate::settings::color("raised"))
-                        .text_color(hsla(vt::theme().fg))
+                        .text_color(chip_ink())
                         .text_xs()
                         .child(format!("[{why}]")),
                 )
@@ -3238,7 +3262,7 @@ impl Render for TerminalView {
                         .py_1()
                         .rounded_md()
                         .bg(crate::settings::color("raised"))
-                        .text_color(hsla(vt::theme().fg))
+                        .text_color(chip_ink())
                         .text_xs()
                         .child(*label),
                 )

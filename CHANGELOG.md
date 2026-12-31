@@ -18,6 +18,14 @@ One window, even after a fast double start.
 - `h0x-ade do` run inside a terminal, without a target, acts on that terminal's own pane, tab or space. Before, `pane.close` could close the pane you were looking at.
 - Ctrl/Cmd+W in What's new, Feedback or another of the app's windows closes that window, not the terminal behind it.
 - `h0x-ade do` keeps text such as `--name 1234` or `--name true` as text.
+- On macOS and Windows, the click that brings the window to the front only picks the pane. Before, it could answer an agent's question.
+- Moving the mouse over a terminal that another window also shows no longer takes over its size.
+- On Windows, Ctrl+J makes a new line in programs such as Codex.
+- Pasting text with Windows line ends no longer adds an empty line after every line.
+- A keys.json saved with a byte order mark is read again.
+- Win98 theme: text in panels and fields can be read again (it was black on black). Terminals stay black. A theme can set `terminal_background`.
+- The find field can be read in the Neo Brutalism and Soft Pop themes.
+- A damaged message from h0x-core can no longer make the app reserve gigabytes of memory; the app connects again.
 
 ## [0.1.56] - 2026-12-31
 

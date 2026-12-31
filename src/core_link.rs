@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HEADER: usize = 9;
+/// A core drops a client rather than queue more than this for it (its `MAX_CONTROL`).
+const MAX_FRAME: usize = 64 << 20;
 pub const DATA: u8 = 0;
 pub const CREDIT: u8 = 1;
 pub const CLOSE: u8 = 2;
@@ -296,6 +298,10 @@ fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
     r.read_exact(&mut h).ok()?;
     let channel = u32::from_le_bytes(h[0..4].try_into().unwrap());
     let len = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
+    if len > MAX_FRAME {
+        tracing::error!("the core announced a message of {len} bytes, over the {MAX_FRAME} limit: closing the connection");
+        return None;
+    }
     let mut payload = vec![0; len];
     r.read_exact(&mut payload).ok()?;
     Some((channel, h[4], payload))

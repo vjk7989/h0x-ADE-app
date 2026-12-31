@@ -670,7 +670,7 @@ export default class Settings extends View {
                 .rounded(6)
                 .border_1()
                 .border_color(t.border)
-                .bg(c.background)
+                .bg(c.terminal_background)
                 .child(div().h(4).w(44).rounded(2).bg(c.terminal_foreground))
                 .child(h_flex().gap(4).child(dot(c.accent)).child(dot(c.ansi1)).child(dot(c.ansi2)).child(dot(c.ansi3)).child(dot(c.ansi5))),
             )

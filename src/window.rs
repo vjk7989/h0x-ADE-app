@@ -11,6 +11,7 @@ mod pane_drag;
 mod pane_size;
 mod titlebar;
 mod voice_strip;
+pub(crate) use voice_strip::contrast;
 #[cfg(test)]
 mod click_tests;
 
@@ -5287,7 +5288,11 @@ impl AppWindow {
             el = el.rounded(settings::z(r));
         }
         if let Some(bg) = &f.background {
-            el = paint(el, bg);
+            // A terminal's card meant as `background` takes the terminal's, which a theme may set apart.
+            el = match (bg, n.content()) {
+                (Paint::Color(name), Some(Content::Terminal { .. })) if name == "background" => el.bg(c("terminal_background")),
+                _ => paint(el, bg),
+            };
         }
         if let Some(l) = line {
             el = el.border(settings::z(l.width)).border_color(c(&l.color));

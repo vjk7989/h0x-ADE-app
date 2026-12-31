@@ -152,7 +152,7 @@ fn ease(from: f32, to: f32) -> f32 {
 }
 
 /// WCAG contrast of two opaque colours.
-pub(super) fn contrast(a: Hsla, b: Hsla) -> f32 {
+pub(crate) fn contrast(a: Hsla, b: Hsla) -> f32 {
     let light = |color: Hsla| {
         let color = gpui::Rgba::from(color);
         let ch = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
@@ -797,7 +797,7 @@ impl AppWindow {
         let surface = bar_surface();
         // Quieter words. Opaque: a see-through highlight would blend back to the full colour.
         let faint = |strength: f32| surface.blend(c("foreground").opacity(strength));
-        let see_through = surface.opacity(bar_alpha(surface, c("foreground"), [c("background"), c("terminal_foreground")]));
+        let see_through = surface.opacity(bar_alpha(surface, c("foreground"), [c("terminal_background"), c("terminal_foreground")]));
         let pill = div()
             .flex()
             .items_center()
