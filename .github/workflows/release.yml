@@ -178,10 +178,6 @@ jobs:
           mkdir -p dist/check
           tar -xzf "dist/h0x-ade-${{ matrix.target }}.tar.gz" -C dist/check "$helper"
           "dist/check/$helper" </dev/null
-          if [[ '${{ runner.os }}' == Windows ]] && grep -a -q -i -E 'MSVCP140|VCRUNTIME140' "dist/check/$helper"; then
-            echo "h0x-voice needs the Visual C++ Redistributable" >&2
-            exit 1
-          fi
       - name: Note the sources the cache was built from
         if: github.ref == 'refs/heads/main'
         run: scripts/ci-sources record
@@ -219,6 +215,18 @@ jobs:
           iscc=$(command -v iscc || ls "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")
           MSYS2_ARG_CONV_EXCL='*' "$iscc" "/DAppVersion=$version" "/DSourceDir=$(cygpath -w "$PWD/dist/h0x-ade")" "/DCoreDir=$(cygpath -w "$PWD/dist/h0x-core")" distribution/windows/h0x-ade.iss
           test -s dist/HyperOx-Setup-x64.exe
+      - name: No Windows program needs the Visual C++ Redistributable
+        if: runner.os == 'Windows'
+        run: |
+          dumpbin=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -find 'VC\Tools\MSVC\**\Hostx64\x64\dumpbin.exe' | tr -d '\r' | tail -1)
+          for file in $(find dist/h0x-ade dist/h0x-core -iname '*.exe' -o -iname '*.dll'); do
+            imports=$("$dumpbin" -nologo -dependents "$file" | tr -d '\r')
+            if grep -i -E '^ +(MSVCP|VCRUNTIME)140.*\.dll$' <<< "$imports"; then
+              echo "$file needs the Visual C++ Redistributable" >&2
+              exit 1
+            fi
+            echo "$file: ok"
+          done
       # On the throwaway runner: install, check, upgrade over itself, uninstall.
       # The app is never launched (silent setup skips the launch checkbox).
       - name: Smoke-test the Windows installer

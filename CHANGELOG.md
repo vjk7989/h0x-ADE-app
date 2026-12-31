@@ -12,6 +12,7 @@ One window, even after a fast double start.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- On Windows the app starts on a computer without Microsoft's Visual C++ package. Before, it did not open there.
 
 ## [0.1.56] - 2026-12-31
 
