@@ -2546,8 +2546,17 @@ impl AppWindow {
         let visible: HashSet<String> = self.visible_addresses().into_iter().collect();
         let mut alerts = Vec::new();
         let mut running = Vec::new();
+        // Every tick comes through here, so a sub-record's time running out is seen without an event.
+        let now = model::now_ms();
+        let above = above_at_work(&self.live, now);
+        let mut working = false;
         for (addr, rec) in &self.live {
-            let word = rec.get("status").and_then(Value::as_str).map(str::to_owned);
+            let mut word = rec.get("status").and_then(Value::as_str).map(str::to_owned);
+            // Its turn may be over while what it started still works: shown and rung as working.
+            if word.is_some() && !busy_status(rec) && !sleep::is_asleep(rec) && (above.contains(addr.as_str()) || works_in_records(rec, now)) {
+                word = Some("working".into());
+            }
+            working |= word.as_deref() == Some("working");
             let app = rec.get("report").and_then(|r| r.get("app")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let looking = visible.contains(addr) && self.window_active;
             let prev = self.model.agents.get(addr).and_then(|a| a.word.clone());
@@ -2568,7 +2577,6 @@ impl AppWindow {
         }
         self.written_seen.retain(|a, _| self.live.contains_key(a));
         crate::events::agents(&running, !self.listed_once, &self.core);
-        let working = self.live.values().any(|rec| rec["status"] == "working");
         crate::update::note_agents(working);
         crate::activity::tick(working);
         crate::events::hourly();
@@ -2868,12 +2876,11 @@ impl AppWindow {
         if self.live.get(addr).is_some_and(sleep::is_asleep) {
             return false;
         }
-        let busy = |r: &Value| matches!(r["status"].as_str(), Some("working" | "blocked" | "error"));
         let Some(rec) = self.live.get(addr) else { return false };
         // An older core sends no `last_report`: never done.
-        !busy(rec)
+        !busy_status(rec)
             && rec["last_report"]["turn"].as_u64().is_some_and(|t| t.checked_add(1) == rec["turn"].as_u64())
-            && !self.live.iter().any(|(a, r)| busy(r) && self.descends(a, addr))
+            && !self.live.iter().any(|(a, r)| busy_status(r) && self.descends(a, addr))
             && self.require_document(addr.split_once('/').map(|(m, _)| m)).is_ok()
             && !self.changing_terminals.contains(addr)
             && !self.closing_terminals.contains_key(addr)
@@ -6214,6 +6221,43 @@ const FOLDER_FALLBACK: Duration = Duration::from_secs(60);
 fn busy(rec: &Value) -> bool {
     let program = |k: &str| rec["program"][k].as_bool() == Some(true);
     rec["status"] == "working" || !(program("shell") || program("agent"))
+}
+
+fn busy_status(rec: &Value) -> bool {
+    matches!(rec["status"].as_str(), Some("working" | "blocked" | "error"))
+}
+
+/// Sub-records carry no time: one left by a crash stops counting this long after the agent's last word.
+const RECORDS_COUNT_MS: u64 = 30 * 60 * 1000;
+
+/// Working, or waiting for an answer; an "error" can stand for ever.
+fn at_work(state: &Value) -> bool {
+    matches!(state.as_str(), Some("working" | "blocked"))
+}
+
+fn has_record_at_work(rec: &Value, now: u64) -> bool {
+    rec["status_ms"].as_u64().is_some_and(|ms| now.saturating_sub(ms) < RECORDS_COUNT_MS)
+        && rec["records"].as_object().is_some_and(|all| all.values().any(|r| at_work(&r["state"])))
+}
+
+/// An agent whose own turn is over while a sub-record of it is still at work.
+fn works_in_records(rec: &Value, now: u64) -> bool {
+    rec["status"].is_string() && !busy_status(rec) && !sleep::is_asleep(rec) && has_record_at_work(rec, now)
+}
+
+/// Everyone above a sub-agent still at work; each is walked once, so loops end.
+fn above_at_work(live: &HashMap<String, Value>, now: u64) -> HashSet<&str> {
+    let mut above = HashSet::new();
+    for rec in live.values().filter(|r| !sleep::is_asleep(r) && (at_work(&r["status"]) || works_in_records(r, now))) {
+        let mut up = rec["parent"].as_str();
+        while let Some((addr, parent)) = up.and_then(|a| live.get_key_value(a)) {
+            if !above.insert(addr.as_str()) {
+                break;
+            }
+            up = parent["parent"].as_str();
+        }
+    }
+    above
 }
 
 /// Whether to ask a terminal's folder for its repo and branch again: only when
@@ -9696,6 +9740,7 @@ export default class Files extends View {
     include!("window/team_tests.rs");
     include!("window/keys_tests.rs");
     include!("window/caller_tests.rs");
+    include!("window/idle_parent_tests.rs");
 
     #[test]
     fn pane_split_opens_in_the_given_folder_beside_the_named_pane() {

@@ -179,6 +179,7 @@ impl EventLines {
             return true;
         }
         let t = &mut self.terminals[i];
+        let word = t["status"]["state"].clone();
         let mut set = |keys: &[&str]| keys.iter().for_each(|k| t[*k] = data[*k].clone());
         match kind {
             "finished" | "lost" => {
@@ -189,7 +190,13 @@ impl EventLines {
                 }
                 t.as_object_mut().map(|r| r.remove("foreground"));
             }
-            "status" => set(&["status", "records", "reported"]),
+            "status" => {
+                set(&["status", "records", "reported"]);
+                // The event does not say when: the listing would keep an earlier word's time.
+                if data["status"]["state"] != word {
+                    t["status_ms"] = crate::model::now_ms().into();
+                }
+            }
             "turn" => set(&["turn"]),
             "report" => set(&["last_report"]),
             "title" => set(&["title"]),
@@ -1068,6 +1075,39 @@ mod tests {
                 assert!(live["terminals"][at]["last_report"]["turn"].is_null(), "{data}");
                 live["terminals"][at]["last_report"] = report.clone();
                 assert_eq!(live, want, "{data}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_event_sets_the_time_only_when_the_word_changes() {
+        let is = |word: &str, kind: &str| json!({"state": word, "kind": kind});
+        for (what, before, ms, data, changes) in [
+            ("the first word ever", Value::Null, Value::Null, json!({"status": is("working", "")}), true),
+            ("another word", is("working", ""), json!(5), json!({"status": is("blocked", "permission")}), true),
+            ("the same word", is("blocked", "question"), json!(5), json!({"status": is("blocked", "question")}), false),
+            ("the same word for another reason", is("blocked", "permission"), json!(5), json!({"status": is("blocked", "question")}), false),
+            ("the same word, whose time is not known", is("blocked", ""), Value::Null, json!({"status": is("blocked", "")}), false),
+            ("no word any more", is("blocked", ""), json!(5), json!({"status": null}), true),
+            ("still no word", Value::Null, Value::Null, json!({"status": null}), false),
+            ("data without a status, never a word", Value::Null, Value::Null, json!({}), false),
+        ] {
+            for (at, address) in ["t1", "m/t1"].into_iter().enumerate() {
+                let rec = |a: &str| json!({"address": a, "state": "live", "status": before, "status_ms": ms});
+                let mut lines = EventLines::new(&json!({"seq": 1, "terminals": [rec("t1"), rec("m/t1")]}));
+                let event = json!({"method": "event", "params": {"seq": 2, "type": "status", "terminal": address, "data": data}});
+                let start = crate::model::now_ms();
+                assert!(lines.push(format!("{event}\n").as_bytes()).terminals, "{what}");
+                let live = lines.live();
+                let (got, other) = (&live["terminals"][at], &live["terminals"][1 - at]);
+                assert_eq!(got["status"], data["status"], "{what}");
+                if changes {
+                    let set = got["status_ms"].as_u64().unwrap_or_else(|| panic!("{what}: {got}"));
+                    assert!((start..=crate::model::now_ms()).contains(&set), "{what}: {set}");
+                } else {
+                    assert_eq!(got["status_ms"], ms, "{what}");
+                }
+                assert_eq!((&other["status"], &other["status_ms"]), (&before, &ms), "{what}: the same number on another machine");
             }
         }
     }
