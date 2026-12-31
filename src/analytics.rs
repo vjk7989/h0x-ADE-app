@@ -270,27 +270,39 @@ pub(crate) fn iso8601(ms: u64) -> String {
     )
 }
 
-/// True if `word` holds something that looks like an absolute path: a drive path, a network or
-/// `\?\` path, a rooted path with two or more segments, or a `file:` link.
-fn path_like(word: &str) -> bool {
-    let wrapper = |c: char| "\"'`()[]{}<>|,;=“”‘’".contains(c);
-    word.split(wrapper).any(|t| {
-        let lower = t.to_ascii_lowercase();
-        if lower.contains("file://") {
-            return true;
+/// Where the first path of this machine starts in `s`, before byte `upto`: a rooted or drive path,
+/// whatever stands before it, unless that makes it part of a name, a relative path or a web link.
+fn path_at(s: &str, upto: usize) -> Option<usize> {
+    let name = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
+    let mut link = false;
+    s.char_indices().take_while(|(i, _)| *i < upto).find_map(|(i, c)| {
+        let before = &s[..i];
+        if s[i..].starts_with("://") {
+            let scheme = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+            link |= ["http", "https", "ws", "wss", "ftp", "ssh", "git"].iter().any(|web| scheme.eq_ignore_ascii_case(web));
         }
-        // Only what comes before a link's `://`: the rest of it is not a path of this machine.
-        let link = t.find("://").unwrap_or(t.len());
-        std::iter::once(0).chain(t[..link].match_indices(['@', ':']).map(|(i, _)| i + 1)).any(|i| rooted(&t[i..]))
+        link &= c.is_alphanumeric() || "-._~:/?#[]@!$&*+%=".contains(c);
+        if link || before.ends_with(['/', '\\']) || before.ends_with("[user]") || !rooted(&s[i..]) {
+            return None;
+        }
+        // An option such as `-L` is not part of the path's name.
+        let run = before.rsplit(|c: char| !name(c)).next().unwrap_or_default();
+        (run.is_empty() || run.starts_with('-')).then_some(i)
     })
+}
+
+fn path_like(text: &str) -> bool {
+    path_at(text, text.len()).is_some()
 }
 
 fn rooted(t: &str) -> bool {
     let b = t.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
-    let unix = t.starts_with('/') && t[1..].contains('/');
-    let backslash = t.starts_with('\\') && t[1..].contains('\\');
-    drive || unix || backslash
+    // The first folder's name may have spaces: the second separator can come a few words later.
+    drive || t.strip_prefix(['/', '\\']).is_some_and(|rest| {
+        rest.trim_start_matches(['/', '\\']).starts_with(|c: char| !c.is_whitespace())
+            && rest.split(' ').take(5).any(|word| word.contains(['/', '\\']))
+    })
 }
 
 /// The length of the home folder written at the start of `text` (ASCII case-insensitive on Windows).
@@ -302,10 +314,9 @@ fn home_at(text: &[u8], homes: &[String]) -> Option<usize> {
     })
 }
 
-/// `s` with the home folder replaced by `~` where the folder's name ends there: not before more of
-/// a name, so a neighbour whose name only starts the same stays a path.
+/// `s` with the home folder replaced by `~` where the folder's name surely ends there and the path
+/// does not climb out of it; anything else stays a path.
 fn replace_home(s: &str, homes: &[String]) -> String {
-    let name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
     let mut out = String::with_capacity(s.len());
     let mut skip = 0;
     for (i, c) in s.char_indices() {
@@ -313,12 +324,18 @@ fn replace_home(s: &str, homes: &[String]) -> String {
             continue;
         }
         let ends = |n: &usize| {
-            let mut rest = s[i + n..].chars();
-            match rest.next() {
-                Some('.') => !rest.next().is_some_and(name),
-                Some(c) => !name(c) && c != ' ',
-                None => true,
-            }
+            let rest = &s[i + n..];
+            let after = rest.trim_start_matches(|c: char| ".,:;!?\"'`)]}>”’“»」）".contains(c));
+            let ended = rest.starts_with(['/', '\\']) || after.is_empty() || (after.len() < rest.len() && after.starts_with(' '));
+            let mut depth = 0;
+            ended && !rest.split(['/', '\\']).take(64).any(|part| {
+                depth += match part.strip_prefix("..") {
+                    Some(tail) if !tail.contains(char::is_alphanumeric) => -1,
+                    _ if part.is_empty() || part == "." => 0,
+                    _ => 1,
+                };
+                depth < 0
+            })
         };
         match home_at(&s.as_bytes()[i..], homes).filter(ends) {
             Some(n) => {
@@ -331,11 +348,9 @@ fn replace_home(s: &str, homes: &[String]) -> String {
     out
 }
 
-/// The word after the closing mark of a quote or bracket that opens the path in `words[0]`.
-fn closing(words: &[&str]) -> Option<usize> {
-    let first = words.first()?;
-    let before = &first[..first.find(['/', '\\']).unwrap_or(first.len())];
-    let (at, open) = before.char_indices().rfind(|(_, c)| "\"'`([{<“‘".contains(*c))?;
+/// The word after the closing mark of a quote or bracket that opens the path at byte `at` of `words[0]`.
+fn closing(words: &[&str], at: usize) -> Option<usize> {
+    let open = words.first()?[..at].chars().next_back()?;
     let close = match open {
         '(' => ')',
         '[' => ']',
@@ -343,14 +358,26 @@ fn closing(words: &[&str]) -> Option<usize> {
         '<' => '>',
         '“' => '”',
         '‘' => '’',
-        c => c,
+        '„' => '“',
+        '«' => '»',
+        '「' => '」',
+        '（' => '）',
+        '"' | '\'' | '`' => open,
+        _ => return None,
     };
-    words.iter().take(16).enumerate().find_map(|(n, word)| {
-        let word = if n == 0 { &word[at + open.len_utf8()..] } else { word };
-        word.match_indices(close)
-            .any(|(i, _)| !word[i + close.len_utf8()..].starts_with(char::is_alphanumeric))
-            .then_some(n + 1)
-    })
+    let mut end = None;
+    for (n, word) in words.iter().enumerate().take(16) {
+        let word = if n == 0 { &word[at..] } else { word };
+        if end.is_some() && path_like(word) {
+            break;
+        }
+        let closes = word.match_indices(close).any(|(i, _)| !word[i + close.len_utf8()..].starts_with(char::is_alphanumeric));
+        // A name may hold the mark itself (`(old) notes/x)`): a later name that has it too still belongs.
+        if closes && (end.is_none() || word.contains(['/', '\\'])) {
+            end = Some(n + 1);
+        }
+    }
+    end
 }
 
 /// Where the path that reaches `words[end - 1]` stops, spaces in its names included: it goes on to a
@@ -364,7 +391,7 @@ fn path_end(words: &[&str], mut end: usize) -> usize {
     };
     while end < words.len() && !clause(words[end - 1]) {
         let mut next = None;
-        for (j, word) in words.iter().enumerate().skip(end).take(4) {
+        for (j, word) in words.iter().enumerate().skip(end).take(8) {
             if word.starts_with("(os") {
                 next = (j > end).then_some(j);
                 break;
@@ -404,14 +431,17 @@ fn scrub_text_max(s: &str, home: &str, max: usize) -> String {
         // Where a home folder that starts in this word ends.
         let home_end = (0..word.len()).find_map(|p| home_at(&line.as_bytes()[at + p..], &homes).map(|n| at + p + n));
         let mut end = i + 1;
-        if home_end.is_some() || path_like(word) {
+        let start = path_at(&words[i..words.len().min(i + 5)].join(" "), word.len());
+        if home_end.is_some() || start.is_some() {
             let mut reached = at + word.len();
             while end < words.len() && home_end.is_some_and(|h| reached < h) {
                 reached += 1 + words[end].len();
                 end += 1;
             }
-            end = end.max(i + closing(&words[i..]).unwrap_or(0));
-            end = path_end(&words, end);
+            match start.or_else(|| word.find(['/', '\\'])).and_then(|p| closing(&words[i..], p)) {
+                Some(n) => end = end.max(i + n),
+                None => end = path_end(&words, end),
+            }
         }
         let span = words[i..end].join(" ");
         let shown = replace_home(&span, &homes);

@@ -811,6 +811,8 @@ fn limit(stream: &TcpStream) -> Instant {
     Instant::now() + CONN_DEADLINE
 }
 
+const ENDED: &str = "This sign-in has ended. Start it again in Hyper-0x ADE.";
+
 /// Holds the port of an ended sign-in until the app exits, so that no other program can take it while a
 /// browser tab still has it, and tells whoever calls that the attempt is over.
 fn retire(listener: TcpListener) {
@@ -822,7 +824,7 @@ fn retire(listener: TcpListener) {
                 Ok((stream, _)) => conns.run(stream, |mut stream| {
                     let give_up = limit(&stream);
                     read_request(&mut stream, &|| Instant::now() >= give_up);
-                    respond(stream, "410 Gone", "This sign-in has ended. Start it again in Hyper-0x ADE.");
+                    respond(stream, "410 Gone", ENDED);
                 }),
                 Err(_) => std::thread::sleep(Duration::from_secs(1)),
             }
@@ -845,7 +847,9 @@ fn serve(mut stream: TcpStream, state: &str, cancels: u64, tx: &mpsc::Sender<(Tc
             match parse_form(&body, state) {
                 Err(_) => respond(stream, "400 Bad Request", "Bad request."),
                 Ok(form) => {
-                    let _ = tx.send((stream, form));
+                    if let Err(mpsc::SendError((stream, _))) = tx.send((stream, form)) {
+                        respond(stream, "410 Gone", ENDED);
+                    }
                 }
             }
         }
