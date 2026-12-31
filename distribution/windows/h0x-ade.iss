@@ -53,6 +53,7 @@ Source: "{#SourceDir}\THIRD-PARTY-NOTICES"; DestDir: "{app}"; Flags: ignoreversi
 Source: "..\install.ps1"; DestDir: "{app}\.."; DestName: "h0x-ade.uninstall.ps1"; Flags: ignoreversion
 Source: "{#CoreDir}\h0x-core.exe"; DestDir: "{localappdata}\Programs\h0x-core"; Flags: ignoreversion; Check: InstallCore
 Source: "{#CoreDir}\conpty\*"; DestDir: "{localappdata}\Programs\h0x-core\conpty"; Flags: ignoreversion recursesubdirs; Check: InstallCore
+Source: "{#CoreDir}\h0x-core-tools\*"; DestDir: "{localappdata}\Programs\h0x-core\h0x-core-tools"; Flags: ignoreversion; Check: InstallCore
 Source: "{#CoreDir}\THIRD-PARTY-NOTICES\*"; DestDir: "{localappdata}\Programs\h0x-core\THIRD-PARTY-NOTICES"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist; Check: InstallCore
 
 [Icons]

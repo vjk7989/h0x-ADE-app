@@ -13,6 +13,7 @@ One window, even after a fast double start.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
 - On Windows the app starts on a computer without Microsoft's Visual C++ package. Before, it did not open there.
+- The Windows setup file also installs the tool for worktrees. Before, worktrees said that `h0x-wt` is not installed.
 
 ## [0.1.56] - 2026-12-31
 
