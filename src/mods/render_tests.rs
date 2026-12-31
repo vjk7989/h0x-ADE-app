@@ -8796,6 +8796,8 @@ pub(super) struct SessionsHost {
     pub(super) focus: Option<String>,
     // The app never shows the panes it is asked for (a restore that times out).
     pub(super) stuck: bool,
+    // What happens while the first `session resume` is waited for.
+    pub(super) meanwhile: Option<fn(&mut SessionsHost)>,
 }
 
 impl SessionsHost {
@@ -8853,9 +8855,11 @@ impl SessionsHost {
             }
             // A new pane beside `pane` along `direction`.
             "pane.split" => {
-                self.focus = args["pane"].as_str().map(str::to_owned);
                 let panes = self.live.get("panes").and_then(Value::as_array).cloned().unwrap_or_default();
-                panes.iter().find(|p| p["pane"].as_str() == self.focus.as_deref()).map(|p| p["tab"].clone())
+                // The app refuses a pane that is not there.
+                let Some(target) = panes.iter().find(|p| p["pane"] == args["pane"]) else { return };
+                self.focus = args["pane"].as_str().map(str::to_owned);
+                Some(target["tab"].clone())
             }
             "terminal.open" if args["place"] != "tab" => {
                 let panes = self.live.get("panes").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -8870,7 +8874,7 @@ impl SessionsHost {
         let n = self.made;
         let split;
         let args = if command == "pane.split" {
-            split = json!({"place":args["direction"], "argv":args["argv"], "folder":null});
+            split = json!({"place":args["direction"], "argv":args["argv"], "folder":args["folder"]});
             &split
         } else {
             args
@@ -9057,6 +9061,9 @@ pub(super) fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefC
         let mut h = host.borrow_mut();
         // Other commands answer by their first word (`machine`).
         let verb = if args.first().map(String::as_str) == Some("session") { args.get(1).cloned() } else { args.first().cloned() };
+        if verb.as_deref() == Some("resume") && let Some(change) = h.meanwhile.take() {
+            change(&mut h);
+        }
         let reply = verb.and_then(|v| h.replies.get(&v).cloned()).unwrap_or_else(|| json!({"code":1,"stdout":"","stderr":"fixture: no reply"}));
         h.cores.push(args);
         Ok(std::future::ready(Ok(to_host(&reply))))
@@ -9940,10 +9947,8 @@ fn workspaces_restore_into_the_open_space_selects_it_and_resumes_each_session_on
     let tree = describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, &setup);
     assert_eq!(runs(&host), vec![
         json!(["tab.new", {"space":"s1", "name":"Agents", "folder":"/fixture/project", "argv":argv}]),
-        json!(["pane.focus", {"pane":"rp1"}]),
-        json!(["terminal.open", {"folder":"/fixture/project", "argv":["claude", "--model", "opus"], "place":"right"}]),
-        json!(["pane.focus", {"pane":"rp2"}]),
-        json!(["terminal.open", {"folder":"/fixture/project/web", "place":"down"}]),
+        json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project", "argv":["claude", "--model", "opus"]}]),
+        json!(["pane.split", {"direction":"down", "pane":"rp2", "folder":"/fixture/project/web"}]),
         json!(["tab.new", {"space":"s1", "folder":"/fixture/project"}]),
         json!(["tab.select", {"id":"rt1"}]),
         json!(["space.select", {"id":"s1"}]),
@@ -9992,8 +9997,7 @@ fn workspaces_restore_starts_a_program_pane_from_its_saved_argv_and_a_plain_shel
     describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, &setup);
     assert_eq!(runs(&host), vec![
         json!(["tab.new", {"space":"s1", "name":"Edit", "folder":"/fixture/project/src", "argv":["nvim", "a.txt"]}]),
-        json!(["pane.focus", {"pane":"rp1"}]),
-        json!(["terminal.open", {"folder":"/fixture/project/web", "argv":["htop"], "place":"right"}]),
+        json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project/web", "argv":["htop"]}]),
         json!(["tab.new", {"space":"s1", "folder":"/fixture/project"}]),
         json!(["tab.select", {"id":"rt1"}]),
         json!(["space.select", {"id":"s1"}]),
@@ -10779,8 +10783,7 @@ fn workspaces_restore_makes_a_new_space_for_a_folder_that_has_none_and_adds_the_
     describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, &format!("this.open({item}, cx);"));
     assert_eq!(runs(&host), vec![
         json!(["space.new", {"name":"Other", "folder":"/other", "tab":"Main", "argv":argv}]),
-        json!(["pane.focus", {"pane":"rp1"}]),
-        json!(["terminal.open", {"folder":"/other/web", "place":"right"}]),
+        json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/other/web"}]),
         json!(["tab.new", {"space":"rs1", "folder":"/other", "argv":["claude"]}]),
         json!(["tab.select", {"id":"rt1"}]),
         json!(["space.select", {"id":"rs1"}]),
@@ -10813,8 +10816,7 @@ fn workspaces_restore_starts_a_missing_session_from_its_saved_command_and_never_
         describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, &format!("this.open({item}, cx);"));
         assert_eq!(runs(&host), vec![
             json!(["tab.new", {"space":"s1", "folder":"/fixture/project", "argv":["claude"]}]),
-            json!(["pane.focus", {"pane":"rp1"}]),
-            json!(["terminal.open", {"folder":"/fixture/project", "place":"right"}]),
+            json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project"}]),
             json!(["tab.select", {"id":"rt1"}]),
             json!(["space.select", {"id":"s1"}]),
         ], "{answer}");
@@ -10840,6 +10842,120 @@ fn workspaces_restore_that_never_sees_its_pane_stops_with_a_toast_and_frees_the_
     }
 }
 
+// Spaces s1 (empty, shown) and s2 on another computer with pane p9.
+fn two_spaces() -> BTreeMap<String, Value> {
+    let mut values = sessions_values(Value::Null, "/fixture/project", "linux");
+    let far = json!({"id":"s2","index":2,"name":"Far","named":true,"folder":"/far","machine":"cloud","branch":null,"active":false,"status":null,"tabs":[{"id":"tb9"}]});
+    values.get_mut("spaces").unwrap().as_array_mut().unwrap().push(far);
+    values.insert("panes".into(), json!([{"pane":"p9", "terminal":"cloud/t9", "tab":"tb9", "cwd":"/far"}]));
+    values.insert("terminals".into(), json!([{"address":"cloud/t9", "argv":["bash"], "labels":{}, "state":"live"}]));
+    values.insert("trees".into(), json!([{"id":"s1", "tabs":[]}, {"id":"s2", "tabs":[{"id":"tb9", "name":"", "root":block("p9", "cloud/t9")}]}]));
+    values
+}
+
+// Two shells, then an agent whose session is asked for: the change comes while its pane is still to be opened.
+fn shells_then_agent() -> Value {
+    json!([{"name":"", "root":{"split":"right", "children":[
+        {"cwd":"/fixture/project/a"}, {"cwd":"/fixture/project/b"},
+        {"agent":"claude", "session":"a1", "argv":["claude"], "cwd":"/fixture/project/c"}
+    ]}}])
+}
+
+#[gpui::test]
+fn workspaces_restore_starts_nothing_when_the_pane_to_split_is_gone(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let item = ws_item("w1", "Work", "/fixture/project", shells_then_agent());
+    let cases: [(&str, fn(&mut SessionsHost), Vec<&str>); 3] = [
+        ("the pane closed", |h| h.apply("pane.close", &json!({"pane":"rp2"})), vec!["p9", "rp1"]),
+        ("its tab closed", |h| {
+            h.live.get_mut("panes").unwrap().as_array_mut().unwrap().retain(|p| p["tab"] != "rt1");
+            h.live.get_mut("spaces").unwrap()[0]["tabs"] = json!([]);
+            h.live.get_mut("trees").unwrap()[0]["tabs"] = json!([]);
+        }, vec!["p9"]),
+        ("its space removed", |h| {
+            h.live.get_mut("panes").unwrap().as_array_mut().unwrap().retain(|p| p["tab"] != "rt1");
+            h.live.get_mut("spaces").unwrap().as_array_mut().unwrap().remove(0);
+            h.live.get_mut("trees").unwrap().as_array_mut().unwrap().remove(0);
+        }, vec!["p9"]),
+    ];
+    for (label, change, left) in cases {
+        let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[]);
+        host.borrow_mut().meanwhile = Some(change);
+        describe_ws(cx, &staged, two_spaces(), &host, &format!("this.open({item}, cx);"));
+        assert!(host.borrow().meanwhile.is_none(), "{label}: the session was asked for");
+        assert_eq!(runs(&host), vec![
+            json!(["tab.new", {"space":"s1", "folder":"/fixture/project/a"}]),
+            json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project/b"}]),
+            json!(["pane.split", {"direction":"right", "pane":"rp2", "folder":"/fixture/project/c", "argv":["claude", "--resume", "a1"]}]),
+        ], "{label}: the last one names the pane, and nothing follows it");
+        let h = host.borrow();
+        assert_eq!(h.live["panes"].as_array().unwrap().iter().map(|p| p["pane"].as_str().unwrap()).collect::<Vec<_>>(), left, "{label}");
+        assert_eq!(h.live["terminals"].as_array().unwrap().len(), 3, "{label}: only the two shells were started");
+        drop(h);
+        assert_eq!(toasts(&host), vec![json!("Couldn't finish restoring")], "{label}");
+        assert!(closed(&host), "{label}: the dialog is not left busy");
+    }
+}
+
+#[gpui::test]
+fn workspaces_restore_opens_beside_the_named_pane_when_another_computer_is_shown_meanwhile(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let item = ws_item("w1", "Work", "/fixture/project", shells_then_agent());
+    let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[]);
+    host.borrow_mut().meanwhile = Some(|h| {
+        h.apply("space.select", &json!({"id":"s2"}));
+        h.apply("pane.focus", &json!({"pane":"p9"}));
+    });
+    describe_ws(cx, &staged, two_spaces(), &host, &format!("this.open({item}, cx);"));
+    assert_eq!(runs(&host)[2], json!(["pane.split", {"direction":"right", "pane":"rp2", "folder":"/fixture/project/c", "argv":["claude", "--resume", "a1"]}]));
+    assert_eq!(run_names(&host), ["tab.new", "pane.split", "pane.split", "tab.select", "space.select"]);
+    let h = host.borrow();
+    let row: Vec<_> = h.live["trees"][0]["tabs"][0]["root"]["children"].as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
+    assert_eq!(row, ["rp1", "rp2", "rp3"]);
+    assert_eq!(h.live["trees"][1]["tabs"], json!([{"id":"tb9", "name":"", "root":block("p9", "cloud/t9")}]), "the shown tab is as it was");
+    drop(h);
+    assert_eq!(toasts(&host), vec![json!("Restored “Work”")]);
+}
+
+#[gpui::test]
+fn workspaces_restore_rows_of_three_and_nested_splits_in_the_saved_order_and_shape(cx: &mut TestAppContext) {
+    // A live tab as the saved one: each pane by its folder.
+    fn saved(node: &Value, panes: &[Value]) -> Value {
+        if node["type"] == "block" {
+            return json!({"cwd":panes.iter().find(|p| p["pane"] == node["id"]).unwrap()["cwd"]});
+        }
+        let children: Vec<Value> = node["children"].as_array().unwrap().iter().map(|c| saved(c, panes)).collect();
+        json!({"split":if node["type"] == "column" { "down" } else { "right" }, "children":children})
+    }
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let at = |name: &str| json!({"cwd":name});
+    let nested = json!({"split":"right", "children":[
+        at("/a"),
+        {"split":"down", "children":[at("/b"), at("/c"), {"split":"right", "children":[at("/d"), at("/e")]}]},
+        at("/f"), at("/g")
+    ]});
+    let first = json!({"split":"down", "children":[{"split":"right", "children":[at("/a"), at("/b"), at("/c")]}, at("/d"), at("/e")]});
+    for (root, splits) in [
+        (json!({"split":"right", "children":[at("/a"), at("/b"), at("/c"), at("/d")]}), vec![("rp1", "right", "/b"), ("rp2", "right", "/c"), ("rp3", "right", "/d")]),
+        (nested, vec![("rp1", "right", "/b"), ("rp2", "right", "/f"), ("rp3", "right", "/g"), ("rp2", "down", "/c"), ("rp5", "down", "/d"), ("rp6", "right", "/e")]),
+        (first, vec![("rp1", "down", "/d"), ("rp2", "down", "/e"), ("rp1", "right", "/b"), ("rp4", "right", "/c")]),
+    ] {
+        let item = ws_item("w1", "Work", "/fixture/project", json!([{"name":"", "root":root}]));
+        let host = sessions_host(&[], &[]);
+        describe_ws(cx, &staged, two_spaces(), &host, &format!("this.open({item}, cx);"));
+        let mut expected = vec![json!(["tab.new", {"space":"s1", "folder":"/a"}])];
+        expected.extend(splits.iter().map(|(pane, direction, folder)| json!(["pane.split", {"direction":direction, "pane":pane, "folder":folder}])));
+        expected.extend([json!(["tab.select", {"id":"rt1"}]), json!(["space.select", {"id":"s1"}])]);
+        assert_eq!(runs(&host), expected, "{root}");
+        assert!(!run_names(&host).iter().any(|n| n == "pane.focus" || n == "terminal.open"), "{root}");
+        let h = host.borrow();
+        assert_eq!(saved(&h.live["trees"][0]["tabs"][0]["root"], h.live["panes"].as_array().unwrap()), root);
+    }
+}
+
 #[gpui::test]
 fn workspaces_restore_passes_windows_spaced_and_dash_paths_and_ids_as_is(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
@@ -10856,8 +10972,7 @@ fn workspaces_restore_passes_windows_spaced_and_dash_paths_and_ids_as_is(cx: &mu
         describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
         assert_eq!(runs(&host), vec![
             json!(["tab.new", {"space":"s1", "folder":folder, "argv":argv}]),
-            json!(["pane.focus", {"pane":"rp1"}]),
-            json!(["terminal.open", {"folder":"-odd dir", "place":"right"}]),
+            json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"-odd dir"}]),
             json!(["tab.select", {"id":"rt1"}]),
             json!(["space.select", {"id":"s1"}]),
         ], "{machine}");

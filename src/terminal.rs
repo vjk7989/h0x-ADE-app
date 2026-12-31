@@ -3356,6 +3356,80 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The folder as a path that counts as a network one yet stays on this disk: nothing here can reach a network.
+    fn as_network(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = if cfg!(windows) { dir.canonicalize().unwrap() } else { format!("/{}", dir.display()).into() };
+        assert!(crate::links::network(&path) && path.is_dir(), "{path:?}");
+        path
+    }
+
+    #[gpui::test]
+    fn a_file_name_links_only_in_a_folder_of_this_computer_and_other_links_everywhere(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::*;
+        let top = std::env::temp_dir().join(format!("h0x-link-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        // `full/app` has the files, `none/app` none of them.
+        let (full, none) = (top.join("full"), top.join("none"));
+        for root in [&full, &none] {
+            std::fs::create_dir_all(root.join("app")).unwrap();
+            std::fs::write(root.join(".git"), "gitdir: elsewhere\n").unwrap();
+        }
+        std::fs::create_dir_all(full.join("app/src")).unwrap();
+        std::fs::create_dir_all(full.join("app/b space")).unwrap();
+        for file in ["app/Makefile", "app/src/a.rs", "app/b space/c d.md", "root.rs", "Dockerfile"] {
+            std::fs::write(full.join(file), "x\n").unwrap();
+        }
+        crate::mods::publish_terminals(json!([{"address": "t2"}, {"address": "box/t2"}]));
+        let mut look = |address: &str, cwd: &std::path::Path, text: &str, col: f32| {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), address.into(), (60, 4), cx));
+            view.update(cx, |view, _| {
+                view.cwd = Some(cwd.to_owned());
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                view.link_at(point(px(col * 9.0 + 4.0), px(9.0))).map(|(target, _)| (target, view.link_line.get()))
+            })
+        };
+        let osc = |uri: &str| format!("\x1b]8;;{uri}\x1b\\link\x1b]8;;\x1b\\");
+        let (here, there) = (full.join("app"), none.join("app"));
+        let (net_here, net_there) = (as_network(&here), as_network(&there));
+
+        for (text, col, file, line) in [
+            ("Makefile:12".to_owned(), 3.0, "app/Makefile", 12),
+            ("src/a.rs:12:5".to_owned(), 6.0, "app/src/a.rs", 12),
+            ("see root.rs:7".to_owned(), 6.0, "root.rs", 7),
+            ("open \"b space/c d.md:3\" now".to_owned(), 9.0, "app/b space/c d.md", 3),
+            (osc("Makefile:12"), 1.0, "app/Makefile", 12),
+            (osc("Dockerfile:4"), 1.0, "Dockerfile", 4),
+            (osc("src/a.rs:12:5"), 1.0, "app/src/a.rs", 12),
+        ] {
+            let want = LinkTarget::External(Target::File(full.join(file)));
+            assert_eq!(look("t1", &here, &text, col), Some((want, Some(line))), "{text:?}");
+            // Elsewhere the answer is the same whether or not the file is on this disk.
+            for (address, with, without) in [("box/t1", &here, &there), ("t1", &net_here, &net_there), ("box/t1", &net_here, &net_there)] {
+                let got = look(address, with, &text, col);
+                assert!(!matches!(got, Some((LinkTarget::External(Target::File(_)), _))), "{address} {with:?} {text:?}: {got:?}");
+                assert_eq!(got, look(address, without, &text, col), "{address} {with:?} {text:?}");
+            }
+        }
+
+        let url = |url: &str| Some(LinkTarget::External(Target::Url(url.into())));
+        let terminal = |address: &str| Some(LinkTarget::Terminal(address.into()));
+        for (address, cwd) in [("t1", &here), ("t1", &net_here), ("box/t1", &here)] {
+            let own = if address == "t1" { "t2" } else { "box/t2" };
+            for (text, col, want) in [
+                ("see https://example.com/a:12 now".to_owned(), 8.0, url("https://example.com/a:12")),
+                (osc("https://example.com/b?q=1"), 1.0, url("https://example.com/b?q=1")),
+                (osc("localhost:8080"), 1.0, url("localhost:8080")),
+                ("localhost:8080".to_owned(), 3.0, None),
+                ("ask t2 now".to_owned(), 4.0, terminal(own)),
+                ("ask box/t2 now".to_owned(), 5.0, terminal("box/t2")),
+            ] {
+                assert_eq!(look(address, cwd, &text, col).map(|(target, _)| target), want, "{address} {cwd:?} {text:?}");
+            }
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
     #[test]
     fn output_turns_preserve_bytes_budget_and_close_order() {
         use crate::core_link::Stream;
