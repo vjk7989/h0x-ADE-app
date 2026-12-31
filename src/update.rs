@@ -1791,6 +1791,11 @@ pub fn core_brought_up_to_date() {
 /// it never started OK (the setup screen, a quick quit). `swap` clears the marker.
 pub fn clean_exit() {
     State::change(|state| state.launching = None);
+    mark_quit();
+}
+
+/// Tells the relaunch helper that this version ended on purpose.
+pub fn mark_quit() {
     if root().is_some() {
         let _ = std::fs::write(quit_marker(env!("CARGO_PKG_VERSION")), "");
     }
@@ -2197,7 +2202,7 @@ fn started_marker(version: &str) -> PathBuf {
     crate::mods::app_dir().join(format!("started-{version}"))
 }
 
-/// Written by `clean_exit`: this version was quit on purpose, started OK or not.
+/// Written by `mark_quit`: this version was quit on purpose, started OK or not.
 fn quit_marker(version: &str) -> PathBuf {
     crate::mods::app_dir().join(format!("quit-{version}"))
 }
@@ -3698,6 +3703,15 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             let start = &helper[..helper.find(".spawn()").unwrap()];
             assert_eq!(start.matches("command.env(RELAUNCHED, \"1\");").count(), 1, "{start}");
         }
+    }
+
+    /// Only the marker: `State.launching` belongs to the window that stays.
+    #[test]
+    fn a_relaunched_start_that_only_raises_marks_the_quit_and_leaves_the_state() {
+        let raised = include_str!("main.rs").split("let raised = || {").nth(1).unwrap().split("if from_shell").next().unwrap();
+        assert!(raised.contains("if relaunched {") && raised.contains("update::mark_quit();"), "{raised}");
+        let mark = include_str!("update.rs").split("pub fn mark_quit() {").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(mark.contains("quit_marker(") && !mark.contains("State"), "{mark}");
     }
 
     /// The plain helper (no previous version to watch for): the app it opens gets the mark.
@@ -7463,5 +7477,45 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             assert_eq!(runtime::version(&bin).as_deref(), Some("0.9.16"));
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// This test program again, from a folder that looks installed (`root` is None in cargo's own).
+    #[test]
+    fn marking_a_quit_writes_only_this_versions_marker_and_keeps_launching() {
+        const CHILD: &str = "H0X_TEST_MARK_QUIT";
+        if std::env::var_os(CHILD).is_none() {
+            let parent = std::env::temp_dir().join(format!("h0x-ade-mark-quit-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&parent);
+            let home = parent.join("home");
+            let bin = if cfg!(target_os = "macos") { parent.join("T.app/Contents/MacOS") } else { parent.join("installed") };
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("h0x-ade.svg"), "").unwrap();
+            let own = std::env::current_exe().unwrap();
+            let exe = bin.join(own.file_name().unwrap());
+            if std::fs::hard_link(&own, &exe).is_err() {
+                std::fs::copy(&own, &exe).unwrap();
+            }
+            let out = Command::new(&exe)
+                .args(["--exact", "update::tests::marking_a_quit_writes_only_this_versions_marker_and_keeps_launching", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("H0X_ADE_HOME", &home)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&parent);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let version = env!("CARGO_PKG_VERSION");
+        State::change(|state| state.launching = Some(version.into()));
+        mark_quit();
+        assert!(quit_marker(version).is_file());
+        assert!(!started_marker(version).exists());
+        assert_eq!(State::load().launching.as_deref(), Some(version), "the window that stays is still starting");
+        std::fs::remove_file(quit_marker(version)).unwrap();
+        clean_exit();
+        assert!(quit_marker(version).is_file());
+        assert_eq!(State::load().launching, None);
     }
 }

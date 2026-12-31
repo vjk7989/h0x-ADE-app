@@ -4,6 +4,7 @@
 
 use crate::mods::{self, Request};
 use serde_json::{Value, json};
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -11,7 +12,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use uds_windows::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn socket() -> PathBuf {
     mods::app_dir().join("h0x-ade.sock")
@@ -205,6 +206,49 @@ fn raise_running_at(path: &std::path::Path, folder: Option<&str>) -> bool {
         let _ = BufReader::new(&stream).read_line(&mut String::new());
     }
     true
+}
+
+/// What a start does when `raise_running` found no window.
+pub enum Start {
+    /// Open the window, keeping the lock (None: this home can't be locked).
+    Open(Option<File>),
+    Raised,
+    Busy,
+}
+
+/// `raise_running` misses a window that does not serve its socket yet; a lock in the home does not.
+pub fn one_window(folder: Option<&str>) -> Start {
+    if let Err(e) = private_home() {
+        eprintln!("h0x-ade: cannot lock {}: {e}", mods::app_dir().display());
+        return Start::Open(None);
+    }
+    lock_or_raise(&mods::app_dir().join("h0x-ade.lock"), Duration::from_secs(30), || raise_running(folder))
+}
+
+fn lock_or_raise(path: &std::path::Path, patience: Duration, mut raise: impl FnMut() -> bool) -> Start {
+    let unlockable = |e: std::io::Error| {
+        eprintln!("h0x-ade: cannot lock {}: {e}", path.display());
+        Start::Open(None)
+    };
+    let file = match File::options().write(true).create(true).truncate(false).open(path) {
+        Ok(file) => file,
+        Err(e) => return unlockable(e),
+    };
+    let deadline = Instant::now() + patience;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Start::Open(Some(file)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return unlockable(e),
+        }
+        if raise() {
+            return Start::Raised;
+        }
+        if Instant::now() >= deadline {
+            return Start::Busy;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// The client side; returns the process exit code.
@@ -757,5 +801,212 @@ mod raise_tests {
             assert!(raised, "{name}");
             assert_eq!(asked["raise"], json!(true), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn lock_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("h0x-lock-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("h0x-ade.lock")
+    }
+
+    #[test]
+    fn a_second_start_raises_the_first_or_gives_up_and_never_opens() {
+        let path = lock_file("held");
+        let first = lock_or_raise(&path, Duration::ZERO, || panic!("the lock was free"));
+        assert!(matches!(first, Start::Open(Some(_))));
+        let mut asked = 0;
+        let second = lock_or_raise(&path, Duration::from_secs(10), || {
+            asked += 1;
+            asked == 3
+        });
+        assert!(matches!(second, Start::Raised));
+        assert_eq!(asked, 3);
+        assert!(matches!(lock_or_raise(&path, Duration::ZERO, || false), Start::Busy));
+        drop(first);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_waiting_start_takes_over_when_the_lock_is_freed() {
+        let path = lock_file("freed");
+        let mut first = Some(lock_or_raise(&path, Duration::ZERO, || false));
+        let second = lock_or_raise(&path, Duration::from_secs(10), || {
+            first.take();
+            false
+        });
+        assert!(matches!(second, Start::Open(Some(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_made_does_not_stop_the_start() {
+        let path = lock_file("unwritable").join("missing").join("h0x-ade.lock");
+        assert!(matches!(lock_or_raise(&path, Duration::ZERO, || false), Start::Open(None)));
+    }
+
+    const OTHER: &str = "H0X_TEST_LOCK_OTHER";
+
+    /// This test program again, running only `test`, with `OTHER` set to `path`; back once it made `<path>.up`.
+    fn other_process(test: &str, path: &std::path::Path) -> std::process::Child {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("control::lock_tests::{test}"), "--test-threads=1"])
+            .env(OTHER, path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let since = Instant::now();
+        while !path.with_extension("up").exists() {
+            assert!(since.elapsed() < Duration::from_secs(20), "{test}: the other process never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
+    }
+
+    /// The other process's part: says it is up, then stays until it is killed.
+    fn stay(path: &std::path::Path) {
+        std::fs::write(path.with_extension("up"), "").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn of_five_starts_at_once_exactly_one_opens() {
+        use std::sync::atomic::AtomicBool;
+        for round in 0..10 {
+            let path = lock_file(&format!("five-{round}"));
+            let (at_once, open) = (std::sync::Barrier::new(5), AtomicBool::new(false));
+            let starts: Vec<Start> = std::thread::scope(|s| {
+                let start = || {
+                    at_once.wait();
+                    let start = lock_or_raise(&path, Duration::from_secs(10), || open.load(Ordering::SeqCst));
+                    if matches!(start, Start::Open(_)) {
+                        open.store(true, Ordering::SeqCst);
+                    }
+                    start
+                };
+                let all: Vec<_> = (0..5).map(|_| s.spawn(start)).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(starts.iter().filter(|s| matches!(s, Start::Open(Some(_)))).count(), 1);
+            assert_eq!(starts.iter().filter(|s| matches!(s, Start::Raised)).count(), 4);
+            drop(starts);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_start_that_gets_no_answer_is_busy_only_after_its_patience() {
+        let path = lock_file("patience");
+        let _first = lock_or_raise(&path, Duration::ZERO, || false);
+        let (since, mut asked) = (Instant::now(), 0);
+        let second = lock_or_raise(&path, Duration::from_millis(300), || {
+            asked += 1;
+            false
+        });
+        assert!(matches!(second, Start::Busy));
+        assert!(since.elapsed() >= Duration::from_millis(300) && since.elapsed() < Duration::from_secs(4));
+        assert!(asked >= 2, "it keeps asking: {asked}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_killed_holder_leaves_the_lock_free() {
+        if let Some(path) = std::env::var_os(OTHER).map(PathBuf::from) {
+            let _held = lock_or_raise(&path, Duration::ZERO, || false);
+            assert!(matches!(_held, Start::Open(Some(_))));
+            return stay(&path);
+        }
+        let path = lock_file("killed");
+        let mut holder = other_process("a_killed_holder_leaves_the_lock_free", &path);
+        let while_held = lock_or_raise(&path, Duration::ZERO, || false);
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert!(matches!(while_held, Start::Busy), "another process holds it");
+        assert!(matches!(lock_or_raise(&path, Duration::from_secs(4), || false), Start::Open(Some(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_process_started_under_the_lock_does_not_keep_it() {
+        if let Some(path) = std::env::var_os(OTHER).map(PathBuf::from) {
+            return stay(&path);
+        }
+        let path = lock_file("inherited");
+        let first = lock_or_raise(&path, Duration::ZERO, || false);
+        assert!(matches!(first, Start::Open(Some(_))));
+        // As the core and the relaunch helper are: they outlive the window.
+        let mut child = other_process("a_process_started_under_the_lock_does_not_keep_it", &path);
+        drop(first);
+        let next = lock_or_raise(&path, Duration::ZERO, || false);
+        let alive = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(alive, "the child ended too early to tell");
+        assert!(matches!(next, Start::Open(Some(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// In a child process with its own app home: `one_window` reads `H0X_ADE_HOME`.
+    #[test]
+    fn one_window_per_home_and_a_home_that_cannot_be_locked_still_opens() {
+        let Some(root) = std::env::var_os(OTHER).map(PathBuf::from) else {
+            let root = lock_file("homes").parent().unwrap().to_path_buf();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "control::lock_tests::one_window_per_home_and_a_home_that_cannot_be_locked_still_opens", "--nocapture", "--test-threads=1"])
+                .env(OTHER, &root)
+                .env("H0X_ADE_HOME", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        };
+        // SAFETY: the child runs this test alone, and its socket thread reads no variables.
+        let home = |home: &std::path::Path| unsafe { std::env::set_var("H0X_ADE_HOME", home) };
+
+        // Missing, with its parent: it is made.
+        home(&root.join("new").join("a"));
+        let first = one_window(None);
+        assert!(matches!(first, Start::Open(Some(_))));
+        // Its window answers: the next start raises it and hands over its folder.
+        let listener = UnixListener::bind(socket()).unwrap();
+        let window = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            (&stream).write_all(b"{\"ok\":true}\n").unwrap();
+            line
+        });
+        assert!(matches!(one_window(Some(r"D:\my work\[x]")), Start::Raised));
+        let asked: Value = serde_json::from_str(&window.join().unwrap()).unwrap();
+        assert_eq!(asked, json!({ "raise": true, "folder": r"D:\my work\[x]" }));
+        // Another home has its own window.
+        home(&root.join("b"));
+        assert!(matches!(one_window(None), Start::Open(Some(_))));
+
+        // A file where the home should be: opens without a lock, and the file stays.
+        let file = root.join("file");
+        std::fs::write(&file, "mine").unwrap();
+        home(&file);
+        assert!(matches!(one_window(None), Start::Open(None)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+
+        // A read-only lock file (root on unix may still write it).
+        let lock = root.join("b").join("h0x-ade.lock");
+        let mut read_only = std::fs::metadata(&lock).unwrap().permissions();
+        let writable = read_only.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&lock, read_only).unwrap();
+        home(&root.join("b"));
+        let start = one_window(None);
+        std::fs::set_permissions(&lock, writable).unwrap();
+        assert!(matches!(start, Start::Open(lock) if lock.is_none() || cfg!(unix)));
     }
 }

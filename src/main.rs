@@ -112,6 +112,8 @@ fn main() {
     // Anything else from a shell answers in the shell; only a bare launch opens the window.
     let mut quiet = false;
     let mut launched_from = "shortcut";
+    // Held until the process ends.
+    let _window_lock;
     match args.get(1).map(String::as_str) {
         // Already open on this home: that window comes to the front.
         // `--launched-in <folder>` is the detached copy a shell launch starts on unix: a bare launch in that folder.
@@ -129,24 +131,42 @@ fn main() {
                 launch::init(from_shell);
             }
             let folder = launch::folder();
-            if control::raise_running(folder.as_deref()) {
+            let raised = || {
+                // The relaunch helper must not read this end as a failed update.
+                if relaunched {
+                    update::mark_quit();
+                }
                 if from_shell {
                     launch::wait(launch::announce(&launch::running_line(folder.as_deref()), folder.as_deref()));
                 }
-                return;
+            };
+            if control::raise_running(folder.as_deref()) {
+                return raised();
             }
+            // The window runs in a detached copy, which takes the lock itself; this process is done once the notification is out.
+            #[cfg(unix)]
             if from_shell {
-                let _notice = launch::announce(&launch::started_line(folder.as_deref()), folder.as_deref());
-                // The window runs in a detached copy; this process is done once the notification is out.
-                #[cfg(unix)]
+                let notice = launch::announce(&launch::started_line(folder.as_deref()), folder.as_deref());
                 if launch::detach(folder.as_deref()).is_ok() {
-                    launch::wait(_notice);
+                    launch::wait(notice);
                     return;
                 }
+            }
+            // Before any update step, so that a second start neither applies one nor counts as a failed start.
+            _window_lock = match control::one_window(folder.as_deref()) {
+                control::Start::Open(lock) => lock,
+                control::Start::Raised => return raised(),
+                control::Start::Busy => {
+                    eprintln!("h0x-ade: another start still holds this home and does not answer; not opening a second window");
+                    std::process::exit(1);
+                }
+            };
+            if from_shell {
                 // The started line is all the terminal gets: let go of it, and log nowhere unless asked.
                 #[cfg(windows)]
-                unsafe {
-                    windows_sys::Win32::System::Console::FreeConsole();
+                {
+                    let _notice = launch::announce(&launch::started_line(folder.as_deref()), folder.as_deref());
+                    unsafe { windows_sys::Win32::System::Console::FreeConsole() };
                 }
                 quiet = std::env::var_os("H0X_ADE_LOG").is_none();
             }
@@ -356,6 +376,7 @@ mod tests {
             // On its own line: `!detached && take_relaunched()` would leave the mark for the core.
             "let relaunched = update::take_relaunched();",
             "let from_shell = !detached && !relaunched && launch::from_shell();",
+            "control::one_window(",
             "update::leave_install_folder();",
             "update::restore_uninstaller();",
             // Both of the calls after this one may delete `<install>.previous`.
@@ -369,5 +390,18 @@ mod tests {
             main.find(step).unwrap()
         });
         assert!(at.is_sorted(), "{at:?}");
+    }
+
+    /// Read from the source, like the order above.
+    #[test]
+    fn a_second_start_marks_a_quit_only_when_relaunched_and_a_shell_start_never_holds_the_lock_for_its_copy() {
+        let source = include_str!("main.rs");
+        let main = &source[source.find("fn main() {").unwrap()..source.find("mod tests {").unwrap()];
+        let words = main.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(words.matches("update::mark_quit();").count(), 1);
+        assert!(words.contains("if relaunched { update::mark_quit(); }"));
+        assert!(words.contains("if control::raise_running(folder.as_deref()) { return raised(); }"));
+        assert!(words.contains("control::Start::Raised => return raised(),"));
+        assert!(main.find("launch::detach(").unwrap() < main.find("control::one_window(").unwrap());
     }
 }

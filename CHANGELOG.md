@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.1.57] - 2026-12-31
+
+One window, even after a fast double start.
+
+### Fixed
+
+- Starting the app twice within a moment opens one window and brings it to the front. Before, two windows could open.
+- Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
+
 ## [0.1.56] - 2026-12-31
 
 Clearer messages, small windows, and no question about the core after an install. Bundles h0x-core 0.1.34.
