@@ -451,11 +451,16 @@ function replaced(leaf, address, folder) {
   return !folder || leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
 }
 
-// Whether only a shell is in front of a terminal: what the core says runs now, else what it started with.
+// Options that start a plain shell; any other word may carry a command.
+const PLAIN = ["-l", "-i", "-il", "-li", "--login", "--interactive", "-nologo", "-noprofile"];
+
+// Whether we know only a shell waits in a terminal. `foreground` null: the core could not
+// read it. No `foreground` key: an older core, which only says what the terminal started with.
 function idle(record) {
   const fg = record?.foreground;
-  const now = fg?.argv?.length ? fg.argv : fg?.name ? [fg.name] : inside(record?.argv ?? []);
-  return now.length > 0 && SHELLS.includes(stem(now[0]).replace(/^-/, "")) && now.slice(1).every((w) => w.startsWith("-"));
+  if (fg === null) return false;
+  const now = fg ? fg.argv ?? [] : inside(record?.argv ?? []);
+  return now.length > 0 && SHELLS.includes(stem(now[0]).replace(/^-/, "")) && now.slice(1).every((w) => PLAIN.includes(w.toLowerCase()));
 }
 
 // `pane` holds the node's first pane: its later children split off one after

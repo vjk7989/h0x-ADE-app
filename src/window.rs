@@ -515,6 +515,8 @@ pub struct AppWindow {
     synced_model_pane: Option<String>,
     /// The space in view vanished for one on another computer: no terminal takes the keyboard unasked.
     keys_held: bool,
+    /// The space last in view and its computer.
+    synced_space: Option<(String, Option<String>)>,
     /// A terminal block in a window (an overlay's layout) holding the keyboard.
     /// `focused()` reports it like a layout terminal block; the focused pane stays.
     window_terminal: Option<String>,
@@ -644,6 +646,7 @@ impl AppWindow {
             focused_block: None,
             synced_model_pane: None,
             keys_held: false,
+            synced_space: None,
             window_terminal: None,
             tab_shown: true,
             pane_history: Vec::new(),
@@ -1550,6 +1553,21 @@ impl AppWindow {
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model.order_spaces();
+        if let Some(space) = self.model.active_space() {
+            let now = (space.id.clone(), space.machine.clone());
+            if let Some((id, machine)) = &self.synced_space
+                && *machine != now.1
+                && self.model.space(id).is_none()
+            {
+                self.keys_held = true;
+                if terminal_block(&self.chrome, self.focused_pane.as_deref()).is_none()
+                    && self.focused_pane.as_deref().and_then(|p| self.pane_focus(p, cx)).is_some_and(|f| f.is_focused(window))
+                {
+                    self.focus.focus(window, cx);
+                }
+            }
+            self.synced_space = Some(now);
+        }
         let (model, live) = (&self.model, &self.live);
         self.swapped.retain(|p, a| model.address_of(p).is_some() && live.contains_key(a));
         let (mut terms, mods_visible) = self.visible();
@@ -1640,15 +1658,12 @@ impl AppWindow {
         // Keyboard to the focused pane when it changes (never steal it from an open dialog).
         let model_pane = self.model.focused_pane();
         let block = terminal_block(&self.chrome, self.focused_pane.as_deref());
-        let focused = if block.is_some() && model_pane == self.synced_model_pane {
+        let focused = if block.is_some() && (self.keys_held || model_pane == self.synced_model_pane) {
             self.focused_pane.clone()
         } else {
             model_pane.clone()
         };
         let pane_changed = focused != self.focused_pane;
-        if pane_changed {
-            self.keys_held = false;
-        }
         // A pane focused some other way, or the block leaving, ends it.
         if (pane_changed && self.focused_block != focused) || self.focused_block.as_ref().is_some_and(|b| !self.mod_block_shown(b)) {
             self.focused_block = None;
@@ -1755,10 +1770,10 @@ impl AppWindow {
             self.focus.focus(window, cx);
             return self.hand_keyboard();
         }
-        let shown = if self.keys_held {
-            None
-        } else if terminal_block(&self.chrome, self.focused_pane.as_deref()).is_some() {
+        let shown = if terminal_block(&self.chrome, self.focused_pane.as_deref()).is_some() {
             self.focused_pane.as_deref().and_then(|p| self.pane_focus(p, cx))
+        } else if self.keys_held {
+            None
         } else if let Some(block) = self.agent_block() {
             self.shown_agent().and_then(|a| self.agent_view(&block, &a)).map(|t| t.focus.clone())
         } else if self.shows_tab() {
@@ -2152,7 +2167,6 @@ impl AppWindow {
     fn documents_updated(&mut self, machines: Option<Value>, results: Vec<(String, crate::mirror_sync::Outcome)>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         use crate::mirror_sync::Outcome;
         let mut changed = false;
-        let viewed = self.model.active_space().map(|s| (s.id.clone(), s.machine.clone()));
         // The listing every 500 ms brings the machines alone: redraw only when
         // one's state moved, or the whole window draws twice a second for nothing.
         let shown = |d: &std::collections::BTreeMap<String, crate::mirror_sync::Slot>| {
@@ -2236,19 +2250,6 @@ impl AppWindow {
             let before = self.model.spaces.len();
             self.model.spaces.retain(|s| s.machine.as_deref().is_none_or(|m| states.contains_key(m)));
             changed |= before != self.model.spaces.len();
-        }
-        if let Some((id, machine)) = viewed
-            && self.model.space(&id).is_none()
-            && self.model.active_space().is_some_and(|s| s.machine != machine)
-            && terminal_block(&self.chrome, self.focused_pane.as_deref()).is_none()
-        {
-            if self.focused_pane.as_deref().and_then(|p| self.pane_focus(p, cx)).is_some_and(|f| f.is_focused(window)) {
-                self.focus.focus(window, cx);
-            }
-            // Counted as synced already, so only a later pane change hands the keyboard over.
-            self.focused_pane = self.model.focused_pane();
-            self.synced_model_pane = self.focused_pane.clone();
-            self.keys_held = true;
         }
         if !listing || changed || shown(&self.documents) != was {
             self.publish(cx);
@@ -3668,7 +3669,17 @@ impl AppWindow {
             && let Err(error) = self.require_document(space.machine.as_deref())
         { return json!({"error":error}); }
         self.reply = None;
+        let before = self.model.focused_pane();
         self.dispatch(name, &args, person, window, cx);
+        // The person going elsewhere (not losing what they had) ends the hold on the keyboard.
+        if person
+            && self.keys_held
+            && before != self.model.focused_pane()
+            && before.is_none_or(|p| self.model.tab_of(&p).is_some())
+        {
+            (self.keys_held, self.focused_pane) = (false, None);
+            self.sync(window, cx);
+        }
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }

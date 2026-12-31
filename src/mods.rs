@@ -455,7 +455,9 @@ fn walk_mod(root: &Path, dots: bool) -> (Vec<String>, bool) {
             let path = e.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if let Some(rel) = path.strip_prefix(root).ok().and_then(|r| r.to_str()) {
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                // A name that is not text still counts: it was added.
+                let rel = rel.to_string_lossy();
                 bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 if out.len() >= MAX_FILES || bytes > MAX_BYTES {
                     out.sort();
