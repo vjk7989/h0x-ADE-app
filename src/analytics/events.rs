@@ -2181,7 +2181,7 @@ mod tests {
             crate::activity::session_started();
             crate::activity::finish();
         }
-        let aside = std::fs::read_dir(usage_dir()).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().contains("damaged")).unwrap();
+        let aside = std::fs::read_dir(usage_dir()).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_string_lossy().contains("damaged")).unwrap();
         assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ cut");
         let told: Vec<_> = crate::mods::take_troubles().into_iter().filter(|(title, _)| title.contains("activity")).collect();
         assert!(told.len() == 1 && told[0].1.contains(&aside.display().to_string()), "{told:?}");
