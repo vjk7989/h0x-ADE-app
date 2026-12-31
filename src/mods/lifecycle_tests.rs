@@ -887,3 +887,81 @@ export default class extends View {
     }
     assert!(!app_dir().join("pavii-memory").exists());
 }
+
+/// A view from `source` with a `fixture` module: `note(text)`, `big()` (an answer larger than a mod may hold) and `ok()`.
+fn noted(cx: &mut TestAppContext, source: &str) -> (Fixture, Rc<RefCell<Vec<String>>>, VisualTestContext) {
+    cx.update(gpui_shell::init);
+    let fixture = Fixture::new(source);
+    let notes = Rc::new(RefCell::new(Vec::new()));
+    let calls = notes.clone();
+    gpui_shell::policy::set_default(Policy::new().with_host_module(
+        HostModule::new("fixture")
+            .function("note", move |a| {
+                calls.borrow_mut().push(a.string(0)?.to_owned());
+                Ok(HostValue::Null)
+            })
+            .async_function("big", |_| Ok(std::future::ready(Ok(HostValue::Str("x".repeat((256 << 20) + 1))))))
+            .async_function("ok", |_| Ok(std::future::ready(Ok(HostValue::Str("fine".into())))))
+    ).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.run_until_parked();
+    (fixture, notes, visual)
+}
+
+#[gpui::test]
+fn a_task_given_an_owner_while_drawing_is_an_error_and_the_view_goes_on(cx: &mut TestAppContext) {
+    let (_fixture, notes, mut visual) = noted(cx, r#"
+import { View, div } from "gpui-kit";
+import { note } from "fixture";
+export default class extends View {
+  init(_, cx) {
+    this.drawn = 0;
+    this.focus = cx.focus_handle();
+    this.focus.focus();
+    cx.spawn(async () => note("init owner"), { owner: this });
+  }
+  render(cx) {
+    this.drawn++;
+    for (const [name, opts] of [["this", { owner: this }], ["other", { owner: {} }], ["null", { owner: null }], ["none", undefined]]) {
+      try {
+        cx.spawn(async () => note(name + " ran " + this.drawn), opts);
+      } catch (e) { note(name + " refused " + (e.message ?? e)); }
+    }
+    return div().id("root").size_full().track_focus(this.focus)
+      .on_key_down((_e, cx) => { cx.spawn(async () => note("key owner"), { owner: this }); cx.notify(); });
+  }
+}"#);
+    let refused = "opts.owner cannot be given while drawing; leave it out";
+    let said = |name: &str| notes.borrow().iter().any(|n| n == name);
+    assert!(said("init owner"), "{:?}", notes.borrow());
+    assert!(said(&format!("this refused {refused}")) && said(&format!("other refused {refused}")), "{:?}", notes.borrow());
+    assert!(said("null ran 1") && said("none ran 1"), "a task without an owner runs: {:?}", notes.borrow());
+    // It draws and takes keys as before, and there an owner is right.
+    notes.borrow_mut().clear();
+    visual.simulate_keystrokes("a");
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.run_until_parked();
+    assert!(said("key owner") && said("none ran 2"), "{:?}", notes.borrow());
+}
+
+#[gpui::test]
+fn an_answer_that_cannot_be_given_to_a_mod_is_an_error_for_whoever_waits(cx: &mut TestAppContext) {
+    let (_fixture, notes, visual) = noted(cx, r#"
+import { View, div } from "gpui-kit";
+import { note, big, ok } from "fixture";
+export default class extends View {
+  init(_, cx) {
+    cx.spawn(async () => {
+      try { await big(); note("came"); } catch (e) { note("refused"); }
+      note(await ok());
+    });
+  }
+  render() { return div().id("root").size_full(); }
+}"#);
+    visual.executor().advance_clock(std::time::Duration::from_secs(1));
+    visual.run_until_parked();
+    assert_eq!(*notes.borrow(), ["refused", "fine"]);
+}

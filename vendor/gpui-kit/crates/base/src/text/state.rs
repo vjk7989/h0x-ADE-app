@@ -1317,10 +1317,13 @@ fn parse_content(
         source.push_str(&options.pending_text);
     }
 
-    let new_document = match format {
+    // HyperOx: a text the reader panics on is shown plainly, not ending the app
+    // at this start and every later one.
+    let new_document = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match format {
         TextViewFormat::Markdown => format::markdown::parse(&source, &mut node_cx),
         TextViewFormat::Html => format::html::parse(&source, &mut node_cx),
-    }?;
+    }))
+    .unwrap_or_else(|_| Ok(format::plain(&source, &node_cx)))?;
 
     if options.append {
         content.document.source =

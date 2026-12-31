@@ -13,7 +13,7 @@ h0x-ade do pane.split '{"direction":"right"}'
 ```
 
 Arguments can be named flags or one JSON object. Required arguments are marked below.
-Actions use the current selection unless you give an explicit target.
+Actions use the current selection unless you give an explicit target; run inside a terminal, `h0x-ade do` takes that terminal's own pane, tab or space instead.
 Some actions close terminals; read their descriptions before running them.
 Mods can add their own actions, which are not listed here.
 
@@ -107,6 +107,7 @@ Split a pane (default: the focused one) "right" or "down" with a new terminal, o
 | `direction` | yes |
 | `pane` | no |
 | `argv` | no |
+| `folder` | no |
 | `mod` | no |
 | `props` | no |
 
@@ -551,6 +552,12 @@ Update h0x-core to its latest release of this generation; terminals keep running
 
 No arguments.
 
+## `app.restart_core`
+
+End an h0x-core that no longer answers; a new one starts and your programs keep running.
+
+No arguments.
+
 ## `app.reset`
 
 The escape hatch: set the shown layout and keys aside, back to the default screen.
@@ -599,9 +606,12 @@ No arguments.
 
 ## `app.quit`
 
-Quit the app.
+Quit the app. With terminals running on this computer it asks what to do with them; terminals "close" or "keep" answers, and remember true keeps that answer. A script is never asked.
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `terminals` | no |
+| `remember` | no |
 
 ## `app.hide`
 

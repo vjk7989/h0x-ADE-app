@@ -58,6 +58,8 @@ pub enum Outcome {
     Read(Document, u64),
     Written(Document, u64),
     Conflict(Document, u64),
+    /// The core answers but can't store the layout; the next round writes again.
+    Unsaved(String),
     Undecodable(String),
     Blocked(String),
     Unavailable(String),
@@ -103,6 +105,7 @@ pub fn round_timeout(core: &Core, work: Work, timeout: Duration) -> (String, Out
                 Ok((d, v)) => Outcome::Conflict(d, v),
                 Err(e) => e,
             },
+            Err(e) if core_link::error_kind(&e) == Some("internal") => Outcome::Unsaved(format!("{e:#}")),
             Err(e) => rpc_error(e),
         },
         None => match read(core, &work.machine, timeout) {
@@ -190,5 +193,30 @@ mod tests {
             assert!(reason.contains("cannot use machine"));
             assert!(reason.contains("run h0x-core machine login"));
         }
+    }
+
+    #[test]
+    fn a_write_the_core_cannot_store_is_unsaved_and_other_failures_keep_their_kind() {
+        let work = |write| Work { machine: "cloud".into(), version: 3, write };
+        let round = |set: serde_json::Value, get: serde_json::Value, write: Option<Document>| {
+            let core = core_link::answering(move |method, params| {
+                assert_eq!(params["on"], "cloud");
+                let reply = if method == "doc.set" { &set } else { &get };
+                Some(if reply["data"].is_object() || reply["message"].is_string() { Err(reply.clone()) } else { Ok(reply.clone()) })
+            });
+            round_timeout(&core, work(write), Duration::from_secs(10)).1
+        };
+        let failed = |kind: &str| json!({"message": "cannot save: No space left on device", "data": {"kind": kind}});
+        let stored = json!({"version": 4, "value": null});
+        let doc = || Some(Document::default());
+        let Outcome::Unsaved(why) = round(failed("internal"), stored.clone(), doc()) else { panic!("the layout is only not saved") };
+        assert!(why.contains("No space left on device"), "{why}");
+        assert!(matches!(round(failed("conflict"), stored.clone(), doc()), Outcome::Conflict(_, 4)));
+        assert!(matches!(round(failed("conflict"), failed("internal"), doc()), Outcome::Unavailable(_)), "the newer layout can't be read");
+        assert!(matches!(round(failed("needs_update"), stored.clone(), doc()), Outcome::Blocked(_)));
+        assert!(matches!(round(failed("unavailable"), stored.clone(), doc()), Outcome::Unavailable(_)));
+        assert!(matches!(round(json!({"message": "no kind"}), stored.clone(), doc()), Outcome::Unavailable(_)));
+        assert!(matches!(round(json!({"version": 4}), stored.clone(), doc()), Outcome::Written(_, 4)));
+        assert!(matches!(round(json!({}), failed("internal"), None), Outcome::Unavailable(_)), "a read is not a save");
     }
 }

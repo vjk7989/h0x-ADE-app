@@ -171,6 +171,37 @@ const PREVIOUS_THEMES: &[(&str, &str)] = &[
   }
 }
 "##),
+    ("win98", r##"{
+  "background": "#ffffff",
+  "foreground": "#c0c0c0",
+  "selection": "#000080",
+  "cursor": "#c0c0c0",
+  "ansi": [
+    "#555555", "#aa0000", "#00aa00", "#aa5500", "#0000bb", "#aa00aa", "#00aaaa", "#aaaaaa",
+    "#555555", "#ff5555", "#55ff55", "#ffff55", "#5555ff", "#ff55ff", "#55ffff", "#ffffff"
+  ],
+  "colors": {
+    "background": "#000000",
+    "foreground": "#000000",
+    "surface": "#c0c0c0",
+    "popover": "#c0c0c0",
+    "raised": "#dfdfdf",
+    "hover": "#dfdfdf",
+    "border": "#808080",
+    "input": "#ffffff",
+    "muted": "#404040",
+    "dim": "#808080",
+    "accent": "#000080",
+    "accent_foreground": "#ffffff",
+    "ring": "#000000",
+    "working": "#808000",
+    "blocked": "#ff0000",
+    "done": "#0000ff",
+    "idle": "#808080",
+    "unknown": "#808080"
+  }
+}
+"##),
 ];
 
 pub fn install_themes() {
@@ -181,14 +212,14 @@ pub fn install_themes() {
 }
 
 fn install_theme(path: &std::path::Path, name: &str, text: &str) {
-    let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
+    let mut previous = PREVIOUS_THEMES.iter().filter(|(n, _)| *n == name);
     // A copy from before `wave` was added is still the shipped one.
     let before_wave: String = text.split_inclusive('\n').filter(|line| !line.starts_with("  \"wave\":")).collect();
     // A checkout or an editor may end lines with CRLF: that alone is no difference.
     let lf = |s: &str| s.replace("\r\n", "\n");
     let outdated = |s: String| {
         let s = lf(&s);
-        s != lf(text) && (previous.is_some_and(|p| s == lf(p)) || s == lf(&before_wave))
+        s != lf(text) && (previous.any(|(_, p)| s == lf(p)) || s == lf(&before_wave))
     };
     if !path.exists() || std::fs::read_to_string(path).ok().is_some_and(outdated) {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
@@ -429,6 +460,9 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
     for (k, v) in overrides {
         t.insert(k.clone(), v.clone());
     }
+    // Unless a theme gives terminals their own, they take the background.
+    let background = t["background"].clone();
+    t.entry("terminal_background".to_owned()).or_insert(background);
     t
 }
 
@@ -485,6 +519,9 @@ pub struct Person {
     /// Open the HyperOx window when the person logs in to the computer. Off unless set.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "bool_or_false")]
     pub start_at_login: bool,
+    /// What closing the app does with this computer's terminals.
+    #[serde(skip_serializing_if = "OnClose::is_ask", deserialize_with = "on_close_or_ask")]
+    pub on_close: OnClose,
     /// The welcome's one-time "How did you find HyperOx?": the choice, or "skip". Set means asked.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "string_or_none")]
     pub found_via: Option<String>,
@@ -514,6 +551,29 @@ pub struct Person {
     /// for the code they had then (ADR-048).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub mods: BTreeMap<String, ModChoice>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnClose {
+    #[default]
+    Ask,
+    Close,
+    Keep,
+}
+
+impl OnClose {
+    fn is_ask(&self) -> bool {
+        *self == Self::Ask
+    }
+}
+
+fn on_close_or_ask<'de, D: serde::Deserializer<'de>>(d: D) -> Result<OnClose, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)?.as_str() {
+        Some("close") => OnClose::Close,
+        Some("keep") => OnClose::Keep,
+        _ => OnClose::Ask,
+    })
 }
 
 /// The person's answer for one mod's code (`mods::trust`).
@@ -707,6 +767,7 @@ impl Default for Person {
             sessions_layout: SessionsLayout::MainLeft,
             sessions_close_when_done: true,
             start_at_login: false,
+            on_close: OnClose::Ask,
             found_via: None,
             consent: None,
             pane_scrollbars: true,
@@ -1005,7 +1066,7 @@ pub fn color_or_literal(v: &str) -> Hsla {
 /// Reads settings.json (writing the defaults if it's missing), or says why it can't be used.
 pub fn load_person() -> Result<Person, String> {
     let p = path();
-    if !p.exists() {
+    if matches!(p.try_exists(), Ok(false)) {
         let _ = crate::persist::write_atomic(&p, serde_json::to_string_pretty(&Person::default()).unwrap() + "\n");
     }
     parse_person(&std::fs::read_to_string(&p).map_err(|e| e.to_string())?)
@@ -1071,25 +1132,60 @@ fn checked(person: Person) -> Result<Person, String> {
     Ok(person)
 }
 
+/// Makes settings.json say what `person` says, as [`write_changes`] does.
 pub fn write_person(person: &Person) -> std::io::Result<()> {
-    let mut text = serde_json::to_string_pretty(person).unwrap_or_default();
-    // A value in the file that can't be used stays there while its setting is still the default.
-    let old = std::fs::read_to_string(path()).unwrap_or_default();
-    if let Ok(serde_json::Value::Object(mut wrong)) = serde_json::from_str(old.trim_start_matches('\u{feff}')) {
-        wrong.retain(|key, value| !usable(key, value));
-        if !wrong.is_empty() {
-            // Read back from the text, so numbers keep the digits they have above.
-            let mut new: serde_json::Value = serde_json::from_str(&text)?;
-            let default: serde_json::Value = serde_json::from_str(&serde_json::to_string(&Person::default())?)?;
-            for (key, value) in wrong {
-                if new.get(&key) == default.get(&key) {
-                    new[key.as_str()] = value;
-                }
+    let from = std::fs::read_to_string(path()).ok().and_then(|text| parse_person(&text).ok()).unwrap_or_default();
+    write_changes(&from, person)
+}
+
+/// Writes what differs between `from` and `to` into settings.json and leaves the rest of the file: changes made to
+/// it meanwhile, values that can't be used, and keys of a newer version. A file that can't be used is not written over.
+pub fn write_changes(from: &Person, to: &Person) -> std::io::Result<()> {
+    let text = match std::fs::read_to_string(path()) {
+        Ok(text) if text.trim_start_matches('\u{feff}').trim().is_empty() => serde_json::to_string_pretty(to)?,
+        Ok(text) => {
+            parse_person(&text).map_err(|e| std::io::Error::other(format!("settings.json has a mistake: {e}")))?;
+            let mut all = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+            carry(&mut all, &keys_of(from), &keys_of(to));
+            serde_json::to_string_pretty(&all)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::to_string_pretty(to)?,
+        Err(e) => return Err(std::io::Error::new(e.kind(), format!("settings.json can't be read: {e}"))),
+    };
+    crate::persist::write_atomic(&path(), text + "\n")
+}
+
+/// `theirs` with what differs between `from` and `to`.
+pub fn with_changes(theirs: &Person, from: &Person, to: &Person) -> Person {
+    let mut all = keys_of(theirs);
+    carry(&mut all, &keys_of(from), &keys_of(to));
+    serde_json::from_value(all.into()).unwrap_or_else(|_| theirs.clone())
+}
+
+type Keys = serde_json::Map<String, serde_json::Value>;
+
+/// Through the text, so numbers keep the digits they have in the file.
+fn keys_of(person: &Person) -> Keys {
+    serde_json::to_string(person).and_then(|text| serde_json::from_str(&text)).unwrap_or_default()
+}
+
+fn carry(all: &mut Keys, from: &Keys, to: &Keys) {
+    use serde_json::Value::Object;
+    for key in from.keys().chain(to.keys()) {
+        let (old, new) = (from.get(key), to.get(key));
+        if old == new {
+            continue;
+        }
+        match (new, all.get_mut(key), old) {
+            (None, ..) => {
+                all.remove(key);
             }
-            text = serde_json::to_string_pretty(&new)?;
+            (Some(Object(new)), Some(Object(here)), Some(Object(old))) => carry(here, old, new),
+            (Some(new), ..) => {
+                all.insert(key.clone(), new.clone());
+            }
         }
     }
-    crate::persist::write_atomic(&path(), text + "\n")
 }
 
 /// Installs new settings; returns whether anything changed.
@@ -1268,6 +1364,24 @@ mod tests {
         assert!(serde_json::from_str::<Person>(r#"{"notifications":{"desktop":"yes"}}"#).is_err());
         let saved = serde_json::to_string(&off).unwrap();
         assert!(!serde_json::from_str::<Person>(&saved).unwrap().notifications.desktop);
+    }
+
+    #[test]
+    fn an_unknown_or_damaged_closing_choice_means_ask_and_harms_no_other_setting() {
+        use super::*;
+        for (saved, want) in [
+            (r#""close""#, OnClose::Close), (r#""keep""#, OnClose::Keep), (r#""ask""#, OnClose::Ask),
+            (r#""Close""#, OnClose::Ask), (r#""""#, OnClose::Ask), (r#""sometimes""#, OnClose::Ask),
+            ("null", OnClose::Ask), ("true", OnClose::Ask), ("7", OnClose::Ask), (r#"["close"]"#, OnClose::Ask), (r#"{"close":true}"#, OnClose::Ask),
+        ] {
+            let person: Person = serde_json::from_str(&format!(r#"{{"zoom":1.5,"on_close":{saved},"start_at_login":true}}"#)).unwrap_or_else(|e| panic!("{saved}: {e}"));
+            assert_eq!(person.on_close, want, "{saved}");
+            assert!(person.start_at_login && person.zoom == 1.5, "{saved}");
+            // Asking is the default and is not written.
+            let written = serde_json::to_value(&person).unwrap();
+            assert_eq!(written.get("on_close").and_then(|v| v.as_str()), match want { OnClose::Ask => None, OnClose::Close => Some("close"), OnClose::Keep => Some("keep") }, "{saved}");
+        }
+        assert_eq!(serde_json::from_str::<Person>("{}").unwrap().on_close, OnClose::Ask);
     }
 
     #[test]
@@ -2718,7 +2832,7 @@ mod tests {
                 waved += 1;
                 assert_eq!(install(before.as_bytes()), current.as_bytes(), "{}", case("from before the wave"));
             }
-            if let Some((_, old)) = PREVIOUS_THEMES.iter().find(|(n, _)| n == name) {
+            for (_, old) in PREVIOUS_THEMES.iter().filter(|(n, _)| n == name) {
                 previous += 1;
                 assert_eq!(install(ending(old).as_bytes()), current.as_bytes(), "{}", case("a previous one"));
             }
@@ -2756,5 +2870,158 @@ mod tests {
         assert!(waved >= 4 && waved % 4 == 0, "some theme has a wave: {waved}");
         assert_eq!(previous, 4 * PREVIOUS_THEMES.len());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_change_writes_only_its_own_keys_and_keeps_everything_else_in_the_file() {
+        if !in_own_theme_home("a_change_writes_only_its_own_keys_and_keeps_everything_else_in_the_file") {
+            return;
+        }
+        let saved = || std::fs::read_to_string(path()).unwrap();
+        std::fs::write(path(), r#"{"zoom":1.1,"sounds":{"enabled":true},"mods":{"a":{"hash":"1","allow":true}}}"#).unwrap();
+        let from = load_person().unwrap();
+        // Meanwhile someone edits the file: other settings, one that can't be used, and keys of a newer version.
+        let edited = r#"{"zoom":1.1,"font_size":17.5,"scrollback_lines":"many","sounds":{"enabled":true,"done":"C:\\sounds\\ü ding.wav","volume":0.30},"voice":{"enabled":false,"shortcut":7,"later":[1,1.0]},"mods":{"a":{"hash":"1","allow":true},"b":{"hash":"2","allow":false,"by":"hand"}},"future":{"big":18446744073709551615,"whole":1.0,"deep":{"x":null}}}"#;
+        std::fs::write(path(), format!("\u{feff}{edited}")).unwrap();
+        let mut to = from.clone();
+        to.sounds.enabled = false;
+        to.voice.enabled = true;
+        to.theme = Some(serde_json::from_str(r#""sodium""#).unwrap());
+        to.mods.insert("c".into(), ModChoice { hash: "3".into(), allow: true });
+        write_changes(&from, &to).unwrap();
+        let mut want: serde_json::Value = serde_json::from_str(edited).unwrap();
+        want["sounds"]["enabled"] = false.into();
+        want["voice"]["enabled"] = true.into();
+        want["theme"] = "sodium".into();
+        want["mods"]["c"] = serde_json::json!({"hash": "3", "allow": true});
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), want);
+        for number in ["17.5", "18446744073709551615", "\"whole\": 1.0"] {
+            assert!(saved().contains(number), "{number}: {}", saved());
+        }
+        assert!(saved().contains("\"zoom\": 1.1") && !saved().contains("1.10"), "{}", saved());
+        // Back to what the file never says: the key goes, the hand-made ones stay.
+        write_changes(&to, &from).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), serde_json::from_str::<serde_json::Value>(edited).unwrap());
+        // Nothing changed here: nothing changes there.
+        write_changes(&to, &to).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), serde_json::from_str::<serde_json::Value>(edited).unwrap());
+        // The one that can't be used gives way only to its own change.
+        let mut lines = from.clone();
+        lines.scrollback_lines = SCROLLBACK_MAX;
+        write_changes(&from, &lines).unwrap();
+        assert_eq!(load_person().unwrap().scrollback_lines, SCROLLBACK_MAX);
+    }
+
+    #[test]
+    fn a_settings_file_with_a_mistake_or_that_cannot_be_read_is_never_written_over() {
+        if !in_own_theme_home("a_settings_file_with_a_mistake_or_that_cannot_be_read_is_never_written_over") {
+            return;
+        }
+        let (from, to) = (Person::default(), Person { zoom: 1.5, ..Default::default() });
+        for bad in [&b"{\"zoom\":1.2,"[..], b"{\"zoom\":1.2} x", b"{\"zoom\":1.2,\"zoom\":1.3}", b"[]", b"null", b"7", b"{\"font\":\"\xff\"}", &[0; 40]] {
+            std::fs::write(path(), bad).unwrap();
+            let why = write_changes(&from, &to).unwrap_err().to_string();
+            assert!(why.contains("settings.json"), "{why}");
+            assert!(write_person(&to).is_err());
+            assert_eq!(std::fs::read(path()).unwrap(), bad);
+        }
+        std::fs::write(path(), r#"{"zoom":1.2}"#).unwrap();
+        {
+            let _held = crate::persist::Held::unreadable(&path());
+            assert!(load_person().is_err());
+            assert!(write_changes(&from, &to).is_err() && write_person(&to).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), r#"{"zoom":1.2}"#);
+        std::fs::remove_file(path()).unwrap();
+        std::fs::create_dir_all(path().join("inside")).unwrap();
+        assert!(load_person().is_err() && write_changes(&from, &to).is_err());
+        assert!(path().join("inside").is_dir());
+    }
+
+    #[test]
+    fn a_blank_or_missing_settings_file_gets_all_the_settings() {
+        if !in_own_theme_home("a_blank_or_missing_settings_file_gets_all_the_settings") {
+            return;
+        }
+        // What was last known is not in the file any more, so all of it is written, not only the change.
+        let from = Person { zoom: 1.25, font_size: Some(15.0), ..Default::default() };
+        let to = Person { font: Some("Mono".into()), ..from.clone() };
+        for blank in ["", " \r\n\t\r\n"] {
+            std::fs::write(path(), blank).unwrap();
+            write_changes(&from, &to).unwrap();
+            assert_eq!(load_person().unwrap(), to, "{blank:?}");
+        }
+        std::fs::remove_file(path()).unwrap();
+        write_changes(&from, &to).unwrap();
+        assert_eq!(load_person().unwrap(), to);
+    }
+
+    #[test]
+    fn a_change_by_hand_and_one_in_the_app_both_count_and_the_app_s_wins_on_the_same_key() {
+        let person = |text: &str| parse_person(text).unwrap();
+        let from = person(r#"{"zoom":1.0,"font_size":14,"sounds":{"enabled":true,"done":"a.wav"}}"#);
+        let theirs = person(r#"{"zoom":1.4,"font_size":18,"sounds":{"enabled":true,"done":"b.wav"},"theme":"sodium"}"#);
+        let to = person(r#"{"zoom":1.2,"font_size":14,"sounds":{"enabled":false,"done":"a.wav"}}"#);
+        let both = person(r#"{"zoom":1.2,"font_size":18,"sounds":{"enabled":false,"done":"b.wav"},"theme":"sodium"}"#);
+        assert_eq!(with_changes(&theirs, &from, &to), both);
+        assert_eq!(with_changes(&theirs, &from, &from), theirs, "no change in the app");
+        assert_eq!(with_changes(&from, &from, &to), to, "no change by hand");
+        // Taken away here, changed there on another key.
+        let without = Person { font_size: None, ..from.clone() };
+        assert_eq!(with_changes(&theirs, &from, &without), Person { font_size: None, ..theirs.clone() });
+    }
+
+    #[test]
+    fn an_edited_copy_of_each_earlier_theme_text_stays() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-theme-edited-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(PREVIOUS_THEMES.iter().filter(|(n, _)| *n == "win98").count(), 2);
+        for (name, previous) in PREVIOUS_THEMES {
+            let current = THEMES.iter().find(|(n, _)| n == name).unwrap().1;
+            let path = root.join(format!("{name}.json"));
+            let colour = previous.find("\"#").unwrap() + 2;
+            for edited in [
+                format!("{}123456{}", &previous[..colour], &previous[colour + 6..]),
+                previous.replacen("\"background\"", "\"background\" ", 1),
+                format!("{previous}\n"),
+                previous[..previous.len() - 3].to_owned(),
+            ] {
+                assert_ne!(&edited, previous);
+                std::fs::write(&path, &edited).unwrap();
+                install_theme(&path, name, current);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "{name}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_terminal_background_is_the_themes_own_or_the_panels() {
+        let file = |colour: serde_json::Value| {
+            let mut file: serde_json::Value = serde_json::from_str(THEMES.iter().find(|(n, _)| *n == "win98").unwrap().1).unwrap();
+            match colour {
+                serde_json::Value::Null => file["colors"].as_object_mut().unwrap().remove("terminal_background"),
+                colour => file["colors"].as_object_mut().unwrap().insert("terminal_background".into(), colour),
+            };
+            parse_theme_file("win98", &file.to_string()).map(|(p, o)| resolve(&p, &o))
+        };
+        let own = file("#102030".into()).unwrap();
+        assert_eq!((own["terminal_background"].as_str(), own["background"].as_str()), ("#102030", "#ffffff"), "the panels keep theirs");
+        let none = file(serde_json::Value::Null).unwrap();
+        assert_eq!(none["terminal_background"], none["background"]);
+        for bad in ["", "black", "#fff", "#12345g", "#1234567"] {
+            let error = file(bad.into()).unwrap_err();
+            assert!(error.contains("colors.terminal_background"), "{bad:?}: {error}");
+        }
+        assert!(file(5.into()).is_err());
+        for (name, theme) in PRESETS.iter().map(|n| (*n, resolve(preset(n).unwrap(), &BTreeMap::new()))) {
+            assert_eq!(theme["terminal_background"], theme["background"], "{name}");
+        }
+        // What the terminals are painted with, and that their text can be read on it.
+        let (_, win98) = shipped("win98");
+        assert_eq!(win98["terminal_background"], "#000000");
+        assert!(contrast_ratio(hex_rgb(&win98["terminal_foreground"]), 0) >= 7.0);
+        assert!(contrast_ratio(hex_rgb(&win98["foreground"]), hex_rgb(&win98["background"])) >= 7.0);
     }
 }

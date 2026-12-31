@@ -144,6 +144,11 @@ fn untrusted(url: &str) -> String {
 /// most 5 redirects and prints the URL it landed on after the body (stdout).
 pub(crate) const CURL_LANDED: [&str; 4] = ["--max-redirs", "5", "--write-out", r"\n%{url_effective}"];
 
+/// Gives up when nothing arrives for a minute; a slow download that moves goes on.
+const CURL_MOVES: [&str; 6] = ["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60"];
+/// The longest a release download may take, in seconds.
+const DOWNLOAD_LIMIT: &str = "3600";
+
 /// Splits curl's stdout (run with `CURL_LANDED`) at its last newline into the
 /// body and the final URL; a final URL that is not trusted is refused.
 pub(crate) fn landed(stdout: &[u8]) -> Result<&[u8], String> {
@@ -167,7 +172,7 @@ pub(crate) fn download(url: &str, file: &Path, max_time: &str) -> Result<Vec<u8>
     let mut curl = crate::spawn::command(system("curl"));
     // The file is named relative to its folder: a Windows curl may read its arguments in
     // the ANSI code page, which cannot spell every user name.
-    curl.current_dir(dir).args(["-fsSL", "--max-time", max_time]).args(curl_flags(url)).args(CURL_LANDED).arg("-o").arg(name).arg(url);
+    curl.current_dir(dir).args(["-fsSL", "--max-time", max_time]).args(CURL_MOVES).args(curl_flags(url)).args(CURL_LANDED).arg("-o").arg(name).arg(url);
     let out = curl.stdin(Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -411,11 +416,11 @@ fn set_app_error(result: &Result<Option<String>, String>) {
     set_app_error_kind("download", result);
 }
 
-/// For window tests: an app update waiting for a restart (`ready`) and the core's last update error.
+/// For window tests: an app update waiting for a restart (`ready`) and what is known of the core.
 #[cfg(test)]
-pub(crate) fn set_for_test(ready: Option<String>, core_error: Option<String>) {
+pub(crate) fn set_for_test(ready: Option<String>, core: CoreInfo) {
     *READY.lock().unwrap() = ready;
-    CORE.lock().unwrap().error = core_error;
+    *CORE.lock().unwrap() = core;
 }
 
 /// The core the app runs, from its `server.status`, and a newer release waiting.
@@ -442,6 +447,11 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 /// "Check for updates automatically" (settings.json `check_updates`): when off,
 /// only "Check now" looks.
 static AUTO: AtomicBool = AtomicBool::new(true);
+
+/// Whether updates are looked for, and the core's put in, without being asked.
+pub fn automatic() -> bool {
+    AUTO.load(Ordering::Relaxed)
+}
 
 /// On a first run the schedule waits until the welcome screen is dismissed, so
 /// no check goes out before the person has seen the update setting. "Check now"
@@ -492,6 +502,7 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
         && !newer(ready, have)
     {
         c.ready = None;
+        c.error = None;
     }
     c.version = version;
     c.managed = managed;
@@ -659,7 +670,13 @@ fn check_core() -> Result<(), String> {
     let Some(have) = have else { return Ok(()) };
     let latest = latest_core()?;
     let same = latest.generation == Some(crate::core_link::GENERATION);
-    CORE.lock().unwrap().ready = (same && newer(&latest.version, &have)).then_some(latest.version);
+    let ready = (same && newer(&latest.version, &have)).then_some(latest.version);
+    let mut c = CORE.lock().unwrap();
+    // A failure belongs to the version it was for: another one is tried.
+    if c.ready != ready {
+        c.ready = ready;
+        c.error = None;
+    }
     Ok(())
 }
 
@@ -804,9 +821,11 @@ mod runtime {
     }
 
     /// Where a runtime may be, best first: `runtime/h0x` beside each given install folder (the
-    /// app's, the core's), then every absolute PATH entry holding `h0x`. Files only.
+    /// app's, the core's) unless another account made it, then every absolute PATH entry holding
+    /// `h0x`. Files only.
     pub fn candidates(path: &OsStr, installs: &[&Path]) -> Vec<PathBuf> {
-        let beside = installs.iter().filter(|dir| dir.is_absolute()).filter_map(|dir| Some(dir.parent()?.join("runtime")));
+        let beside = installs.iter().filter(|dir| dir.is_absolute()).filter_map(|dir| Some(dir.parent()?.join("runtime")))
+            .filter(|dir| super::ours(dir) && super::ours(&dir.join(program())));
         let on_path = std::env::split_paths(path).filter(|dir| dir.is_absolute());
         let mut found: Vec<PathBuf> = Vec::new();
         for bin in beside.chain(on_path).map(|dir| dir.join(program())).filter(|bin| bin.is_file()) {
@@ -952,7 +971,7 @@ fn asset_file(work: &Path) -> PathBuf {
 /// Downloads the runtime release `asset` (checked: checksum and release signature) into `work`
 /// and returns the `h0x` executable in it (on Windows `COMPANIONS` are beside it).
 fn unpack_runtime(asset: &runtime::Asset, work: &Path) -> Result<PathBuf, String> {
-    let bytes = download(&asset.url, &asset_file(work), "600")?;
+    let bytes = download(&asset.url, &asset_file(work), DOWNLOAD_LIMIT)?;
     if sha256(&bytes) != asset.sha.to_ascii_lowercase() {
         return Err("the download is damaged (checksum mismatch)".into());
     }
@@ -1277,6 +1296,10 @@ fn download_update(root: &Path, releases: &str, manifest: &serde_json::Value) ->
     let work = beside(root, ".download");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    // One that was there and could not be removed.
+    if !ours(&work) {
+        return Err(format!("{}: another account made this folder", work.display()));
+    }
     let result = ensure_space(&work, version).and_then(|()| unpack(url, sha, &work)).and_then(|unpacked| {
         if version_of(&unpacked).as_deref() != Some(version) {
             return Err(format!("the download doesn't run as {version}"));
@@ -1363,7 +1386,7 @@ fn ensure_space_with(free: Option<u64>, work: &Path, version: &str) -> Result<()
 /// Downloads, checks and unpacks a release into `work`; returns the app inside.
 fn unpack(url: &str, sha: &str, work: &Path) -> Result<PathBuf, String> {
     let tarball = work.join("app.tar.gz");
-    let bytes = download(url, &tarball, "600")?;
+    let bytes = download(url, &tarball, DOWNLOAD_LIMIT)?;
     if sha256(&bytes) != sha.to_ascii_lowercase() {
         return Err("the download is damaged (checksum mismatch)".into());
     }
@@ -1544,11 +1567,55 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether this account or an administrator made `path`. An update is not run, nor a runtime
+/// beside the install, that another account could have put there.
+#[cfg(unix)]
+fn ours(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() })
+}
+
+#[cfg(windows)]
+fn ours(path: &Path) -> bool {
+    use windows_sys::Win32::Security::{IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    let Some(mut sid) = owner(path) else { return false };
+    let admin = |kind| !sid.is_empty() && unsafe { IsWellKnownSid(sid.as_mut_ptr().cast(), kind) } != 0;
+    // This account is whoever owns the running program or the app home. That also holds on a
+    // volume that stores no owners (all empty).
+    [WinBuiltinAdministratorsSid, WinLocalSystemSid].into_iter().any(admin)
+        || std::env::current_exe().ok().into_iter().chain([crate::mods::app_dir()]).any(|mine| owner(&mine).as_ref() == Some(&sid))
+}
+
+/// The owner's SID; empty where the volume stores none.
+#[cfg(windows)]
+fn owner(path: &Path) -> Option<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{GetFileSecurityW, GetLengthSid, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Aligned, and room for a descriptor that holds only the largest SID.
+    let mut descriptor = [0u64; 32];
+    let (mut needed, mut sid, mut defaulted) = (0, std::ptr::null_mut(), 0);
+    // SAFETY: `wide` is NUL-terminated, the size is that of `descriptor`, and `sid` points into it.
+    unsafe {
+        let pointer = descriptor.as_mut_ptr().cast();
+        if GetFileSecurityW(wide.as_ptr(), OWNER_SECURITY_INFORMATION, pointer, size_of_val(&descriptor) as u32, &mut needed) == 0 || GetSecurityDescriptorOwner(pointer, &mut sid, &mut defaulted) == 0 {
+            return None;
+        }
+        Some(if sid.is_null() { Vec::new() } else { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize).to_vec() })
+    }
+}
+
 /// A receipt is published only after the archive and its executable were verified.
 /// Legacy stages without one are left for the normal checker to download again.
 fn staged_version(root: &Path) -> Option<String> {
     let staged = beside(root, ".new");
     let receipt = beside(root, ".new.json");
+    // Another account's stage is left as it is, and never run.
+    if [&staged, &receipt, &exe_in(&staged)].into_iter().any(|path| path.symlink_metadata().is_ok() && !ours(path)) {
+        tracing::warn!("update: another account made the staged update; not using it");
+        return None;
+    }
     let version = std::fs::read(&receipt).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|value| value["version"].as_str().map(str::to_owned));
     let version = version?;
@@ -1786,6 +1853,11 @@ pub fn core_brought_up_to_date() {
 /// it never started OK (the setup screen, a quick quit). `swap` clears the marker.
 pub fn clean_exit() {
     State::change(|state| state.launching = None);
+    mark_quit();
+}
+
+/// Tells the relaunch helper that this version ended on purpose.
+pub fn mark_quit() {
     if root().is_some() {
         let _ = std::fs::write(quit_marker(env!("CARGO_PKG_VERSION")), "");
     }
@@ -2192,7 +2264,7 @@ fn started_marker(version: &str) -> PathBuf {
     crate::mods::app_dir().join(format!("started-{version}"))
 }
 
-/// Written by `clean_exit`: this version was quit on purpose, started OK or not.
+/// Written by `mark_quit`: this version was quit on purpose, started OK or not.
 fn quit_marker(version: &str) -> PathBuf {
     crate::mods::app_dir().join(format!("quit-{version}"))
 }
@@ -2419,6 +2491,9 @@ pub fn after_update(connected: std::sync::Arc<crate::core_link::Core>) {
                 tracing::warn!("h0x-core update: {e}");
                 if !unheard {
                     report_failure("core_update_failed", "after_update", &e);
+                }
+                if newer(target, have.trim_start_matches("h0x-core ")) {
+                    core.ready = Some(target.to_owned());
                 }
                 core.error = Some(e);
             }
@@ -3405,6 +3480,19 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         std::fs::remove_dir_all(work).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn only_what_this_account_or_an_administrator_made_is_ours() {
+        let work = std::env::temp_dir().join(format!("h0x-update-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("new.json"), "{}").unwrap();
+        assert!(ours(&work) && ours(&work.join("new.json")));
+        // Windows' own folders belong to TrustedInstaller: neither this account nor the administrators.
+        assert!(!ours(&PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")));
+        assert!(!ours(&work.join("missing")));
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
     #[test]
     fn failed_swap_keeps_the_download_and_reports_the_os_error() {
         let work = std::env::temp_dir().join(format!("h0x-update-blocked-{}", std::process::id()));
@@ -3693,6 +3781,15 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             let start = &helper[..helper.find(".spawn()").unwrap()];
             assert_eq!(start.matches("command.env(RELAUNCHED, \"1\");").count(), 1, "{start}");
         }
+    }
+
+    /// Only the marker: `State.launching` belongs to the window that stays.
+    #[test]
+    fn a_relaunched_start_that_only_raises_marks_the_quit_and_leaves_the_state() {
+        let raised = include_str!("main.rs").split("let raised = || {").nth(1).unwrap().split("if from_shell").next().unwrap();
+        assert!(raised.contains("if relaunched {") && raised.contains("update::mark_quit();"), "{raised}");
+        let mark = include_str!("update.rs").split("pub fn mark_quit() {").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(mark.contains("quit_marker(") && !mark.contains("State"), "{mark}");
     }
 
     /// The plain helper (no previous version to watch for): the app it opens gets the mark.
@@ -7458,5 +7555,98 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
             assert_eq!(runtime::version(&bin).as_deref(), Some("0.9.16"));
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// This test program again, from a folder that looks installed (`root` is None in cargo's own).
+    #[test]
+    fn marking_a_quit_writes_only_this_versions_marker_and_keeps_launching() {
+        const CHILD: &str = "H0X_TEST_MARK_QUIT";
+        if std::env::var_os(CHILD).is_none() {
+            let parent = std::env::temp_dir().join(format!("h0x-ade-mark-quit-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&parent);
+            let home = parent.join("home");
+            let bin = if cfg!(target_os = "macos") { parent.join("T.app/Contents/MacOS") } else { parent.join("installed") };
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("h0x-ade.svg"), "").unwrap();
+            let own = std::env::current_exe().unwrap();
+            let exe = bin.join(own.file_name().unwrap());
+            if std::fs::hard_link(&own, &exe).is_err() {
+                std::fs::copy(&own, &exe).unwrap();
+            }
+            let out = Command::new(&exe)
+                .args(["--exact", "update::tests::marking_a_quit_writes_only_this_versions_marker_and_keeps_launching", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("H0X_ADE_HOME", &home)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&parent);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let version = env!("CARGO_PKG_VERSION");
+        State::change(|state| state.launching = Some(version.into()));
+        mark_quit();
+        assert!(quit_marker(version).is_file());
+        assert!(!started_marker(version).exists());
+        assert_eq!(State::load().launching.as_deref(), Some(version), "the window that stays is still starting");
+        std::fs::remove_file(quit_marker(version)).unwrap();
+        clean_exit();
+        assert!(quit_marker(version).is_file());
+        assert_eq!(State::load().launching, None);
+    }
+
+    #[test]
+    fn a_failed_core_update_stays_on_show_until_another_version_is_out_or_running() {
+        use std::io::{Read, Write};
+        if !in_own_home("a_failed_core_update_stays_on_show_until_another_version_is_out_or_running") {
+            return;
+        }
+        let offered = std::sync::Arc::new(Mutex::new("0.1.20"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn({
+            let offered = offered.clone();
+            move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let (mut request, mut byte) = (Vec::new(), [0]);
+                    while !request.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                        request.push(byte[0]);
+                    }
+                    let body = format!(r#"{{"version":"{}","generation":1}}"#, offered.lock().unwrap());
+                    let status = if request.starts_with(b"GET /latest/download/latest.json ") { "200 OK" } else { "404 Not Found" };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            }
+        });
+        // SAFETY: this child process runs only this test, and the server's thread reads no environment.
+        unsafe { std::env::set_var("H0X_CORE_RELEASES_URL", &url) };
+        crate::core_bin::use_core(PathBuf::from("/nonexistent/h0x-core"));
+        let fail = || CORE.lock().unwrap().error = Some("no space left".into());
+        let shown = || (core().ready.clone(), core().error.clone());
+        let failed = Some("no space left".to_owned());
+
+        set_core(Some("0.1.18".into()), None);
+        check_core().unwrap();
+        assert_eq!(shown(), (Some("0.1.20".into()), None));
+        fail();
+        check_core().unwrap();
+        assert_eq!(shown(), (Some("0.1.20".into()), failed.clone()), "the same version failed");
+        *offered.lock().unwrap() = "0.1.21";
+        check_core().unwrap();
+        assert_eq!(shown(), (Some("0.1.21".into()), None), "another version may work");
+        fail();
+        // A core that came nearer is still behind; one that reached it is done.
+        set_core(Some("0.1.20".into()), None);
+        assert_eq!(shown(), (Some("0.1.21".into()), failed));
+        set_core(Some("0.1.21".into()), None);
+        assert_eq!(shown(), (None, None));
+        check_core().unwrap();
+        assert_eq!(shown(), (None, None), "nothing newer");
+        set_core(None, None);
+        check_core().unwrap();
+        assert_eq!(shown(), (None, None), "no core, no check");
     }
 }

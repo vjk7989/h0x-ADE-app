@@ -44,7 +44,7 @@ async function ask(on, verb, rest) {
 
 const first = (node) => (node.children ? first(node.children[0]) : node);
 export const leaves = (node) => (node.children ? node.children.flatMap(leaves) : [node]);
-const used = (agent, id) => `${agent}\n${id}`;
+const used = (on, agent, id) => `${on ?? ""}\n${agent}\n${id}`;
 
 // A tab's pane tree as a layout keeps it: a pane `leaf(terminal)` describes, or
 // { split: "right" | "down", children }. Mod panes are left out.
@@ -145,7 +145,8 @@ export function capture() {
     const r = ts.find((x) => x.address === address);
     const agent = r?.labels?.["h0x.agent"];
     const argv = Array.isArray(r?.argv) ? r.argv : [];
-    if (agent) return { agent, session: null, argv, cwd, terminal: address };
+    const own = r?.labels?.["h0x.session"];
+    if (agent) return { agent, session: own?.startsWith(`${agent}:`) ? own.slice(agent.length + 1) : null, argv, cwd, terminal: address };
     // `program.shell` is false for a program started by itself (vim, a server): it starts again from its argv.
     return r?.program && !r.program.shell ? { cwd, argv, terminal: address, shell: false } : { cwd, argv, terminal: address };
   };
@@ -164,32 +165,36 @@ export function capture() {
   return out.length ? { active, spaces: out } : null;
 }
 
-// Gives each agent pane the newest session of its agent in its folder (`base`
-// when it has none) that no earlier pane took, else null. Known limit: two
-// panes of one agent in one folder may get each other's sessions.
+// Gives each agent pane without a session of its own the newest one of its agent in its folder (`folder` when it has
+// none) that no terminal has, else null. Answers how many could not be looked up.
 async function assign(on, folder, items) {
   const lists = new Map();
-  const taken = new Set();
+  const taken = new Set([...terminals().map(conversation).filter(Boolean), ...items.filter((x) => x.session).map((x) => used(on, x.agent, x.session))]);
+  let missed = 0;
   for (const item of items) {
+    if (item.session) continue;
     const where = item.cwd || folder;
     if (!lists.has(where)) {
       const r = await ask(on, "list", where ? [where] : []);
-      lists.set(where, Array.isArray(r.sessions) ? r.sessions : []);
+      lists.set(where, Array.isArray(r.sessions) ? r.sessions : null);
     }
-    const x = lists.get(where).find((x) => x.agent === item.agent && !taken.has(used(x.agent, x.id)));
-    if (x) taken.add(used(x.agent, x.id));
+    if (!lists.get(where)) missed += 1;
+    const x = lists.get(where)?.find((x) => x.agent === item.agent && !taken.has(used(on, x.agent, x.id)));
+    if (x) taken.add(used(on, x.agent, x.id));
     item.session = x?.id ?? null;
   }
+  return missed;
 }
 
 // What an agent pane starts: its session's resume argv, once per session id;
-// else (no session, gone, an older core) `fresh`.
-async function launch(on, item, fresh, started) {
-  if (item.session && !started.has(used(item.agent, item.session))) {
-    started.add(used(item.agent, item.session));
+// else (no session, gone, an older core) `fresh`. `lost` gets the agent of a session that did not come back.
+async function launch(on, item, fresh, started, lost) {
+  if (item.session && !started.has(used(on, item.agent, item.session))) {
+    started.add(used(on, item.agent, item.session));
     const r = await ask(on, "resume", [item.agent, item.session]);
     if (!r.error && Array.isArray(r.argv) && r.argv.length) return r.argv;
   }
+  if (item.session) lost.push(item.agent);
   return fresh?.length ? fresh : undefined;
 }
 
@@ -199,9 +204,35 @@ async function launch(on, item, fresh, started) {
 // (the app wraps it anew); anything that is not exactly one of these forms is returned as it is.
 const PS_QUOTES = ["'", "‘", "’", "‚", "‛"];
 const PS_START = "& { $PSNativeCommandArgumentPassing = 'Legacy'; $p = ";
-const PS_END = "); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\\r?\\n', ' ' }; & $p @a }";
+const PS_END = "); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\\r\\n?|\\n', ' '; if ($w[0] -ne '\"') { $w = '\"' + ($w -replace '\\\\+$', '$0$0') + '\"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }";
 const SHELLS = ["zsh", "bash", "fish", "sh", "dash", "nu", "pwsh", "powershell", "cmd", "elvish", "xonsh", "tcsh", "csh", "ksh", "ion"];
 const stem = (p) => p.split(/[\\/]/).pop().replace(/\.exe$/i, "").toLowerCase();
+
+// Options that start a plain shell; any other word may carry a command.
+const PLAIN = ["-l", "-i", "-il", "-li", "--login", "--interactive", "-nologo", "-noprofile"];
+
+// Whether we know only a shell waits in a terminal, so closing it stops nothing. `foreground` null: the core could not
+// read it. No `foreground` key: an older core, which only says what the terminal started with.
+function atShell(r) {
+  const fg = r?.foreground;
+  if (fg === null) return false;
+  const [first, ...rest] = fg ? fg.argv ?? [] : inside(r?.argv ?? []);
+  if (!SHELLS.includes(stem(first ?? "").replace(/^-/, ""))) return false;
+  // PowerShell as the app starts it is back at its prompt after its command.
+  return rest.every((w) => PLAIN.includes(w.toLowerCase())) || (Boolean(fg) && rest.some((w) => /^-noexit$/i.test(w)));
+}
+
+// The computer a terminal is on: the same session id on another one is another conversation.
+const computer = (address) => (address.includes("/") ? address.split("/")[0] : "");
+// The conversation a terminal has (its label h0x.session, `<agent>:<id>`), else null.
+const conversation = (r) => {
+  const label = (r?.asleep || r?.state === "live") && r.labels?.["h0x.session"];
+  return label ? `${computer(r.address)}\n${label.replace(":", "\n")}` : null;
+};
+// Whether its conversation is taken: an agent runs there, or sleeps and comes back with it.
+const holds = (r) => Boolean(conversation(r)) && (r.asleep || !atShell(r));
+// The conversations that are open now: no second agent may write to one.
+const held = () => terminals().filter(holds).map(conversation);
 
 // The quoted word `s` starts with, and what follows it: [word, rest] or null.
 function psWord(s) {
@@ -259,14 +290,15 @@ function psLine(cmd) {
   return `${PS_START}${psQuote(cmd[0])}; $a = @(${cmd.slice(1).map((a) => psQuote(windowsArg(a))).join(", ")}${PS_END}`;
 }
 
-// The words of a `powershell_line`, or null.
+// The words of a `powershell_line`, or null. Only the two ends are matched: an earlier version's line differs between.
 function psWords(line) {
-  if (!line.startsWith(PS_START) || !line.endsWith(PS_END)) return null;
-  const first = psWord(line.slice(PS_START.length, line.length - PS_END.length));
+  const tail = "; & $p @a }";
+  if (!line.startsWith(PS_START) || !line.endsWith(tail)) return null;
+  const first = psWord(line.slice(PS_START.length, line.length - tail.length));
   if (!first || !first[1].startsWith("; $a = @(")) return null;
   const words = [first[0]];
   let rest = first[1].slice("; $a = @(".length);
-  while (rest) {
+  while (!rest.startsWith(")")) {
     if (words.length > 1) {
       if (!rest.startsWith(", ")) return null;
       rest = rest.slice(2);
@@ -286,13 +318,15 @@ function command(argv) {
   return argv;
 }
 
-// A snapshot with each agent pane's session found (asks the core: never call while drawing).
+// A snapshot with each agent pane's session found (asks the core: never call while drawing). `missed`: how many
+// agents' sessions could not be looked up.
 async function snapshot() {
   const snap = capture();
   if (!snap) return null;
+  snap.missed = 0;
   for (const sp of snap.spaces) {
     const on = sp.machine;
-    await assign(on, sp.folder || (on ? "" : home()), sp.tabs.flatMap((x) => leaves(x.root)).filter((x) => x.agent));
+    snap.missed += await assign(on, sp.folder || (on ? "" : home()), sp.tabs.flatMap((x) => leaves(x.root)).filter((x) => x.agent));
   }
   return snap;
 }
@@ -305,7 +339,8 @@ const newId = (items) => {
 };
 
 /** Saves the whole window as a new workspace named `name` (empty: the shown space's name). Answers the item, "full"
- * (MAX are saved: nothing is written, never one dropped) or "empty" (nothing to save). */
+ * (MAX are saved: nothing is written, never one dropped) or "empty" (nothing to save). `missed` on the item: agents
+ * saved without their session because it could not be looked up. */
 export async function saveNew(name) {
   if (read().length >= MAX) return "full";
   const snap = await snapshot();
@@ -322,7 +357,7 @@ export async function saveNew(name) {
     spaces: snap.spaces,
   };
   write([item, ...items]);
-  return item;
+  return { ...item, missed: snap.missed };
 }
 
 /** Replaces a workspace's spaces with the window's (name and creation time kept; it moves to the top). Answers the
@@ -336,7 +371,7 @@ export async function saveOver(id) {
   if (!old) return "missing";
   const item = { ...old, saved: Date.now(), active: snap.active, spaces: snap.spaces };
   write([item, ...items.filter((x) => x.id !== id)]);
-  return item;
+  return { ...item, missed: snap.missed };
 }
 
 /** Deletes a workspace. True when it was there. */
@@ -407,7 +442,7 @@ function open(leaf, space) {
   if (!panes().some((p) => p.terminal === leaf.terminal && tabs.has(p.tab))) return false;
   const r = terminals().find((x) => x.address === leaf.terminal);
   if (r?.state !== "live") return false;
-  return leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && runsAgent(r, leaf) : sameArgv(r.argv, leaf.argv);
+  return leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && (r.asleep || runsAgent(r, leaf)) : sameArgv(r.argv, leaf.argv);
 }
 
 // What a program is called: its file's name without the folder or an extension that runs it (opencode.CMD -> opencode).
@@ -447,7 +482,7 @@ function rewrap(saved, cmd) {
 function replaced(leaf, address, folder) {
   if (!leaf.agent) return false;
   const r = terminals().find((x) => x.address === address);
-  if (r?.state !== "live" || r.labels?.["h0x.agent"] !== leaf.agent || runsAgent(r, leaf)) return false;
+  if (r?.state !== "live" || r.asleep || r.labels?.["h0x.agent"] !== leaf.agent || runsAgent(r, leaf)) return false;
   return !folder || leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
 }
 
@@ -460,8 +495,8 @@ async function grow(cx, node, pane, start) {
     const at = await start(first(child));
     const seen = new Set(panes().map((p) => p.pane));
     const tab = panes().find((p) => p.pane === ids.at(-1))?.tab;
-    run("pane.focus", { pane: ids.at(-1) });
-    run("terminal.open", { ...at, place: node.split });
+    // Names its pane: one closed meanwhile starts nothing.
+    run("pane.split", { ...at, direction: node.split, pane: ids.at(-1) });
     const id = await until(cx, () => panes().find((p) => p.tab === tab && !seen.has(p.pane))?.pane);
     if (!id) return false;
     ids.push(id);
@@ -483,7 +518,7 @@ async function addTab(cx, space, tab, start) {
 function alike(leaf, address) {
   const r = terminals().find((x) => x.address === address);
   if (r?.state !== "live") return false;
-  if (!(leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && r.program?.shell !== true : sameArgv(r.argv, leaf.argv))) return false;
+  if (!(leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && (r.asleep || r.program?.shell !== true) : sameArgv(r.argv, leaf.argv))) return false;
   return leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
 }
 
@@ -581,7 +616,7 @@ async function fill(cx, target, sp, start, made) {
     }
     todo.push(i);
   });
-  // Each such agent starts again in the pane's place (a new pane beside it, then the shell's pane closes).
+  // Each such agent starts again in the pane's place (a new pane beside it, then the shell's pane closes if idle).
   for (const { leaf, terminal } of revive) {
     const pane = panes().find((p) => p.terminal === terminal);
     const at = pane && (await start(leaf));
@@ -589,9 +624,11 @@ async function fill(cx, target, sp, start, made) {
     const seen = new Set(panes().map((p) => p.pane));
     run("pane.split", { direction: "right", pane: pane.pane, argv: rewrap(leaf.argv, at.argv) });
     if (!(await until(cx, () => panes().find((p) => p.tab === pane.tab && !seen.has(p.pane))))) return null;
-    run("pane.close", { pane: pane.pane });
-    // Gone before the next step, so what is learned afterwards is the tab as it is.
-    if (!(await until(cx, () => !panes().some((p) => p.pane === pane.pane)))) return null;
+    if (atShell(terminals().find((x) => x.address === terminal))) {
+      run("pane.close", { pane: pane.pane });
+      // Gone before the next step, so what is learned afterwards is the tab as it is.
+      if (!(await until(cx, () => !panes().some((p) => p.pane === pane.pane)))) return null;
+    }
     made.restarted += 1;
   }
   for (const i of todo) {
@@ -608,12 +645,23 @@ async function fill(cx, target, sp, start, made) {
 async function create(cx, sp, start, made) {
   const [head, ...rest] = sp.tabs;
   const at = await start(first(head.root));
+  // With a program, space.new reads machine "" as the shown computer: a local space then starts as a shell.
+  const away = !sp.machine && (spaces().find((s) => s.active) ?? spaces()[0])?.machine;
   const before = new Set(spaces().map((s) => s.id));
-  run("space.new", { name: sp.name || base(sp.folder || "") || "Space", ...(sp.folder ? { folder: sp.folder } : {}), ...(sp.machine ? { machine: sp.machine } : {}), ...(head.name ? { tab: head.name } : {}), ...(at.argv ? { argv: at.argv } : {}) });
+  run("space.new", { name: sp.name || base(sp.folder || "") || "Space", ...(sp.folder ? { folder: sp.folder } : {}), ...(sp.machine ? { machine: sp.machine } : away ? { machine: "" } : {}), ...(head.name ? { tab: head.name } : {}), ...(at.argv && !away ? { argv: at.argv } : {}) });
   const space = await until(cx, () => spaces().find((s) => !before.has(s.id)));
   if (!space) return null;
-  const pane = await until(cx, () => panes().find((p) => p.tab === space.tabs?.[0]?.id)?.pane);
-  if (!pane || !(await grow(cx, head.root, pane, start))) return null;
+  let pane = await until(cx, () => panes().find((p) => p.tab === space.tabs?.[0]?.id)?.pane);
+  if (!pane) return null;
+  if (away && at.argv) {
+    const shell = pane;
+    run("pane.split", { ...at, direction: "right", pane: shell });
+    pane = await until(cx, () => panes().find((p) => p.tab === space.tabs[0].id && p.pane !== shell)?.pane);
+    if (!pane) return null;
+    run("pane.close", { pane: shell });
+    if (!(await until(cx, () => !panes().some((p) => p.pane === shell)))) return null;
+  }
+  if (!(await grow(cx, head.root, pane, start))) return null;
   const ids = [space.tabs[0].id];
   for (const tab of rest) {
     const id = await addTab(cx, space.id, tab, start);
@@ -630,15 +678,15 @@ async function create(cx, sp, start, made) {
  * not connected is skipped). A saved tab with a pane still there (live, shown, same program) is left alone; the
  * others start, each agent resumed in its session when it has one (once), else started from its saved argv, a program
  * from its argv. At the end each space's saved tab and then the saved space are shown. Answers
- * { state: "ok" | "already" | "timeout", spaces, tabs, skipped: { machine: count } }: `already` when nothing had to
- * start. Runs as the caller's task (cx.spawn): it stops with the view that started it. */
+ * { state: "ok" | "already" | "timeout", spaces, tabs, skipped: { machine: count }, lost }: `already` when
+ * nothing had to start; `lost` names the agents that started without their session. Runs as the caller's task (cx.spawn): it stops with the view that started it. */
 export async function restore(cx, stored) {
   // An item of either version, as read() would give it.
   const item = itemOf(stored);
   if (!item) return { state: "already", spaces: 0, tabs: 0, skipped: {} };
   const known = await knownAgents().catch(() => []);
-  const started = new Set();
-  const made = { spaces: 0, reused: 0, tabs: 0, restarted: 0 };
+  const started = new Set(held());
+  const made = { spaces: 0, reused: 0, tabs: 0, restarted: 0, lost: [] };
   const skipped = {};
   const got = [];
   // Each saved space takes its own open space: one nobody took yet (a space this restore made counts as taken).
@@ -652,9 +700,14 @@ export async function restore(cx, stored) {
     }
     const start = async (leaf) => {
       const folder = leaf.cwd || sp.folder;
-      const fresh = leaf.argv?.length ? inside(leaf.argv) : known.find((p) => p.key === leaf.agent)?.run;
+      const own = known.find((p) => p.key === leaf.agent)?.run;
+      // A saved command naming a conversation already held would start a second copy of it.
+      const prefix = used(on, leaf.agent, "");
+      const copy = (w) => [...started].some((k) => k.startsWith(prefix) && w.includes(k.slice(prefix.length)));
+      const saved = leaf.argv?.length ? inside(leaf.argv) : own;
+      const fresh = leaf.agent && saved?.some(copy) ? own : saved;
       // An agent resumes or restarts; a program that is not a shell starts from its argv; a plain shell is the default one.
-      const argv = leaf.agent ? await launch(on, leaf, fresh, started) : leaf.shell === false && leaf.argv?.length ? command(leaf.argv) : undefined;
+      const argv = leaf.agent ? await launch(on, leaf, fresh, started, made.lost) : leaf.shell === false && leaf.argv?.length ? command(leaf.argv) : undefined;
       return { ...(folder ? { folder } : {}), ...(argv ? { argv } : {}) };
     };
     const same = spaces().filter((s) => !claimed.has(s.id) && (s.machine ?? null) === on && norm(s.folder) === norm(sp.folder));
@@ -673,5 +726,6 @@ export async function restore(cx, stored) {
   if (shown) run("space.select", { id: shown.space });
   relearn(item, got);
   const none = !made.spaces && !made.tabs && !made.restarted && !Object.keys(skipped).length;
-  return { state: none ? "already" : "ok", spaces: made.spaces + made.reused, tabs: made.tabs, restarted: made.restarted, skipped };
+  const names = (keys) => keys.map((key) => known.find((p) => p.key === key)?.name ?? key);
+  return { state: none ? "already" : "ok", spaces: made.spaces + made.reused, tabs: made.tabs, restarted: made.restarted, skipped, lost: names(made.lost) };
 }

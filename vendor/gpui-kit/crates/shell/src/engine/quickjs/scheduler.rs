@@ -1209,19 +1209,7 @@ where
                     &running.policy(),
                     running.application.clone(),
                     owner,
-                    move |ctx, _| match outcome {
-                        Ok(value) => match resolve {
-                            Some(resolve) => resolve.restore(ctx)?.call::<_, ()>((value,)),
-                            None => Ok(()),
-                        },
-                        Err(message) => match reject {
-                            Some(reject) => {
-                                let error = Exception::from_message(ctx.clone(), &message)?;
-                                reject.restore(ctx)?.call::<_, ()>((error,))
-                            }
-                            None => Ok(()),
-                        },
-                    },
+                    move |ctx, _| settle_awaited(ctx, resolve, reject, outcome),
                 );
             }
             finish(&running);
@@ -1339,15 +1327,26 @@ fn settle_awaited<'js, T: IntoJs<'js>>(
     reject: Option<Persistent<Function<'static>>>,
     outcome: Result<T, String>,
 ) -> JsResult<()> {
-    match outcome {
-        Ok(value) => match resolve {
-            Some(resolve) => resolve.restore(ctx)?.call::<_, ()>((value,)),
-            None => Ok(()),
-        },
-        Err(message) => match reject {
-            Some(reject) => reject.restore(ctx)?.call::<_, ()>((Exception::from_message(ctx.clone(), &message)?,)),
-            None => Ok(()),
-        },
+    let reason = match outcome {
+        Ok(value) => {
+            let Some(resolve) = resolve else {
+                return Ok(());
+            };
+            // HyperOx: an answer that cannot be read is an error for whoever
+            // waits, not a promise left pending.
+            match value.into_js(ctx) {
+                Ok(value) => return resolve.restore(ctx)?.call::<_, ()>((value,)),
+                Err(rquickjs::Error::Exception) => ctx.catch(),
+                Err(error) => {
+                    Exception::from_message(ctx.clone(), &error.to_string())?.into_value()
+                }
+            }
+        }
+        Err(message) => Exception::from_message(ctx.clone(), &message)?.into_value(),
+    };
+    match reject {
+        Some(reject) => reject.restore(ctx)?.call::<_, ()>((reason,)),
+        None => Ok(()),
     }
 }
 
@@ -1399,19 +1398,7 @@ where
                     &running.policy(),
                     running.application.clone(),
                     owner,
-                    move |ctx, _| match outcome {
-                        Ok(value) => match resolve {
-                            Some(resolve) => resolve.restore(ctx)?.call::<_, ()>((value,)),
-                            None => Ok(()),
-                        },
-                        Err(message) => match reject {
-                            Some(reject) => {
-                                let error = Exception::from_message(ctx.clone(), &message)?;
-                                reject.restore(ctx)?.call::<_, ()>((error,))
-                            }
-                            None => Ok(()),
-                        },
-                    },
+                    move |ctx, _| settle_awaited(ctx, resolve, reject, outcome),
                 );
             }
             finish(&running);
@@ -1478,19 +1465,7 @@ where
                     &running.policy(),
                     running.application.clone(),
                     owner,
-                    move |ctx, _| match outcome {
-                        Ok(value) => match resolve {
-                            Some(resolve) => resolve.restore(ctx)?.call::<_, ()>((value,)),
-                            None => Ok(()),
-                        },
-                        Err(message) => match reject {
-                            Some(reject) => {
-                                let error = Exception::from_message(ctx.clone(), &message)?;
-                                reject.restore(ctx)?.call::<_, ()>((error,))
-                            }
-                            None => Ok(()),
-                        },
-                    },
+                    move |ctx, _| settle_awaited(ctx, resolve, reject, outcome),
                 );
             }
             finish(&running);
@@ -1626,6 +1601,15 @@ fn owner_from_options<'js>(
     }
     if owner.is_null() {
         return Ok(None);
+    }
+
+    // HyperOx: GPUI leases the view while it draws, so reading it below would
+    // end the app.
+    if current.is_some() && scope::current_phase() == Some(ScopePhase::Render) {
+        return Err(Exception::throw_type(
+            ctx,
+            "opts.owner cannot be given while drawing; leave it out",
+        ));
     }
 
     let Some(owner) = owner.as_object() else {

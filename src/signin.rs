@@ -291,7 +291,7 @@ impl SignIn {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { browser.run(|url| crate::links::open(&crate::links::Target::Url(url.to_string()))) })
+                .spawn(async move { browser.run(crate::links::open_private) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.attempt != attempt {
@@ -1184,7 +1184,7 @@ impl Render for SignIn {
                                 .child(quiet_button("copy-link", copy, s, false).on_click(cx.listener(|this, _, _, cx| this.copy_link(cx))))
                                 .child(quiet_button("open-again", OPEN_AGAIN, s, false).on_click(|_, _, _| {
                                     if let Some(url) = crate::auth::sign_in_link() {
-                                        crate::links::open(&crate::links::Target::Url(url));
+                                        crate::links::open_private(&url);
                                     }
                                 }))
                                 .child(quiet_button("cancel", label, s, false).on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx))))
@@ -2770,14 +2770,16 @@ mod tests {
         assert!(view.read_with(cx, |v, _| v.agreed && !super::blocked(v.ask, v.agreed)), "the box unlocks Sign in and Skip");
     }
 
-    /// A PATH that holds only an `open` and `xdg-open` that write the link they get to `<home>/opened`.
+    /// A PATH that holds only an `open`, `xdg-open` and `osascript` that write the link they get to `<home>/opened`.
     #[cfg(unix)]
     fn fake_openers(child: &mut std::process::Command, home: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for opener in ["open", "xdg-open"] {
-            std::fs::write(bin.join(opener), "#!/bin/sh\necho \"$1\" >> \"$H0X_ADE_HOME/opened\"\n").unwrap();
+        let argument = "#!/bin/sh\necho \"$1\" >> \"$H0X_ADE_HOME/opened\"\n";
+        let input = "#!/bin/sh\nread -r line\nline=${line#'open location \"'}\necho \"${line%?}\" >> \"$H0X_ADE_HOME/opened\"\n";
+        for (opener, script) in [("open", argument), ("xdg-open", argument), ("osascript", input)] {
+            std::fs::write(bin.join(opener), script).unwrap();
             std::fs::set_permissions(bin.join(opener), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         child.env("PATH", bin);

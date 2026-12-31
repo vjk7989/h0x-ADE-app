@@ -145,14 +145,16 @@ fn mod_file_counts(rest: std::path::Components) -> bool {
 /// mod waiting on it. Bounded invalidations collect even while nobody waits.
 struct Folder {
     _watcher: std::sync::mpsc::Sender<()>,
-    waiters: Vec<async_channel::Sender<Vec<String>>>,
+    /// Each with the panel that asked, if it named itself.
+    waiters: Vec<(Option<String>, async_channel::Sender<Vec<String>>)>,
     pending: HashSet<String>,
 }
 
 static FOLDERS: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Folder>>> = OnceLock::new();
 /// Changes are batched this long (an editor's save is several events).
 const BATCH: std::time::Duration = std::time::Duration::from_millis(150);
-/// At most this many folders watched for mods at once.
+/// At most this many folders watched for mods at once; ones nothing waits on
+/// make room.
 const MAX_FOLDERS: usize = 64;
 const MAX_PENDING: usize = 1024;
 #[cfg(target_os = "linux")]
@@ -168,12 +170,21 @@ fn folders() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf
 }
 
 /// The next changes under `path` (recursive), as absolute paths: at once if
-/// some came since the last call, else when the next batch lands.
-pub async fn next_change(path: String) -> Result<Vec<String>, String> {
+/// some came since the last call, else when the next batch lands. `holder`
+/// names a panel that shows one folder: asking for another ends its earlier wait.
+pub async fn next_change(path: String, holder: Option<String>) -> Result<Vec<String>, String> {
     let root = Path::new(&path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
     let rx = {
         let mut all = folders();
+        if holder.is_some() {
+            for (_, f) in all.iter_mut().filter(|(at, _)| **at != root) {
+                f.waiters.retain(|(by, _)| *by != holder);
+            }
+        }
         if !all.contains_key(&root) {
+            if all.len() >= MAX_FOLDERS {
+                all.retain(|_, f| f.waiters.iter().any(|(_, w)| !w.is_closed()));
+            }
             if all.len() >= MAX_FOLDERS {
                 return Err(format!("already watching {MAX_FOLDERS} folders"));
             }
@@ -183,9 +194,9 @@ pub async fn next_change(path: String) -> Result<Vec<String>, String> {
         if !f.pending.is_empty() {
             return Ok(f.pending.drain().collect());
         }
-        f.waiters.retain(|w| !w.is_closed());
+        f.waiters.retain(|(_, w)| !w.is_closed());
         let (tx, rx) = async_channel::bounded(1);
-        f.waiters.push(tx);
+        f.waiters.push((holder, tx));
         rx
     };
     rx.recv().await.map_err(|_| "stopped watching".to_owned())
@@ -410,10 +421,10 @@ fn deliver_pending(root: &Path, pending: HashSet<String>) -> bool {
     let mut all = folders();
     let Some(f) = all.get_mut(root) else { return false };
     add_pending(&mut f.pending, root, pending.into_iter().map(PathBuf::from));
-    f.waiters.retain(|w| !w.is_closed());
+    f.waiters.retain(|(_, w)| !w.is_closed());
     if !f.waiters.is_empty() {
         let batch: Vec<_> = f.pending.drain().collect();
-        for w in f.waiters.drain(..) {
+        for (_, w) in f.waiters.drain(..) {
             let _ = w.try_send(batch.clone());
         }
     }
@@ -711,14 +722,14 @@ mod tests {
     }
 
     fn install_watch(root: &Path) {
-        let mut wait = Box::pin(next_change(root.to_string_lossy().into_owned()));
+        let mut wait = Box::pin(next_change(root.to_string_lossy().into_owned(), None));
         assert!(wait.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
     }
 
     fn wait_for_change(root: &Path, path: &Path) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let changes = block_on_until(next_change(root.to_string_lossy().into_owned()), deadline).unwrap();
+            let changes = block_on_until(next_change(root.to_string_lossy().into_owned(), None), deadline).unwrap();
             if invalidates(&changes, path) {
                 return;
             }
@@ -828,7 +839,7 @@ mod tests {
         };
         assert_eq!(pending, HashSet::from([root.to_string_lossy().into_owned()]));
         assert_eq!(waiters, 0, "closed waiters must be removed on delivery");
-        assert!(invalidates(&block_on(next_change(root.to_string_lossy().into_owned())).unwrap(), &root));
+        assert!(invalidates(&block_on(next_change(root.to_string_lossy().into_owned(), None)).unwrap(), &root));
         folders().remove(&root);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -956,7 +967,7 @@ mod tests {
     #[test]
     fn a_watched_folder_reports_changes_and_misses_none_between_waits() {
         let dir = test_repo("between-waits");
-        let mut first = Box::pin(next_change(dir.to_string_lossy().into_owned()));
+        let mut first = Box::pin(next_change(dir.to_string_lossy().into_owned(), None));
         assert!(first.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
         std::fs::write(dir.join("a.md"), "one").unwrap();
         let changes = block_on(first).unwrap();
@@ -1087,6 +1098,94 @@ mod tests {
         assert!(plain.contains_key(Path::new(r"lib\util.js")));
         assert_eq!(mod_stamp(Path::new(r"\\?\C:\h0x-no-such-mod-folder")), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    type Wait = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, String>>>>;
+
+    /// One look at `wait`: None while it still waits.
+    fn look(wait: &mut Wait) -> Option<Result<Vec<String>, String>> {
+        match wait.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(answer) => Some(answer),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    fn waiting(folder: &Path, holder: &str) -> Wait {
+        let mut wait: Wait = Box::pin(next_change(folder.to_string_lossy().into_owned(), Some(holder.to_owned())));
+        assert_eq!(look(&mut wait), None, "{holder} on {folder:?}");
+        wait
+    }
+
+    // In a process of its own: the list of watched folders is one for the whole program.
+    #[test]
+    fn a_panel_that_moves_through_folders_watches_the_one_it_shows() {
+        const NAME: &str = "files::tests::a_panel_that_moves_through_folders_watches_the_one_it_shows";
+        const CHILD: &str = "H0X_ADE_TEST_WATCHED_FOLDERS";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("h0x-watch-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folders_of: Vec<PathBuf> = (0..MAX_FOLDERS + 6)
+            .map(|i| {
+                let folder = root.join(format!("folder {i}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                folder.canonicalize().unwrap()
+            })
+            .collect();
+        let (a, b) = (&folders_of[0], &folders_of[1]);
+
+        // A, B and back to A: each move ends the wait before it, and A's changes are not missed.
+        let mut on_a = waiting(a, "changes");
+        let mut on_b = waiting(b, "changes");
+        assert_eq!(look(&mut on_a), Some(Err("stopped watching".into())));
+        std::fs::write(a.join("while away"), "x").unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while folders().get(a).unwrap().pending.is_empty() {
+            assert!(std::time::Instant::now() < end, "the change never came");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let back = block_on(next_change(a.to_string_lossy().into_owned(), Some("changes".into()))).unwrap();
+        assert!(invalidates(&back, &a.join("while away")), "{back:?}");
+        assert_eq!(look(&mut on_b), Some(Err("stopped watching".into())));
+
+        // Two panels on one folder both hear of a change, and one that leaves does not end the other's wait.
+        let mut files = waiting(a, "files");
+        let mut changes = waiting(a, "changes");
+        assert!(deliver_pending(a, HashSet::from(["one".to_owned()])));
+        assert_eq!((look(&mut files), look(&mut changes)), (Some(Ok(vec!["one".into()])), Some(Ok(vec!["one".into()]))));
+        let mut files = waiting(a, "files");
+        let mut changes = waiting(a, "changes");
+        let _on_b = waiting(b, "changes");
+        assert_eq!(look(&mut changes), Some(Err("stopped watching".into())));
+        assert_eq!(look(&mut files), None);
+
+        // More folders than may be watched at once, one after another.
+        let mut before = files;
+        for folder in &folders_of[2..] {
+            let wait = waiting(folder, "files");
+            assert_eq!(look(&mut before), Some(Err("stopped watching".into())), "{folder:?}");
+            before = wait;
+        }
+        drop(before);
+
+        // As many panels as folders: one more is told so, until one of them goes.
+        folders().clear();
+        let mut held: Vec<Wait> = folders_of[..MAX_FOLDERS].iter().enumerate().map(|(i, f)| waiting(f, &format!("panel {i}"))).collect();
+        let one_more = |holder: &str| next_change(folders_of[MAX_FOLDERS].to_string_lossy().into_owned(), Some(holder.into()));
+        assert_eq!(block_on(one_more("another")), Err(format!("already watching {MAX_FOLDERS} folders")));
+        assert!(held.iter_mut().all(|w| look(w).is_none()), "the refusal ends nobody's wait");
+        let mut moved: Wait = Box::pin(one_more("panel 0"));
+        assert_eq!(look(&mut moved), None, "a panel that moves frees its own place");
+        drop(moved);
+        held.pop();
+        waiting(&folders_of[MAX_FOLDERS + 1], "another");
+
+        folders().clear();
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

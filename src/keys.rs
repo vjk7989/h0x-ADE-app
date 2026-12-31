@@ -95,7 +95,7 @@ fn defaults() -> Sections {
 /// Every binding as `(section, keys, action)`, for the keybind help.
 pub fn listing() -> Vec<(String, String, String)> {
     let text = std::fs::read_to_string(path()).unwrap_or_default();
-    let sections: Sections = serde_json::from_str(&text).unwrap_or_else(|_| defaults());
+    let sections: Sections = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|_| defaults());
     let mut out = Vec::new();
     for (s, keys) in sections {
         for (k, a) in keys {
@@ -196,7 +196,8 @@ fn load_text(path: &std::path::Path, defaults: &str, originals: &[&str]) -> Resu
 }
 
 pub fn parse(text: &str) -> Result<Vec<KeyBinding>, String> {
-    let sections: Sections = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // Some editors add a byte order mark, as for settings.json.
+    let sections: Sections = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let mut problems = Vec::new();
     for (section, keys) in &sections {
@@ -931,5 +932,24 @@ mod tests {
             assert!(super::parse(&kept).is_ok());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_the_keys_changes_nothing() {
+        if !in_own_home("a_byte_order_mark_before_the_keys_changes_nothing") {
+            return;
+        }
+        let text = r#"{"global": {"ctrl-alt-j": "tab.new"}}"#;
+        let marked = format!("\u{feff}{text}");
+        assert_eq!(super::parse(&marked).unwrap().len(), super::parse(text).unwrap().len());
+        std::fs::write(super::path(), text).unwrap();
+        let plain = super::listing();
+        assert!(plain.contains(&("global".into(), "ctrl-alt-j".into(), "tab.new".into())), "{plain:?}");
+        std::fs::write(super::path(), &marked).unwrap();
+        assert_eq!(super::listing(), plain);
+        // Nothing behind the mark is as wrong as an empty file, and a mark inside is no mark.
+        for bad in ["", "\u{feff}", "\u{feff}{", "{\u{feff}}"] {
+            assert!(super::parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

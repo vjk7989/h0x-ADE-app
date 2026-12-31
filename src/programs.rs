@@ -130,9 +130,10 @@ fn startable_entry(t: &Table, key: &str) -> Value {
 /// Which of `commands` this machine can start, asked of the shell agents start
 /// in (so an app opened from the Dock finds what the person's terminal finds).
 /// On another machine (`on`): its login/interactive shell, as remote agents start.
-pub fn installed(commands: &[String], on: Option<&str>) -> Vec<String> {
+/// Err: the check did not finish (a machine that reconnects), so nothing is known.
+pub fn installed(commands: &[String], on: Option<&str>) -> Result<Vec<String>, String> {
     if commands.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Each found one as a marked line: an interactive shell may print its own
     // things (a prompt's escapes, a greeting) around the answer.
@@ -145,29 +146,31 @@ pub fn installed(commands: &[String], on: Option<&str>) -> Vec<String> {
                 }
                 r => r,
             };
-            result.map(|(_, out, _)| String::from_utf8_lossy(&out).into_owned()).unwrap_or_default()
+            result.map(|(_, out, _)| String::from_utf8_lossy(&out).into_owned())?
         }
         None if cfg!(windows) => {
             // The core refreshes user/system PATH; the app may have inherited only the system PATH.
             let mut args = vec!["exec".into(), "--".into(), crate::window::shell()];
             args.extend(installed_powershell(commands));
-            crate::mods::run_here(&crate::core_bin::path().to_string_lossy(), &args).unwrap_or_default()
+            crate::mods::run_here(&crate::core_bin::path().to_string_lossy(), &args)?
         }
         None => return installed_here(&crate::window::shell(), commands),
     };
-    installed_found(commands, &out)
+    if out.contains(CHECKED) { Ok(installed_found(commands, &out)) } else { Err("the check for agents did not finish".into()) }
 }
+
+/// Printed last by every check: without it the answer is not whole.
+const CHECKED: &str = "h0x-check-complete";
 
 /// The check in the person's shell; a shell that can't run it (nushell) leaves no
 /// completion mark, so sh searches the app's PATH instead, which is where agents for
 /// such shells start (`window::unix_agent_argv`).
-fn installed_here(shell: &str, commands: &[String]) -> Vec<String> {
+fn installed_here(shell: &str, commands: &[String]) -> Result<Vec<String>, String> {
     let mark = "printf 'h0x-check-complete\\n'";
-    let run = |shell: &str, args: [String; 2]| crate::mods::run_here(shell, &args).filter(|out| out.lines().any(|l| l == "h0x-check-complete"));
+    let run = |shell: &str, args: [String; 2]| crate::mods::run_here(shell, &args).and_then(|out| if out.lines().any(|l| l == CHECKED) { Ok(out) } else { Err("the check for agents did not finish".into()) });
     let out = run(shell, ["-ic".into(), format!("{} {mark}", installed_line(commands, base(shell) == "fish"))])
-        .or_else(|| run("/bin/sh", ["-c".into(), format!("{} {mark}", installed_line(commands, false))]))
-        .unwrap_or_default();
-    installed_found(commands, &out)
+        .or_else(|_| run("/bin/sh", ["-c".into(), format!("{} {mark}", installed_line(commands, false))]))?;
+    Ok(installed_found(commands, &out))
 }
 
 fn installed_found(commands: &[String], out: &str) -> Vec<String> {
@@ -178,7 +181,7 @@ fn installed_found(commands: &[String], out: &str) -> Vec<String> {
 fn installed_powershell(commands: &[String]) -> Vec<String> {
     let list = commands.iter().map(|c| powershell_quote(c)).collect::<Vec<_>>().join(",");
     let script = format!(
-        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); foreach($c in @({list})){{ if(Get-Command $c -ErrorAction SilentlyContinue){{ \"h0x-has:$c\" }} }}"
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); foreach($c in @({list})){{ if(Get-Command $c -ErrorAction SilentlyContinue){{ \"h0x-has:$c\" }} }}; '{CHECKED}'"
     );
     vec!["-NoLogo".into(), "-Command".into(), script]
 }
@@ -220,7 +223,8 @@ pub fn install_icons() {
 pub fn load() -> Result<(), String> {
     let mut table: Table = serde_json::from_str(BUILT_IN).expect("defaults/programs.json");
     let result = match std::fs::read_to_string(path()) {
-        Err(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("programs.json: {e}")),
         Ok(text) => match serde_json::from_str::<Table>(&text) {
             Err(e) => Err(format!("programs.json: {e}")),
             Ok(mine) => {
@@ -258,13 +262,6 @@ pub fn agent(argv: &[String]) -> Option<String> {
         let key = resolve(&t, None, argv)["key"].as_str()?.to_owned();
         t.programs.get(&key).filter(|e| !e.run.is_empty()).map(|_| key)
     })
-}
-
-/// The `H0X_TOKEN_SAVER` value (`1` on, `0` off) that the launch of `argv` carries in its
-/// environment: only a Claude Code start. The core's `claude` shim adds the hooks
-/// (`--settings`) itself, unless the person gave their own (ADR-129).
-pub fn token_saver_env(on: bool, argv: &[String]) -> Option<&'static str> {
-    starts_claude(argv).then_some(if on { "1" } else { "0" })
 }
 
 pub(crate) fn starts_claude(argv: &[String]) -> bool {
@@ -392,9 +389,10 @@ const PS_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B
 
 /// What `powershell_line` puts before the program.
 const PS_START: &str = "& { $PSNativeCommandArgumentPassing = 'Legacy'; $p = ";
-/// What `powershell_line` puts after the arguments: `.cmd`/`.bat` targets run in
-/// cmd.exe, which ends a command line at the first line break.
-const PS_END: &str = r"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\r?\n', ' ' }; & $p @a }";
+/// What `powershell_line` puts after the arguments. `.cmd`/`.bat` targets run in
+/// cmd.exe: unquoted, `&|<>^` are commands to it; `%name%` expands even in quotes
+/// (`%%cd:~,%` comes out as `%`); and a line break ends the command line.
+const PS_END: &str = r#"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\r\n?|\n', ' '; if ($w[0] -ne '"') { $w = '"' + ($w -replace '\\+$', '$0$0') + '"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }"#;
 
 /// A command for PowerShell's `-Command`: `prog` then its arguments, each word
 /// quoted. PowerShell hands a native program its arguments joined into one
@@ -472,11 +470,12 @@ pub(crate) fn powershell_quote(word: &str) -> String {
 
 /// The words back from `powershell_line`.
 fn powershell_words(line: &str) -> Option<Vec<String>> {
-    let rest = line.strip_prefix(PS_START)?.strip_suffix(PS_END)?;
+    // Only the two ends are matched: terminals and saved workspaces outlive an update that changes the middle.
+    let rest = line.strip_prefix(PS_START)?.strip_suffix("; & $p @a }")?;
     let (prog, rest) = powershell_word(rest)?;
     let mut rest = rest.strip_prefix("; $a = @(")?;
     let mut words = vec![prog];
-    while !rest.is_empty() {
+    while !rest.starts_with(')') {
         if words.len() > 1 {
             rest = rest.strip_prefix(", ")?;
         }
@@ -669,11 +668,14 @@ mod tests {
         assert_eq!(powershell_line(&["pi".into()]), format!("{PS_START}'pi'; $a = @({PS_END}"));
         assert_eq!(powershell_words(&powershell_line(&["pi".into()])), Some(vec!["pi".to_owned()]));
         assert_eq!(powershell_words("& 'pi' 'x'"), None);
+        // A line an earlier version built.
+        let old = format!("{PS_START}'pi'; $a = @('x'); if ($false) {{ }}; & $p @a }}");
+        assert_eq!(powershell_words(&old), Some(vec!["pi".to_owned(), "x".to_owned()]));
     }
 
     /// Tasks given to an agent at its start: quotes, line breaks and PowerShell
     /// syntax are text, never code.
-    const TASKS: [&str; 12] = [
+    const TASKS: [&str; 16] = [
         "a \"- [ ] \" b",
         "Fix these:\n- [ ] \"one\"\r\n- [ ] two\n",
         "it's \u{2018}curly\u{2019} \u{201C}double\u{201D} $(x) `$y $env:PATH %PATH% & calc | x > y; exit",
@@ -686,6 +688,10 @@ mod tests {
         "$(x)",
         "-",
         "",
+        "a&h0x_no_such_program",
+        "a|b>c<d^e",
+        "100% of %PATH% and %cd:~,%",
+        "h\u{e9}llo&\u{65e5}\u{672c}",
     ];
 
     #[test]
@@ -729,15 +735,27 @@ mod tests {
             assert_eq!(serde_json::to_string(&got).unwrap(), sent);
             return;
         }
-        let mut cmd: Vec<String> = [&*std::env::current_exe().unwrap().to_string_lossy(), "--exact", "--nocapture", "--test-threads=1", "--", NAME].map(String::from).to_vec();
-        cmd.extend(TASKS.map(String::from));
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &powershell_line(&cmd)])
-            .env("H0X_ADE_TEST_ARGS", &want)
-            .output()
-            .unwrap();
-        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        // A stand-in for an agent that is a batch file, as npm makes them.
+        let dir = std::env::temp_dir().join(format!("h0x shim {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("agent.cmd");
+        std::fs::write(&shim, "@\"%H0X_ADE_TEST_EXE%\" %*\r\n").unwrap();
+        // cmd.exe cannot carry a line break: a batch file gets a space for it.
+        let one_line = serde_json::to_string(&TASKS.map(|t| t.replace("\r\n", " ").replace('\n', " "))).unwrap();
+        for (program, want) in [(exe.clone(), want), (shim.to_string_lossy().into_owned(), one_line)] {
+            let mut cmd: Vec<String> = [&*program, "--exact", "--nocapture", "--test-threads=1", "--", NAME].map(String::from).to_vec();
+            cmd.extend(TASKS.map(String::from));
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &powershell_line(&cmd)])
+                .env("H0X_ADE_TEST_ARGS", &want)
+                .env("H0X_ADE_TEST_EXE", &exe)
+                .output()
+                .unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{program}: {log}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -772,7 +790,7 @@ mod tests {
 
     #[test]
     fn remote_agent_checks_pass_names_as_arguments_not_source() {
-        assert!(installed(&[], Some("remote-host")).is_empty());
+        assert_eq!(installed(&[], Some("remote-host")), Ok(vec![]));
         let commands = ["claude".to_owned(), "x'; rm -rf ~".to_owned(), r"C:\Tools\a b.exe".to_owned()];
         let argv = crate::remote_shell::check(&commands);
         assert_eq!(argv[..2], ["sh", "-c"]);
@@ -790,7 +808,7 @@ mod tests {
         // A cold PowerShell start on a busy CI runner can miss the exec limit now and then; the
         // check itself is the same on every try.
         let args = installed_powershell(&["cmd.exe".into(), "h0x_missing_agent_440".into()]);
-        let out = (0..3).find_map(|_| crate::mods::run_here("powershell.exe", &args)).expect("powershell answered within three tries");
+        let out = (0..3).find_map(|_| crate::mods::run_here("powershell.exe", &args).ok()).expect("powershell answered within three tries");
         assert!(out.contains("h0x-has:cmd.exe"));
         assert!(!out.contains("h0x-has:h0x_missing_agent_440"));
     }
@@ -840,7 +858,7 @@ mod tests {
 
     #[test]
     fn no_commands_checks_nothing_on_this_machine() {
-        assert!(installed(&[], None).is_empty());
+        assert_eq!(installed(&[], None), Ok(vec![]));
     }
 
     #[cfg(unix)]
@@ -874,7 +892,7 @@ mod tests {
         let posix = script("mksh-custom", &format!("PATH={}:$PATH exec /bin/sh \"$@\"", dir.join("rc").display()));
         let nu = script("nu", "echo \"Error: nu::parser::shell_outerr\" >&2\nexit 1");
         let commands = ["sh", "issue240-rc-agent", "issue240-missing-agent"].map(String::from);
-        let (posix, nu) = (installed_here(&posix, &commands), installed_here(&nu, &commands));
+        let (posix, nu) = (installed_here(&posix, &commands).unwrap(), installed_here(&nu, &commands).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(posix, ["sh", "issue240-rc-agent"]);
         assert_eq!(nu, ["sh"]);
@@ -903,10 +921,10 @@ mod tests {
         std::fs::write(&liar, "#!/bin/sh\nprintf 'h0x-has:h0x-fake-agent\\n'\nexit 1\n").unwrap();
         std::fs::set_permissions(&liar, std::fs::Permissions::from_mode(0o755)).unwrap();
         let commands = ["h0x-fake-agent", "sh"].map(String::from);
-        let liar = installed_here(&liar.to_string_lossy(), &commands);
-        let missing = installed_here(&dir.join("no-such-shell").to_string_lossy(), &commands);
-        let empty = installed_here("", &commands);
-        let nothing = installed_here("/bin/sh", &[]);
+        let liar = installed_here(&liar.to_string_lossy(), &commands).unwrap();
+        let missing = installed_here(&dir.join("no-such-shell").to_string_lossy(), &commands).unwrap();
+        let empty = installed_here("", &commands).unwrap();
+        let nothing = installed_here("/bin/sh", &[]).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(liar, ["sh"]);
         assert_eq!(missing, ["sh"]);
@@ -1063,8 +1081,8 @@ mod tests {
             assert_eq!(with_session_id(a.clone()), a);
             assert_eq!(session_of(&a), None, "{a:?}");
         }
-        // The env flag still applies to the launch with its session id.
-        assert_eq!((token_saver_env(true, &out), token_saver_env(false, &out)), (Some("1"), Some("0")));
+        // With its session id it still is a Claude launch.
+        assert!(starts_claude(&out));
     }
 
     #[test]
@@ -1175,44 +1193,35 @@ mod tests {
         }
     }
 
-    /// The env flag a launch carries; Token Saver adds nothing to the argv (the core's `claude`
-    /// shim adds the hooks, ADR-129).
-    fn saver(on: bool, a: &[&str]) -> Option<&'static str> {
-        token_saver_env(on, &argv(a))
-    }
-
     #[test]
-    fn token_saver_sets_the_env_flag_for_claude_only_and_adds_no_settings() {
-        assert_eq!((saver(true, &["claude"]), saver(false, &["claude", "go"])), (Some("1"), Some("0")));
+    fn a_claude_launch_is_known_and_gets_no_settings() {
         // On or off, argv is never rewritten: no `--settings`, no hook, no scope or secret.
         for a in [argv(&["claude", "go"]), argv(&["/usr/local/bin/claude", "--resume", "fix it"]), argv(&["claude.exe"]), argv(&[r"C:\Program Files\claude\claude.exe"])] {
-            assert!(token_saver_env(true, &a).is_some() && token_saver_env(false, &a).is_some(), "{a:?}");
+            assert!(starts_claude(&a), "{a:?}");
             assert_eq!(with_routing(&Route::default(), a.clone()), a, "an empty route adds nothing");
             assert!(!a.iter().any(|x| x.contains("settings") || x.contains("H0X_SCOPE")), "{a:?}");
         }
     }
 
     #[test]
-    fn token_saver_flag_leaves_everything_else_alone() {
-        // Other programs get no flag; the person's own `--settings` Claude still gets it (the shim
-        // then adds nothing) and its argv stays exactly as given.
+    fn other_programs_are_not_claude_and_a_persons_settings_stay() {
+        // The person's own `--settings` Claude is one too (the shim then adds nothing) and its argv
+        // stays exactly as given.
         for a in [argv(&[]), argv(&["codex"]), argv(&["opencode", "x"]), argv(&["pwsh"])] {
-            assert_eq!((token_saver_env(true, &a), token_saver_env(false, &a)), (None, None), "{a:?}");
+            assert!(!starts_claude(&a), "{a:?}");
         }
         for a in [argv(&["claude", "--settings", "{}"]), argv(&["claude", "--settings=x.json"])] {
             assert_eq!(with_routing(&Route::default(), a.clone()), a);
-            assert_eq!(token_saver_env(true, &a), Some("1"));
-            assert_eq!(token_saver_env(false, &a), Some("0"));
+            assert!(starts_claude(&a), "{a:?}");
         }
     }
 
     #[test]
-    fn token_saver_matches_claude_in_any_case_like_agent() {
-        // Windows file names ignore case and so does `agent`: the flag goes to any casing.
+    fn claude_is_matched_in_any_case_like_agent() {
+        // Windows file names ignore case and so does `agent`.
         for name in ["CLAUDE.EXE", "Claude", "Claude.exe", r"C:\Tools\CLAUDE.EXE", "claude.EXE", r"C:\Tools\claude.Exe", "/opt/claude/bin/claude", r"\\server\share\claude.exe"] {
             assert_eq!(agent(&argv(&[name])).as_deref(), Some("claude"), "{name}");
-            assert_eq!(saver(true, &[name]), Some("1"), "{name}");
-            assert_eq!(saver(false, &[name]), Some("0"), "{name}");
+            assert!(starts_claude(&argv(&[name])), "{name}");
         }
     }
 
@@ -1222,10 +1231,10 @@ mod tests {
         // but the command is not `claude` itself: no flag.
         for a in [argv(&["claude-code"]), argv(&["npx", "claude"])] {
             assert_eq!(agent(&a).as_deref(), Some("claude"), "{a:?}");
-            assert_eq!(token_saver_env(true, &a), None);
+            assert!(!starts_claude(&a), "{a:?}");
         }
         for a in [argv(&["claude-dev"]), argv(&["claudex"]), argv(&[r"C:\Users\me\AppData\Roaming\npm\claude.cmd"]), argv(&[""]), argv(&["", "claude"]), argv(&["pwsh.exe", "-c", "claude"])] {
-            assert_eq!(token_saver_env(true, &a), None, "{a:?}");
+            assert!(!starts_claude(&a), "{a:?}");
         }
     }
 
@@ -1234,7 +1243,7 @@ mod tests {
         // `-p --settings` is a prompt, a bare `--settings` or one after `--` is theirs: argv stays as given.
         for a in [argv(&["claude", "-p", "--settings"]), argv(&["claude", "--settings"]), argv(&["claude", "--", "--settings=x"]), argv(&["claude", "--settings="]), argv(&["claude", "--settingsx"]), argv(&["claude", "--Settings", "x.json"]), argv(&["claude", "-p", "use --settings=x"])] {
             assert_eq!(with_routing(&Route::default(), a.clone()), a, "{a:?}");
-            assert_eq!(token_saver_env(true, &a), Some("1"), "{a:?}");
+            assert!(starts_claude(&a), "{a:?}");
         }
     }
 
@@ -1326,8 +1335,6 @@ mod tests {
     fn routing_on_bare_claude_gives_the_exact_argv() {
         let out = with_routing(&full(), argv(&["claude"]));
         assert_eq!(out, argv(&["claude", "--tools", "Bash,Read", "--model", "haiku", "--append-system-prompt", MAP_HINT]));
-        // Token Saver on or off: the same argv; only the env flag differs.
-        assert_eq!((saver(true, &["claude"]), saver(false, &["claude"])), (Some("1"), Some("0")));
     }
 
     #[test]
@@ -1361,7 +1368,7 @@ mod tests {
         // Only the local `claude` command is changed; a remote or wrapped one is not ours to rewrite.
         for a in [argv(&["ssh", "host", "claude"]), argv(&["ssh", "-t", "me@host", "claude", "--model", "opus"]), argv(&["wsl", "claude"]), argv(&["wsl.exe", "-e", "claude"]), argv(&[r"C:\Windows\System32\OpenSSH\ssh.exe", "host", "claude"]), argv(&[""])] {
             assert_eq!(with_routing(&full(), a.clone()), a, "{a:?}");
-            assert_eq!(token_saver_env(true, &a), None, "{a:?}");
+            assert!(!starts_claude(&a), "{a:?}");
         }
     }
 
@@ -1498,27 +1505,25 @@ mod tests {
             r"\\wsl.localhost\Ubuntu\home\me\.npm-global\bin\claude",
             "/home/me/.npm-global/bin/claude",
         ] {
-            for on in [true, false] {
-                assert_eq!(saver(on, &[name, "go"]), Some(if on { "1" } else { "0" }), "{name} {on}");
-            }
+            assert!(starts_claude(&argv(&[name, "go"])), "{name}");
         }
     }
 
     #[test]
-    fn the_flag_follows_claude_through_paths_case_and_windows_spellings() {
+    fn claude_is_known_through_paths_case_and_windows_spellings() {
         for name in [r"C:\Users\Jane Doe\.local\bin\claude", "C:/Tools/Claude.EXE", "cLaUdE.ExE", r"D:\x\CLAUDE", "/usr/local/bin/claude", r"\\server\share\Claude.Exe"] {
             for rest in [&[][..], &["go"], &["--resume", "fix it"]] {
                 let mut a = argv(&[name]);
                 a.extend(argv(rest));
-                assert_eq!((token_saver_env(true, &a), token_saver_env(false, &a)), (Some("1"), Some("0")), "{a:?}");
-                // The flag is the whole change: argv is not rewritten by an empty route.
+                assert!(starts_claude(&a), "{a:?}");
+                // argv is not rewritten by an empty route.
                 assert_eq!(with_routing(&Route::default(), a.clone()), a, "{a:?}");
             }
         }
     }
 
     #[test]
-    fn shims_wrappers_and_look_alikes_get_no_flag_on_or_off() {
+    fn shims_wrappers_and_look_alikes_are_not_claude() {
         for a in [
             argv(&["claude.cmd"]),
             argv(&["CLAUDE.CMD", "go"]),
@@ -1533,9 +1538,7 @@ mod tests {
             argv(&["", ""]),
             argv(&["sh", "-c", "claude"]),
         ] {
-            for on in [true, false] {
-                assert_eq!(token_saver_env(on, &a), None, "{a:?} {on}");
-            }
+            assert!(!starts_claude(&a), "{a:?}");
         }
     }
 
@@ -1548,16 +1551,13 @@ mod tests {
             assert_eq!(settings_words(&out), 1, "{out:?}");
             assert_eq!(out[out.len() - (a.len() - 1)..], a[1..], "theirs keep their place and text: {out:?}");
             assert!(!out.iter().any(|x| x.contains("SessionStart") || x.contains("$H0X_CORE_EXE\" gate")), "{out:?}");
-            // The shim then adds nothing, but the flag still says what the setting is.
-            assert_eq!((token_saver_env(true, &a), token_saver_env(false, &a)), (Some("1"), Some("0")), "{a:?}");
+            assert!(starts_claude(&a), "{a:?}");
         }
     }
 
     #[test]
-    fn token_saver_toggled_between_two_launches_only_changes_the_flag() {
+    fn routing_the_same_launch_twice_gives_the_same_argv() {
         let a = argv(&["claude", "go"]);
-        let (first, second, third) = (token_saver_env(true, &a), token_saver_env(false, &a), token_saver_env(true, &a));
-        assert_eq!((first, second, third), (Some("1"), Some("0"), Some("1")));
         assert_eq!(with_routing(&full(), a.clone()), with_routing(&full(), a.clone()), "argv is the same either way");
         assert_eq!(a, argv(&["claude", "go"]), "argv is only read");
     }
@@ -1571,7 +1571,7 @@ mod tests {
         let routed = with_routing(&full(), out.clone());
         assert_eq!(session_of(&routed).as_deref(), Some(sid.as_str()), "{routed:?}");
         assert_eq!(routed.iter().filter(|a| *a == "--session-id").count(), 1);
-        assert_eq!(token_saver_env(false, &routed), Some("0"));
+        assert!(starts_claude(&routed));
         for a in [argv(&["claude", "--resume", id]), argv(&["claude", &format!("--session-id={id}")])] {
             let routed = with_routing(&full(), with_session_id(a.clone()));
             assert_eq!(session_of(&routed).as_deref(), Some(id), "{routed:?}");
@@ -1580,7 +1580,7 @@ mod tests {
         // Not Claude: no session, no flag.
         for a in [argv(&["npx", "claude", "--session-id", id]), argv(&["claude.cmd", "--session-id", id])] {
             assert_eq!(with_session_id(a.clone()), a);
-            assert_eq!((session_of(&a), token_saver_env(true, &a)), (None, None), "{a:?}");
+            assert_eq!((session_of(&a), starts_claude(&a)), (None, false), "{a:?}");
         }
     }
 
@@ -1588,11 +1588,9 @@ mod tests {
     fn a_shim_that_is_not_claude_itself_gets_no_flag() {
         // `claude.cmd`/`claude.ps1` are skipped (programs.rs base() only drops `.exe`).
         for a in [argv(&["claude.cmd"]), argv(&[r"C:\Users\Jane Doe\AppData\Roaming\npm\claude.cmd", "go"]), argv(&["claude.ps1"])] {
-            for on in [true, false] {
-                assert_eq!(token_saver_env(on, &a), None, "{a:?} {on}");
-            }
+            assert!(!starts_claude(&a), "{a:?}");
         }
-        assert!(token_saver_env(true, &[]).is_none() && token_saver_env(true, &argv(&[""])).is_none() && token_saver_env(true, &argv(&["codex"])).is_none());
+        assert!(!starts_claude(&[]) && !starts_claude(&argv(&[""])) && !starts_claude(&argv(&["codex"])));
     }
 
     #[test]

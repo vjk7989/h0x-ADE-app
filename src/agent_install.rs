@@ -183,7 +183,7 @@ pub fn start() -> &'static str {
 }
 
 fn have(command: &str) -> bool {
-    !crate::programs::installed(&[command.to_owned()], None).is_empty()
+    crate::programs::installed(&[command.to_owned()], None).is_ok_and(|found| !found.is_empty())
 }
 
 fn install(log: &Path) {
@@ -379,7 +379,7 @@ fn write_user_path_script(new: &str) -> String {
 fn add_user_path(dir: &str, log: &Path) -> Result<(), String> {
     let root = std::env::var_os("SystemRoot").ok_or("no SystemRoot")?;
     let powershell = PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-    let out = crate::mods::run_here(&powershell.to_string_lossy(), &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), READ_USER_PATH.into()]).ok_or("cannot read the user PATH")?;
+    let out = crate::mods::run_here(&powershell.to_string_lossy(), &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), READ_USER_PATH.into()]).map_err(|_| "cannot read the user PATH")?;
     let field = |marker: &str| out.lines().find_map(|l| l.trim_end().strip_prefix(marker));
     let raw = field("h0x-path:").ok_or("cannot read the user PATH")?;
     let expanded = field("h0x-expanded:").ok_or("cannot read the user PATH")?;

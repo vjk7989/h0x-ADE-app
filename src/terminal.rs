@@ -72,6 +72,8 @@ pub enum TerminalEvent {
     TitleChanged,
     /// The program ended.
     Ended,
+    /// The person asks for the sleeping terminal.
+    Wake,
     /// Right-click where the program doesn't take the mouse: the pane menu.
     ContextMenu(Point<Pixels>),
     /// Something the person asked for failed: an error toast.
@@ -122,7 +124,18 @@ struct Grid {
     painted_with: (u32, Size<Pixels>, String, u64, bool),
 }
 
+/// What a sleeping terminal shows in place of its screen.
+#[derive(Clone, PartialEq)]
+pub struct Asleep {
+    pub name: String,
+    pub folder: String,
+    pub comes_back: String,
+    pub error: Option<String>,
+    pub waking: bool,
+}
+
 pub struct TerminalView {
+    asleep: Option<Asleep>,
     pub address: String,
     pub title: String,
     pub ended: Option<String>,
@@ -298,6 +311,7 @@ impl TerminalView {
     pub fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
         let attach_deadline = cx.background_executor().now() + Duration::from_millis(100);
         let mut view = TerminalView {
+            asleep: None,
             address: address.clone(),
             title: address.clone(),
             ended: None,
@@ -374,6 +388,20 @@ impl TerminalView {
         self.ended = None;
         self.lost = false;
         self.connect(core, cx);
+        cx.notify();
+    }
+
+    /// Waking attaches it again.
+    pub fn set_asleep(&mut self, asleep: Option<Asleep>, core: Arc<Core>, cx: &mut Context<Self>) {
+        if self.asleep == asleep {
+            return;
+        }
+        let woke = asleep.is_none();
+        self.asleep = asleep;
+        self.ended = None;
+        if woke {
+            self.reattach(core, cx);
+        }
         cx.notify();
     }
 
@@ -492,6 +520,8 @@ impl TerminalView {
                 self.lost = true;
                 None
             }
+            // Its card shows instead of a screen.
+            Err(e) if crate::core_link::error_kind(&e) == Some("asleep") => None,
             // It ended between being listed and being attached: its pane goes,
             // like one whose program exits while shown.
             Err(e) if crate::core_link::error_kind(&e) == Some("finished") => {
@@ -750,7 +780,11 @@ impl TerminalView {
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if !self.address.contains('/') {
             let paths = stage_temporary_screenshot(&paths).unwrap_or(paths);
-            let text = quote_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()), self.quoting);
+            let names: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            if let Some((title, body)) = left_out_notice(&names) {
+                cx.emit(TerminalEvent::Notice { title, body });
+            }
+            let text = quote_paths(names, self.quoting);
             if text.is_empty() {
                 return;
             }
@@ -812,6 +846,9 @@ impl TerminalView {
                 done.set(true);
                 this.sending.retain(|(s, _)| *s != send);
                 cx.notify();
+                if let Some((title, body)) = left_out_notice(&there) {
+                    cx.emit(TerminalEvent::Notice { title, body });
+                }
                 if !there.is_empty() {
                     let text = quote_paths(there, shell);
                     if !text.is_empty() {
@@ -1041,6 +1078,13 @@ impl TerminalView {
             // leak its keystrokes into the shell running in this terminal.
             return;
         }
+        if self.asleep.is_some() {
+            if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.modified() {
+                cx.emit(TerminalEvent::Wake);
+                cx.stop_propagation();
+            }
+            return;
+        }
         self.hide_hint(cx);
         let k = &ev.keystroke;
         // Typing clears a selection, as in HyperOx.
@@ -1176,7 +1220,12 @@ impl TerminalView {
         let any = !g.buttons_down.is_empty();
         let bytes = g.vt.encode_mouse(action, b, mouse_mods(mods), x, y, size, any);
         if let Some(ch) = g.channel {
-            g.core.input(ch, &bytes);
+            // A pointer only passing over must not take a shared terminal's size.
+            if action == GHOSTTY_MOUSE_ACTION_MOTION && button.is_none() {
+                g.core.automatic_input(ch, &bytes);
+            } else {
+                g.core.input(ch, &bytes);
+            }
         }
         true
     }
@@ -1195,20 +1244,21 @@ impl TerminalView {
         let mut line = None;
         // A remote pane's files are not on this machine: no link, and never a stat here.
         let remote = self.address.contains('/');
+        let cwd = self.cwd.as_deref().filter(|_| !remote);
         let hit = g.vt.link_at(col as u16, row as u16, |text, at, joined| {
-            if !remote && let Some((range, link, l)) = links::drive_file(text, at, self.cwd.as_deref()) {
+            if !remote && let Some((range, link, l)) = links::drive_file(text, at, cwd) {
                 target = Some(LinkTarget::External(link));
                 line = l;
                 return Some(range);
             }
-            if !remote && let Some((range, link, l)) = links::quoted_file(text, at, self.cwd.as_deref()) {
+            if !remote && let Some((range, link, l)) = links::quoted_file(text, at, cwd) {
                 target = Some(LinkTarget::External(link));
                 line = l;
                 return Some(range);
             }
             // In lines joined back together only a file that exists proves the join right.
             if let Some(range) = links::find(text, at)
-                && let Some((link, l)) = links::resolve_with_line(&text[range.clone()], self.cwd.as_deref())
+                && let Some((link, l)) = links::resolve_with_line(&text[range.clone()], cwd)
                 && !(remote && matches!(link, links::Target::File(_)))
                 && (!joined || matches!(link, links::Target::File(_)))
             {
@@ -1220,7 +1270,7 @@ impl TerminalView {
                 return None;
             }
             if !remote
-                && let Some((range, link, l)) = links::bare_file_line(text, at, self.cwd.as_deref())
+                && let Some((range, link, l)) = links::bare_file_line(text, at, cwd)
             {
                 target = Some(LinkTarget::External(link));
                 line = l;
@@ -1233,7 +1283,7 @@ impl TerminalView {
         })?;
         // OSC 8 links bypass text detection.
         let target = target.or_else(|| {
-            let (link, l) = links::resolve_with_line(&hit.target, self.cwd.as_deref())?;
+            let (link, l) = links::resolve_with_line(&hit.target, cwd)?;
             line = l;
             Some(LinkTarget::External(link))
         })?;
@@ -1550,11 +1600,11 @@ impl Quoting {
 }
 
 /// Paths as the pane's shell reads them, space-separated with a trailing space:
-/// bare when plain, else quoted its way. A path the shell can't take literally
-/// is left out; with none left the text is empty.
+/// bare when plain, else quoted its way. A path the shell can't take literally,
+/// or one with a control character, is left out; with none left the text is empty.
 fn quote_paths(paths: impl IntoIterator<Item = String>, shell: Quoting) -> String {
     let quote = |p: String| -> Option<String> {
-        if p.is_empty() {
+        if p.is_empty() || p.chars().any(char::is_control) {
             return None;
         }
         let plain = |extra: &str| p.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
@@ -1563,7 +1613,7 @@ fn quote_paths(paths: impl IntoIterator<Item = String>, shell: Quoting) -> Strin
         match shell {
             Quoting::Unknown => (plain("/._-+:") && !p.starts_with('-')).then_some(p),
             Quoting::Cmd => {
-                if p.contains(['&', '|', '<', '>', '^', '%', '"', '!', '\n', '\r']) {
+                if p.contains(['&', '|', '<', '>', '^', '%', '"', '!']) {
                     return None;
                 }
                 // A `\` right before the closing quote would read as an escaped quote.
@@ -1580,6 +1630,16 @@ fn quote_paths(paths: impl IntoIterator<Item = String>, shell: Quoting) -> Strin
         }
     };
     paths.into_iter().filter_map(quote).map(|p| p + " ").collect()
+}
+
+/// The toast for paths `quote_paths` leaves out for a control character.
+fn left_out_notice(paths: &[String]) -> Option<(String, String)> {
+    let title = match paths.iter().filter(|p| p.chars().any(char::is_control)).count() {
+        0 => return None,
+        1 => "Left out 1 file".to_owned(),
+        n => format!("Left out {n} files"),
+    };
+    Some((title, "A file name with a control character can't be typed into a terminal.".to_owned()))
 }
 
 /// A live macOS screenshot thumbnail, dropped before it saved.
@@ -1778,6 +1838,10 @@ const PROMPT_COMMANDS: &[&str] = &[
 /// or inside an agent's `Bash(...)` header. None for anything else, and for a prompt alone.
 fn command_on_line(text: &str) -> Option<String> {
     let line = text.trim_end();
+    // A copy must hold nothing the pane does not show.
+    if line.chars().any(|c| (c.is_control() && c != '\t') || links::hidden(c)) {
+        return None;
+    }
     let t = line.trim_start();
     let indent = line.len() - t.len();
     let looks_like_command = |c: &str| c.chars().next().is_some_and(|ch| ch.is_alphabetic() || matches!(ch, '.' | '/' | '~' | '_' | '\\'));
@@ -2037,6 +2101,10 @@ fn key_bytes(vt: &mut vt::Vt, ev: &KeyDownEvent) -> Option<Vec<u8>> {
     if vt.win32.on && vt.kitty_keyboard_flags() == 0 {
         if k.key == "enter" && (m.shift || m.control || m.alt) {
             return Some(crate::win32_keys::enter(m.shift, m.control, m.alt));
+        }
+        // As a plain LF, ConPTY hands console programs Ctrl+Enter, so Ctrl+J goes as its key events.
+        if k.key == "j" && m.control && !m.shift && !m.alt && !m.platform {
+            return Some(b"\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_".to_vec());
         }
         // ConPTY combines a bare Escape with the next key as an Alt chord.
         if k.key == "escape" {
@@ -2447,12 +2515,22 @@ fn row_decorations(row: &[vt::Cell], ops: &mut Vec<RowOp>) {
     }
 }
 
+/// Ink for a note on a `raised` chip over the terminal: the terminal's own, unless the theme keeps
+/// terminals apart from the panels, whose ink it then takes.
+fn chip_ink() -> Hsla {
+    let theme = crate::settings::theme();
+    if theme.get("terminal_background") == theme.get("background") { hsla(vt::theme().fg) } else { crate::settings::color("foreground") }
+}
+
 /// The find field's editor colors, following the theme at open time.
 fn find_input_style() -> InputEditorStyle {
+    // A theme may use `input` as a strong border (neo-brutalism's black) that no text reads on.
+    let (popover, input) = (crate::settings::color("popover"), crate::settings::color("input"));
+    let readable = crate::window::contrast(crate::settings::color("foreground"), popover.blend(input)) >= 4.5;
     InputEditorStyle {
         foreground: crate::settings::color("foreground"),
         muted_foreground: crate::settings::color("muted"),
-        background: crate::settings::color("input"),
+        background: if readable { input } else { popover },
         border: crate::settings::color("border"),
         selection: crate::settings::color("selection"),
         caret: crate::settings::color("foreground"),
@@ -2818,6 +2896,43 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
+fn asleep_card(a: Asleep, cx: &mut Context<TerminalView>) -> Div {
+    let color = crate::settings::color;
+    let line = |text: String| div().max_w_full().truncate().text_color(color("muted")).child(text);
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_4()
+        .bg(hsla(vt::theme().bg))
+        .text_sm()
+        .child(div().max_w_full().truncate().text_color(hsla(vt::theme().fg)).child(a.name))
+        .child(line(a.folder))
+        .child(line(a.comes_back))
+        .when_some(a.error, |d, error| d.child(div().max_w_full().text_color(color("blocked")).child(error)))
+        .child(
+            div()
+                .id("continue")
+                .role(Role::Button)
+                .aria_label("Continue")
+                .px_4()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(color("accent"))
+                .text_color(color("accent_foreground"))
+                .hover(|s| s.opacity(0.9))
+                .child(if a.waking { "Starting…" } else { "Continue" })
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Wake))),
+        )
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::bench::count(&crate::bench::TERMINAL);
@@ -2843,8 +2958,9 @@ impl Render for TerminalView {
         let found = hover.filter(|_| link_mods(&window.modifiers())).and_then(|pos| self.link_at(pos));
         let (link, spans) = found.unzip();
         self.link = link;
-        if self.link.is_some() {
-            self.link_hint = None;
+        // With the link key held, where the link goes is shown at once.
+        if link_mods(&window.modifiers()) {
+            self.link_hint = self.link.as_ref().map(|l| hint_text(l, cfg!(target_os = "macos")));
         }
         self.grid.borrow_mut().link_spans = spans.unwrap_or_default();
         let grid = self.grid.clone();
@@ -2913,6 +3029,11 @@ impl Render for TerminalView {
                     g.core.resize(ch, g.vt.cols, g.vt.rows);
                 }
                 drop(g);
+                // A click that only brings the window forward is not the program's. Not on Linux:
+                // Wayland also flags the first click after keyboard focus came back.
+                if ev.first_mouse && !cfg!(target_os = "linux") {
+                    return;
+                }
                 if link_mods(&ev.modifiers)
                     && let Some((target, _)) = this.link_at(ev.position)
                 {
@@ -3195,7 +3316,8 @@ impl Render for TerminalView {
                         .child("Copied ✓"),
                 )
             })
-            .when_some(ended, |d, why| {
+            .when_some(self.asleep.clone(), |d, a| d.child(asleep_card(a, cx)))
+            .when_some(ended.filter(|_| self.asleep.is_none()), |d, why| {
                 d.child(
                     div()
                         .absolute()
@@ -3205,7 +3327,7 @@ impl Render for TerminalView {
                         .py_1()
                         .rounded_md()
                         .bg(crate::settings::color("raised"))
-                        .text_color(hsla(vt::theme().fg))
+                        .text_color(chip_ink())
                         .text_xs()
                         .child(format!("[{why}]")),
                 )
@@ -3220,7 +3342,7 @@ impl Render for TerminalView {
                         .py_1()
                         .rounded_md()
                         .bg(crate::settings::color("raised"))
-                        .text_color(hsla(vt::theme().fg))
+                        .text_color(chip_ink())
                         .text_xs()
                         .child(*label),
                 )
@@ -3353,6 +3475,80 @@ mod tests {
             assert_eq!(hint(&remote, cx), None, "no hint over a remote pane's file names");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The folder as a path that counts as a network one yet stays on this disk: nothing here can reach a network.
+    fn as_network(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = if cfg!(windows) { dir.canonicalize().unwrap() } else { format!("/{}", dir.display()).into() };
+        assert!(crate::links::network(&path) && path.is_dir(), "{path:?}");
+        path
+    }
+
+    #[gpui::test]
+    fn a_file_name_links_only_in_a_folder_of_this_computer_and_other_links_everywhere(cx: &mut gpui::TestAppContext) {
+        use crate::links::Target;
+        use gpui::*;
+        let top = std::env::temp_dir().join(format!("h0x-link-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        // `full/app` has the files, `none/app` none of them.
+        let (full, none) = (top.join("full"), top.join("none"));
+        for root in [&full, &none] {
+            std::fs::create_dir_all(root.join("app")).unwrap();
+            std::fs::write(root.join(".git"), "gitdir: elsewhere\n").unwrap();
+        }
+        std::fs::create_dir_all(full.join("app/src")).unwrap();
+        std::fs::create_dir_all(full.join("app/b space")).unwrap();
+        for file in ["app/Makefile", "app/src/a.rs", "app/b space/c d.md", "root.rs", "Dockerfile"] {
+            std::fs::write(full.join(file), "x\n").unwrap();
+        }
+        crate::mods::publish_terminals(json!([{"address": "t2"}, {"address": "box/t2"}]));
+        let mut look = |address: &str, cwd: &std::path::Path, text: &str, col: f32| {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), address.into(), (60, 4), cx));
+            view.update(cx, |view, _| {
+                view.cwd = Some(cwd.to_owned());
+                view.grid.borrow_mut().vt.write(text.as_bytes());
+                view.link_at(point(px(col * 9.0 + 4.0), px(9.0))).map(|(target, _)| (target, view.link_line.get()))
+            })
+        };
+        let osc = |uri: &str| format!("\x1b]8;;{uri}\x1b\\link\x1b]8;;\x1b\\");
+        let (here, there) = (full.join("app"), none.join("app"));
+        let (net_here, net_there) = (as_network(&here), as_network(&there));
+
+        for (text, col, file, line) in [
+            ("Makefile:12".to_owned(), 3.0, "app/Makefile", 12),
+            ("src/a.rs:12:5".to_owned(), 6.0, "app/src/a.rs", 12),
+            ("see root.rs:7".to_owned(), 6.0, "root.rs", 7),
+            ("open \"b space/c d.md:3\" now".to_owned(), 9.0, "app/b space/c d.md", 3),
+            (osc("Makefile:12"), 1.0, "app/Makefile", 12),
+            (osc("Dockerfile:4"), 1.0, "Dockerfile", 4),
+            (osc("src/a.rs:12:5"), 1.0, "app/src/a.rs", 12),
+        ] {
+            let want = LinkTarget::External(Target::File(full.join(file)));
+            assert_eq!(look("t1", &here, &text, col), Some((want, Some(line))), "{text:?}");
+            // Elsewhere the answer is the same whether or not the file is on this disk.
+            for (address, with, without) in [("box/t1", &here, &there), ("t1", &net_here, &net_there), ("box/t1", &net_here, &net_there)] {
+                let got = look(address, with, &text, col);
+                assert!(!matches!(got, Some((LinkTarget::External(Target::File(_)), _))), "{address} {with:?} {text:?}: {got:?}");
+                assert_eq!(got, look(address, without, &text, col), "{address} {with:?} {text:?}");
+            }
+        }
+
+        let url = |url: &str| Some(LinkTarget::External(Target::Url(url.into())));
+        let terminal = |address: &str| Some(LinkTarget::Terminal(address.into()));
+        for (address, cwd) in [("t1", &here), ("t1", &net_here), ("box/t1", &here)] {
+            let own = if address == "t1" { "t2" } else { "box/t2" };
+            for (text, col, want) in [
+                ("see https://example.com/a:12 now".to_owned(), 8.0, url("https://example.com/a:12")),
+                (osc("https://example.com/b?q=1"), 1.0, url("https://example.com/b?q=1")),
+                (osc("localhost:8080"), 1.0, url("localhost:8080")),
+                ("localhost:8080".to_owned(), 3.0, None),
+                ("ask t2 now".to_owned(), 4.0, terminal(own)),
+                ("ask box/t2 now".to_owned(), 5.0, terminal("box/t2")),
+            ] {
+                assert_eq!(look(address, cwd, &text, col).map(|(target, _)| target), want, "{address} {cwd:?} {text:?}");
+            }
+        }
+        std::fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]
@@ -3503,6 +3699,35 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(ends.read_with(cx, |count, _| *count), 1);
+    }
+
+    #[gpui::test]
+    fn attaching_a_sleeping_terminal_shows_no_end_and_waking_attaches_again(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let core = crate::core_link::offline();
+        let view = cx.new(|cx| super::TerminalView::attach(core.clone(), "t1".into(), (40, 5), cx));
+        let ends = cx.new(|cx| {
+            cx.subscribe(&view, |count: &mut usize, _, event: &super::TerminalEvent, _| {
+                *count += matches!(event, super::TerminalEvent::Ended) as usize;
+            }).detach();
+            0usize
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let error = crate::core_link::RpcError(json!({ "message": "t1 is asleep", "data": { "kind": "asleep" } }));
+            view.attached(Err(error.into()), (40, 5), cx);
+            assert!(view.ended.is_none(), "{:?}", view.ended);
+            // Its stream closed with a reason of its own.
+            view.ended = Some("asleep".into());
+            let card = super::Asleep { name: "docs".into(), folder: "/src".into(), comes_back: String::new(), error: None, waking: false };
+            view.set_asleep(Some(card), core.clone(), cx);
+            assert!(view.ended.is_none() && view.asleep.is_some());
+            view.lost = true;
+            view.set_asleep(None, core, cx);
+            assert!(view.asleep.is_none() && !view.lost, "attached anew");
+        });
+        cx.run_until_parked();
+        assert_eq!(ends.read_with(cx, |count, _| *count), 0);
     }
 
     #[gpui::test]
@@ -5896,15 +6121,16 @@ mod tests {
     #[test]
     fn dropped_paths_with_shell_syntax_or_line_ends_stay_literal_or_are_refused() {
         let q = |shell: Quoting, v: &[&str]| super::quote_paths(v.iter().map(|s| s.to_string()), shell);
-        // fish: `$`, `(`, `;` and line ends sit inside single quotes, which fish reads verbatim.
-        assert_eq!(q(Quoting::Fish, &["/a $HOME (id); b\nc\rd.png"]), "'/a $HOME (id); b\nc\rd.png' ");
+        // fish: `$`, `(` and `;` sit inside single quotes, which fish reads verbatim; a line end is refused.
+        assert_eq!(q(Quoting::Fish, &["/a $HOME (id); b\nc\rd.png"]), "");
+        assert_eq!(q(Quoting::Fish, &["/a $HOME (id); b c d.png"]), "'/a $HOME (id); b c d.png' ");
         assert_eq!(q(Quoting::Fish, &[r"/a\'b.png"]), r"'/a\\\'b.png' ");
-        // POSIX: substitutions and line ends sit inside the quotes too.
-        assert_eq!(q(Quoting::Posix, &["/a\nb.png", "/c\rd.png"]), "'/a\nb.png' '/c\rd.png' ");
+        // POSIX: substitutions sit inside the quotes too; line ends are refused.
+        assert_eq!(q(Quoting::Posix, &["/a\nb.png", "/c\rd.png"]), "");
         assert_eq!(q(Quoting::Posix, &["/a $(id) `id`.png"]), "'/a $(id) `id`.png' ");
-        // PowerShell: `$()`, backticks, line ends and all five single quotes stay one verbatim literal.
+        // PowerShell: `$()`, backticks and all five single quotes stay one verbatim literal; line ends are refused.
         assert_eq!(q(Quoting::PowerShell, &["C:/a $(calc) `n.png"]), "'C:/a $(calc) `n.png' ");
-        assert_eq!(q(Quoting::PowerShell, &["C:/a\nb\r.png"]), "'C:/a\nb\r.png' ");
+        assert_eq!(q(Quoting::PowerShell, &["C:/a\nb\r.png"]), "");
         assert_eq!(
             q(Quoting::PowerShell, &["a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f"]),
             "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f' "
@@ -5920,6 +6146,146 @@ mod tests {
         for bad in ["/a\nb", "/a\rb", "/a\tb", "/caf\u{e9}.png", "-"] {
             assert_eq!(q(Quoting::Unknown, &[bad]), "", "{bad:?}");
         }
+    }
+
+    #[test]
+    fn dropped_names_with_any_control_character_are_left_out_for_every_shell() {
+        let q = |shell: Quoting, v: &[&str]| super::quote_paths(v.iter().map(|s| s.to_string()), shell);
+        let controls: Vec<char> = (0..=0x1f).chain([0x7f]).chain(0x80..=0x9f).map(|n| char::from_u32(n).unwrap()).collect();
+        for shell in [Quoting::Posix, Quoting::Fish, Quoting::PowerShell, Quoting::Cmd, Quoting::Unknown] {
+            for &c in &controls {
+                let (first, middle, last) = (format!("{c}/a"), format!("/a{c}b.png"), format!(r"C:\a{c}"));
+                for name in [&first, &middle, &last, &c.to_string()] {
+                    assert_eq!(q(shell, &[name]), "", "{shell:?} {name:?}");
+                }
+                assert_eq!(q(shell, &[&first, "/z", &middle, "/y", &last, "/x"]), "/z /y /x ", "{shell:?} U+{:04X}", c as u32);
+                assert_eq!(q(shell, &[&first, &middle, &last]), "", "{shell:?} U+{:04X}", c as u32);
+            }
+        }
+        // Unusual characters that are no control characters are still quoted.
+        for name in ["/a\u{a0}b", "/\u{65e5}\u{1f469}\u{200d}\u{1f4bb}", "/e\u{301}", "/\u{5e9}\u{202b}\u{645}\u{202c}", "/a\u{2028}b", "//server/share/r\u{e9}sum\u{e9} 1.png", r"\\server\share\a 1.png"] {
+            for shell in [Quoting::Posix, Quoting::PowerShell] {
+                assert_eq!(q(shell, &[name]), format!("'{name}' "), "{shell:?}");
+            }
+            assert_eq!(q(Quoting::Cmd, &[name]), format!("\"{name}\" "));
+        }
+    }
+
+    #[test]
+    fn the_notice_counts_only_dropped_names_with_a_control_character() {
+        let title = |v: &[&str]| super::left_out_notice(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|(title, _)| title);
+        assert_eq!(title(&[]), None);
+        // Refused for another reason, or not at all.
+        assert_eq!(title(&["", "-x", "/a;b", "%x%", "a&b", "it's.png", "/a\u{2028}b", r"\\server\share\new.png"]), None);
+        assert_eq!(title(&["/ok", "/a\u{7}b\u{7}\n", "%x%"]).as_deref(), Some("Left out 1 file"));
+        assert_eq!(title(&["/a\n", "/ok", "\u{85}/b"]).as_deref(), Some("Left out 2 files"));
+        let many: Vec<String> = (0..100).map(|n| format!("/{n}\t")).collect();
+        let (title, body) = super::left_out_notice(&many).unwrap();
+        assert_eq!(title, "Left out 100 files");
+        assert_eq!(body, "A file name with a control character can't be typed into a terminal.");
+    }
+
+    /// Every notice title `view` gives from now on.
+    fn notice_titles(view: &gpui::Entity<super::TerminalView>, cx: &mut gpui::TestAppContext) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+        let titles = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = titles.clone();
+        cx.update(|cx| {
+            cx.subscribe(view, move |_, event: &super::TerminalEvent, _| {
+                if let super::TerminalEvent::Notice { title, .. } = event {
+                    seen.borrow_mut().push(title.clone());
+                }
+            })
+            .detach();
+        });
+        titles
+    }
+
+    #[gpui::test]
+    fn files_dropped_or_pasted_here_are_typed_without_the_left_out_ones(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let view = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "t1".into(), (40, 5), cx));
+        cx.run_until_parked();
+        let titles = notice_titles(&view, cx);
+        view.update(cx, |view, _| {
+            view.quoting = Quoting::Posix;
+            view.grid.borrow_mut().vt.write(b"\x1b[?2004h");
+            view.sent.take();
+        });
+        for (names, typed, notice) in [
+            (&["/a.png", "/b\n.png", "/c d.png"][..], Some("/a.png '/c d.png' "), Some("Left out 1 file")),
+            (&["/a\u{1b}", "/b\u{9b}"], None, Some("Left out 2 files")),
+            (&["", "/it's.png"], Some(r"'/it'\''s.png' "), None),
+            (&[""], None, None),
+        ] {
+            for pasted in [false, true] {
+                let paths: Vec<std::path::PathBuf> = names.iter().map(Into::into).collect();
+                view.update(cx, |view, cx| {
+                    if pasted {
+                        cx.write_to_clipboard(ClipboardItem { entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths.into()))] });
+                        view.paste(cx);
+                    } else {
+                        view.dropped(paths, cx);
+                    }
+                });
+                cx.run_until_parked();
+                let sent: Vec<String> = view.read_with(cx, |view, _| view.sent.take()).into_iter().map(|b| String::from_utf8(b).unwrap()).collect();
+                let want: Vec<String> = typed.iter().map(|t| format!("\x1b[200~{t}\x1b[201~")).collect();
+                assert_eq!(sent, want, "{names:?} pasted {pasted}");
+                assert_eq!(titles.take(), Vec::from_iter(notice), "{names:?} pasted {pasted}");
+            }
+        }
+    }
+
+    // The core in use is process-wide: runs in a child process.
+    #[gpui::test]
+    fn files_dropped_on_another_computer_give_the_same_notice(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        const CHILD: &str = "H0X_TEST_DROPPED_THERE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "terminal::tests::files_dropped_on_another_computer_give_the_same_notice", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("h0x-dropped-there-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A core whose `put --json <address> <file>` answers with what the file says, and fails without the file.
+        let core = dir.join(if cfg!(windows) { "h0x-core.cmd" } else { "h0x-core" });
+        std::fs::write(&core, if cfg!(windows) { "@type \"%~4\"\r\n" } else { "#!/bin/sh\ncat \"$4\"\n" }).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&core, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::core_bin::use_core(core);
+        let file = |name: &str, there: &str| {
+            std::fs::write(dir.join(name), json!({ "path": there }).to_string()).unwrap();
+            dir.join(name)
+        };
+        let (plain, spaced) = (file("1", "/tmp/a.png"), file("2", "/tmp/c d.png"));
+        let (bell, c1) = (file("3", "/tmp/a\u{7}.png"), file("4", "/tmp/b\u{9b}.png"));
+        let gone = dir.join("gone.png");
+
+        let view = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "remote/t1".into(), (40, 5), cx));
+        cx.run_until_parked();
+        let titles = notice_titles(&view, cx);
+        view.update(cx, |view, _| {
+            view.quoting = Quoting::Posix;
+            view.sent.take();
+        });
+        for (files, typed, notices) in [
+            (vec![&plain, &bell, &spaced], Some("/tmp/a.png '/tmp/c d.png' "), &["Left out 1 file"][..]),
+            (vec![&bell, &c1], None, &["Left out 2 files"]),
+            (vec![&gone, &plain], Some("/tmp/a.png "), &["Couldn't send gone.png"]),
+            (vec![&gone, &c1], None, &["Left out 1 file", "Couldn't send gone.png"]),
+        ] {
+            view.update(cx, |view, cx| view.dropped(files.iter().map(|f| f.to_path_buf()).collect(), cx));
+            cx.run_until_parked();
+            let sent: Vec<String> = view.read_with(cx, |view, _| view.sent.take()).into_iter().map(|b| String::from_utf8(b).unwrap()).collect();
+            assert_eq!(sent, Vec::from_iter(typed), "{files:?}");
+            assert_eq!(titles.take(), notices, "{files:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -6521,5 +6887,78 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(33));
         cx.run_until_parked();
         assert_eq!(notifies.get(), 1, "subsequent 33ms tick must not emit a duplicate notification");
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::TerminalView;
+    use gpui::{AppContext as _, Context, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Render, Styled as _, Window, div, px};
+
+    struct Pointed(gpui::Entity<TerminalView>);
+    impl Render for Pointed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(400.)).h(px(100.)).child(self.0.clone())
+        }
+    }
+
+    /// A drawn terminal whose program tracks every move of the mouse, and what its core is sent: `typed` (takes the
+    /// size of a terminal shown in several windows) or `automatic`, with the text.
+    fn pointed(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Pointed>, &mut gpui::VisualTestContext, impl Fn() -> Vec<(&'static str, String)>) {
+        cx.update(gpui_base::init);
+        let (core, sent) = crate::core_link::recording();
+        let (root, cx) = cx.add_window_view(|_, cx| Pointed(cx.new(|cx| TerminalView::attach(core, "t1".into(), (40, 5), cx))));
+        cx.run_until_parked();
+        root.update(cx, |root, cx| root.0.update(cx, |t, cx| {
+            t.plug_in();
+            t.grid.borrow_mut().vt.write(b"\x1b[?1003h\x1b[?1006hhello");
+            cx.notify();
+        }));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        sent();
+        (root, cx, sent)
+    }
+
+    #[gpui::test]
+    fn the_click_that_brings_the_window_forward_only_picks_the_pane(cx: &mut gpui::TestAppContext) {
+        let (root, cx, sent) = pointed(cx);
+        let at = gpui::point(px(30.), px(10.));
+        let click = |first_mouse: bool, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(MouseDownEvent { position: at, modifiers: Modifiers::default(), button: MouseButton::Left, click_count: 1, first_mouse });
+            cx.simulate_event(MouseUpEvent { position: at, modifiers: Modifiers::default(), button: MouseButton::Left, click_count: 1 });
+            cx.run_until_parked();
+        };
+        let typed = |sent: Vec<(&'static str, String)>| sent.into_iter().filter(|(kind, _)| *kind == "typed").map(|(_, text)| text).collect::<Vec<_>>();
+        let focused = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| root.read(cx).0.read(cx).focus.is_focused(window));
+        assert!(!focused(cx));
+        click(true, cx);
+        assert!(focused(cx), "it picks the pane");
+        // Wayland says "first" also when only the keyboard came back.
+        let first = typed(sent());
+        assert_eq!(first.len(), if cfg!(target_os = "linux") { 2 } else { 0 }, "press and release go together or not at all: {first:?}");
+        assert!(root.read_with(cx, |root, cx| !root.0.read(cx).selecting), "and starts no selection");
+        click(false, cx);
+        let next = typed(sent());
+        assert!(next.len() == 2 && next[0].ends_with('M') && next[1].ends_with('m'), "the next click is the program's: {next:?}");
+    }
+
+    #[gpui::test]
+    fn a_pointer_passing_over_a_terminal_does_not_take_its_size(cx: &mut gpui::TestAppContext) {
+        let (_root, cx, sent) = pointed(cx);
+        for x in [20., 60., 100.] {
+            cx.simulate_mouse_move(gpui::point(px(x), px(10.)), None, Modifiers::default());
+        }
+        cx.run_until_parked();
+        let passed = sent();
+        assert!(!passed.is_empty() && passed.iter().all(|(kind, text)| *kind == "automatic" && text.starts_with("\x1b[<35;")), "the program sees it move: {passed:?}");
+        // Pressing and dragging is use of this window.
+        let down = gpui::point(px(20.), px(10.));
+        cx.simulate_mouse_down(down, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(gpui::point(px(120.), px(10.)), Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(gpui::point(px(120.), px(10.)), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let used: Vec<_> = sent().into_iter().filter(|(_, text)| text.starts_with("\x1b[<0;") || text.starts_with("\x1b[<32;")).collect();
+        assert_eq!(used.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), ["typed"; 3], "{used:?}");
     }
 }

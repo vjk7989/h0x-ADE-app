@@ -261,6 +261,37 @@ esac''')
         step = self.pascal("CurUninstallStepChanged")
         self.assertLess(step.index("if CurUninstallStep <> usPostUninstall then Exit;"), step.index("RemoveUpdateLeftovers;"))
 
+    def test_windows_setup_installs_every_file_of_the_core_package(self):
+        iss = (ROOT / "distribution/windows/h0x-ade.iss").read_text(encoding="utf-8")
+        sources = re.findall(r'^Source: "\{#CoreDir\}\\([^"]+)"; DestDir: "\{localappdata\}\\Programs\\h0x-core(?:\\([^"]+))?"; Flags: ([^;]+); Check: (\w+)$', iss, re.M)
+        self.assertEqual(len(sources), iss.count('Source: "{#CoreDir}'), "a line this test cannot read")
+
+        def target(path):
+            for source, folder, flags, check in sources:
+                parent, _, name = source.rpartition("\\")
+                rest = path[len(parent) + 1:] if parent else path
+                if path.startswith(parent) and fnmatch.fnmatchcase(rest, name) and ("\\" not in rest or "recursesubdirs" in flags):
+                    return (folder + "\\" if folder else "") + rest, check
+            return None
+
+        # The h0x-core Windows package; the release's smoke test compares the real one, file by file.
+        for path in ("h0x-core.exe", "conpty\\conpty.dll", "conpty\\x64\\OpenConsole.exe", "THIRD-PARTY-NOTICES\\h0x-core.txt",
+                     "THIRD-PARTY-NOTICES\\Microsoft.Windows.Console.ConPTY-LICENSE.txt",
+                     "THIRD-PARTY-NOTICES\\Microsoft.Windows.Console.ConPTY-NOTICE.md"):
+            with self.subTest(path=path):
+                self.assertEqual(target(path), (path, "InstallCore"))
+        self.assertEqual(target("LICENSE"), ("THIRD-PARTY-NOTICES\\LICENSE", "InstallCore"))
+        self.assertEqual(target("h0x-core-tools\\h0x-wt.exe"), ("h0x-core-tools\\h0x-wt.exe", "InstallTools"))
+        self.assertIsNone(target("new-file.exe"))
+        # A core an earlier Setup installed without its tools gets them; both answers are fixed before the first copy.
+        setup = self.pascal("InitializeSetup")
+        self.assertIn("NewTools := NewCore or (FileExists(CoreDirPath + '\\h0x-core.exe') and not FileExists(CoreDirPath + '\\h0x-core-tools\\h0x-wt.exe'));", setup)
+        self.assertLess(setup.index("NewCore :="), setup.index("NewTools :="))
+        self.assertIn("Result := NewTools;", self.pascal("InstallTools"))
+        # The uninstall takes them out again.
+        script = (ROOT / "distribution/install.ps1").read_text(encoding="utf-8")
+        self.assertRegex(script, r'foreach \(\$name in [^)]*"h0x-core-tools\\h0x-wt\.exe"\) \{ Remove-Ours')
+
     def test_windows_setup_refuses_a_folder_with_other_files_in_silent_mode_too(self):
         refused = self.pascal("FolderRefused")
         # Ours already, new, or empty: accepted. Any other entry: refused, naming the folder.
@@ -628,7 +659,8 @@ esac''')
 
     def test_installer_updates_an_older_core_and_only_an_older_one(self):
         # The version there, then the events in order; no "core" event: left alone.
-        before, after, alone = ["core app=old", "check"], ["check", "core app=new"], ["check"]
+        # Over a core that is there, a check comes before its installer too.
+        before, after, alone = ["check", "core app=old", "check"], ["check", "check", "core app=new"], ["check"]
         for version, expected in (
             ("0.1.8", before), ("0.0.99", before),
             ("0.1.9", after), ("0.1.30", after), ("0.1.30 (build 1)", after),
@@ -650,7 +682,8 @@ esac''')
                     self.assertNotIn("h0x-ade: ", result.stdout, "nothing to say about the core")
                 else:
                     self.assertIn("# updated", core.read_text())
-                    self.assertEqual(core_urls, ["https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v0.1.31/install.sh"])
+                    script = "https://github.com/hyper-0x/h0x-ADE-Core-Releases/releases/download/v0.1.31/install.sh"
+                    self.assertEqual(core_urls, [script, script + ".minisig"])
 
     def test_installer_installs_a_missing_core_before_the_signature_check(self):
         home, _ = self.fresh_places()
@@ -702,6 +735,22 @@ esac''')
         self.assertTrue(link.is_symlink(), "the link was replaced")
         self.assertIn(str(link), result.stdout + result.stderr, "and it is named")
 
+    def test_a_core_installer_the_core_cannot_verify_is_not_run(self):
+        # The app download verifies, the core's installer does not.
+        home, _ = self.fresh_places()
+        core = home / ".local/bin/h0x-core"
+        core.parent.mkdir(parents=True)
+        core.write_text('#!/bin/sh\ncase "$*" in --version) echo "h0x-core 0.1.30" ;; */install.sh\\ --check) exit 1 ;; esac\n')
+        core.chmod(0o755)
+        old = core.read_bytes()
+        app = self.write_app(home / ".local/share/h0x-ade", "old")
+        result, _, events = self.install("Linux", home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(events, [], "the core installer ran")
+        self.assertEqual(core.read_bytes(), old)
+        self.assertEqual(self.app_marker(app), "new")
+        self.assertIn("could not check its signature", result.stdout)
+
     def test_a_failed_core_update_keeps_the_old_core_and_installs_a_checked_app(self):
         # 0.1.8 cannot check a signature (exit 2): without the update there is no app.
         for version, check, installed in (("0.1.30", 0, True), ("0.1.8", 0, True), ("0.1.8", 2, False)):
@@ -715,7 +764,8 @@ esac''')
                 self.assertEqual(self.app_marker(app), "new" if installed else "old")
                 self.assertEqual(core.read_bytes(), old)
                 self.assertIn("h0x-core didn't update", result.stdout)
-                self.assertEqual(len([e for e in events if e.startswith("core")]), 1, "tried once")
+                # A core that cannot check runs no installer.
+                self.assertEqual(len([e for e in events if e.startswith("core")]), 1 if installed else 0, "tried once")
 
     def test_a_wrong_checksum_or_signature_changes_nothing_on_disk(self):
         for os_name in ("Linux", "Darwin"):

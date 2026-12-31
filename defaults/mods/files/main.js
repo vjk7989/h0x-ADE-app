@@ -22,7 +22,9 @@ function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
+  // A shown agent's folder is on the agent's machine.
+  const from = !pane?.cwd && f?.cwd ? f.cwd_of : null;
+  return { cwd: pane?.cwd || f?.cwd || space?.folder, on: from ? (from.includes("/") ? from.split("/")[0] : null) : on, space: space?.id };
 }
 const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
@@ -49,7 +51,9 @@ const BURST = 30000, LISTED = 5;
 // At most 120 UTF-16 units of the error; a character the cut would split is dropped whole.
 const reason = e => { const s = String((e !== null && typeof e === "object" ? e.message : e) || "unknown error").slice(0, 120); return /[\ud800-\udbff]$/.test(s) ? s.slice(0, -1) : s; };
 const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
-const noteName =name => [...name.replace(new RegExp(HIDDEN, "g"), "")].slice(0, 200).join("");
+// Also what has no look of its own, such as tag characters.
+const UNSEEN = /[\p{C}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu;
+const noteName = name => [...name.replace(UNSEEN, "")].slice(0, 200).join("");
 // A file is written back with the line endings it was read with: CRLF only when every line had it.
 const eol = text => /\r\n/.test(text) && !/(^|[^\r])\n/.test(text) ? "\r\n" : "\n";
 const text = doc => { const value = doc.state.value(); return doc.eol === "\r\n" ? value.replace(/\r?\n/g, "\r\n") : value; };
@@ -59,8 +63,9 @@ async function directory(path, on) {
     // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
     // Links keep directory attributes even when dangling; check their target.
     // Other reparse points (OneDrive's folders) have no LinkType and are folders.
+    // A link to a network share is a file here, never looked into.
     // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) function Near($q) { for ($i = 0; $i -lt 64; $i++) { $full = [IO.Path]::GetFullPath($q); $at = [IO.Path]::GetPathRoot($full); $names = $full.Substring($at.Length).Split([char[]]'\\/', [StringSplitOptions]::RemoveEmptyEntries); $next = $null; for ($n = 0; $n -lt $names.Length; $n++) { $dir = $at; $at = [IO.Path]::Combine($at, $names[$n]); $l = Get-Item -LiteralPath $at -Force -ErrorAction SilentlyContinue; if ($l.LinkType -and $l.Target -and ($l.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $t = @($l.Target)[0].Replace('/', '\\'); if ($t -match '^UNC\\\\' -or ($t -match '^\\\\\\\\' -and $t -notmatch '^\\\\\\\\\\?\\\\([A-Za-z]:|Volume\\{)')) { return $false }; $next = [IO.Path]::Combine($dir, $t); for ($r = $n + 1; $r -lt $names.Length; $r++) { $next = [IO.Path]::Combine($next, $names[$r]) }; break } }; if ($null -eq $next) { return $true }; $q = $next }; $false }; if (-not (Near $p)) { throw 'This folder leads to a network share' }; @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and (Near $_.FullName) -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
@@ -111,6 +116,9 @@ function badName(name, siblings) {
   return null;
 }
 
+// A load cut off at the runtime's time limit never clears its mark; after this long it is loaded over.
+const STUCK_MS = 120000;
+
 export default class Files extends View {
   init(_props, cx) {
     this.saved = new Map(); this.drafts = new Map(); this.edits = new Map();
@@ -152,9 +160,10 @@ export default class Files extends View {
   watch(root, cx) {
     if (this.on || this.watched === root) return;
     this.watched = root;
+    this.holder ??= `files:${Math.random()}`;
     const context = this.context;
     cx.spawn(async cx => {
-      try { while (this.context === context) { await watchFolder(root); if (this.current(context)) this.refresh(cx); } }
+      try { while (this.context === context) { await watchFolder(root, this.holder); if (this.current(context)) this.refresh(cx); } }
       catch { if (this.context === context) this.watched = null; }
     });
   }
@@ -163,10 +172,10 @@ export default class Files extends View {
     return this.context === context && key() === context.key;
   }
 
-  async loadFolder(path, context) {
+  async loadFolder(path, context, mark) {
     const { on, cwd: root } = context;
     const entries = await directory(path ? `${root}/${path}` : root, on);
-    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    if (!this.current(context) || (mark && this.loading !== mark) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
@@ -192,15 +201,16 @@ export default class Files extends View {
     }
     this.check(cx);
     this.flush(cx);
-    if (!cwd || this.loading) return;
-    const context = this.context;
-    this.loading = true;
+    if (!cwd || (this.loading && Date.now() - this.loading.at < STUCK_MS)) return;
+    const context = this.context, mark = this.loading = { at: Date.now() };
+    // False once another folder or a later load took over.
+    const latest = () => this.current(context) && this.loading === mark;
     this.limited = false;
     cx.spawn(async cx => {
       try {
         for (const path of ["", ...this.folders]) {
-          if (!this.current(context)) return;
-          await this.loadFolder(path, context);
+          if (!latest()) return;
+          await this.loadFolder(path, context, mark);
         }
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, readOnly: true }).catch(() => null);
         const marks = {};
@@ -212,10 +222,10 @@ export default class Files extends View {
             marks[`${top.stdout.trim()}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
         }
-        if (!this.current(context)) return;
+        if (!latest()) return;
         this.marks = marks; this.error = null; this.watch(cwd, cx);
-      } catch (e) { if (this.current(context)) this.error = String(e); }
-      finally { if (this.context === context) this.loading = false; cx.notify(); }
+      } catch (e) { if (latest()) this.error = String(e); }
+      finally { if (this.loading === mark) this.loading = false; cx.notify(); }
     });
   }
 

@@ -52,6 +52,55 @@ pub fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> std::io::Result<()> 
     result
 }
 
+/// Makes a file fail for a test, until dropped.
+#[cfg(test)]
+pub(crate) struct Held {
+    #[cfg(windows)]
+    _file: std::fs::File,
+    #[cfg(unix)]
+    changed: (PathBuf, std::fs::Permissions),
+}
+
+#[cfg(test)]
+impl Held {
+    /// It is there, but can't be read.
+    pub(crate) fn unreadable(file: &Path) -> Self {
+        #[cfg(windows)]
+        return Self::open(file, 0);
+        #[cfg(unix)]
+        Self::with_mode(file, 0o000)
+    }
+
+    /// It can be read and written in place, but not replaced.
+    pub(crate) fn irreplaceable(file: &Path) -> Self {
+        #[cfg(windows)]
+        return Self::open(file, 1 | 2);
+        #[cfg(unix)]
+        Self::with_mode(file.parent().unwrap(), 0o555)
+    }
+
+    #[cfg(windows)]
+    fn open(file: &Path, share: u32) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        Self { _file: std::fs::OpenOptions::new().read(true).share_mode(share).open(file).unwrap() }
+    }
+
+    #[cfg(unix)]
+    fn with_mode(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let before = std::fs::metadata(path).unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Self { changed: (path.to_path_buf(), before) }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.changed.0, self.changed.1.clone());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

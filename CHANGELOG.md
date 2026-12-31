@@ -6,6 +6,105 @@
 
 - Pavii Memory: Claude Code remembers past decisions and fixes in new Claude tabs on this computer. One switch in Settings > 0x Modes, off by default. It needs Node.js 20 or newer and a model: your own API key or a local model. Setup downloads about 0.9 GB once and takes about 1.6 GB of disk. Notes are stored on this computer, and each project has its own. The text of your sessions, with known secret formats hidden, goes to the model you choose. Hindsight is the engine under it.
 
+## [0.1.61] - 2027-01-01
+
+One window, even after a fast double start. Closing can free your memory, and opening brings your terminals back. Bundles h0x-core 0.1.36.
+
+### Added
+
+- Closing the app with terminals running on this computer asks: close all terminals, or keep them running. Your choice can be remembered, and is changed in Settings, Look, General.
+- When you open the app again, the three terminals you used last start by themselves. The others start when you open their tab or press Continue. Agent conversations continue and shells open in their folder.
+
+### Fixed
+
+- Confirmations, such as "Close space?" and the question when you close the app, show their text again.
+- On the first start, the keys reach the welcome, not the terminal behind it.
+- The note about damaged saved spaces is shown once, and says that your terminals come back.
+- In a confirmation, Tab and Shift+Tab reach "Remember my choice" and every button.
+- The Medium logo in the welcome is no longer cut off.
+- An agent conversation open on another computer no longer counts as open here: Resume all agents, saving a workspace and restoring one keep it.
+- Saving a workspace no longer fails while one of its terminals is not listed yet.
+- `app.quit --remember true` remembers the answer.
+- A very deeply nested text is shown as plain text at once, instead of holding the window while it is read.
+- On Windows, a task given to an agent that is a .cmd or .bat file arrives as written, with characters such as & and %. Line breaks still become spaces.
+- Running install.sh again checks the signature of h0x-core's installer before running it. An h0x-core older than 0.1.9 cannot check, so it is left as it is.
+- An update waiting to be installed, or an h0x runtime beside the app, is used only if your account or an administrator put it there.
+- Starting the app twice within a moment opens one window and brings it to the front. Before, two windows could open.
+- Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
+- Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
+- Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- On Windows, a folder or file link that leads to a network share is no longer opened or looked into by the Files panel or by links in a terminal.
+- A folder on another computer is no longer treated as a folder of this one by the Files panel and by mods.
+- The note that tells an agent which files you edited leaves out invisible characters in their names.
+- A mail link opens with its recipients, subject and text only.
+- Holding Ctrl (Cmd on macOS) over a link shows where it goes.
+- A line with hidden or invisible text has no Copy button.
+- On Windows the app starts on a computer without Microsoft's Visual C++ package. Before, it did not open there.
+- With no space open, a new terminal or agent from the + menu, the command palette or a key starts a space. Before, it failed with "no space yet".
+- `h0x-ade do` run inside a terminal, without a target, acts on that terminal's own pane, tab or space. Before, `pane.close` could close the pane you were looking at.
+- Ctrl/Cmd+W in What's new, Feedback or another of the app's windows closes that window, not the terminal behind it.
+- `h0x-ade do` keeps text such as `--name 1234` or `--name true` as text.
+- On macOS and Windows, the click that brings the window to the front only picks the pane. Before, it could answer an agent's question.
+- Moving the mouse over a terminal that another window also shows no longer takes over its size.
+- On Windows, Ctrl+J makes a new line in programs such as Codex.
+- Pasting text with Windows line ends no longer adds an empty line after every line.
+- A keys.json saved with a byte order mark is read again.
+- Win98 theme: text in panels and fields can be read again (it was black on black). Terminals stay black. A theme can set `terminal_background`.
+- The find field can be read in the Neo Brutalism and Soft Pop themes.
+- A damaged message from h0x-core can no longer make the app reserve gigabytes of memory; the app connects again.
+- A change to your spaces, tabs or splits that can't be saved, on a full disk for example, stays on screen and is saved later. Before, it jumped back.
+- Workspaces says "Saved" only once the workspace is on the disk. A setting that can't be saved stays in use, says so, and is saved as soon as that works.
+- Changing the zoom keeps what you changed in settings.json by hand, and the settings of a newer version.
+- If your saved spaces and tabs are damaged, the app says so and where the old file is kept. Before, it opened empty without a word.
+- A damaged accounts, activity or shared data file is put aside, and the app says where. A mistake in settings.json, keys.json, programs.json or a layout is shown once.
+- If h0x-core can't save your terminals, the app says why, and again when it works.
+- Tokens and cost are not counted twice when the disk is full.
+- Turning off start at login says so if Windows does not allow it.
+- Resume all closes an old pane only after its agent is there, and never one where another program runs.
+- A conversation that is open already is shown instead of opened a second time, and each saved agent keeps its own conversation.
+- Restoring a workspace names the agents that came back without their earlier conversation. Saving one says when a conversation could not be found.
+- Removing a worktree on Windows looks for new changes again before it closes the space.
+- Removing a worktree that has changes also says when a submodule has commits that aren't pushed, before anything is lost.
+- A new worktree or a restored workspace on this computer starts its program here, also while another computer is shown.
+- The Windows setup file installs everything h0x-core needs for worktrees, and adds it to an older install.
+- Token Saver off is off in every terminal, also for a Claude typed by hand.
+- An agent started in a split finds the same programs as one started in a new tab.
+- Start at login keeps working after a Homebrew update.
+- A failed h0x-core update no longer holds back the next version.
+- A short connection problem is no longer remembered as "agent not installed": the app says that it could not check.
+- Changes says when its list may be old, and reads again when files change while it loads.
+- Downloads that stop moving end with a message; slow ones have an hour instead of ten minutes.
+- A shell profile or a git hook that leaves a program running no longer holds up the start or a commit.
+- When h0x-core stops answering, the app says so and can restart it. Your programs keep running.
+- A mod that starts a task while it draws no longer ends the app.
+- Very deeply nested Markdown or HTML, and a text the reader fails on, are shown as plain text instead of ending the app.
+- A panel no longer waits for ever for an answer that cannot be read.
+- Files and Changes keep refreshing after a slow load was cut off, after a change of folder, and after many folders.
+- The tab bar no longer shows an error when there are many tabs.
+- An event message from h0x-core that never ends no longer fills memory: after 16 MB the app subscribes again.
+- Output for closed terminals is no longer kept in memory.
+- A burst of status changes plays one attention sound at a time, not one over another.
+- On Linux, the temporary sound folder is checked before each use and made again if its rights changed.
+- `h0x-ade ls` and `h0x-ade do` write unusual control characters in names as `\u00XX`, so your terminal does not act on them.
+
+### Changed
+
+- "How did you find Hyper-0x?" also offers LinkedIn, YouTube, Substack and Medium, each answer has a small icon, and they can be picked with the keyboard.
+- Failure reports blank folder paths more completely: paths with spaces, inside quotes or brackets, or after `@`, `:` or `file://`, and folders whose name only starts like your home folder's.
+- Sign-in: connections that send nothing no longer keep the browser's answer out, and a browser tab left over from an earlier attempt is told that the attempt has ended.
+- Sign-in on macOS: the sign-in link is given to the browser without appearing in the list of running programs.
+
+## [0.1.56] - 2026-12-31
+
+Clearer messages, small windows, and no question about the core after an install. Bundles h0x-core 0.1.34.
+
+### Fixed
+
+- Merging a worktree while a session still runs in it now says that the merge is done, that its folder is still there and why. Before, it only said that the folder could not be removed.
+- Send feedback fits in a small window: Cancel and Open issue stay in sight and the text between scrolls. No window inside the app opens larger than the app itself.
+- A fresh install no longer says that a newer h0x-core is ready: with automatic updates on it goes in by itself, without a question.
+- Settings > Info says the same thing in both places: the switch is for usage data, failure reports are always sent.
+
 ## [0.1.55] - 2026-12-30
 
 Sessions side by side: what an agent starts opens beside it. More speech models, and a clean uninstall. Bundles h0x-core 0.1.33.

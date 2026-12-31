@@ -775,6 +775,94 @@ fn feedback_body_keeps_its_presses_from_the_window_and_does_nothing_else(cx: &mu
     assert!(p.effects("sendFeedback").is_empty());
 }
 
+// At the size the app opens it at and in two smaller windows: the title and the buttons stay, only the middle scrolls.
+#[gpui::test]
+fn feedback_keeps_its_title_and_buttons_in_view_at_every_window_size(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point, px};
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), "import Real from './frame/feedback/main.js'; export default class Scenario extends Real {}").unwrap();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    // Each send is refused, so the form stays and can be sent again.
+    let host = feedback_host(vec![json!("Could not open your browser."); 3], vec![]);
+    gpui_shell::policy::set_default(
+        Policy::new()
+            .with_storage_path(staged.0.join("live-feedback.json"))
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(host(module(values_with(props()), calls.clone()), &calls))
+            .unwrap(),
+    );
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Behind(runtime.try_load(&staged.0, window, cx).unwrap(), Rc::default()));
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let visual = &mut visual;
+    visual.update(|window, _| window.activate_window());
+    let draw = |visual: &mut VisualTestContext| {
+        files_wait(visual, 50);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    // The fields and buttons (all have corners of 7) as left, top, right, bottom.
+    let boxes = |visual: &mut VisualTestContext| -> Vec<[f32; 4]> {
+        draw(visual);
+        visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads().into_iter().filter(|q| (q.corner_radii.top_left.0 / scale - 7.).abs() < 0.5);
+            quads
+                .map(|q| {
+                    let (x, y) = (q.bounds.origin.x.0 / scale, q.bounds.origin.y.0 / scale);
+                    [x, y, x + q.bounds.size.width.0 / scale, y + q.bounds.size.height.0 / scale]
+                })
+                .collect()
+        })
+    };
+    // The box that ends at (right, bottom): a button, narrower than any field.
+    let button = |boxes: &[[f32; 4]], right: f32, bottom: f32| {
+        boxes
+            .iter()
+            .copied()
+            .find(|b| (b[2] - right).abs() < 1. && (b[3] - bottom).abs() < 1. && b[2] - b[0] < 200.)
+            .unwrap_or_else(|| panic!("no button ends at {right}, {bottom}: {boxes:?}"))
+    };
+    let press = |visual: &mut VisualTestContext, b: [f32; 4]| {
+        let at = point(px((b[0] + b[2]) / 2.), px((b[1] + b[3]) / 2.));
+        visual.simulate_mouse_move(at, None, Modifiers::default());
+        visual.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        draw(visual);
+    };
+    let count = |name: &str| calls.borrow().effects.iter().filter(|(n, _)| n == name).count();
+    for (i, (w, h)) in [(680., 650.), (800., 500.), (480., 320.)].into_iter().enumerate() {
+        visual.simulate_resize(gpui::size(px(w), px(h)));
+        draw(visual);
+        // In the bottom right corner: 24 from the right, 16 from the bottom, 10 apart.
+        let shown = boxes(visual);
+        let send = button(&shown, w - 24., h - 16.);
+        let cancel = button(&shown, send[0] - 10., h - 16.);
+        assert!(cancel[0] > 0. && send[1] > 0., "{w}x{h}: {cancel:?} {send:?}");
+        press(visual, send);
+        assert_eq!(count("sendFeedback"), i + 1, "{w}x{h}: Open issue");
+        press(visual, cancel);
+        assert_eq!(count("closeOverlay"), i + 1, "{w}x{h}: Cancel");
+        // The message box is the first field: the title and a label are above it.
+        let field = |boxes: &[[f32; 4]]| boxes.iter().filter(|b| b[2] - b[0] > w / 2.).map(|b| b[1]).fold(f32::MAX, f32::min);
+        let top = field(&boxes(visual));
+        assert!(top > 60. && top < h, "{w}x{h}: the message box starts at {top}");
+        if h < 400. {
+            visual.simulate_event(gpui::ScrollWheelEvent {
+                position: point(px(100.), px(top - 15.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                ..Default::default()
+            });
+            let scrolled = boxes(visual);
+            assert!((top - field(&scrolled) - 40.).abs() < 1., "scrolled from {top} to {}", field(&scrolled));
+            assert_eq!(button(&scrolled, w - 24., h - 16.), send, "the buttons do not scroll");
+        }
+    }
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+}
+
 // ---------------------------------------------------------------- consent
 
 #[gpui::test]
@@ -950,6 +1038,144 @@ fn confirm_custom_buttons_each_run_their_own_command_and_keep_long_labels_whole(
         assert!(holder(&p.trees[0], long).contains("\"discard\""), "{id}: the label is whole: {}", p.trees[0]);
         assert!(p.trees[0].contains(&format!("text {title:?}")) && !p.trees[0].contains('\u{fffd}'), "{id}: {}", p.trees[0]);
         assert!(!p.trees[0].contains("\"yes\""), "custom buttons replace Confirm");
+    }
+}
+
+#[gpui::test]
+fn confirm_remember_goes_with_the_chosen_button_only(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let quit = |terminals: &str| json!({"name":"app.quit", "args":{"terminals":terminals}});
+    let question = |remember: Value| {
+        with_props(json!({"title":"Close?", "detail":"1 terminal is open.", "remember":remember, "buttons":[
+            {"id":"close-all", "label":"Close all terminals", "primary":true, "command":quit("close")},
+            {"id":"keep-running", "label":"Keep them running", "command":quit("keep")}
+        ]}))
+    };
+    let cases: [(&[&str], Option<Value>); 5] = [
+        (&["remember", "close-all"], Some(json!({"terminals":"close", "remember":true}))),
+        (&["remember", "keep-running"], Some(json!({"terminals":"keep", "remember":true}))),
+        (&["keep-running"], Some(json!({"terminals":"keep"}))),
+        (&["remember", "remember", "close-all"], Some(json!({"terminals":"close"}))),
+        (&["remember", "no"], None),
+    ];
+    for (ids, want) in cases {
+        let p = Click::new("mods/confirm", ids).run(cx, &staged, question(json!(true)));
+        assert_eq!(p.runs(), want.map(|args| ("app.quit".to_owned(), args)).into_iter().collect::<Vec<_>>(), "{ids:?}");
+        assert_eq!(p.closes(), 1, "{ids:?}");
+        assert!(p.trees[0].contains("text \"Remember my choice\""), "{}", p.trees[0]);
+    }
+    // Every other question has no checkbox.
+    let p = Click::new("mods/confirm", &["close-all"]).run(cx, &staged, question(Value::Null));
+    assert!(!p.trees[0].contains("Remember my choice"), "{}", p.trees[0]);
+}
+
+// The shipped confirm alone in a real window, with the app's own Tab bindings; `keys` are pressed and released one by one.
+fn confirm_keys(cx: &mut TestAppContext, staged: &Staged, extra: Value, keys: &str) -> Rc<RefCell<Calls>> {
+    use gpui::{KeyUpEvent, Keystroke, VisualTestContext};
+    std::fs::write(staged.0.join("main.js"), "import Real from './mods/confirm/main.js'; export default class Scenario extends Real {}").unwrap();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    gpui_shell::policy::set_default(
+        Policy::new()
+            .with_capabilities(Capabilities::new().read_roots([staged.0.clone()]))
+            .with_host_module(module(with_props(extra), calls.clone()))
+            .unwrap(),
+    );
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Behind(runtime.try_load(&staged.0, window, cx).unwrap(), Rc::default()));
+    cx.update(|cx| crate::keys::install(vec![], cx));
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    visual.update(|window, _| window.activate_window());
+    files_wait(&mut visual, 50);
+    for key in keys.split_whitespace() {
+        files_keys(&mut visual, key);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.simulate_event(KeyUpEvent { keystroke: Keystroke::parse(key).unwrap() });
+        visual.run_until_parked();
+    }
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{:?}", calls.borrow().unexpected);
+    calls
+}
+
+// What the keys did, in order: "closed", or the command with its arguments.
+fn confirm_did(calls: &Rc<RefCell<Calls>>) -> Vec<String> {
+    let calls = calls.borrow();
+    calls.effects.iter().map(|(name, a)| if name == "run" { format!("{} {}", a[0].as_str().unwrap(), a[1]) } else { assert_eq!((name.as_str(), &a[0]), ("closeOverlay", &json!("o1"))); "closed".into() }).collect()
+}
+
+fn confirm_two(remember: bool, primary: bool) -> Value {
+    json!({"title": "Close?", "detail": "1 terminal is open.", "remember": remember, "buttons": [
+        {"label": "Close them", "primary": primary, "command": {"name": "app.quit", "args": {"terminals": "close"}}},
+        {"label": "Keep them", "command": {"name": "app.quit", "args": {"terminals": "keep"}}}
+    ]})
+}
+
+#[gpui::test]
+fn confirm_tab_goes_round_the_box_and_every_button_both_ways(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (close, keep) = (r#"app.quit {"terminals":"close"}"#, r#"app.quit {"terminals":"keep"}"#);
+    for remember in [false, true] {
+        // What each stop does; the box only ticks.
+        let mut stops: Vec<Vec<&str>> = vec![vec!["closed"], vec!["closed", close], vec!["closed", keep]];
+        if remember { stops.insert(0, vec![]); }
+        for press in ["space", "enter"] {
+            for tabs in 1..=2 * stops.len() + 1 {
+                for (key, at) in [("tab", (tabs - 1) % stops.len()), ("shift-tab", (stops.len() - tabs % stops.len()) % stops.len())] {
+                    let keys = format!("{} {press}", vec![key; tabs].join(" "));
+                    assert_eq!(confirm_did(&confirm_keys(cx, &staged, confirm_two(remember, true), &keys)), stops[at], "box {remember}: {keys}");
+                }
+            }
+        }
+        let back = "tab tab tab shift-tab shift-tab enter";
+        assert_eq!(confirm_did(&confirm_keys(cx, &staged, confirm_two(remember, true), back)), stops[0], "box {remember}: {back}");
+    }
+}
+
+#[gpui::test]
+fn confirm_enter_esc_and_space_with_nothing_focused(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let own = json!({});
+    let none = json!({"buttons": []});
+    let cases: [(Value, &str, &[&str]); 11] = [
+        (own.clone(), "enter", &["closed", r#"space.rename {"id":"s1"}"#]),
+        (own.clone(), "escape", &["closed"]),
+        (own.clone(), "tab tab enter", &["closed", r#"space.rename {"id":"s1"}"#]),
+        (own, "space", &[]),
+        (confirm_two(true, true), "enter", &["closed", r#"app.quit {"terminals":"close"}"#]),
+        (confirm_two(true, true), "space", &[]),
+        (confirm_two(true, false), "enter", &[]),
+        (confirm_two(true, false), "escape", &["closed"]),
+        (confirm_two(false, false), "tab tab enter", &["closed", r#"app.quit {"terminals":"close"}"#]),
+        (none.clone(), "enter", &[]),
+        (none, "tab tab enter", &["closed"]),
+    ];
+    for (extra, keys, want) in cases {
+        assert_eq!(confirm_did(&confirm_keys(cx, &staged, extra.clone(), keys)), want, "{keys}: {extra}");
+    }
+}
+
+#[gpui::test]
+fn confirm_a_ticked_box_goes_with_a_choice_made_by_key_and_never_with_a_cancel(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (close, keep) = (r#"app.quit {"terminals":"close","remember":true}"#, r#"app.quit {"terminals":"keep","remember":true}"#);
+    let cases: [(&str, &[&str]); 8] = [
+        ("tab space tab tab enter", &["closed", close]),
+        ("tab enter tab tab tab space", &["closed", keep]),
+        ("shift-tab shift-tab shift-tab shift-tab space shift-tab enter", &["closed", keep]),
+        // Ticked and unticked again.
+        ("tab space space tab tab enter", &["closed", r#"app.quit {"terminals":"close"}"#]),
+        ("tab space enter tab tab enter", &["closed", r#"app.quit {"terminals":"close"}"#]),
+        ("tab space escape", &["closed"]),
+        ("tab space tab space", &["closed"]),
+        ("tab space tab enter", &["closed"]),
+    ];
+    for (keys, want) in cases {
+        assert_eq!(confirm_did(&confirm_keys(cx, &staged, confirm_two(true, true), keys)), want, "{keys}");
     }
 }
 

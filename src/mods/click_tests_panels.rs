@@ -1702,7 +1702,7 @@ fn sessions_resume_all_button_replaces_each_stopped_agent_pane_once_and_a_refuse
         ]),
     );
     values.insert("terminals".into(), json!([
-        {"address":"t1", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":shell},
+        {"address":"t1", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "foreground":{"argv":["pwsh"]}, "program":shell},
         {"address":"t2", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":agent},
         {"address":"t3", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"exited", "program":agent}
     ]));

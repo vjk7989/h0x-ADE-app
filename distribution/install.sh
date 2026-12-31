@@ -14,7 +14,8 @@
 # "latest". The app download must carry the release key's signature (its
 # .minisig); h0x-core checks it before anything downloaded is unpacked, as the
 # core's own installer does (which, on a first install, trusts TLS to GitHub
-# and the checksum, documented there).
+# and the checksum, documented there). A core that is already there also checks
+# the core installer's signature before it is run.
 # H0X_ADE_RELEASES_URL (app) and H0X_CORE_RELEASES_URL (core) point elsewhere (tests),
 # H0X_ADE_APPLICATIONS_DIR stands in for /Applications (tests).
 #
@@ -502,7 +503,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-curl -fsSL --proto "$proto" --proto-redir "$proto" "$releases/latest/download/latest.json" -o "$tmp/latest.json" || fail "cannot reach $releases"
+curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --proto "$proto" --proto-redir "$proto" "$releases/latest/download/latest.json" -o "$tmp/latest.json" || fail "cannot reach $releases"
 # Read without jq: the manifest is flat enough for sed once spaces are gone.
 flat=$(tr -d '\n ' < "$tmp/latest.json")
 entry=$(printf '%s' "$flat" | sed -n "s/.*\"$target\":{\([^}]*\)}.*/\1/p")
@@ -527,7 +528,7 @@ archive="$tmp/$asset"
 # get PROTO URL OUT SITE: https only, redirects too; unless SITE (a test site)
 # is set, the URL it ended up at must be on GitHub as well.
 get() {
-  final=$(curl -fsSL --proto "$1" --proto-redir "$1" -w '%{url_effective}' -o "$3" "$2") || return 1
+  final=$(curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --proto "$1" --proto-redir "$1" -w '%{url_effective}' -o "$3" "$2") || return 1
   [ -n "$4" ] && return 0
   case $final in
     '' | https://github.com/* | https://objects.githubusercontent.com/* | https://release-assets.githubusercontent.com/*) ;;
@@ -547,8 +548,19 @@ core_present() { [ -e "$bin/h0x-core" ] || [ -L "$bin/h0x-core" ] || command -v 
 pinned() { printf '%s' "$core_min" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
 install_core() {
   pinned || return 1
-  get "$core_proto" "$core_releases/download/v$core_min/install.sh" "$tmp/core-install.sh" "${H0X_CORE_RELEASES_URL:-}" || return 1
-  H0X_CORE_VERSION="$core_min" H0X_CORE_INSTALL_DIR="$bin" sh "$tmp/core-install.sh"
+  from=$core_releases/download/v$core_min/install.sh
+  # Its signature names the file install.sh, so it is saved under that name.
+  mkdir -p "$tmp/core"
+  get "$core_proto" "$from" "$tmp/core/install.sh" "${H0X_CORE_RELEASES_URL:-}" || return 1
+  # Over a core that is there, that core checks the installer before it runs.
+  if [ -n "$stale" ] && [ -z "${H0X_CORE_RELEASES_URL:-}" ]; then
+    get "$core_proto" "$from.minisig" "$tmp/core/install.sh.minisig" "" &&
+      "$bin/h0x-core" update --from "$tmp/core/install.sh" --check >/dev/null || {
+      say "h0x-ade: h0x-core's installer was not run: $bin/h0x-core could not check its signature (0.1.9 or newer can). To install anew, remove that file and run this again."
+      return 1
+    }
+  fi
+  H0X_CORE_VERSION="$core_min" H0X_CORE_INSTALL_DIR="$bin" sh "$tmp/core/install.sh"
 }
 ensure_core() {
   core_present && return 0
@@ -598,7 +610,7 @@ if [ -z "${H0X_ADE_RELEASES_URL:-}" ]; then
   # proves the release key made it. h0x-core (0.1.9 or newer) checks it, so
   # nothing from the download is unpacked before that.
   mkdir -p "$bin"
-  # A core before 0.1.9 can't check a signature: that one is updated first.
+  # A core before 0.1.9 can't check a signature: its update is tried first, and refused.
   if [ -n "$stale" ] && older "$stale" 0.1.9; then update_core; fi
   ensure_core || fail "needs h0x-core $core_min to check the signature, and it did not install"
   if [ -x "$bin/h0x-core" ]; then core="$bin/h0x-core"; else core=$(command -v h0x-core 2>/dev/null) || core=; fi

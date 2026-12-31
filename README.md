@@ -34,7 +34,7 @@
 
 ## About
 
-Hyper-0x ADE (formerly HyperOx) is a desktop app for terminals and coding agents. Terminals keep running when you close the window: they live in the h0x-core runtime, a small background program, and are back where you left them when you open the window again. Hyper-0x ADE is in Beta: expect rough edges and breaking changes between releases.
+Hyper-0x ADE (formerly HyperOx) is a desktop app for terminals and coding agents. Terminals live in the h0x-core runtime, a small background program. When you close the app, you choose: close the terminals (they come back when you open it again) or keep them running. Hyper-0x ADE is in Beta: expect rough edges and breaking changes between releases.
 
 ## Works with
 
@@ -165,7 +165,7 @@ minisign -Vm h0x-ade-linux-x86_64.tar.gz -P RWTEdqtOBn6VKQ/x9x3qWk/gIWUb/I1OlZXs
 
 **Where is my data?** Your activity graph is computed and kept on your computer. Terminals and files stay on the machines they run on. Usage data, including the text of prompts you type to agents, is sent unless you turn it off: see [Updates and privacy](#updates-and-privacy).
 
-**Do my agents stop when I close the window?** No. The engine keeps terminals running in the background and they are there when you open the app again.
+**Do my agents stop when I close the window?** You choose. Keep them running and the engine runs them in the background. Close all terminals and they stop, then come back when you open the app: agent conversations continue and shells open in their folder.
 
 ## Installer notes
 
