@@ -9435,6 +9435,7 @@ export default class Files extends View {
     include!("window/voice_tests.rs");
     include!("window/voice_talk_tests.rs");
     include!("window/team_tests.rs");
+    include!("window/keys_tests.rs");
 
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one

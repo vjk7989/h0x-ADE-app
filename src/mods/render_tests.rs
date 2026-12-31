@@ -19186,3 +19186,207 @@ fn the_tab_bars_leave_hidden_tabs_out_and_a_drag_lands_at_the_real_place(cx: &mu
         }
     }
 }
+
+// What each tab shows, by its panes in the order they were made: the argv of each terminal.
+fn shown_programs(host: &Rc<RefCell<SessionsHost>>) -> BTreeMap<String, Vec<Value>> {
+    let h = host.borrow();
+    let mut tabs = BTreeMap::<String, Vec<Value>>::new();
+    for pane in h.live["panes"].as_array().unwrap() {
+        let argv = h.live["terminals"].as_array().unwrap().iter().find(|t| t["address"] == pane["terminal"]).map(|t| t["argv"].clone());
+        tabs.entry(pane["tab"].as_str().unwrap().to_owned()).or_default().push(argv.unwrap_or_default());
+    }
+    tabs
+}
+
+#[gpui::test]
+fn workspaces_a_space_of_this_computer_starts_here_while_another_computers_space_is_shown(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let resume = json!(["claude", "--resume", "a2"]);
+    for (platform, folder, web) in [
+        ("linux", "/home/me/app", "/home/me/app/web"),
+        ("windows", r"C:\Users\me\my app", r"C:\Users\me\my app\web"),
+    ] {
+        let tabs = json!([
+            {"name":"Main", "root":{"split":"right", "children":[
+                {"agent":"claude", "session":"a2", "argv":["claude"], "cwd":folder, "terminal":"x1"},
+                {"cwd":web, "argv":["htop"], "terminal":"x2", "shell":false},
+                {"cwd":folder, "argv":["bash"], "terminal":"x3"}
+            ]}},
+            {"name":"", "root":{"agent":"claude", "session":null, "argv":["claude", "--model", "opus"], "cwd":folder, "terminal":"x4"}}
+        ]);
+        let item = ws_item("w1", "Work", folder, tabs);
+        let host = sessions_host(&[("list", session_list()), ("resume", core_ok(json!({"argv":resume})))], &[("workspaces", ws_store(&[item.clone()]))]);
+        let mut values = sessions_values(json!("cloud"), folder, platform);
+        with_cloud(&mut values);
+        describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
+        assert_eq!(runs(&host), vec![
+            json!(["space.new", {"name":"Here", "folder":folder, "machine":"", "tab":"Main"}]),
+            json!(["pane.split", {"folder":folder, "argv":resume, "direction":"right", "pane":"rp1"}]),
+            json!(["pane.close", {"pane":"rp1"}]),
+            json!(["pane.split", {"folder":web, "argv":["htop"], "direction":"right", "pane":"rp2"}]),
+            json!(["pane.split", {"folder":folder, "direction":"right", "pane":"rp3"}]),
+            json!(["tab.new", {"space":"rs1", "folder":folder, "argv":["claude", "--model", "opus"]}]),
+            json!(["tab.select", {"id":"rt1"}]),
+            json!(["space.select", {"id":"rs1"}]),
+        ], "{platform}");
+        assert_eq!(shown_programs(&host), BTreeMap::from([
+            ("rt1".to_owned(), vec![resume.clone(), json!(["htop"]), json!(["bash"])]),
+            ("rt5".to_owned(), vec![json!(["claude", "--model", "opus"])]),
+        ]), "{platform}: no shell is left over");
+        let cores = host.borrow().cores.clone();
+        assert!(cores.iter().any(|c| c[1] == "resume") && !cores.iter().any(|c| c.contains(&"--on".to_owned())), "{platform}: {cores:?}");
+        assert_eq!(toasts(&host), vec![json!("Restored “Work”")], "{platform}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_only_a_space_of_this_computer_opened_from_another_ones_starts_as_a_shell_first(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let program = json!([{"name":"", "root":{"cwd":null, "argv":["htop"], "terminal":"x1", "shell":false}}]);
+    let shell = json!([{"name":"", "root":{"cwd":null, "argv":["bash"], "terminal":"x1"}}]);
+    let saved = |machine: Value, folder: &str, tabs: &Value| json!({"name":"S", "machine":machine, "folder":folder, "activeTab":0, "tabs":tabs});
+    let new = |rest: Value| {
+        let mut args = json!({"name":"S"});
+        args.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        json!(["space.new", args])
+    };
+    let split = |pane: &str, folder: &str| [json!(["pane.split", {"folder":folder, "argv":["htop"], "direction":"right", "pane":pane}]), json!(["pane.close", {"pane":pane}])];
+    let cloud = json!("cloud");
+    let cases = [
+        ("a plain shell keeps its pane", cloud.clone(), vec![saved(Value::Null, "/a", &shell)], vec![new(json!({"folder":"/a", "machine":""}))]),
+        ("a space of the computer shown", cloud.clone(), vec![saved(cloud.clone(), "/a", &program)], vec![new(json!({"folder":"/a", "machine":"cloud", "argv":["htop"]}))]),
+        ("this computer shown", Value::Null, vec![saved(Value::Null, "/a", &program)], vec![new(json!({"folder":"/a", "argv":["htop"]}))]),
+        ("a remote one from here", Value::Null, vec![saved(cloud.clone(), "/a", &program)], vec![new(json!({"folder":"/a", "machine":"cloud", "argv":["htop"]}))]),
+        // Each new space is the one in view for the next.
+        ("here, cloud, here, here", Value::Null, vec![saved(Value::Null, "/a", &program), saved(cloud, "/b", &program), saved(Value::Null, "/c", &program), saved(Value::Null, "/d", &program)], [
+            vec![new(json!({"folder":"/a", "argv":["htop"]})), new(json!({"folder":"/b", "machine":"cloud", "argv":["htop"]})), new(json!({"folder":"/c", "machine":""}))],
+            split("rp3", "/c").to_vec(),
+            vec![new(json!({"folder":"/d", "argv":["htop"]}))],
+        ].concat()),
+    ];
+    for (label, shown, spaces, expected) in cases {
+        let item = json!({"id":"w1", "name":"Work", "created":1, "saved":1, "active":0, "spaces":spaces});
+        let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+        let mut values = sessions_values(shown, "/shown", "linux");
+        with_cloud(&mut values);
+        describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
+        let mut got = runs(&host);
+        got.retain(|r| r[0] != "tab.select" && r[0] != "space.select");
+        assert_eq!(got, expected, "{label}");
+    }
+}
+
+// Restores a tab per record, each a saved agent whose pane the core brought back as `record`: which of them had their
+// old pane closed. Every one starts its agent again.
+fn closed_after_restart(cx: &mut TestAppContext, records: &[Value]) -> Vec<bool> {
+    let staged = Staged::new();
+    let (mut saved, mut trees, mut panes, mut terminals) = (vec![], vec![], vec![], vec![]);
+    for (i, record) in records.iter().enumerate() {
+        saved.push(json!({"name":"", "root":{"agent":"claude", "session":null, "argv":["claude"], "cwd":"/a", "terminal":format!("t{i}")}}));
+        trees.push(json!({"id":format!("tb{i}"), "name":"", "root":block(&format!("p{i}"), &format!("t{i}"))}));
+        panes.push(json!({"pane":format!("p{i}"), "terminal":format!("t{i}"), "tab":format!("tb{i}"), "cwd":"/a"}));
+        let mut terminal = json!({"address":format!("t{i}"), "labels":{"h0x.agent":"claude"}, "state":"live", "program":{"key":"shell", "shell":true, "agent":false}});
+        terminal.as_object_mut().unwrap().extend(record.as_object().unwrap().clone());
+        terminals.push(terminal);
+    }
+    let item = ws_item("w1", "Work", "/a", json!(saved));
+    let mut values = open_tab_values(json!(["zsh"]), "/a");
+    values.get_mut("spaces").unwrap()[0]["tabs"] = trees.iter().map(|t| json!({"id":t["id"]})).collect();
+    values.insert("trees".into(), json!([{"id":"s1", "tabs":trees}]));
+    values.insert("panes".into(), json!(panes));
+    values.insert("terminals".into(), json!(terminals));
+    let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+    describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
+    let runs = runs(&host);
+    (0..records.len()).map(|i| {
+        let pane = json!(format!("p{i}"));
+        assert!(runs.contains(&json!(["pane.split", {"direction":"right", "pane":pane, "argv":["claude"]}])), "{} is not restarted: {runs:?}", records[i]);
+        runs.contains(&json!(["pane.close", {"pane":pane}]))
+    }).collect()
+}
+
+// A record whose shell now has `argv` in front.
+fn in_front(argv: &[&str]) -> Value {
+    json!({"argv":["zsh"], "foreground":{"pid":7, "name":argv[0].trim_start_matches('-'), "argv":argv, "cwd":"/a"}})
+}
+
+#[gpui::test]
+fn workspaces_a_restarted_agents_old_pane_closes_when_only_a_shell_is_in_front(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let shells: &[&[&str]] = &[
+        &["-zsh"],
+        &["-bash"],
+        &["/bin/zsh", "-l"],
+        &["/bin/bash", "--login", "-i"],
+        &["sh"],
+        &["dash"],
+        &["/usr/bin/fish"],
+        &["/opt/homebrew/bin/nu", "-l"],
+        &[r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo"],
+        &["powershell.exe"],
+        &["PWSH.EXE"],
+        &[r"C:\WINDOWS\system32\cmd.exe"],
+        &["C:/Program Files/Git/usr/bin/bash.exe", "--login", "-i"],
+    ];
+    let records: Vec<_> = shells.iter().map(|argv| in_front(argv)).collect();
+    let kept: Vec<_> = closed_after_restart(cx, &records).into_iter().zip(shells).filter(|(closed, _)| !closed).map(|(_, argv)| argv).collect();
+    assert!(kept.is_empty(), "kept: {kept:?}");
+}
+
+#[gpui::test]
+fn workspaces_a_restarted_agents_old_pane_stays_while_a_program_runs_in_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let programs: &[&[&str]] = &[
+        &["vim", "a.rs"],
+        &[r"C:\Program Files\Neovim\bin\nvim.exe"],
+        &["node", "server.js"],
+        &["python3", "-m", "http.server"],
+        &["bash", "x.sh"],
+        &["/bin/zsh", "./build.sh"],
+        &["bash", "-x", "x.sh"],
+        &["pwsh", "-File", "x.ps1"],
+        &[r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoProfile", "-File", r"C:\my work\x.ps1"],
+        &["bash", "-c", "make"],
+        &["/bin/sh", "-lc", "npm run dev"],
+        &["fish", "-c", "make"],
+        &["powershell.exe", "-Command", "npm run dev"],
+        &["cmd.exe", "/c", "npm run dev"],
+        &[r"C:\Windows\System32\cmd.exe", "/d", "/k", "build.bat"],
+        &["ssh", "host"],
+        &["bashful"],
+        &[r"C:\tools\bash\server.exe"],
+    ];
+    let records: Vec<_> = programs.iter().map(|argv| in_front(argv)).collect();
+    let closed: Vec<_> = closed_after_restart(cx, &records).into_iter().zip(programs).filter(|(closed, _)| *closed).map(|(_, argv)| argv).collect();
+    assert!(closed.is_empty(), "closed: {closed:?}");
+}
+
+#[gpui::test]
+fn workspaces_a_restarted_agents_old_pane_stays_when_its_shell_got_the_command_in_one_word(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let shells: &[&[&str]] = &[&["fish", "--command=make"], &["fish", "-cmake"], &["nu", "--commands=make"]];
+    let records: Vec<_> = shells.iter().map(|argv| in_front(argv)).collect();
+    let closed: Vec<_> = closed_after_restart(cx, &records).into_iter().zip(shells).filter(|(closed, _)| *closed).map(|(_, argv)| argv).collect();
+    assert!(closed.is_empty(), "closed: {closed:?}");
+}
+
+#[gpui::test]
+fn workspaces_a_restarted_agents_old_pane_stays_when_nobody_can_say_what_runs_in_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let records = [
+        json!({}),
+        json!({"argv":[]}),
+        json!({"argv":[], "foreground":null}),
+        json!({"argv":["zsh"], "foreground":{"name":"vim", "argv":[]}}),
+        // The core answers null for a program it may not read, such as another user's (`sudo`).
+        json!({"argv":["zsh"], "foreground":null}),
+        json!({"argv":["pwsh.exe"], "foreground":null}),
+        // A name alone does not tell `bash` from `bash x.sh`.
+        json!({"argv":["zsh"], "foreground":{"name":"bash", "argv":[]}}),
+        json!({"argv":["zsh"], "foreground":{"name":"pwsh.exe", "argv":null}}),
+    ];
+    let closed: Vec<_> = closed_after_restart(cx, &records).into_iter().zip(&records).filter(|(closed, _)| *closed).map(|(_, r)| r.to_string()).collect();
+    assert!(closed.is_empty(), "closed: {closed:#?}");
+}
