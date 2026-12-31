@@ -15,7 +15,7 @@ const PROVIDERS = [
 const LOCAL = ["ollama", "lmstudio"];
 const PAGE = 50; // projects drawn at first and per "Show more"
 
-const ABOUT = "Your agents remember past decisions and fixes. Notes are stored on this computer.";
+const ABOUT = "Claude Code remembers past decisions and fixes. Notes are stored on this computer.";
 
 const count = (n) => String(n ?? 0).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const mb = (bytes) => Math.round((bytes ?? 0) / 1e6);
