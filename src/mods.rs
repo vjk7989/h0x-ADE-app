@@ -317,10 +317,11 @@ fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
 
 /// Exactly as installed: every file unchanged and none added.
 fn as_shipped(dir: &Path, files: &Files) -> bool {
-    let mut found = mod_files(dir, false);
+    let (mut found, cut) = walk_mod(dir, true);
+    found.retain(|f| f.rsplit('/').next() != Some(".DS_Store"));
     // gpui-shell writes these editor helpers when it loads a mod.
     found.retain(|f| !matches!(f.as_str(), "gpui-kit.d.ts" | "jsconfig.json") || files.contains_key(f));
-    found.len() == files.len() && found.iter().all(|f| files.contains_key(f)) && untouched(dir, files)
+    !cut && found.len() == files.len() && found.iter().all(|f| files.contains_key(f)) && untouched(dir, files)
 }
 
 /// File path (inside the mod) to content fingerprint.
