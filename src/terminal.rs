@@ -750,7 +750,11 @@ impl TerminalView {
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if !self.address.contains('/') {
             let paths = stage_temporary_screenshot(&paths).unwrap_or(paths);
-            let text = quote_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()), self.quoting);
+            let names: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            if let Some((title, body)) = left_out_notice(&names) {
+                cx.emit(TerminalEvent::Notice { title, body });
+            }
+            let text = quote_paths(names, self.quoting);
             if text.is_empty() {
                 return;
             }
@@ -812,6 +816,9 @@ impl TerminalView {
                 done.set(true);
                 this.sending.retain(|(s, _)| *s != send);
                 cx.notify();
+                if let Some((title, body)) = left_out_notice(&there) {
+                    cx.emit(TerminalEvent::Notice { title, body });
+                }
                 if !there.is_empty() {
                     let text = quote_paths(there, shell);
                     if !text.is_empty() {
@@ -1551,11 +1558,11 @@ impl Quoting {
 }
 
 /// Paths as the pane's shell reads them, space-separated with a trailing space:
-/// bare when plain, else quoted its way. A path the shell can't take literally
-/// is left out; with none left the text is empty.
+/// bare when plain, else quoted its way. A path the shell can't take literally,
+/// or one with a control character, is left out; with none left the text is empty.
 fn quote_paths(paths: impl IntoIterator<Item = String>, shell: Quoting) -> String {
     let quote = |p: String| -> Option<String> {
-        if p.is_empty() {
+        if p.is_empty() || p.chars().any(char::is_control) {
             return None;
         }
         let plain = |extra: &str| p.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
@@ -1564,7 +1571,7 @@ fn quote_paths(paths: impl IntoIterator<Item = String>, shell: Quoting) -> Strin
         match shell {
             Quoting::Unknown => (plain("/._-+:") && !p.starts_with('-')).then_some(p),
             Quoting::Cmd => {
-                if p.contains(['&', '|', '<', '>', '^', '%', '"', '!', '\n', '\r']) {
+                if p.contains(['&', '|', '<', '>', '^', '%', '"', '!']) {
                     return None;
                 }
                 // A `\` right before the closing quote would read as an escaped quote.
@@ -1581,6 +1588,16 @@ fn quote_paths(paths: impl IntoIterator<Item = String>, shell: Quoting) -> Strin
         }
     };
     paths.into_iter().filter_map(quote).map(|p| p + " ").collect()
+}
+
+/// The toast for paths `quote_paths` leaves out for a control character.
+fn left_out_notice(paths: &[String]) -> Option<(String, String)> {
+    let title = match paths.iter().filter(|p| p.chars().any(char::is_control)).count() {
+        0 => return None,
+        1 => "Left out 1 file".to_owned(),
+        n => format!("Left out {n} files"),
+    };
+    Some((title, "A file name with a control character can't be typed into a terminal.".to_owned()))
 }
 
 /// A live macOS screenshot thumbnail, dropped before it saved.

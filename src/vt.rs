@@ -473,12 +473,21 @@ unsafe extern "C" fn on_clipboard_write(_t: GhosttyTerminal, userdata: *mut c_vo
     }
 }
 
+/// Kitty image storage per terminal, in bytes.
+const IMAGE_STORAGE_LIMIT: u64 = 128 << 20;
+const MAX_PNG_SIDE: u32 = 10_000;
+
 /// PNG decoding for kitty graphics (libghostty-vt leaves it to the embedder).
 unsafe extern "C" fn decode_png(_ud: *mut c_void, alloc: *const GhosttyAllocator, data: *const u8, len: usize, out: *mut GhosttySysImage) -> bool {
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     let mut decoder = png::Decoder::new(bytes);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
     let Ok(mut reader) = decoder.read_info() else { return false };
+    let (width, height) = reader.info().size();
+    let decoded = u64::from(width).checked_mul(u64::from(height)).and_then(|pixels| pixels.checked_mul(4));
+    if width > MAX_PNG_SIDE || height > MAX_PNG_SIDE || decoded.is_none_or(|bytes| bytes > IMAGE_STORAGE_LIMIT) {
+        return false;
+    }
     let mut buf = vec![0; reader.output_buffer_size()];
     let Ok(info) = reader.next_frame(&mut buf) else { return false };
     let (w, h) = (info.width, info.height);
@@ -726,8 +735,7 @@ impl Vt {
             let max_clipboard: usize = MAX_CLIPBOARD_BYTES;
             ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES, &max_clipboard as *const _ as *const c_void);
             // No read callback: programs can never read the local clipboard.
-            let images: u64 = 128 << 20;
-            ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &images as *const _ as *const c_void);
+            ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &IMAGE_STORAGE_LIMIT as *const _ as *const c_void);
 
             ghostty_render_state_update(state, term);
             let mut colors = GhosttyRenderStateColors { size: std::mem::size_of::<GhosttyRenderStateColors>(), ..Default::default() };
@@ -1581,8 +1589,8 @@ impl Vt {
     /// Wraps pasted text the way the program asked (bracketed paste or not).
     pub fn paste_bytes(&self, text: &str) -> Vec<u8> {
         if self.mode(BRACKETED_PASTE) {
-            // Every ESC and C1 control (U+0080-U+009F, CSI among them) goes: removing only the end marker lets `ESC[20` + marker + `1~` rebuild it.
-            let clean: String = text.chars().filter(|c| !matches!(c, '\x1b' | '\u{80}'..='\u{9f}')).collect();
+            // Removing only the end marker would let `ESC[20` + marker + `1~` rebuild it, so every control but tab and line ends goes.
+            let clean: String = text.chars().filter(|&c| !c.is_control() || matches!(c, '\t' | '\r' | '\n')).collect();
             [b"\x1b[200~".as_slice(), clean.as_bytes(), b"\x1b[201~"].concat()
         } else {
             text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
