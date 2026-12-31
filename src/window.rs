@@ -1225,7 +1225,19 @@ impl AppWindow {
     }
 
     fn check_layout_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(text) = std::fs::read_to_string(layout_path(&self.layout_name)) else { return };
+        let text = match std::fs::read_to_string(layout_path(&self.layout_name)) {
+            Ok(text) => text,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.problems.remove("layout-read");
+                } else if self.layout_file_ok {
+                    // Otherwise it was told when it was loaded.
+                    self.unusable("layout-read", &format!("layouts/{}.json", self.layout_name), &e.to_string());
+                }
+                return;
+            }
+        };
+        self.problems.remove("layout-read");
         if text == self.written_layout {
             return;
         }
@@ -1293,7 +1305,7 @@ impl AppWindow {
             self.write_state(&state);
         }
         let edited = layout_sync::without_clicks(&self.file_chrome, &self.chrome);
-        if edited != self.file_chrome && self.layout_file_ok && !shipped_layouts().contains(&self.layout_name.as_str()) {
+        if edited != self.file_chrome && self.layout_file_ok && !self.problems.contains_key("layout-read") && !shipped_layouts().contains(&self.layout_name.as_str()) {
             let path = layout_path(&self.layout_name);
             // Someone (an agent) changed the file since we read it: theirs
             // wins; the watcher loads it next.
@@ -2134,6 +2146,10 @@ impl AppWindow {
             if !slot.ready() { continue; }
             let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
             let write = (self.drag.is_none() && slot.available && slot.document.as_ref() != Some(&doc)).then_some(doc);
+            // Nothing is left to save: undone. A failure after it is a new one.
+            if self.drag.is_none() && write.is_none() && slot.available && self.problems.remove(&format!("layout {machine}")).is_some() {
+                slot.error = None;
+            }
             if write.is_none() && slot.available && !slot.dirty { continue; }
             let (tx, rx) = std::sync::mpsc::channel();
             slot.pending = Some(rx);

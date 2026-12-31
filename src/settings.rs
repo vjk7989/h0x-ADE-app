@@ -1074,7 +1074,7 @@ pub fn write_person(person: &Person) -> std::io::Result<()> {
 /// it meanwhile, values that can't be used, and keys of a newer version. A file that can't be used is not written over.
 pub fn write_changes(from: &Person, to: &Person) -> std::io::Result<()> {
     let text = match std::fs::read_to_string(path()) {
-        Ok(text) if text.trim().is_empty() => serde_json::to_string_pretty(to)?,
+        Ok(text) if text.trim_start_matches('\u{feff}').trim().is_empty() => serde_json::to_string_pretty(to)?,
         Ok(text) => {
             parse_person(&text).map_err(|e| std::io::Error::other(format!("settings.json has a mistake: {e}")))?;
             let mut all = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;

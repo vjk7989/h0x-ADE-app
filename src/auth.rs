@@ -2054,7 +2054,7 @@ pub(crate) mod tests {
             std::fs::write(&file, bad).unwrap();
             sign_out_in(&dir, "u9").unwrap();
         }
-        let mut kept: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().contains("damaged-")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        let mut kept: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().contains("damaged-")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
         kept.sort();
         assert_eq!(kept, ["first", "second"]);
         let _ = std::fs::remove_dir_all(&dir);

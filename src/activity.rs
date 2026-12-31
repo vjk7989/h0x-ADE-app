@@ -269,15 +269,11 @@ fn add_to(slot: &mut Day, d: &Day) {
 
 fn flush(today: &str) {
     let dir = crate::mods::app_dir().join("usage");
-    let cursors_saved = crate::events::cursors_saved(&dir);
+    crate::events::save_cursors(&dir);
     let (taken, total) = {
         let mut r = recorder();
         r.last_flush = Some(Instant::now());
-        let mut taken = std::mem::take(&mut r.pending);
-        if !cursors_saved {
-            r.pending = hold_usage(&mut taken);
-        }
-        (taken, r.pending_total.take())
+        (std::mem::take(&mut r.pending), r.pending_total.take())
     };
     if taken.is_empty() && total.is_none() {
         return;
@@ -295,20 +291,6 @@ fn flush(today: &str) {
             }
         }
     }
-}
-
-/// Takes tokens and cost out of `days`. While it is not saved how far the turns were read, the next start
-/// reads them again, so they must not be in the file yet.
-fn hold_usage(days: &mut BTreeMap<String, Day>) -> BTreeMap<String, Day> {
-    let mut held = BTreeMap::new();
-    for (key, day) in days.iter_mut() {
-        let usage = Day { tokens: std::mem::take(&mut day.tokens), cost_usd: std::mem::take(&mut day.cost_usd), by_agent: std::mem::take(&mut day.by_agent), ..Default::default() };
-        if usage != Day::default() {
-            held.insert(key.clone(), usage);
-        }
-    }
-    days.retain(|_, day| *day != Day::default());
-    held
 }
 
 /// Adds `delta` to what the file holds now (another HyperOx may have written meanwhile) and
@@ -1170,21 +1152,6 @@ pub(crate) mod tests {
     /// What a restart does to the numbers in memory.
     pub(crate) fn forget_pending() {
         *recorder() = Recorder::new();
-    }
-
-    #[test]
-    fn only_tokens_and_cost_are_held_back_while_the_place_of_the_last_read_is_not_saved() {
-        let mut mixed = Day { seconds: 5, sessions: 1, saved: 9, ..Default::default() };
-        mixed.add_usage("claude", 30, 0.5);
-        let mut usage_only = Day::default();
-        usage_only.add_usage("codex", 7, 0.25);
-        let mut days: BTreeMap<String, Day> = [("2026-12-30".to_string(), usage_only.clone()), ("2026-12-31".to_string(), mixed)].into();
-        let held = hold_usage(&mut days);
-        assert_eq!(days, [("2026-12-31".to_string(), Day { seconds: 5, sessions: 1, saved: 9, ..Default::default() })].into());
-        assert_eq!(held["2026-12-30"], usage_only);
-        assert_eq!((held["2026-12-31"].tokens, held["2026-12-31"].cost_usd, held["2026-12-31"].seconds, held["2026-12-31"].saved), (30, 0.5, 0, 0));
-        assert!(hold_usage(&mut days).is_empty(), "nothing left to hold");
-        assert!(hold_usage(&mut BTreeMap::new()).is_empty());
     }
 
     #[test]

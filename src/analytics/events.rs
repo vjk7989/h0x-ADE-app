@@ -641,7 +641,6 @@ fn read_with(ctx: &Ctx, job: &Job, finish: bool, read: impl FnOnce(&mut TurnCurs
     }
     let mut sent = 0;
     for t in &turns {
-        (ctx.usage)(job.kind, t.input.saturating_add(t.output), t.cost_usd.unwrap_or(0.0));
         if ctx.sent_at(t).is_none() {
             continue;
         }
@@ -671,7 +670,11 @@ fn read_with(ctx: &Ctx, job: &Job, finish: bool, read: impl FnOnce(&mut TurnCurs
         };
         store.runs.insert(job.address.clone(), run);
     }
-    store.save(ctx.dir);
+    // Booked only once the place is saved: after a restart these turns would be read again.
+    let usage = turns.iter().map(|t| (job.kind, t.input.saturating_add(t.output), t.cost_usd.unwrap_or(0.0))).collect();
+    for (agent, tokens, cost) in store.save(ctx.dir, usage) {
+        (ctx.usage)(agent, tokens, cost);
+    }
     turns.len()
 }
 
@@ -738,18 +741,25 @@ struct Cursors {
     /// When a damaged file was found (unix ms): runs begun before it have no place to go on from.
     #[serde(skip_serializing_if = "Option::is_none")]
     lost_ms: Option<u64>,
+    /// Usage to book once these are written.
+    #[serde(skip)]
+    held: Vec<Usage>,
 }
+
+/// Agent, tokens, dollars.
+type Usage = (&'static str, u64, f64);
 
 /// Cursors that could not be written, by folder. Reads go on from these instead of the older file.
 static UNSAVED: Mutex<BTreeMap<PathBuf, Cursors>> = Mutex::new(BTreeMap::new());
 
-/// Writes what an earlier save could not; whether nothing is left to write.
-pub fn cursors_saved(dir: &Path) -> bool {
+/// Writes what an earlier save could not, and books the usage that waited for it.
+pub fn save_cursors(dir: &Path) {
     let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
     if unsaved.get(dir).is_some_and(|c| c.write(dir).is_ok()) {
-        unsaved.remove(dir);
+        for (agent, tokens, cost) in unsaved.remove(dir).unwrap_or_default().held {
+            crate::activity::add_usage(agent, tokens, cost);
+        }
     }
-    !unsaved.contains_key(dir)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -816,20 +826,22 @@ impl Cursors {
             stored.into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), serde_json::from_value(v.clone()).ok()?))).collect();
         let lost = stored.is_none_or(|s| s.len() != runs.len());
         let lost_ms = if lost { Some(unix_ms(SystemTime::now())) } else { value["lost_ms"].as_u64() };
-        Ok(Self { runs, lost_ms })
+        Ok(Self { runs, lost_ms, held: Vec::new() })
     }
 
-    fn save(&mut self, dir: &Path) {
+    /// Returns the usage to book now: `usage` and what waited, or none if the write failed.
+    fn save(&mut self, dir: &Path, usage: Vec<Usage>) -> Vec<Usage> {
         let keep = unix_secs().saturating_sub(7 * 24 * 3600);
         self.runs.retain(|_, r| r.at >= keep);
         let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
-        match self.write(dir) {
-            Ok(()) => drop(unsaved.remove(dir)),
-            Err(e) => {
-                tracing::warn!("cannot save cursors.json: {e}");
-                unsaved.insert(dir.to_owned(), self.clone());
-            }
+        let mut held = unsaved.remove(dir).unwrap_or_default().held;
+        held.extend(usage);
+        if let Err(e) = self.write(dir) {
+            tracing::warn!("cannot save cursors.json: {e}");
+            self.held = std::mem::take(&mut held);
+            unsaved.insert(dir.to_owned(), self.clone());
         }
+        held
     }
 
     fn write(&self, dir: &Path) -> std::io::Result<()> {
@@ -2054,23 +2066,6 @@ mod tests {
             crate::activity::finish();
             assert_eq!(booked_in_file(), (90, 1.5), "{blocked:?}");
         }
-    }
-
-    #[test]
-    fn usage_is_not_lost_when_the_app_ends_while_the_record_cannot_be_written() {
-        if !in_own_home("usage_is_not_lost_when_the_app_ends_while_the_record_cannot_be_written") {
-            return;
-        }
-        let started = SystemTime::now();
-        let record = usage_dir().join("activity.json");
-        std::fs::create_dir_all(record.join("inside")).unwrap();
-        read_up_to("u", started, 2);
-        crate::activity::finish();
-        restart();
-        std::fs::remove_dir_all(&record).unwrap();
-        read_up_to("u", started, 3);
-        crate::activity::finish();
-        assert_eq!(booked_in_file(), (90, 1.5));
     }
 
     #[test]

@@ -220,7 +220,8 @@ pub fn install_icons() {
 pub fn load() -> Result<(), String> {
     let mut table: Table = serde_json::from_str(BUILT_IN).expect("defaults/programs.json");
     let result = match std::fs::read_to_string(path()) {
-        Err(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("programs.json: {e}")),
         Ok(text) => match serde_json::from_str::<Table>(&text) {
             Err(e) => Err(format!("programs.json: {e}")),
             Ok(mine) => {
