@@ -67,6 +67,9 @@ One window, even after a fast double start. Closing can free your memory, and op
 ### Changed
 
 - "How did you find Hyper-0x?" also offers LinkedIn, YouTube, Substack and Medium, each answer has a small icon, and they can be picked with the keyboard.
+- Failure reports blank folder paths more completely: paths with spaces, inside quotes or brackets, or after `@`, `:` or `file://`, and folders whose name only starts like your home folder's.
+- Sign-in: connections that send nothing no longer keep the browser's answer out, and a browser tab left over from an earlier attempt is told that the attempt has ended.
+- Sign-in on macOS: the sign-in link is given to the browser without appearing in the list of running programs.
 
 ## [0.1.56] - 2026-12-31
 

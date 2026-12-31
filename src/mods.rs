@@ -1616,7 +1616,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             // Numbered here: a cancel right after this call finds it, however late the thread starts.
             let browser = crate::auth::begin_sign_in();
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(browser.run(|url| crate::links::open(&crate::links::Target::Url(url.to_owned()))));
+                let _ = tx.send_blocking(browser.run(crate::links::open_private));
             });
             Ok(async move {
                 Ok(match rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) {
@@ -1635,7 +1635,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             if !account_ok { return Err(HostError::new(ACCOUNT_REFUSED)); }
             let Some(url) = crate::auth::sign_in_link() else { return Ok(HostValue::Bool(false)) };
             if a.get(0).map(from_host) == Some(Value::Bool(true)) {
-                crate::links::open(&crate::links::Target::Url(url));
+                crate::links::open_private(&url);
                 return Ok(HostValue::Bool(true));
             }
             let copied = gpui_shell::with_current_app(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(url)));
@@ -3052,6 +3052,8 @@ mod tests {
             for opener in ["open", "xdg-open"] {
                 script(&home.join("bin").join(opener), "echo \"$1\" >> \"$H0X_ADE_HOME/opened\"");
             }
+            // macOS is given the link on `osascript`'s input, as `open location "<link>"`.
+            script(&home.join("bin/osascript"), "read -r _ _ url; url=${url#?}; echo \"${url%?}\" >> \"$H0X_ADE_HOME/opened\"");
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &format!("mods::tests::{NAME}"), "--nocapture", "--test-threads=1"])
                 .env(CHILD, "1")

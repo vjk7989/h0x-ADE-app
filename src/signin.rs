@@ -291,7 +291,7 @@ impl SignIn {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { browser.run(|url| crate::links::open(&crate::links::Target::Url(url.to_string()))) })
+                .spawn(async move { browser.run(crate::links::open_private) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.attempt != attempt {
@@ -1184,7 +1184,7 @@ impl Render for SignIn {
                                 .child(quiet_button("copy-link", copy, s, false).on_click(cx.listener(|this, _, _, cx| this.copy_link(cx))))
                                 .child(quiet_button("open-again", OPEN_AGAIN, s, false).on_click(|_, _, _| {
                                     if let Some(url) = crate::auth::sign_in_link() {
-                                        crate::links::open(&crate::links::Target::Url(url));
+                                        crate::links::open_private(&url);
                                     }
                                 }))
                                 .child(quiet_button("cancel", label, s, false).on_click(cx.listener(|this, _, w, cx| this.cancel(w, cx))))
