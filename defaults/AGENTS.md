@@ -18,7 +18,7 @@ from the same parts you have.
 
 - **`h0x-ade`**, the window: spaces, tabs, layouts, panels.
 - **`h0x-core`**, which runs every terminal and agent. They keep
-  running when the window closes or updates. You can use `h0x-core` yourself:
+  running when the window updates, and when it closes if the person keeps them. You can use `h0x-core` yourself:
   start a terminal, read its screen, send it text, wait for an agent
   (`h0x-core --help`). The Hyper-0x app is one client of it.
 
@@ -362,7 +362,8 @@ layout's look and a block can differ:
   writing hex when a layout should work light and dark.
 - `themes/<name>.json`: `{ "background", "foreground", "selection",
   "cursor"?, "ansi": [16 colors], "colors"?: {...}, "wave"?: [5 colors] }`, all `#rrggbb`; panel
-  colors are derived from these, `colors` overrides them. `wave` colors the five
+  colors are derived from these, `colors` overrides them. `colors.terminal_background`
+  gives terminals a background apart from the panels'. `wave` colors the five
   bars of the voice typing wave; without it they take the accent color. Hyper-0x ships
   `atom-one-dark`, and the colour themes `amber-minimal`, `candyland`,
   `claymorphism`, `darkmatter` (dark), `soft-pop` and `neo-brutalism` (light). The original unedited Atom One Dark and Win98 theme files
@@ -603,7 +604,7 @@ The main ones:
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
-- Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?}` (a new
+- Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, folder?, props?}` (a new
   terminal, or a mod pane), `pane.close {pane?}`,
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`,
   `pane.swap {pane?, direction | target}`.
@@ -673,7 +674,7 @@ The main ones:
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
   (sections: `profile`, `look`, `machines`, `remote`, `alerts`, `updates`; Machines lists, updates, renames and removes ssh machines; Remote pairs a phone through Telegram or a web panel, starts and stops those bridges, and shows recent remote activity; settings edit the same files you do).
   `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer h0x-core of this generation, terminals kept;
-  never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; nothing happens until the person clicks Open issue, which opens a prefilled GitHub issue in the browser), `app.reset`,
+  never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; nothing happens until the person clicks Open issue, which opens a prefilled GitHub issue in the browser), `app.restart_core` (ends an h0x-core that no longer answers; a new one starts, programs keep running), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
   `app.start_at_login {on}` (open the Hyper-0x window at login; off by default; a failure leaves the setting as it was),
   `app.update` (restart into a downloaded update).
@@ -694,7 +695,7 @@ The main ones:
   explicitly forget the old identity and pair again with the same name and target.
   Other unreachable machines don't offer this.
 - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
-- macOS: `app.quit`, `app.hide`, `app.hide_others`, `app.show_all`.
+- macOS: `app.quit {terminals?, remember?}` (terminals `close` or `keep`), `app.hide`, `app.hide_others`, `app.show_all`.
 
 When the user runs a command without a required name (a key, a click), Hyper-0x
 asks them. **You never get a dialog**: pass every required argument, or the
@@ -1064,7 +1065,8 @@ All of it is in `h0x.d.ts`. In short:
   `agents()` (status, app, space, tab, pinned, focused; "done" turns "idle"
   once someone looks at it on any Hyper-0x client), `terminals()`
   (every core terminal), `focused()`, `layout()`, `theme()` (every color by
-  name: background (the terminals', cards), canvas (behind cards), chrome
+  name: background (panels, cards), terminal_background (the terminals';
+  `background` unless the theme sets it), canvas (behind cards), chrome
   (sidebars, bars), surface, popover, raised, hover, selected, border,
   input (a stronger border), foreground, muted, dim, accent,
   accent_foreground, solid and solid_foreground (a primary button),
@@ -1073,7 +1075,8 @@ All of it is in `h0x.d.ts`. In short:
   appearance now), `keys()`, `voice()` (the speech models with their download state,
   the voice shortcut as shown and why it isn't bound), `voiceShortcutProblem(keys)`, `commands()` (every app
   command, its arguments and what it does), `layouts()` (the layout names).
-  `focused().agent` is the agent an agent block shows.
+  `focused().agent` is the agent an agent block shows. `focused().cwd_of` is the terminal
+  `cwd` was read from; with a `/` in it the folder is on that machine.
   `focused().space`/`tab` describe the current window context. With a layout terminal
   block focused, `pane` and `shown` are null; `terminal` and `cwd` describe that block,
   not its source pane. A terminal in a window (`openOverlay` with a `layout`) that has
@@ -1117,7 +1120,8 @@ All of it is in `h0x.d.ts`. In short:
   resolves with the folder or null.
 - Files: `readTextFile(path, { on })` (here, or on that machine),
   `writeTextFile(path, text, expected)` (here only), `removeAppFile(path)` (one file inside `appHome()`), and
-  `watchFolder(dir)` (here only; poll a remote space's folder): resolves with the changed paths the next time anything
+  `watchFolder(dir, holder?)` (here only; poll a remote space's folder; a view showing one folder passes its own
+  `holder` name, so its wait on the folder it left ends): resolves with the changed paths the next time anything
   under `dir` changes. On Linux, Git-ignored directories and Git objects are skipped,
   and trees above 4096 non-ignored directories reject the watch; use a timer fallback.
   macOS and Windows watch recursively, including ignored directories.
@@ -1132,7 +1136,7 @@ All of it is in `h0x.d.ts`. In short:
   person allows it in a dialog; changed code asks again (Settings, Mods).
 - `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
-  sees it; setting re-renders all), `nextCommand()` (key commands for this
+  sees it; setting re-renders all; `await sharedSaved()` rejects if they can't be saved), `nextCommand()` (key commands for this
   mod: `cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); …; cx.notify(); } })`).
 
 Mods are trusted code: commands and network access (including `fetch`) are unrestricted.

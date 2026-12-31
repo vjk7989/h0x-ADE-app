@@ -423,6 +423,7 @@ export default class Agents extends View {
         .when(a.status === "working" && subs.length === 0, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(busyVerb(a.address, workingSince.get(a.tab) ?? null, now))))
         .when(this.hovered !== a.address && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
         .children([this.guardBadge(t, a)].filter(Boolean))
+        .when(Boolean(a.asleep), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child("asleep")))
         .child(this.status(t, a, byPriority && !isPinned));
     };
 

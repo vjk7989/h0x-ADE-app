@@ -2,8 +2,10 @@
 //! and `h0x-ade status`: drive a running window from a shell (agents, tests)
 //! over `$H0X_ADE_HOME/h0x-ade.sock`, one JSON line each way.
 
+use crate::model::Model;
 use crate::mods::{self, Request};
 use serde_json::{Value, json};
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -11,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use uds_windows::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn socket() -> PathBuf {
     mods::app_dir().join("h0x-ade.sock")
@@ -207,13 +209,56 @@ fn raise_running_at(path: &std::path::Path, folder: Option<&str>) -> bool {
     true
 }
 
+/// What a start does when `raise_running` found no window.
+pub enum Start {
+    /// Open the window, keeping the lock (None: this home can't be locked).
+    Open(Option<File>),
+    Raised,
+    Busy,
+}
+
+/// `raise_running` misses a window that does not serve its socket yet; a lock in the home does not.
+pub fn one_window(folder: Option<&str>) -> Start {
+    if let Err(e) = private_home() {
+        eprintln!("h0x-ade: cannot lock {}: {e}", mods::app_dir().display());
+        return Start::Open(None);
+    }
+    lock_or_raise(&mods::app_dir().join("h0x-ade.lock"), Duration::from_secs(30), || raise_running(folder))
+}
+
+fn lock_or_raise(path: &std::path::Path, patience: Duration, mut raise: impl FnMut() -> bool) -> Start {
+    let unlockable = |e: std::io::Error| {
+        eprintln!("h0x-ade: cannot lock {}: {e}", path.display());
+        Start::Open(None)
+    };
+    let file = match File::options().write(true).create(true).truncate(false).open(path) {
+        Ok(file) => file,
+        Err(e) => return unlockable(e),
+    };
+    let deadline = Instant::now() + patience;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Start::Open(Some(file)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return unlockable(e),
+        }
+        if raise() {
+            return Start::Raised;
+        }
+        if Instant::now() >= deadline {
+            return Start::Busy;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The client side; returns the process exit code.
 pub fn client(args: &[String]) -> i32 {
     if args == ["commands"] {
-        println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
+        println!("{}", printable(&crate::commands::listing()));
         return 0;
     }
-    let cmd = match args {
+    let mut cmd = match args {
         [verb, rest @ ..] if verb == "shot" && rest.len() <= 1 => {
             let path = PathBuf::from(rest.first().map(String::as_str).unwrap_or("h0x-shot.png"));
             let path = match std::path::absolute(path) {
@@ -234,11 +279,18 @@ pub fn client(args: &[String]) -> i32 {
         },
         _ => return fail("usage: h0x-ade ls | h0x-ade commands | h0x-ade status | h0x-ade shot [file.png] | h0x-ade do <command> [--arg value ... | json]"),
     };
+    // Without a target, a command from inside a terminal is about that terminal's own pane.
+    if cmd.get("do").is_some()
+        && let Ok(terminal) = std::env::var("H0X_TERMINAL_ID")
+        && !terminal.is_empty()
+    {
+        cmd["caller"] = json!(terminal);
+    }
     let mut stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
         Err(_) if args.first().is_some_and(|v| v == "feedback") => {
             let body = crate::feedback::draft(&args[1], "", 0, "agent", "other");
-            println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+            println!("{}", printable(&body));
             eprintln!("Hyper-0x ADE must be open to review and send this feedback. Nothing was sent; core version and layout will reflect the open window.");
             return 1;
         }
@@ -259,12 +311,65 @@ pub fn client(args: &[String]) -> i32 {
         };
         println!("{path}");
     } else {
-        println!("{}", serde_json::to_string_pretty(&reply).unwrap_or_default());
+        println!("{}", printable(&reply));
     }
     if reply.get("error").is_some() { 1 } else { 0 }
 }
 
-/// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
+/// Pretty JSON with U+007F to U+009F escaped too: serde_json leaves them raw, and a terminal may act on them.
+fn printable(value: &impl serde::Serialize) -> String {
+    let mut out = String::new();
+    for c in serde_json::to_string_pretty(value).unwrap_or_default().chars() {
+        if ('\u{7f}'..='\u{9f}').contains(&c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Fills the target a command from the terminal `caller` left out with that terminal's own pane,
+/// tab or space; an error when it has none here, so what the person looks at is never taken.
+pub fn aim_at_caller(model: &Model, name: &str, args: &mut Value, caller: &str) -> Result<(), String> {
+    let beside = matches!(args["place"].as_str(), Some("right" | "down"));
+    let key = match name {
+        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "team.only" | "terminal.show" => "pane",
+        "terminal.open" | "terminal.keep" if beside => "pane",
+        "terminal.open" | "terminal.keep" | "tab.new" | "agent.new" => "space",
+        "tab.close" | "tab.rename" | "tab.settle" | "tab.unsettle" | "space.close" | "space.rename" => "id",
+        "terminal.right_click" | "terminal.paste" | "terminal.paste_image" => "terminal",
+        _ => return Ok(()),
+    };
+    if args.get(key).is_some_and(|v| !v.is_null()) {
+        return Ok(());
+    }
+    let own = if key == "terminal" {
+        Some(caller.to_owned())
+    } else {
+        model.pane_of(caller).and_then(|pane| match key {
+            "pane" => Some(pane),
+            "id" if name.starts_with("tab.") => model.tab_of(&pane).map(|t| t.id.clone()),
+            _ => model.space_of(&pane).map(|s| s.id.clone()),
+        })
+    };
+    match own {
+        Some(own) => args[key] = json!(own),
+        // A new tab takes nothing from anyone: it goes to the shown space.
+        None if key == "space" => {}
+        None => {
+            let hint = if name.starts_with("terminal.") && beside { "use place tab".to_owned() } else { format!("pass {key}") };
+            return Err(format!("{name}: your terminal {caller:?} has no pane in this window, so nothing was done; {hint}"));
+        }
+    }
+    Ok(())
+}
+
+/// The parameters that are not text; any other value is taken as typed (`--name 1234`).
+const NOT_TEXT: &[&str] = &["argv", "props", "layout", "confirmed", "pinned", "on", "choose", "remember", "index", "px", "weight", "lines", "pages"];
+
+/// `--name api --argv '["pi"]'` (numbers, booleans, lists and objects only where the
+/// parameter is not text), or one JSON object.
 fn parse_args(rest: &[String]) -> Result<Value, String> {
     match rest {
         [] => Ok(Value::Null),
@@ -275,7 +380,8 @@ fn parse_args(rest: &[String]) -> Result<Value, String> {
             while let Some(flag) = it.next() {
                 let key = flag.strip_prefix("--").ok_or_else(|| format!("expected --<arg>, got {flag:?}"))?;
                 let value = it.next().ok_or_else(|| format!("--{key} needs a value"))?;
-                let v = serde_json::from_str::<Value>(value).ok().filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(value.clone()));
+                let json = NOT_TEXT.contains(&key).then(|| serde_json::from_str::<Value>(value).ok()).flatten();
+                let v = json.filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(value.clone()));
                 out.insert(key.to_owned(), v);
             }
             Ok(Value::Object(out))
@@ -572,6 +678,14 @@ mod tests {
     }
 
     #[test]
+    fn printed_json_escapes_the_upper_control_characters() {
+        let name = json!({ "name": "a\u{9b}2Jb\u{7f}" });
+        let printed = printable(&name);
+        assert!(printed.contains("a\\u009b2Jb\\u007f"), "{printed}");
+        assert_eq!(serde_json::from_str::<Value>(&printed).unwrap(), name);
+    }
+
+    #[test]
     fn a_connection_place_is_freed_even_when_the_handler_panics() {
         let open = std::sync::Arc::new(AtomicUsize::new(0));
         let slots: Vec<Slot> = (0..MAX_CONNECTIONS).map(|_| Slot::take(&open).unwrap()).collect();
@@ -756,6 +870,311 @@ mod raise_tests {
             let (raised, asked) = ask(name, Some(r"D:\proj"), reply);
             assert!(raised, "{name}");
             assert_eq!(asked["raise"], json!(true), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn lock_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("h0x-lock-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("h0x-ade.lock")
+    }
+
+    #[test]
+    fn a_second_start_raises_the_first_or_gives_up_and_never_opens() {
+        let path = lock_file("held");
+        let first = lock_or_raise(&path, Duration::ZERO, || panic!("the lock was free"));
+        assert!(matches!(first, Start::Open(Some(_))));
+        let mut asked = 0;
+        let second = lock_or_raise(&path, Duration::from_secs(10), || {
+            asked += 1;
+            asked == 3
+        });
+        assert!(matches!(second, Start::Raised));
+        assert_eq!(asked, 3);
+        assert!(matches!(lock_or_raise(&path, Duration::ZERO, || false), Start::Busy));
+        drop(first);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_waiting_start_takes_over_when_the_lock_is_freed() {
+        let path = lock_file("freed");
+        let mut first = Some(lock_or_raise(&path, Duration::ZERO, || false));
+        let second = lock_or_raise(&path, Duration::from_secs(10), || {
+            first.take();
+            false
+        });
+        assert!(matches!(second, Start::Open(Some(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_made_does_not_stop_the_start() {
+        let path = lock_file("unwritable").join("missing").join("h0x-ade.lock");
+        assert!(matches!(lock_or_raise(&path, Duration::ZERO, || false), Start::Open(None)));
+    }
+
+    const OTHER: &str = "H0X_TEST_LOCK_OTHER";
+
+    /// This test program again, running only `test`, with `OTHER` set to `path`; back once it made `<path>.up`.
+    fn other_process(test: &str, path: &std::path::Path) -> std::process::Child {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("control::lock_tests::{test}"), "--test-threads=1"])
+            .env(OTHER, path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let since = Instant::now();
+        while !path.with_extension("up").exists() {
+            assert!(since.elapsed() < Duration::from_secs(20), "{test}: the other process never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
+    }
+
+    /// The other process's part: says it is up, then stays until it is killed.
+    fn stay(path: &std::path::Path) {
+        std::fs::write(path.with_extension("up"), "").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn of_five_starts_at_once_exactly_one_opens() {
+        use std::sync::atomic::AtomicBool;
+        for round in 0..10 {
+            let path = lock_file(&format!("five-{round}"));
+            let (at_once, open) = (std::sync::Barrier::new(5), AtomicBool::new(false));
+            let starts: Vec<Start> = std::thread::scope(|s| {
+                let start = || {
+                    at_once.wait();
+                    let start = lock_or_raise(&path, Duration::from_secs(10), || open.load(Ordering::SeqCst));
+                    if matches!(start, Start::Open(_)) {
+                        open.store(true, Ordering::SeqCst);
+                    }
+                    start
+                };
+                let all: Vec<_> = (0..5).map(|_| s.spawn(start)).collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(starts.iter().filter(|s| matches!(s, Start::Open(Some(_)))).count(), 1);
+            assert_eq!(starts.iter().filter(|s| matches!(s, Start::Raised)).count(), 4);
+            drop(starts);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_start_that_gets_no_answer_is_busy_only_after_its_patience() {
+        let path = lock_file("patience");
+        let _first = lock_or_raise(&path, Duration::ZERO, || false);
+        let (since, mut asked) = (Instant::now(), 0);
+        let second = lock_or_raise(&path, Duration::from_millis(300), || {
+            asked += 1;
+            false
+        });
+        assert!(matches!(second, Start::Busy));
+        assert!(since.elapsed() >= Duration::from_millis(300) && since.elapsed() < Duration::from_secs(4));
+        assert!(asked >= 2, "it keeps asking: {asked}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_killed_holder_leaves_the_lock_free() {
+        if let Some(path) = std::env::var_os(OTHER).map(PathBuf::from) {
+            let _held = lock_or_raise(&path, Duration::ZERO, || false);
+            assert!(matches!(_held, Start::Open(Some(_))));
+            return stay(&path);
+        }
+        let path = lock_file("killed");
+        let mut holder = other_process("a_killed_holder_leaves_the_lock_free", &path);
+        let while_held = lock_or_raise(&path, Duration::ZERO, || false);
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        assert!(matches!(while_held, Start::Busy), "another process holds it");
+        assert!(matches!(lock_or_raise(&path, Duration::from_secs(4), || false), Start::Open(Some(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_process_started_under_the_lock_does_not_keep_it() {
+        if let Some(path) = std::env::var_os(OTHER).map(PathBuf::from) {
+            return stay(&path);
+        }
+        let path = lock_file("inherited");
+        let first = lock_or_raise(&path, Duration::ZERO, || false);
+        assert!(matches!(first, Start::Open(Some(_))));
+        // As the core and the relaunch helper are: they outlive the window.
+        let mut child = other_process("a_process_started_under_the_lock_does_not_keep_it", &path);
+        drop(first);
+        let next = lock_or_raise(&path, Duration::ZERO, || false);
+        let alive = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(alive, "the child ended too early to tell");
+        assert!(matches!(next, Start::Open(Some(_))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// In a child process with its own app home: `one_window` reads `H0X_ADE_HOME`.
+    #[test]
+    fn one_window_per_home_and_a_home_that_cannot_be_locked_still_opens() {
+        let Some(root) = std::env::var_os(OTHER).map(PathBuf::from) else {
+            let root = lock_file("homes").parent().unwrap().to_path_buf();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "control::lock_tests::one_window_per_home_and_a_home_that_cannot_be_locked_still_opens", "--nocapture", "--test-threads=1"])
+                .env(OTHER, &root)
+                .env("H0X_ADE_HOME", &root)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        };
+        // SAFETY: the child runs this test alone, and its socket thread reads no variables.
+        let home = |home: &std::path::Path| unsafe { std::env::set_var("H0X_ADE_HOME", home) };
+
+        // Missing, with its parent: it is made.
+        home(&root.join("new").join("a"));
+        let first = one_window(None);
+        assert!(matches!(first, Start::Open(Some(_))));
+        // Its window answers: the next start raises it and hands over its folder.
+        let listener = UnixListener::bind(socket()).unwrap();
+        let window = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            (&stream).write_all(b"{\"ok\":true}\n").unwrap();
+            line
+        });
+        assert!(matches!(one_window(Some(r"D:\my work\[x]")), Start::Raised));
+        let asked: Value = serde_json::from_str(&window.join().unwrap()).unwrap();
+        assert_eq!(asked, json!({ "raise": true, "folder": r"D:\my work\[x]" }));
+        // Another home has its own window.
+        home(&root.join("b"));
+        assert!(matches!(one_window(None), Start::Open(Some(_))));
+
+        // A file where the home should be: opens without a lock, and the file stays.
+        let file = root.join("file");
+        std::fs::write(&file, "mine").unwrap();
+        home(&file);
+        assert!(matches!(one_window(None), Start::Open(None)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+
+        // A read-only lock file (root on unix may still write it).
+        let lock = root.join("b").join("h0x-ade.lock");
+        let mut read_only = std::fs::metadata(&lock).unwrap().permissions();
+        let writable = read_only.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&lock, read_only).unwrap();
+        home(&root.join("b"));
+        let start = one_window(None);
+        std::fs::set_permissions(&lock, writable).unwrap();
+        assert!(matches!(start, Start::Open(lock) if lock.is_none() || cfg!(unix)));
+    }
+
+    #[test]
+    fn typed_values_stay_text_except_where_the_parameter_is_not_text() {
+        let args = |typed: &[&str]| parse_args(&typed.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap();
+        for name in ["1234", "true", "null", "1e3", "[1]", "{}", "\"quoted\"", "", " ", "-5", r"C:\1\true"] {
+            assert_eq!(args(&["--name", name]), json!({ "name": name }), "{name:?}");
+        }
+        assert_eq!(args(&["--task", "42", "--folder", "2024"]), json!({ "task": "42", "folder": "2024" }));
+        assert_eq!(args(&["--index", "2", "--confirmed", "true", "--argv", r#"["pi", "1"]"#]), json!({ "index": 2, "confirmed": true, "argv": ["pi", "1"] }));
+        // A parameter that is not text, given as text or as nothing.
+        assert_eq!(args(&["--index", "two", "--on", "null"]), json!({ "index": "two", "on": null }));
+        assert_eq!(args(&[r#"{"name": 1234}"#]), json!({ "name": 1234 }), "one JSON object says its own types");
+        assert_eq!(args(&[]), Value::Null);
+        assert!(parse_args(&["--name".into()]).unwrap_err().contains("--name needs a value"));
+        assert!(parse_args(&["name".into(), "x".into()]).unwrap_err().contains("expected --<arg>"));
+    }
+
+    // The window reads each of these with `as_bool`: as text it is no answer at all.
+    #[test]
+    fn a_yes_or_no_parameter_is_no_text() {
+        for flag in ["confirmed", "pinned", "on", "choose", "remember"] {
+            assert_eq!(parse_args(&[format!("--{flag}"), "true".into()]).unwrap(), json!({ flag: true }), "--{flag} true");
+        }
+    }
+
+    /// Two spaces here, one on machine `m`: `t1`..`t3` in panes `p1`..`p3`, `m/t1` in `m/p1`.
+    fn callers_model() -> Model {
+        use crate::model::Tab;
+        let mut model = Model::default();
+        model.add_space("sp1", "", "/one", Tab::new("tb1", "", "p1", "t1"));
+        model.add_space("sp2", "", "/two", Tab::new("tb2", "", "p2", "t2"));
+        model.add_space("m/sp1", "", "/far", Tab::new("m/tb1", "", "m/p1", "m/t1"));
+        model
+    }
+
+    #[test]
+    fn a_command_from_a_terminal_is_for_its_own_pane_tab_and_space() {
+        let model = callers_model();
+        assert_eq!(model.active.as_deref(), Some("m/sp1"), "another space is shown");
+        let aimed = |name: &str, args: Value, caller: &str| {
+            let mut args = args;
+            aim_at_caller(&model, name, &mut args, caller).map(|()| args)
+        };
+        for (name, args, want) in [
+            ("pane.close", json!(null), json!({"pane": "p1"})),
+            ("pane.split", json!({"direction": "right"}), json!({"direction": "right", "pane": "p1"})),
+            ("pane.zoom", json!({"pane": null}), json!({"pane": "p1"})),
+            ("team.only", json!({}), json!({"pane": "p1"})),
+            ("tab.close", json!({"confirmed": true}), json!({"confirmed": true, "id": "tb1"})),
+            ("tab.rename", json!({"name": "x"}), json!({"name": "x", "id": "tb1"})),
+            ("space.rename", json!({"name": "x"}), json!({"name": "x", "id": "sp1"})),
+            ("space.close", json!({}), json!({"id": "sp1"})),
+            ("tab.new", json!({}), json!({"space": "sp1"})),
+            ("agent.new", json!({"index": 1}), json!({"index": 1, "space": "sp1"})),
+            ("terminal.open", json!({}), json!({"space": "sp1"})),
+            ("terminal.open", json!({"place": "tab"}), json!({"place": "tab", "space": "sp1"})),
+            ("terminal.open", json!({"place": "right"}), json!({"place": "right", "pane": "p1"})),
+            ("terminal.keep", json!({"terminal": "t9", "place": "down"}), json!({"terminal": "t9", "place": "down", "pane": "p1"})),
+            ("terminal.paste", json!({}), json!({"terminal": "t1"})),
+            // Its own target wins, and a command about no place of the caller's stays as typed.
+            ("pane.close", json!({"pane": "p2"}), json!({"pane": "p2"})),
+            ("tab.close", json!({"id": "tb2"}), json!({"id": "tb2"})),
+            ("space.rename", json!({"id": "gone", "name": "x"}), json!({"id": "gone", "name": "x"})),
+            ("tab.new", json!({"space": "sp2"}), json!({"space": "sp2"})),
+            ("app.zoom_in", json!(null), json!(null)),
+            ("terminal.kill", json!({"terminal": "t2"}), json!({"terminal": "t2"})),
+        ] {
+            assert_eq!(aimed(name, args.clone(), "t1"), Ok(want), "{name} {args}");
+        }
+        // The same number on another computer is another terminal.
+        assert_eq!(aimed("tab.close", json!({}), "m/t1"), Ok(json!({"id": "m/tb1"})));
+        assert_eq!(aimed("tab.new", json!({}), "m/t1"), Ok(json!({"space": "m/sp1"})));
+        assert_eq!(aimed("pane.close", json!({}), "t2"), Ok(json!({"pane": "p2"})));
+    }
+
+    #[test]
+    fn a_command_from_a_terminal_without_a_pane_does_nothing_to_another_one() {
+        let model = callers_model();
+        for caller in ["t9", "m/t9", "other/t1", ""] {
+            for (name, args, hint) in [
+                ("pane.close", json!({}), "pass pane"),
+                ("tab.close", json!({"confirmed": true}), "pass id"),
+                ("space.close", json!({"confirmed": true}), "pass id"),
+                ("terminal.open", json!({"place": "right"}), "use place tab"),
+            ] {
+                let mut aimed = args.clone();
+                let error = aim_at_caller(&model, name, &mut aimed, caller).unwrap_err();
+                assert!(error.starts_with(&format!("{name}: your terminal {caller:?} has no pane")) && error.ends_with(hint), "{error}");
+                assert_eq!(aimed, args, "{name}");
+            }
+            // A new tab takes nothing from anyone.
+            let mut args = json!({});
+            assert_eq!(aim_at_caller(&model, "tab.new", &mut args, caller), Ok(()));
+            assert_eq!(args, json!({}));
+            // A target it names is enough.
+            assert_eq!(aim_at_caller(&model, "pane.close", &mut json!({"pane": "p2"}), caller), Ok(()));
         }
     }
 }

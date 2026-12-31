@@ -670,7 +670,7 @@ export default class Settings extends View {
                 .rounded(6)
                 .border_1()
                 .border_color(t.border)
-                .bg(c.background)
+                .bg(c.terminal_background)
                 .child(div().h(4).w(44).rounded(2).bg(c.terminal_foreground))
                 .child(h_flex().gap(4).child(dot(c.accent)).child(dot(c.ansi1)).child(dot(c.ansi2)).child(dot(c.ansi3)).child(dot(c.ansi5))),
             )
@@ -871,6 +871,9 @@ export default class Settings extends View {
       .child(this.heading(t, "New sessions"))
       .child(this.newSessions(t, cx))
       .child(div().h(18))
+      .child(this.heading(t, "General"))
+      .child(this.row(t, "When I close the app", "For terminals running on this computer. Closing them frees memory; they come back when you open the app.", this.onClosePicker(t)))
+      .child(div().h(18))
       .child(this.heading(t, "Terminal"))
       .child(
         this.row(
@@ -904,6 +907,31 @@ export default class Settings extends View {
           this.toggle(t, "st-start-at-login", Boolean(settings().start_at_login), () => run("app.start_at_login", { on: !settings().start_at_login })),
         ),
       );
+  }
+
+  onClosePicker(t) {
+    const now = ["close", "keep"].includes(this.person.on_close) ? this.person.on_close : "ask";
+    return h_flex()
+      .gap(2)
+      .p(2)
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
+      .children([["ask", "Ask me"], ["close", "Close all terminals"], ["keep", "Keep them running"]].map(([value, label]) =>
+        div()
+          .id(`st-on-close-${value}`)
+          .role("radio_button")
+          .aria_selected(now === value)
+          .px(12)
+          .py(4)
+          .rounded(6)
+          .text_size(13)
+          .cursor_pointer()
+          .when(now === value, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
+          .when(now !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+          .on_click((_e, cx) => this.change((p) => { if (value === "ask") delete p.on_close; else p.on_close = value; }, cx))
+          .child(label)));
   }
 
   keyboard(t) {

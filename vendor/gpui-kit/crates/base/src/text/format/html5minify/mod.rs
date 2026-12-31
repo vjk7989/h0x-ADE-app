@@ -172,6 +172,10 @@ where
         let dom = parse_document(RcDom::default(), ParseOpts::default())
             .from_utf8()
             .read_from(&mut r)?;
+        // HyperOx: `minify_node` recurses once per level.
+        if super::html::too_deep(&dom.document) {
+            return Err(io::Error::other("nested too deeply"));
+        }
 
         if !self.omit_doctype {
             self.w.write_all(b"<!doctype html>")?;

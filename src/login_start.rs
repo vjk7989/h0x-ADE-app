@@ -20,6 +20,12 @@ pub fn reg_delete_args() -> Vec<String> {
     ["delete", RUN_KEY, "/v", "HyperOx", "/f"].iter().map(|s| s.to_string()).collect()
 }
 
+/// Whether `reg` did it. Turning off what was never on fails too, and is fine: then nothing is listed.
+#[cfg(any(windows, test))]
+fn reg_outcome(on: bool, done: bool, listed: impl FnOnce() -> bool, why: &str) -> Result<(), String> {
+    if done || (!on && !listed()) { Ok(()) } else { Err(format!("reg: {why}")) }
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -102,30 +108,62 @@ pub fn write_autostart(config: &Path, exe: &Path, on: bool) -> Result<(), String
     if on { write_file(&path, &desktop_entry(exe)) } else { remove_file(&path) }
 }
 
+/// Homebrew keeps each version in a folder of its own and removes it after an update:
+/// `<prefix>/Cellar/<name>/<version>/...` is `<prefix>/opt/<name>/...` whatever the version.
+fn lasting(exe: &Path) -> PathBuf {
+    let parts: Vec<_> = exe.components().collect();
+    let Some(at) = parts.iter().rposition(|p| p.as_os_str() == "Cellar").filter(|at| parts.len() > at + 3) else { return exe.to_owned() };
+    let mut path: PathBuf = parts[..at].iter().collect();
+    path.push("opt");
+    path.push(parts[at + 1]);
+    path.extend(&parts[at + 3..]);
+    path
+}
+
+/// An autostart entry an earlier version wrote for one Homebrew version is written again.
+fn repair_autostart(config: &Path, exe: &Path) -> Result<(), String> {
+    match std::fs::read_to_string(autostart_path(config)) {
+        Ok(text) if text.contains("/Cellar/") && lasting(exe) != exe => write_autostart(config, &lasting(exe), true),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn repair() {
+    let fixed = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| repair_autostart(&config_home()?, &exe));
+    if let Err(e) = fixed {
+        tracing::warn!("start at login: {e}");
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn config_home() -> Result<PathBuf, String> {
+    Ok(match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(c) => PathBuf::from(c),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?).join(".config"),
+    })
+}
+
 /// Turns start at login on or off for this platform.
 pub fn apply(on: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Through a link (Homebrew's, the CLI's) to the program itself.
+    let exe = std::env::current_exe().map(|exe| if cfg!(windows) { exe } else { exe.canonicalize().unwrap_or(exe) }).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let args = if on { reg_add_args(&exe) } else { reg_delete_args() };
-        let out = std::process::Command::new("reg").args(&args).creation_flags(0x0800_0000).output().map_err(|e| format!("reg: {e}"))?;
-        // Turning off what was never on is fine.
-        if out.status.success() || !on { return Ok(()); }
-        return Err(format!("reg: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        let reg = |args: &[String]| std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output();
+        let out = reg(&if on { reg_add_args(&exe) } else { reg_delete_args() }).map_err(|e| format!("reg: {e}"))?;
+        let listed = || reg(&["query", RUN_KEY, "/v", "HyperOx"].map(String::from)).map_or(true, |o| o.status.success());
+        return reg_outcome(on, out.status.success(), listed, String::from_utf8_lossy(&out.stderr).trim());
     }
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME").ok_or("no HOME")?;
-        return write_launch_agent(Path::new(&home), &exe, on);
+        return write_launch_agent(Path::new(&home), &lasting(&exe), on);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            Some(c) => PathBuf::from(c),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?).join(".config"),
-        };
-        write_autostart(&config, &exe, on)
+        write_autostart(&config_home()?, &lasting(&exe), on)
     }
 }
 
@@ -355,6 +393,61 @@ mod tests {
         std::fs::create_dir_all(autostart_path(&config)).unwrap();
         assert!(write_autostart(&config, Path::new("/x/h0x-ade"), false).is_err());
         assert!(write_autostart(&config, Path::new("/x/h0x-ade"), true).is_err());
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn turning_off_is_an_error_only_while_the_entry_is_still_listed() {
+        let why = "Access is denied.";
+        assert_eq!(reg_outcome(false, false, || true, why), Err("reg: Access is denied.".into()));
+        assert_eq!(reg_outcome(false, false, || false, why), Ok(()), "it was never on");
+        // Turning on that failed is an error whatever is listed (an entry of an older copy, say); a success asks nothing.
+        for listed in [false, true] {
+            assert_eq!(reg_outcome(true, false, || listed, ""), Err("reg: ".into()));
+        }
+        for on in [false, true] {
+            assert_eq!(reg_outcome(on, true, || panic!("not asked"), why), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_homebrew_version_folder_maps_to_the_path_that_stays_after_an_update() {
+        for (exe, want) in [
+            ("/opt/homebrew/Cellar/hyper/0.1.60/bin/h0x-ade", "/opt/homebrew/opt/hyper/bin/h0x-ade"),
+            ("/home/linuxbrew/.linuxbrew/Cellar/hyper/0.1.60_1/libexec/app/h0x-ade", "/home/linuxbrew/.linuxbrew/opt/hyper/libexec/app/h0x-ade"),
+            // Only the last such folder is Homebrew's.
+            ("/data/Cellar/me/brew/Cellar/hyper/1/bin/h0x-ade", "/data/Cellar/me/brew/opt/hyper/bin/h0x-ade"),
+        ] {
+            assert_eq!(lasting(Path::new(exe)), Path::new(want), "{exe}");
+        }
+        for same in ["/opt/homebrew/opt/hyper/bin/h0x-ade", "/usr/bin/h0x-ade", "/opt/homebrew/Cellar", "/opt/homebrew/Cellar/hyper", "/opt/homebrew/Cellar/hyper/0.1.60", "/home/me/MyCellar/a/b/c/h0x-ade", "/home/me/cellar/a/b/c/h0x-ade", "h0x-ade", ""] {
+            assert_eq!(lasting(Path::new(same)), Path::new(same), "{same}");
+        }
+    }
+
+    #[test]
+    fn an_entry_for_one_homebrew_version_is_repaired_and_any_other_is_left() {
+        let config = scratch("homebrew");
+        let file = autostart_path(&config);
+        let exe = Path::new("/opt/homebrew/Cellar/hyper/0.1.61/bin/h0x-ade");
+        repair_autostart(&config, exe).unwrap();
+        assert!(!file.exists(), "start at login is off: nothing turns it on");
+
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = "[Desktop Entry]\nExec=\"/opt/homebrew/Cellar/hyper/0.1.60/bin/h0x-ade\"\n";
+        std::fs::write(&file, old).unwrap();
+        repair_autostart(&config, Path::new("/usr/bin/h0x-ade")).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old, "a copy that is not Homebrew's does not know the path");
+        repair_autostart(&config, exe).unwrap();
+        let repaired = desktop_entry(&lasting(exe));
+        assert!(!repaired.contains("Cellar") && !repaired.contains("0.1.6"), "{repaired}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), repaired);
+
+        for theirs in ["[Desktop Entry]\nExec=/home/me/h0x-ade --mine\n", ""] {
+            std::fs::write(&file, theirs).unwrap();
+            repair_autostart(&config, exe).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+        }
         let _ = std::fs::remove_dir_all(&config);
     }
 }

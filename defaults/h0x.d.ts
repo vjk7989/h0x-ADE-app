@@ -134,6 +134,8 @@ export interface TabInfo {
   settled_at: number | null;
   /** Left out of tab bars by `team.only`; still open. */
   hidden: boolean;
+  /** All its terminals sleep (closed with the app; they start when shown). */
+  asleep?: boolean;
   /** When something in it last changed state (null: nothing since the app started). */
   changed_at: number | null;
   /** Since when an agent in it has been working, or null. */
@@ -159,6 +161,8 @@ export interface SpaceInfo {
   /** Most urgent agent status in it (blocked > done > working > idle), or null. */
   status: Status | null;
   tabs: TabInfo[];
+  /** All its terminals sleep. */
+  asleep?: boolean;
 }
 
 /** Machines' layout documents on this connection. Null names this computer.
@@ -215,6 +219,8 @@ export interface AgentInfo {
   /** Pinned with `terminal.pin`, on any Hyper-0x client. */
   pinned: boolean;
   focused: boolean;
+  /** Its terminal sleeps; focusing it starts it. */
+  asleep?: boolean;
 }
 
 /** Terminals whose program reports a status (agents), in space, tab, pane order. Live. */
@@ -280,8 +286,9 @@ export function trees(): { id: string; tabs: { id: string; name: string; root: a
  *  focused pane under the window.
  *  pane.focus {terminal} prefers the first visible layout terminal block, then a model pane.
  *  `shown`: terminal.show replacement, if any. `agent`: the agent an agent block shows.
- *  `terminal` is null for mod panes. Live. */
-export function focused(): { space: string; tab: string; pane: string | null; terminal: string | null; shown: string | null; agent: string | null; cwd: string | null } | null;
+ *  `terminal` is null for mod panes. `cwd_of`: the terminal `cwd` was read from, when the
+ *  focused pane has one (with an agent shown it can be on another machine). Live. */
+export function focused(): { space: string; tab: string; pane: string | null; terminal: string | null; shown: string | null; agent: string | null; cwd: string | null; cwd_of?: string | null } | null;
 
 /** The shown layout (layouts/<name>.json). Its name is shared("layout").
  *  Root `terminal_menu?: string` chooses a terminal right-click menu mod (default: "menu").
@@ -329,7 +336,8 @@ export function placement(): {
   dragging: boolean;
 } | null;
 
-/** Every theme color by name: background (the terminals'), surface, canvas (behind cards),
+/** Every theme color by name: background (panels), terminal_background (the terminals'; `background`
+ *  unless the theme sets it), surface, canvas (behind cards),
  *  chrome (sidebars and bars), popover, raised, hover, selected, border, input, foreground,
  *  muted, dim, accent, accent_foreground, solid and solid_foreground (a primary button: ink on
  *  paper, paper on ink), selection, working, blocked, done, idle, unknown, ansi0..ansi15.
@@ -481,6 +489,9 @@ export function shared(key: string): unknown;
 /** Sets a shared value; every mod re-renders so it can react. */
 export function setShared(key: string, value: unknown): null;
 
+/** Resolves when every shared value set so far is on the disk; rejects with the reason when it can't be saved. */
+export function sharedSaved(): Promise<null>;
+
 /**
  * Waits for the next key command for this mod ("alt-s": "<mod>:<command>" in keys.json).
  * With "focusable": true in mod.json, pane.go can move onto this copy and send "focus".
@@ -499,5 +510,7 @@ export function nextCommand(): Promise<string>;
  * Shared by every mod. Files also refreshes on its 10-second timer.
  *   cx.spawn(async (cx) => { for (;;) { await watchFolder(dir); this.reload(); cx.notify(); } });
  * Watch what you show, not a whole home folder (node_modules is a lot of events).
+ * A view that shows one folder at a time passes its own `holder` name: waiting on
+ * another folder under that name rejects its earlier wait and lets that folder go.
  */
-export function watchFolder(path: string): Promise<string[]>;
+export function watchFolder(path: string, holder?: string): Promise<string[]>;

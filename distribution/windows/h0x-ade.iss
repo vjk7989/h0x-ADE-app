@@ -53,6 +53,9 @@ Source: "{#SourceDir}\THIRD-PARTY-NOTICES"; DestDir: "{app}"; Flags: ignoreversi
 Source: "..\install.ps1"; DestDir: "{app}\.."; DestName: "h0x-ade.uninstall.ps1"; Flags: ignoreversion
 Source: "{#CoreDir}\h0x-core.exe"; DestDir: "{localappdata}\Programs\h0x-core"; Flags: ignoreversion; Check: InstallCore
 Source: "{#CoreDir}\conpty\*"; DestDir: "{localappdata}\Programs\h0x-core\conpty"; Flags: ignoreversion recursesubdirs; Check: InstallCore
+
+Source: "{#CoreDir}\h0x-core-tools\*"; DestDir: "{localappdata}\Programs\h0x-core\h0x-core-tools"; Flags: ignoreversion; Check: InstallTools
+Source: "{#CoreDir}\LICENSE"; DestDir: "{localappdata}\Programs\h0x-core\THIRD-PARTY-NOTICES"; Flags: ignoreversion; Check: InstallCore
 Source: "{#CoreDir}\THIRD-PARTY-NOTICES\*"; DestDir: "{localappdata}\Programs\h0x-core\THIRD-PARTY-NOTICES"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist; Check: InstallCore
 
 [Icons]
@@ -72,7 +75,7 @@ const
   EnvKey = 'Environment';
 
 var
-  NewCore: Boolean;
+  NewCore, NewTools: Boolean;
 
 function CoreDirPath: string;
 begin
@@ -83,12 +86,19 @@ end;
 function InitializeSetup: Boolean;
 begin
   NewCore := not FileExists(CoreDirPath + '\h0x-core.exe') and (FileSearch('h0x-core.exe', GetEnv('PATH')) = '');
+  // An earlier Setup left the tools out of the core it installed.
+  NewTools := NewCore or (FileExists(CoreDirPath + '\h0x-core.exe') and not FileExists(CoreDirPath + '\h0x-core-tools\h0x-wt.exe'));
   Result := True;
 end;
 
 function InstallCore: Boolean;
 begin
   Result := NewCore;
+end;
+
+function InstallTools: Boolean;
+begin
+  Result := NewTools;
 end;
 
 function AllDigits(S: string): Boolean;

@@ -2,7 +2,10 @@
 //! program it starts (git, h0x-core, curl) would open a window of its own.
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     #[allow(unused_mut)]
@@ -14,6 +17,58 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// How long an ended program's output is waited for: a background program it left behind keeps the pipe open.
+const LAST_OUTPUT: Duration = Duration::from_secs(2);
+
+/// Runs `cmd` without input. None: it took longer than `limit` and was stopped.
+/// At most `keep` bytes of each output are kept; the rest is read and dropped.
+pub fn output_within(cmd: &mut Command, limit: Duration, keep: usize) -> std::io::Result<Option<Output>> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let start = Instant::now();
+    let out = drain(child.stdout.take().unwrap(), keep);
+    let err = drain(child.stderr.take().unwrap(), keep);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let end = Instant::now() + LAST_OUTPUT;
+    let read = |(kept, ended): (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>)| {
+        let _ = ended.recv_timeout(end.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *kept.lock().unwrap())
+    };
+    Ok(Some(Output { status, stdout: read(out), stderr: read(err) }))
+}
+
+fn drain(mut from: impl Read + Send + 'static, keep: usize) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (done, ended) = mpsc::channel();
+    let into = kept.clone();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 16384];
+        loop {
+            match from.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut into = into.lock().unwrap();
+                    let room = keep.saturating_sub(into.len()).min(n);
+                    into.extend_from_slice(&buffer[..room]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+    (kept, ended)
 }
 
 /// Lets a child that cannot start (low memory) return an exit code instead of
@@ -70,5 +125,55 @@ mod tests {
     fn start_failed_is_never_true_off_windows() {
         assert!(!start_failed(Some(0xC000_012Du32 as i32)));
         assert!(!start_failed(Some(0xC000_0142u32 as i32)));
+    }
+
+    use super::{command, output_within};
+    use std::time::{Duration, Instant};
+
+    /// `windows` in cmd, `unix` in sh.
+    fn shell(windows: &str, unix: &str) -> std::process::Command {
+        let (program, flag, line) = if cfg!(windows) { ("cmd", "/c", windows) } else { ("sh", "-c", unix) };
+        let mut cmd = command(program);
+        cmd.arg(flag).args(line.split(' ').filter(|_| cfg!(windows))).args(Some(line).filter(|_| cfg!(unix)));
+        cmd
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_program_that_prints_nothing_still_gives_its_exit_code() {
+        let out = output_within(&mut shell("exit 3", "exit 3"), LONG, 100).unwrap().unwrap();
+        assert_eq!((out.status.code(), out.stdout, out.stderr), (Some(3), vec![], vec![]));
+        assert!(output_within(&mut command("h0x-no-such-program"), LONG, 100).is_err());
+    }
+
+    #[test]
+    fn a_program_over_the_time_limit_is_stopped() {
+        let start = Instant::now();
+        let out = output_within(&mut shell("ping -n 15 127.0.0.1", "exec sleep 15"), Duration::from_millis(300), 100).unwrap();
+        assert!(out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        // A limit of nothing is over at once.
+        assert!(output_within(&mut shell("ping -n 15 127.0.0.1", "exec sleep 15"), Duration::ZERO, 100).unwrap().is_none());
+    }
+
+    #[test]
+    fn output_over_the_cap_is_dropped_and_the_program_still_ends() {
+        // Far more than a pipe holds, on both outputs.
+        let many = || shell("for /L %i in (1,1,6000) do @(echo 0123456789012345678901234567890123456789& echo 0123456789012345678901234567890123456789>&2)", "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2");
+        for keep in [0, 1, 100_000] {
+            let out = output_within(&mut many(), LONG, keep).unwrap().expect("a full pipe must not stop it");
+            assert!(out.status.success(), "{keep}: {:?}", out.status);
+            assert_eq!((out.stdout.len(), out.stderr.len()), (keep, keep));
+        }
+    }
+
+    #[test]
+    fn a_background_program_that_keeps_the_pipe_open_does_not_hold_the_answer() {
+        let start = Instant::now();
+        let out = output_within(&mut shell("echo done& start /b ping -n 12 127.0.0.1", "echo done; sleep 11 &"), LONG, 4096).unwrap().unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("done"), "{:?}", String::from_utf8_lossy(&out.stdout));
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
     }
 }

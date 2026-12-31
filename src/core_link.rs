@@ -12,6 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HEADER: usize = 9;
+/// A core drops a client rather than queue more than this for it (its `MAX_CONTROL`).
+const MAX_FRAME: usize = 64 << 20;
+/// An event line still without its end past this is not waited for.
+const MAX_LINE: usize = 16 << 20;
+/// Output kept for attaches still waiting for their reply; a core sends 256 KiB a channel without credit.
+const MAX_EARLY: usize = 16 << 20;
 pub const DATA: u8 = 0;
 pub const CREDIT: u8 = 1;
 pub const CLOSE: u8 = 2;
@@ -106,6 +112,8 @@ impl EventLines {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Pushed {
+        // What was kept has no line end.
+        let scanned = self.pending.len();
         self.pending.extend_from_slice(bytes);
         let mut consumed = 0;
         let mut pushed = Pushed::default();
@@ -113,6 +121,7 @@ impl EventLines {
             .pending
             .iter()
             .enumerate()
+            .skip(scanned)
             .filter(|(_, b)| **b == b'\n')
             .map(|(i, _)| {
                 let line = serde_json::from_slice::<Value>(&self.pending[consumed..i]).unwrap_or_default();
@@ -187,6 +196,13 @@ impl EventLines {
             "labels" => set(&["labels"]),
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
+            "asleep" => {
+                set(&["asleep"]);
+                if data["asleep"] == true {
+                    t["pid"] = Value::Null;
+                    t.as_object_mut().map(|r| r.remove("foreground"));
+                }
+            }
             "foreground" => t["foreground"] = data.clone(),
             _ => return false,
         }
@@ -197,11 +213,100 @@ impl EventLines {
 #[derive(Default)]
 struct Routes {
     closed: bool,
+    /// The core's process, once `answers` has asked.
+    pid: Option<u32>,
     automatic_input: HashSet<u32>,
     replies: HashMap<u64, mpsc::Sender<Result<Value, Value>>>,
     streams: HashMap<u32, async_channel::Sender<Stream>>,
     /// Frames for a channel whose attach reply hasn't been handled yet.
     early: HashMap<u32, Vec<Stream>>,
+    early_bytes: usize,
+    /// Attach and subscribe calls under way: only then is `early` filled.
+    opening: usize,
+    /// Event channels, each with the length of its unfinished line.
+    unfinished: HashMap<u32, usize>,
+}
+
+impl Routes {
+    /// Hands a frame to its channel. True: an event line passed `MAX_LINE`, so
+    /// the channel ended here and the core is to be told.
+    fn deliver(&mut self, channel: u32, item: Stream) -> bool {
+        if let (Some(line), Stream::Data(bytes)) = (self.unfinished.get_mut(&channel), &item) {
+            *line = match bytes.iter().rposition(|&b| b == b'\n') {
+                Some(end) => bytes.len() - end - 1,
+                None => *line + bytes.len(),
+            };
+            if *line > MAX_LINE {
+                tracing::warn!("an event line passed {MAX_LINE} bytes: subscribing again");
+                if let Some(tx) = self.streams.get(&channel) {
+                    let _ = tx.try_send(Stream::Closed(Value::Null));
+                }
+                self.forget(channel);
+                return true;
+            }
+        }
+        let closing = matches!(item, Stream::Closed(_));
+        match self.streams.get(&channel) {
+            Some(tx) => {
+                let _ = tx.try_send(item);
+            }
+            None if self.opening > 0 => {
+                let len = match &item { Stream::Data(bytes) => bytes.len(), _ => 0 };
+                if self.early_bytes + len <= MAX_EARLY {
+                    self.early_bytes += len;
+                    self.early.entry(channel).or_default().push(item);
+                }
+            }
+            None => {}
+        }
+        if closing {
+            self.automatic_input.remove(&channel);
+            self.streams.remove(&channel);
+            self.unfinished.remove(&channel);
+        }
+        false
+    }
+
+    fn take_early(&mut self, channel: u32) -> Vec<Stream> {
+        let items = self.early.remove(&channel).unwrap_or_default();
+        self.early_bytes -= items.iter().map(|i| match i { Stream::Data(bytes) => bytes.len(), _ => 0 }).sum::<usize>();
+        items
+    }
+
+    fn open(&mut self, channel: u32, tx: async_channel::Sender<Stream>) {
+        self.streams.insert(channel, tx);
+        for item in self.take_early(channel) {
+            self.deliver(channel, item);
+        }
+    }
+
+    fn forget(&mut self, channel: u32) {
+        self.streams.remove(&channel);
+        self.automatic_input.remove(&channel);
+        self.unfinished.remove(&channel);
+        self.take_early(channel);
+    }
+}
+
+/// An attach or subscribe call under way.
+struct Opening<'a>(&'a Mutex<Routes>);
+
+impl<'a> Opening<'a> {
+    fn new(routes: &'a Mutex<Routes>) -> Self {
+        routes.lock().unwrap().opening += 1;
+        Opening(routes)
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut r = self.0.lock().unwrap();
+        r.opening -= 1;
+        if r.opening == 0 {
+            r.early.clear();
+            r.early_bytes = 0;
+        }
+    }
 }
 
 /// The supported core API generation; a generation change requires a matching app update.
@@ -296,6 +401,10 @@ fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
     r.read_exact(&mut h).ok()?;
     let channel = u32::from_le_bytes(h[0..4].try_into().unwrap());
     let len = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
+    if len > MAX_FRAME {
+        tracing::error!("the core announced a message of {len} bytes, over the {MAX_FRAME} limit: closing the connection");
+        return None;
+    }
     let mut payload = vec![0; len];
     r.read_exact(&mut payload).ok()?;
     Some((channel, h[4], payload))
@@ -399,6 +508,7 @@ impl Core {
 
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (lost_tx, lost) = async_channel::bounded::<()>(1);
+        let closer = writer.clone();
         let core = Arc::new(Core {
             hello: hello.get("result").cloned().unwrap_or(Value::Null),
             writer,
@@ -427,16 +537,8 @@ impl Core {
                     CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
                     _ => continue,
                 };
-                let closing = matches!(item, Stream::Closed(_));
-                match r.streams.get(&channel) {
-                    Some(tx) => {
-                        let _ = tx.try_send(item);
-                    }
-                    None => r.early.entry(channel).or_default().push(item),
-                }
-                if closing {
-                    r.automatic_input.remove(&channel);
-                    r.streams.remove(&channel);
+                if r.deliver(channel, item) {
+                    let _ = closer.send(encode(channel, CLOSE, &[]));
                 }
             }
             // The core went away: tell every pane, and fail calls still waiting.
@@ -454,6 +556,10 @@ impl Core {
     }
 
     /// Resolves once the connection to the core is gone.
+    pub fn is_lost(&self) -> bool {
+        self.routes.lock().unwrap().closed
+    }
+
     pub async fn closed(&self) {
         let _ = self.lost.recv().await;
     }
@@ -486,6 +592,38 @@ impl Core {
         }
     }
 
+    /// Whether the core answers within `timeout`. A closed link is no silence: the app reconnects.
+    pub fn answers(&self, timeout: Duration) -> bool {
+        match self.call_timeout("server.status", json!({}), timeout) {
+            Ok(status) => {
+                self.routes.lock().unwrap().pid = status["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+                true
+            }
+            Err(e) => e.downcast_ref::<RpcError>().is_some() || self.routes.lock().unwrap().closed,
+        }
+    }
+
+    /// Ends the core process, for one that hangs: its holder keeps the programs, and the reconnect starts a new core.
+    pub fn end(&self) -> std::result::Result<(), String> {
+        let pid = {
+            let routes = self.routes.lock().unwrap();
+            // Open link: the process is still the core, not another one with its number.
+            if routes.closed {
+                return Err("h0x-core is not connected; Hyper-0x ADE connects again by itself".into());
+            }
+            routes.pid
+        };
+        let pid = pid.ok_or("Couldn't restart h0x-core: it has not answered yet, so its process is not known")?.to_string();
+        let mut kill = crate::spawn::command(crate::update::system(if cfg!(windows) { "taskkill" } else { "kill" }));
+        kill.args(if cfg!(windows) { ["/F", "/PID"].as_slice() } else { ["-9"].as_slice() }).arg(&pid);
+        match crate::spawn::output_within(&mut kill, Duration::from_secs(5), 4096) {
+            Ok(Some(out)) if out.status.success() => Ok(()),
+            Ok(Some(out)) => Err(format!("Couldn't restart h0x-core: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Ok(None) => Err("Couldn't restart h0x-core: it did not end".into()),
+            Err(e) => Err(format!("Couldn't restart h0x-core: {e}")),
+        }
+    }
+
     /// Starts a program in a new core terminal and returns its address (`tN`).
     /// Starts a terminal, here or on another machine (`on`: its name in `h0x-core machine ls`).
     pub fn run(
@@ -515,7 +653,7 @@ impl Core {
         token_saver: Option<&str>,
     ) -> Result<String> {
         let mut env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
-        // Claude launches only: the core's shim reads it to choose its HyperOx settings.
+        // The core's `claude` shim reads it to choose its HyperOx settings.
         if let Some(v) = token_saver {
             env["H0X_TOKEN_SAVER"] = v.into();
         }
@@ -541,18 +679,20 @@ impl Core {
     /// One subscription includes local and forwarded remote events.
     /// The event stream, and its snapshot (`seq`, `terminals`) to apply it to.
     pub fn subscribe(&self) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
+        let _opening = Opening::new(&self.routes);
         let result = self.call("events.subscribe", json!({}))?;
         let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("subscription returned no channel"))? as u32;
         let (tx, rx) = async_channel::unbounded();
         let mut r = self.routes.lock().unwrap();
-        for item in r.early.remove(&channel).unwrap_or_default() { let _ = tx.try_send(item); }
-        r.streams.insert(channel, tx);
+        r.unfinished.insert(channel, 0);
+        r.open(channel, tx);
         drop(r);
         self.credit(channel, 1024 * 1024);
         Ok((channel, rx, result))
     }
 
     pub fn attach(&self, terminal: &str, cols: u16, rows: u16, display: Value) -> Result<Attached> {
+        let _opening = Opening::new(&self.routes);
         let result = self.call(
             "terminal.attach",
             json!({"terminal": terminal, "cols": cols, "rows": rows, "history": 2000, "display": display}),
@@ -560,13 +700,10 @@ impl Core {
         let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("attach returned no channel"))? as u32;
         let (tx, rx) = async_channel::unbounded();
         let mut r = self.routes.lock().unwrap();
-        for item in r.early.remove(&channel).unwrap_or_default() {
-            let _ = tx.try_send(item);
-        }
-        r.streams.insert(channel, tx);
         if self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "automatic_input")) && result["automatic_input"] == true {
             r.automatic_input.insert(channel);
         }
+        r.open(channel, tx);
         Ok(Attached { channel, stream: rx, terminal: result["terminal"].clone() })
     }
 
@@ -605,10 +742,7 @@ impl Core {
     }
 
     pub fn detach(&self, channel: u32) {
-        let mut routes = self.routes.lock().unwrap();
-        routes.streams.remove(&channel);
-        routes.automatic_input.remove(&channel);
-        drop(routes);
+        self.routes.lock().unwrap().forget(channel);
         self.send(channel, CLOSE, &[]);
     }
 }
@@ -662,6 +796,23 @@ pub fn answering(answer: impl Fn(&str, &Value) -> Option<Result<Value, Value>> +
         }
     });
     Arc::new(core)
+}
+
+/// A core for tests that keeps what channel 1 is sent: `typed` or `automatic` input, `other` for the rest, with its text.
+#[cfg(test)]
+pub fn recording() -> (Arc<Core>, impl Fn() -> Vec<(&'static str, String)>) {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let mut core = Arc::into_inner(offline()).unwrap();
+    core.writer = writer;
+    core.routes = Arc::default();
+    core.routes.lock().unwrap().automatic_input.insert(1);
+    let sent = move || {
+        frames.try_iter().filter(|f| f[..4] == 1u32.to_le_bytes()).map(|f| {
+            let kind = match f[4] { DATA => "typed", AUTOMATIC_INPUT => "automatic", _ => "other" };
+            (kind, String::from_utf8_lossy(&f[HEADER..]).into_owned())
+        }).collect()
+    };
+    (Arc::new(core), sent)
 }
 
 #[cfg(test)]
@@ -922,6 +1073,25 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_put_to_sleep_stays_listed_without_its_program_until_it_wakes() {
+        let event = |seq: u64, t: &str, data: Value| format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "asleep", "terminal": t, "data": data}}));
+        let rec = |a: &str| json!({"address": a, "state": "live", "pid": 7, "foreground": {"argv": ["vim"], "cwd": "/src"}, "labels": {"h0x.session": "claude:a1"}});
+        let mut lines = EventLines::new(&json!({"seq": 1, "terminals": [rec("t1"), rec("t2")]}));
+        assert!(!lines.push(event(2, "t9", json!({"asleep": true})).as_bytes()).terminals, "an unknown terminal");
+        assert!(lines.push(event(3, "t1", json!({"asleep": true})).as_bytes()).terminals);
+        let live = lines.live();
+        assert_eq!(live["terminals"][0], json!({"address": "t1", "state": "live", "pid": null, "labels": {"h0x.session": "claude:a1"}, "asleep": true}));
+        assert_eq!(live["terminals"][1], rec("t2"));
+        lines.push(event(4, "t1", json!({"asleep": false})).as_bytes());
+        assert_eq!(lines.live()["terminals"][0]["asleep"], false);
+        // Waking one that runs takes nothing from it, nor does data without an answer.
+        for (seq, data) in [(5, json!({"asleep": false})), (6, json!({})), (7, Value::Null)] {
+            lines.push(event(seq, "t2", data).as_bytes());
+            assert_eq!((&lines.live()["terminals"][1]["pid"], &lines.live()["terminals"][1]["foreground"]["argv"]), (&json!(7), &json!(["vim"])));
+        }
+    }
+
+    #[test]
     fn a_seen_write_stays_known_under_a_later_lower_one() {
         let labels = |seq: u64, seen: &str| {
             format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "labels", "terminal": "t1", "data": {"labels": {"h0x.seen": seen}}}}))
@@ -1012,6 +1182,57 @@ mod tests {
         old.push(b"{\"method\":\"mis");
         let mut replacement = EventLines::default();
         assert!(replacement.push(b"{\"method\":\"missed\"}\n").docs);
+    }
+
+    #[test]
+    fn an_event_line_without_an_end_ends_the_subscription() {
+        let core = answering(|_, _| Some(Ok(json!({"channel": 7}))));
+        let (channel, events, _) = core.subscribe().unwrap();
+        let mut lines = EventLines::default();
+        let mut ended = false;
+        for _ in 0..20 * 16 {
+            ended |= core.routes.lock().unwrap().deliver(channel, Stream::Data(vec![b'x'; 64 << 10]));
+        }
+        let mut closed = false;
+        while let Ok(item) = events.try_recv() {
+            match item {
+                Stream::Data(bytes) => { lines.push(&bytes); }
+                _ => closed = true,
+            }
+        }
+        assert!(ended && closed);
+        assert!(lines.pending.len() <= MAX_LINE);
+        let r = core.routes.lock().unwrap();
+        assert!(r.streams.is_empty() && r.early.is_empty() && r.unfinished.is_empty());
+    }
+
+    #[test]
+    fn output_for_detached_channels_is_not_kept_and_first_output_is() {
+        let (writer, frames) = mpsc::channel::<Vec<u8>>();
+        let mut core = Arc::into_inner(offline()).unwrap();
+        core.writer = writer;
+        core.routes = Arc::default();
+        let routes = core.routes.clone();
+        std::thread::spawn(move || {
+            let mut channel = 0;
+            for frame in frames {
+                let Ok(request) = serde_json::from_slice::<Value>(&frame[HEADER..]) else { continue };
+                let Some(id) = request["id"].as_u64() else { continue };
+                channel += 1;
+                let mut r = routes.lock().unwrap();
+                r.deliver(channel, Stream::Data(b"first".to_vec()));
+                let _ = r.replies.remove(&id).unwrap().send(Ok(json!({"channel": channel})));
+            }
+        });
+        for _ in 0..1000 {
+            let attached = core.attach("t1", 80, 24, json!({})).unwrap();
+            assert!(matches!(attached.stream.try_recv(), Ok(Stream::Data(bytes)) if bytes == b"first"));
+            core.detach(attached.channel);
+            core.routes.lock().unwrap().deliver(attached.channel, Stream::Data(b"late".to_vec()));
+        }
+        let r = core.routes.lock().unwrap();
+        assert!(r.early.is_empty() && r.streams.is_empty());
+        assert_eq!((r.early_bytes, r.opening), (0, 0));
     }
 
     #[test]
@@ -1237,5 +1458,77 @@ mod tests {
         assert_eq!(check(&hello(1, "9.9.9", &["terminal.run"])), Err(Mismatch::Missing(USES[1..].iter().map(|m| m.to_string()).collect())));
         // 0.10 is newer than 0.9 (numbers, not text).
         assert!(semver("0.10.0") > semver("0.9.3"));
+    }
+
+    #[test]
+    fn a_message_over_the_limit_ends_the_link_before_its_text_is_read() {
+        let header = |len: u32| {
+            let mut frame = encode(7, DATA, b"");
+            frame[5..9].copy_from_slice(&len.to_le_bytes());
+            frame
+        };
+        for len in [MAX_FRAME as u32 + 1, u32::MAX] {
+            let frame = [header(len), b"next".to_vec()].concat();
+            let mut left = frame.as_slice();
+            assert!(read_frame(&mut left).is_none(), "{len}");
+            assert_eq!(left, b"next", "{len}: refused by its length alone");
+        }
+        // The largest one allowed, whole and cut off.
+        let mut whole = header(MAX_FRAME as u32);
+        whole.resize(HEADER + MAX_FRAME, b'x');
+        assert!(read_frame(&mut &whole[..whole.len() - 1]).is_none());
+        assert_eq!(read_frame(&mut whole.as_slice()).unwrap().2.len(), MAX_FRAME);
+        // None in it, and none at all.
+        let mut two: &[u8] = &[encode(1, CLOSE, b""), encode(2, DATA, b"hi")].concat();
+        assert_eq!(read_frame(&mut two), Some((1, CLOSE, vec![])));
+        assert_eq!(read_frame(&mut two), Some((2, DATA, b"hi".to_vec())));
+        assert_eq!(read_frame(&mut two), None);
+        assert_eq!(read_frame(&mut &header(0)[..HEADER - 1]), None);
+    }
+
+    #[test]
+    fn only_a_silent_core_on_an_open_link_does_not_answer() {
+        let short = Duration::from_millis(200);
+        assert!(!answering(|_, _| None).answers(short));
+        assert!(offline().answers(short), "a closed link connects again by itself");
+        assert!(answering(|_, _| Some(Ok(json!({"pid": 1})))).answers(Duration::from_secs(5)));
+        assert!(answering(|_, _| Some(Err(json!({"message": "busy"})))).answers(Duration::from_secs(5)), "an error is an answer");
+    }
+
+    #[test]
+    fn a_core_whose_process_is_not_known_is_not_ended() {
+        assert_eq!(offline().end().unwrap_err(), "h0x-core is not connected; Hyper-0x ADE connects again by itself");
+        let unknown = "Couldn't restart h0x-core: it has not answered yet, so its process is not known";
+        let silent = answering(|_, _| None);
+        assert!(!silent.answers(Duration::from_millis(50)));
+        assert_eq!(silent.end().unwrap_err(), unknown);
+        for status in [Value::Null, json!({}), json!({"pid": null}), json!({"pid": "12"}), json!({"pid": -1}), json!({"pid": 4294967296u64})] {
+            let core = answering({
+                let status = status.clone();
+                move |_, _| Some(Ok(status.clone()))
+            });
+            assert!(core.answers(Duration::from_secs(5)));
+            assert_eq!(core.end().unwrap_err(), unknown, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_core_that_answered_once_is_ended_by_its_process() {
+        // A program of the test's own stands in for the core's process.
+        let mut child = if cfg!(windows) { crate::spawn::command("ping") } else { crate::spawn::command("sleep") };
+        let mut child = child.args(if cfg!(windows) { ["-n", "20", "127.0.0.1"].as_slice() } else { ["20"].as_slice() }).stdout(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let core = answering(move |method, _| (method == "server.status").then(|| Ok(json!({ "pid": pid }))));
+        assert!(core.answers(Duration::from_secs(5)));
+        let ended = core.end();
+        let left = child.try_wait().unwrap().is_none();
+        std::thread::sleep(Duration::from_millis(500));
+        let gone = child.try_wait().unwrap().is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(ended, Ok(()));
+        assert!(gone, "still running half a second later (at once: {left})");
+        core.routes.lock().unwrap().closed = true;
+        assert!(core.end().is_err(), "after the link closed the number may be another program's");
     }
 }

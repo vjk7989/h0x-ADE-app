@@ -159,14 +159,14 @@ export default class Worktree extends View {
     this.busy = true;
     this.error = "";
     cx.notify();
-    try { this.error = this.merging ? await this.merge() : action === "remove" ? await this.remove() : await this.create(); }
+    try { this.error = this.merging ? await this.merge() : action === "remove" ? await this.remove() : await this.create(cx); }
     catch (error) { this.error = String(error); }
     this.busy = false;
     if (!this.error) this.close();
     cx.notify();
   }
 
-  async create() {
+  async create(cx) {
     const branch = this.text.trim();
     if (!branch) return "Type a branch name.";
     const r = await ask(this.on, "create", [`--folder=${this.repo.top}`], [branch]);
@@ -174,7 +174,23 @@ export default class Worktree extends View {
     if (typeof r.path !== "string" || !r.path) return "h0x-core did not say where the worktree is";
     const p = props();
     // Leave spaces unnamed so they follow the checkout folder and nest under the repo.
-    run("space.new", { folder: r.path, machine: this.on ?? "", tab: p.tab, argv: p.argv });
+    // With a program, space.new reads machine "" as the shown computer: a local space then starts as a shell.
+    const away = !this.on && p.argv?.length && (spaces().find((s) => s.active) ?? spaces()[0])?.machine;
+    const before = new Set(spaces().map((s) => s.id));
+    run("space.new", { folder: r.path, machine: this.on ?? "", tab: p.tab, argv: away ? undefined : p.argv });
+    if (!away) return "";
+    const until = async (find) => {
+      // cx-safe: the cx of go()'s cx.spawn
+      for (let i = 0; i < 200 && !find(); i++) await cx.sleep(50);
+      return find();
+    };
+    const failed = "The worktree is there, but its program did not start. Start it in the worktree's space.";
+    const tab = await until(() => spaces().find((s) => !before.has(s.id))?.tabs?.[0]?.id);
+    const shell = tab && await until(() => panes().find((x) => x.tab === tab)?.pane);
+    if (!shell) return failed;
+    run("pane.split", { folder: r.path, argv: p.argv, direction: "right", pane: shell });
+    if (!(await until(() => panes().some((x) => x.tab === tab && x.pane !== shell)))) return failed;
+    run("pane.close", { pane: shell });
     return "";
   }
 
@@ -226,26 +242,44 @@ export default class Worktree extends View {
 
   async remove() {
     const s = this.space();
-    // The popup already showed what's at risk (changes it listed); the core refuses a risk that
-    // appeared since, and one more Enter removes it anyway.
-    const force = this.dirty || this.unpushed.length > 0;
     // Git on a remote Windows machine reports a drive-letter or UNC path.
     const windows = this.on ? /^(?:[A-Za-z]:\/|\/\/)/.test(this.repo.top) : window().platform === "windows";
     const closeSpace = () => { if (s?.id) run("space.close", { id: s.id, confirmed: true }); };
-    // A shell sitting in the folder can keep it busy on Windows.
-    if (windows) closeSpace();
-    const r = await ask(this.on, "remove", force ? ["--force"] : [], [this.repo.top]);
-    if (r.error) {
-      if (r.error.kind === "dirty") {
+    const refused = (error) => {
+      if (error.kind === "dirty") {
         this.dirty = true;
         return "It changed since this opened. Enter again removes it anyway.";
       }
-      if (r.error.kind === "unpushed") {
-        this.unpushed = r.error.message.split(": ").slice(1).join(": ").split(", ").filter(Boolean);
+      if (error.kind === "unpushed") {
+        this.unpushed = error.message.split(": ").slice(1).join(": ").split(", ").filter(Boolean);
         return `Submodule ${this.unpushed.join(", ")} has commits that aren't pushed anywhere. Enter again removes it anyway.`;
       }
-      return fail(r.error, this.on);
+      return fail(error, this.on);
+    };
+    // --force skips every check of the core, so the popup must have shown all it would lose.
+    let force = this.unpushed.length > 0;
+    let changed = this.dirty;
+    // A fresh look before the space goes (Windows) or before a force that would also take changes not shown yet.
+    if (windows || (force && !this.dirty)) {
+      const listing = await ask(this.on, "list", [], [this.repo.main]);
+      if (listing.error) return fail(listing.error, this.on);
+      changed = Boolean(listing.worktrees?.find((w) => w.path === this.repo.top)?.dirty);
+      if (changed && !this.dirty) return refused({ kind: "dirty" });
     }
+    if (changed && !force) {
+      // The core looks for unpushed submodules first, then refuses the changes shown already.
+      const r = await ask(this.on, "remove", [], [this.repo.top]);
+      if (!r.error) {
+        closeSpace();
+        return "";
+      }
+      if (r.error.kind !== "dirty") return refused(r.error);
+      force = true;
+    }
+    // A shell sitting in the folder can keep it busy on Windows.
+    if (windows) closeSpace();
+    const r = await ask(this.on, "remove", force ? ["--force"] : [], [this.repo.top]);
+    if (r.error) return refused(r.error);
     if (!windows) closeSpace();
     return "";
   }

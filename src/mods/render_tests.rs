@@ -238,6 +238,7 @@ pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Call
         shared.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
+    module = module.async_function("sharedSaved", |_| Ok(std::future::ready(Ok(HostValue::Null))));
     for name in ["run", "playSound", "setAgentOrder", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes", "openLink", "copyText", "accountSwitch", "accountSignOut", "accountRemove", "accountCancelSignIn", "accountSignInLink", "installOpenCode", "openFile"] {
         let calls = calls.clone();
         module = module.function(name, move |a| {
@@ -4415,11 +4416,15 @@ fn machines_page_offers_pair_phone_and_no_android_download_when_machines_fail_or
 }
 
 pub(super) const FOUND_VIA_QUESTION: &str = "How did you find Hyper-0x?";
-pub(super) const FOUND_VIA: [(&str, &str, &str); 6] = [
-    ("w-found-friend", "Friend", "friend"),
+pub(super) const FOUND_VIA: [(&str, &str, &str); 10] = [
     ("w-found-x", "X / Twitter", "x"),
+    ("w-found-linkedin", "LinkedIn", "linkedin"),
+    ("w-found-youtube", "YouTube", "youtube"),
+    ("w-found-substack", "Substack", "substack"),
+    ("w-found-medium", "Medium", "medium"),
     ("w-found-github", "GitHub", "github"),
     ("w-found-search", "Search", "search"),
+    ("w-found-friend", "Friend", "friend"),
     ("w-found-other", "Other", "other"),
     ("w-found-skip", "Skip", "skip"),
 ];
@@ -8796,6 +8801,12 @@ pub(super) struct SessionsHost {
     pub(super) focus: Option<String>,
     // The app never shows the panes it is asked for (a restore that times out).
     pub(super) stuck: bool,
+    // What happens while the first `session resume` is waited for.
+    pub(super) meanwhile: Option<fn(&mut SessionsHost)>,
+
+    // `sharedSaved` never answers, or answers with this error.
+    pub(super) save_waits: bool,
+    pub(super) save_error: Option<String>,
 }
 
 impl SessionsHost {
@@ -8853,9 +8864,11 @@ impl SessionsHost {
             }
             // A new pane beside `pane` along `direction`.
             "pane.split" => {
-                self.focus = args["pane"].as_str().map(str::to_owned);
                 let panes = self.live.get("panes").and_then(Value::as_array).cloned().unwrap_or_default();
-                panes.iter().find(|p| p["pane"].as_str() == self.focus.as_deref()).map(|p| p["tab"].clone())
+                // The app refuses a pane that is not there.
+                let Some(target) = panes.iter().find(|p| p["pane"] == args["pane"]) else { return };
+                self.focus = args["pane"].as_str().map(str::to_owned);
+                Some(target["tab"].clone())
             }
             "terminal.open" if args["place"] != "tab" => {
                 let panes = self.live.get("panes").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -8870,7 +8883,7 @@ impl SessionsHost {
         let n = self.made;
         let split;
         let args = if command == "pane.split" {
-            split = json!({"place":args["direction"], "argv":args["argv"], "folder":null});
+            split = json!({"place":args["direction"], "argv":args["argv"], "folder":args["folder"]});
             &split
         } else {
             args
@@ -9028,6 +9041,16 @@ pub(super) fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefC
         h.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
+    let h = host.clone();
+    module = module.async_function("sharedSaved", move |_| {
+        let (waits, error) = (h.borrow().save_waits, h.borrow().save_error.clone());
+        Ok(async move {
+            if waits {
+                std::future::pending::<()>().await;
+            }
+            error.map_or(Ok(HostValue::Null), |e| Err(HostError::new(e)))
+        })
+    });
     for name in ["run", "openOverlay", "closeOverlay", "notify", "setAgentOrder", "installOpenCode", "openFile"] {
         let h = host.clone();
         module = module.function(name, move |a| {
@@ -9057,6 +9080,9 @@ pub(super) fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefC
         let mut h = host.borrow_mut();
         // Other commands answer by their first word (`machine`).
         let verb = if args.first().map(String::as_str) == Some("session") { args.get(1).cloned() } else { args.first().cloned() };
+        if verb.as_deref() == Some("resume") && let Some(change) = h.meanwhile.take() {
+            change(&mut h);
+        }
         let reply = verb.and_then(|v| h.replies.get(&v).cloned()).unwrap_or_else(|| json!({"code":1,"stdout":"","stderr":"fixture: no reply"}));
         h.cores.push(args);
         Ok(std::future::ready(Ok(to_host(&reply))))
@@ -9843,6 +9869,30 @@ fn workspaces_the_sixth_save_is_refused_and_writes_nothing(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn workspaces_says_saved_only_once_it_is_on_the_disk_and_why_when_it_is_not(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = [ws_item("w1", "Alpha", "/fixture/project", one_tab("/x"))];
+    for (action, name) in [("this.save('Work', cx);", "Work"), ("this.ask('over', 'w1', cx); this.ask('over', 'w1', cx);", "Alpha")] {
+        // A timer lets the promise jobs of the save run (see the empty-space test).
+        let setup = format!("cx.spawn(async (cx) => {{ await cx.sleep(50); {action} await cx.sleep(200); await cx.sleep(200); }});");
+        let save = |cx: &mut TestAppContext, waits: bool, error: Option<&str>| {
+            let host = sessions_host(&[("list", session_list())], &[("workspaces", ws_store(&old))]);
+            (host.borrow_mut().save_waits, host.borrow_mut().save_error) = (waits, error.map(str::to_owned));
+            describe_ws(cx, &staged, layout_values(Value::Null, "/fixture/project", "linux", "/fixture/project"), &host, &setup);
+            assert!(stored_items(&host).iter().any(|w| w["name"] == name), "{action}: it stays in the list");
+            host
+        };
+        assert_eq!(toasts(&save(cx, true, None)), Vec::<Value>::new(), "{action}: not known yet");
+        assert_eq!(toasts(&save(cx, false, None)), [json!(format!("Saved “{name}”"))]);
+        let said = notes(&save(cx, false, Some("the disk is full")));
+        assert_eq!(said.len(), 1, "{action}: {said:?}");
+        assert_eq!((&said[0]["title"], &said[0]["level"]), (&json!(format!("“{name}” is not saved yet")), &json!("error")));
+        assert!(said[0]["body"].as_str().unwrap().contains("the disk is full"), "{said:?}");
+    }
+}
+
+#[gpui::test]
 fn workspaces_save_over_and_delete_need_a_second_click(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
@@ -9940,10 +9990,8 @@ fn workspaces_restore_into_the_open_space_selects_it_and_resumes_each_session_on
     let tree = describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, &setup);
     assert_eq!(runs(&host), vec![
         json!(["tab.new", {"space":"s1", "name":"Agents", "folder":"/fixture/project", "argv":argv}]),
-        json!(["pane.focus", {"pane":"rp1"}]),
-        json!(["terminal.open", {"folder":"/fixture/project", "argv":["claude", "--model", "opus"], "place":"right"}]),
-        json!(["pane.focus", {"pane":"rp2"}]),
-        json!(["terminal.open", {"folder":"/fixture/project/web", "place":"down"}]),
+        json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project", "argv":["claude", "--model", "opus"]}]),
+        json!(["pane.split", {"direction":"down", "pane":"rp2", "folder":"/fixture/project/web"}]),
         json!(["tab.new", {"space":"s1", "folder":"/fixture/project"}]),
         json!(["tab.select", {"id":"rt1"}]),
         json!(["space.select", {"id":"s1"}]),
@@ -9992,8 +10040,7 @@ fn workspaces_restore_starts_a_program_pane_from_its_saved_argv_and_a_plain_shel
     describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, &setup);
     assert_eq!(runs(&host), vec![
         json!(["tab.new", {"space":"s1", "name":"Edit", "folder":"/fixture/project/src", "argv":["nvim", "a.txt"]}]),
-        json!(["pane.focus", {"pane":"rp1"}]),
-        json!(["terminal.open", {"folder":"/fixture/project/web", "argv":["htop"], "place":"right"}]),
+        json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project/web", "argv":["htop"]}]),
         json!(["tab.new", {"space":"s1", "folder":"/fixture/project"}]),
         json!(["tab.select", {"id":"rt1"}]),
         json!(["space.select", {"id":"s1"}]),
@@ -10008,7 +10055,7 @@ fn workspaces_restore_unwraps_the_windows_shell_wrapper_to_the_program_inside(cx
     let line = format!(
         "{}{}{}",
         "& { $PSNativeCommandArgumentPassing = 'Legacy'; $p = 'ping'; $a = @('-t', '\"a b\"'",
-        r"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\r?\n', ' ' }; & $p @a }",
+        r#"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\r\n?|\n', ' '; if ($w[0] -ne '"') { $w = '"' + ($w -replace '\\+$', '$0$0') + '"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }"#,
         ""
     );
     let wrapped = json!(["pwsh.exe", "-NoExit", "-Command", line]);
@@ -10675,7 +10722,7 @@ pub(super) fn ps_line(words: &[&str]) -> String {
     format!(
         "& {{ $PSNativeCommandArgumentPassing = 'Legacy'; $p = '{}'; $a = @({args}{}",
         words[0],
-        r"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = $a -replace '\r?\n', ' ' }; & $p @a }"
+        r#"); if ((Get-Command $p -ErrorAction Ignore | Select-Object -First 1).Extension -in '.cmd', '.bat') { $a = @($a | ForEach-Object { $w = $_ -replace '\r\n?|\n', ' '; if ($w[0] -ne '"') { $w = '"' + ($w -replace '\\+$', '$0$0') + '"' }; $w.Replace('%', '%%cd:~,%') }) }; & $p @a }"#
     )
 }
 
@@ -10779,8 +10826,7 @@ fn workspaces_restore_makes_a_new_space_for_a_folder_that_has_none_and_adds_the_
     describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, &format!("this.open({item}, cx);"));
     assert_eq!(runs(&host), vec![
         json!(["space.new", {"name":"Other", "folder":"/other", "tab":"Main", "argv":argv}]),
-        json!(["pane.focus", {"pane":"rp1"}]),
-        json!(["terminal.open", {"folder":"/other/web", "place":"right"}]),
+        json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/other/web"}]),
         json!(["tab.new", {"space":"rs1", "folder":"/other", "argv":["claude"]}]),
         json!(["tab.select", {"id":"rt1"}]),
         json!(["space.select", {"id":"rs1"}]),
@@ -10813,8 +10859,7 @@ fn workspaces_restore_starts_a_missing_session_from_its_saved_command_and_never_
         describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, &format!("this.open({item}, cx);"));
         assert_eq!(runs(&host), vec![
             json!(["tab.new", {"space":"s1", "folder":"/fixture/project", "argv":["claude"]}]),
-            json!(["pane.focus", {"pane":"rp1"}]),
-            json!(["terminal.open", {"folder":"/fixture/project", "place":"right"}]),
+            json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project"}]),
             json!(["tab.select", {"id":"rt1"}]),
             json!(["space.select", {"id":"s1"}]),
         ], "{answer}");
@@ -10840,6 +10885,120 @@ fn workspaces_restore_that_never_sees_its_pane_stops_with_a_toast_and_frees_the_
     }
 }
 
+// Spaces s1 (empty, shown) and s2 on another computer with pane p9.
+fn two_spaces() -> BTreeMap<String, Value> {
+    let mut values = sessions_values(Value::Null, "/fixture/project", "linux");
+    let far = json!({"id":"s2","index":2,"name":"Far","named":true,"folder":"/far","machine":"cloud","branch":null,"active":false,"status":null,"tabs":[{"id":"tb9"}]});
+    values.get_mut("spaces").unwrap().as_array_mut().unwrap().push(far);
+    values.insert("panes".into(), json!([{"pane":"p9", "terminal":"cloud/t9", "tab":"tb9", "cwd":"/far"}]));
+    values.insert("terminals".into(), json!([{"address":"cloud/t9", "argv":["bash"], "labels":{}, "state":"live"}]));
+    values.insert("trees".into(), json!([{"id":"s1", "tabs":[]}, {"id":"s2", "tabs":[{"id":"tb9", "name":"", "root":block("p9", "cloud/t9")}]}]));
+    values
+}
+
+// Two shells, then an agent whose session is asked for: the change comes while its pane is still to be opened.
+fn shells_then_agent() -> Value {
+    json!([{"name":"", "root":{"split":"right", "children":[
+        {"cwd":"/fixture/project/a"}, {"cwd":"/fixture/project/b"},
+        {"agent":"claude", "session":"a1", "argv":["claude"], "cwd":"/fixture/project/c"}
+    ]}}])
+}
+
+#[gpui::test]
+fn workspaces_restore_starts_nothing_when_the_pane_to_split_is_gone(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let item = ws_item("w1", "Work", "/fixture/project", shells_then_agent());
+    let cases: [(&str, fn(&mut SessionsHost), Vec<&str>); 3] = [
+        ("the pane closed", |h| h.apply("pane.close", &json!({"pane":"rp2"})), vec!["p9", "rp1"]),
+        ("its tab closed", |h| {
+            h.live.get_mut("panes").unwrap().as_array_mut().unwrap().retain(|p| p["tab"] != "rt1");
+            h.live.get_mut("spaces").unwrap()[0]["tabs"] = json!([]);
+            h.live.get_mut("trees").unwrap()[0]["tabs"] = json!([]);
+        }, vec!["p9"]),
+        ("its space removed", |h| {
+            h.live.get_mut("panes").unwrap().as_array_mut().unwrap().retain(|p| p["tab"] != "rt1");
+            h.live.get_mut("spaces").unwrap().as_array_mut().unwrap().remove(0);
+            h.live.get_mut("trees").unwrap().as_array_mut().unwrap().remove(0);
+        }, vec!["p9"]),
+    ];
+    for (label, change, left) in cases {
+        let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[]);
+        host.borrow_mut().meanwhile = Some(change);
+        describe_ws(cx, &staged, two_spaces(), &host, &format!("this.open({item}, cx);"));
+        assert!(host.borrow().meanwhile.is_none(), "{label}: the session was asked for");
+        assert_eq!(runs(&host), vec![
+            json!(["tab.new", {"space":"s1", "folder":"/fixture/project/a"}]),
+            json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project/b"}]),
+            json!(["pane.split", {"direction":"right", "pane":"rp2", "folder":"/fixture/project/c", "argv":["claude", "--resume", "a1"]}]),
+        ], "{label}: the last one names the pane, and nothing follows it");
+        let h = host.borrow();
+        assert_eq!(h.live["panes"].as_array().unwrap().iter().map(|p| p["pane"].as_str().unwrap()).collect::<Vec<_>>(), left, "{label}");
+        assert_eq!(h.live["terminals"].as_array().unwrap().len(), 3, "{label}: only the two shells were started");
+        drop(h);
+        assert_eq!(toasts(&host), vec![json!("Couldn't finish restoring")], "{label}");
+        assert!(closed(&host), "{label}: the dialog is not left busy");
+    }
+}
+
+#[gpui::test]
+fn workspaces_restore_opens_beside_the_named_pane_when_another_computer_is_shown_meanwhile(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let item = ws_item("w1", "Work", "/fixture/project", shells_then_agent());
+    let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[]);
+    host.borrow_mut().meanwhile = Some(|h| {
+        h.apply("space.select", &json!({"id":"s2"}));
+        h.apply("pane.focus", &json!({"pane":"p9"}));
+    });
+    describe_ws(cx, &staged, two_spaces(), &host, &format!("this.open({item}, cx);"));
+    assert_eq!(runs(&host)[2], json!(["pane.split", {"direction":"right", "pane":"rp2", "folder":"/fixture/project/c", "argv":["claude", "--resume", "a1"]}]));
+    assert_eq!(run_names(&host), ["tab.new", "pane.split", "pane.split", "tab.select", "space.select"]);
+    let h = host.borrow();
+    let row: Vec<_> = h.live["trees"][0]["tabs"][0]["root"]["children"].as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
+    assert_eq!(row, ["rp1", "rp2", "rp3"]);
+    assert_eq!(h.live["trees"][1]["tabs"], json!([{"id":"tb9", "name":"", "root":block("p9", "cloud/t9")}]), "the shown tab is as it was");
+    drop(h);
+    assert_eq!(toasts(&host), vec![json!("Restored “Work”")]);
+}
+
+#[gpui::test]
+fn workspaces_restore_rows_of_three_and_nested_splits_in_the_saved_order_and_shape(cx: &mut TestAppContext) {
+    // A live tab as the saved one: each pane by its folder.
+    fn saved(node: &Value, panes: &[Value]) -> Value {
+        if node["type"] == "block" {
+            return json!({"cwd":panes.iter().find(|p| p["pane"] == node["id"]).unwrap()["cwd"]});
+        }
+        let children: Vec<Value> = node["children"].as_array().unwrap().iter().map(|c| saved(c, panes)).collect();
+        json!({"split":if node["type"] == "column" { "down" } else { "right" }, "children":children})
+    }
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let at = |name: &str| json!({"cwd":name});
+    let nested = json!({"split":"right", "children":[
+        at("/a"),
+        {"split":"down", "children":[at("/b"), at("/c"), {"split":"right", "children":[at("/d"), at("/e")]}]},
+        at("/f"), at("/g")
+    ]});
+    let first = json!({"split":"down", "children":[{"split":"right", "children":[at("/a"), at("/b"), at("/c")]}, at("/d"), at("/e")]});
+    for (root, splits) in [
+        (json!({"split":"right", "children":[at("/a"), at("/b"), at("/c"), at("/d")]}), vec![("rp1", "right", "/b"), ("rp2", "right", "/c"), ("rp3", "right", "/d")]),
+        (nested, vec![("rp1", "right", "/b"), ("rp2", "right", "/f"), ("rp3", "right", "/g"), ("rp2", "down", "/c"), ("rp5", "down", "/d"), ("rp6", "right", "/e")]),
+        (first, vec![("rp1", "down", "/d"), ("rp2", "down", "/e"), ("rp1", "right", "/b"), ("rp4", "right", "/c")]),
+    ] {
+        let item = ws_item("w1", "Work", "/fixture/project", json!([{"name":"", "root":root}]));
+        let host = sessions_host(&[], &[]);
+        describe_ws(cx, &staged, two_spaces(), &host, &format!("this.open({item}, cx);"));
+        let mut expected = vec![json!(["tab.new", {"space":"s1", "folder":"/a"}])];
+        expected.extend(splits.iter().map(|(pane, direction, folder)| json!(["pane.split", {"direction":direction, "pane":pane, "folder":folder}])));
+        expected.extend([json!(["tab.select", {"id":"rt1"}]), json!(["space.select", {"id":"s1"}])]);
+        assert_eq!(runs(&host), expected, "{root}");
+        assert!(!run_names(&host).iter().any(|n| n == "pane.focus" || n == "terminal.open"), "{root}");
+        let h = host.borrow();
+        assert_eq!(saved(&h.live["trees"][0]["tabs"][0]["root"], h.live["panes"].as_array().unwrap()), root);
+    }
+}
+
 #[gpui::test]
 fn workspaces_restore_passes_windows_spaced_and_dash_paths_and_ids_as_is(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
@@ -10856,8 +11015,7 @@ fn workspaces_restore_passes_windows_spaced_and_dash_paths_and_ids_as_is(cx: &mu
         describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
         assert_eq!(runs(&host), vec![
             json!(["tab.new", {"space":"s1", "folder":folder, "argv":argv}]),
-            json!(["pane.focus", {"pane":"rp1"}]),
-            json!(["terminal.open", {"folder":"-odd dir", "place":"right"}]),
+            json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"-odd dir"}]),
             json!(["tab.select", {"id":"rt1"}]),
             json!(["space.select", {"id":"s1"}]),
         ], "{machine}");
@@ -11097,16 +11255,19 @@ fn sessions_resume_all_agents_replaces_each_stale_agent_pane_once_per_session(cx
         {"pane":"p9", "terminal":"t9", "tab":"elsewhere", "cwd":"C:\\Users\\me\\proj"}
     ]));
     values.insert("terminals".into(), json!([
-        {"address":"t1", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":shell},
+        {"address":"t1", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "foreground":{"argv":["pwsh"]}, "program":shell},
         {"address":"t2", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":agent},
         {"address":"t3", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"exited", "program":agent},
         {"address":"t4", "argv":["pwsh"], "labels":{}, "state":"live", "program":shell},
-        {"address":"t9", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "program":shell}
+        {"address":"t9", "argv":["claude"], "labels":{"h0x.agent":"claude"}, "state":"live", "foreground":{"argv":["pwsh"]}, "program":shell}
     ]));
     let argv = json!(["claude", "--resume", "x"]);
     let host = sessions_host(&[("list", session_list()), ("resume", core_ok(json!({"argv":argv})))], &[]);
-    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &host, "this.resumeAll(cx);");
+    let before = sessions_host(&[("list", session_list())], &[]);
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &before, "");
     assert!(tree.contains("Resume all agents"), "{tree}");
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &host, "this.resumeAll(cx);");
+    assert!(!tree.contains("Resume all agents"), "all of them run again: {tree}");
     assert_eq!(runs(&host), vec![
         json!(["pane.split", {"direction":"right", "pane":"p1", "argv":argv}]),
         json!(["pane.close", {"pane":"p1"}]),
@@ -11862,6 +12023,7 @@ pub(super) fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<Todo
         h.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
+    module = module.async_function("sharedSaved", |_| Ok(std::future::ready(Ok(HostValue::Null))));
     for name in ["run", "openOverlay", "closeOverlay", "notify", "playSound", "openLink", "copyText", "accountSwitch", "accountSignOut", "accountRemove", "accountCancelSignIn", "accountSignInLink", "installOpenCode", "openFile"] {
         let h = host.clone();
         module = module.function(name, move |a| {
@@ -19183,6 +19345,379 @@ fn the_tab_bars_leave_hidden_tabs_out_and_a_drag_lands_at_the_real_place(cx: &mu
             let c = calls.borrow();
             let moves: Vec<&Vec<Value>> = c.effects.iter().filter(|(n, a)| n == "run" && a[0] == "tab.move").map(|(_, a)| a).collect();
             assert_eq!(moves, [&vec![json!("tab.move"), json!({"id":"tab1", "index":3})]], "{:?}", c.effects);
+        }
+    }
+}
+
+// What each tab shows, by its panes in the order they were made: the argv of each terminal.
+fn shown_programs(host: &Rc<RefCell<SessionsHost>>) -> BTreeMap<String, Vec<Value>> {
+    let h = host.borrow();
+    let mut tabs = BTreeMap::<String, Vec<Value>>::new();
+    for pane in h.live["panes"].as_array().unwrap() {
+        let argv = h.live["terminals"].as_array().unwrap().iter().find(|t| t["address"] == pane["terminal"]).map(|t| t["argv"].clone());
+        tabs.entry(pane["tab"].as_str().unwrap().to_owned()).or_default().push(argv.unwrap_or_default());
+    }
+    tabs
+}
+
+#[gpui::test]
+fn workspaces_a_space_of_this_computer_starts_here_while_another_computers_space_is_shown(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let resume = json!(["claude", "--resume", "a2"]);
+    for (platform, folder, web) in [
+        ("linux", "/home/me/app", "/home/me/app/web"),
+        ("windows", r"C:\Users\me\my app", r"C:\Users\me\my app\web"),
+    ] {
+        let tabs = json!([
+            {"name":"Main", "root":{"split":"right", "children":[
+                {"agent":"claude", "session":"a2", "argv":["claude"], "cwd":folder, "terminal":"x1"},
+                {"cwd":web, "argv":["htop"], "terminal":"x2", "shell":false},
+                {"cwd":folder, "argv":["bash"], "terminal":"x3"}
+            ]}},
+            {"name":"", "root":{"agent":"claude", "session":null, "argv":["claude", "--model", "opus"], "cwd":folder, "terminal":"x4"}}
+        ]);
+        let item = ws_item("w1", "Work", folder, tabs);
+        let host = sessions_host(&[("list", session_list()), ("resume", core_ok(json!({"argv":resume})))], &[("workspaces", ws_store(&[item.clone()]))]);
+        let mut values = sessions_values(json!("cloud"), folder, platform);
+        with_cloud(&mut values);
+        describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
+        assert_eq!(runs(&host), vec![
+            json!(["space.new", {"name":"Here", "folder":folder, "machine":"", "tab":"Main"}]),
+            json!(["pane.split", {"folder":folder, "argv":resume, "direction":"right", "pane":"rp1"}]),
+            json!(["pane.close", {"pane":"rp1"}]),
+            json!(["pane.split", {"folder":web, "argv":["htop"], "direction":"right", "pane":"rp2"}]),
+            json!(["pane.split", {"folder":folder, "direction":"right", "pane":"rp3"}]),
+            json!(["tab.new", {"space":"rs1", "folder":folder, "argv":["claude", "--model", "opus"]}]),
+            json!(["tab.select", {"id":"rt1"}]),
+            json!(["space.select", {"id":"rs1"}]),
+        ], "{platform}");
+        assert_eq!(shown_programs(&host), BTreeMap::from([
+            ("rt1".to_owned(), vec![resume.clone(), json!(["htop"]), json!(["bash"])]),
+            ("rt5".to_owned(), vec![json!(["claude", "--model", "opus"])]),
+        ]), "{platform}: no shell is left over");
+        let cores = host.borrow().cores.clone();
+        assert!(cores.iter().any(|c| c[1] == "resume") && !cores.iter().any(|c| c.contains(&"--on".to_owned())), "{platform}: {cores:?}");
+        assert_eq!(toasts(&host), vec![json!("Restored “Work”")], "{platform}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_only_a_space_of_this_computer_opened_from_another_ones_starts_as_a_shell_first(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let program = json!([{"name":"", "root":{"cwd":null, "argv":["htop"], "terminal":"x1", "shell":false}}]);
+    let shell = json!([{"name":"", "root":{"cwd":null, "argv":["bash"], "terminal":"x1"}}]);
+    let saved = |machine: Value, folder: &str, tabs: &Value| json!({"name":"S", "machine":machine, "folder":folder, "activeTab":0, "tabs":tabs});
+    let new = |rest: Value| {
+        let mut args = json!({"name":"S"});
+        args.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        json!(["space.new", args])
+    };
+    let split = |pane: &str, folder: &str| [json!(["pane.split", {"folder":folder, "argv":["htop"], "direction":"right", "pane":pane}]), json!(["pane.close", {"pane":pane}])];
+    let cloud = json!("cloud");
+    let cases = [
+        ("a plain shell keeps its pane", cloud.clone(), vec![saved(Value::Null, "/a", &shell)], vec![new(json!({"folder":"/a", "machine":""}))]),
+        ("a space of the computer shown", cloud.clone(), vec![saved(cloud.clone(), "/a", &program)], vec![new(json!({"folder":"/a", "machine":"cloud", "argv":["htop"]}))]),
+        ("this computer shown", Value::Null, vec![saved(Value::Null, "/a", &program)], vec![new(json!({"folder":"/a", "argv":["htop"]}))]),
+        ("a remote one from here", Value::Null, vec![saved(cloud.clone(), "/a", &program)], vec![new(json!({"folder":"/a", "machine":"cloud", "argv":["htop"]}))]),
+        // Each new space is the one in view for the next.
+        ("here, cloud, here, here", Value::Null, vec![saved(Value::Null, "/a", &program), saved(cloud, "/b", &program), saved(Value::Null, "/c", &program), saved(Value::Null, "/d", &program)], [
+            vec![new(json!({"folder":"/a", "argv":["htop"]})), new(json!({"folder":"/b", "machine":"cloud", "argv":["htop"]})), new(json!({"folder":"/c", "machine":""}))],
+            split("rp3", "/c").to_vec(),
+            vec![new(json!({"folder":"/d", "argv":["htop"]}))],
+        ].concat()),
+    ];
+    for (label, shown, spaces, expected) in cases {
+        let item = json!({"id":"w1", "name":"Work", "created":1, "saved":1, "active":0, "spaces":spaces});
+        let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+        let mut values = sessions_values(shown, "/shown", "linux");
+        with_cloud(&mut values);
+        describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
+        let mut got = runs(&host);
+        got.retain(|r| r[0] != "tab.select" && r[0] != "space.select");
+        assert_eq!(got, expected, "{label}");
+    }
+}
+
+// Restores a tab per record, each a saved agent whose pane the core brought back as `record`: which of them had their
+// old pane closed. Every one starts its agent again.
+fn closed_after_restart(cx: &mut TestAppContext, records: &[Value]) -> Vec<bool> {
+    let staged = Staged::new();
+    let (mut saved, mut trees, mut panes, mut terminals) = (vec![], vec![], vec![], vec![]);
+    for (i, record) in records.iter().enumerate() {
+        saved.push(json!({"name":"", "root":{"agent":"claude", "session":null, "argv":["claude"], "cwd":"/a", "terminal":format!("t{i}")}}));
+        trees.push(json!({"id":format!("tb{i}"), "name":"", "root":block(&format!("p{i}"), &format!("t{i}"))}));
+        panes.push(json!({"pane":format!("p{i}"), "terminal":format!("t{i}"), "tab":format!("tb{i}"), "cwd":"/a"}));
+        let mut terminal = json!({"address":format!("t{i}"), "labels":{"h0x.agent":"claude"}, "state":"live", "program":{"key":"shell", "shell":true, "agent":false}});
+        terminal.as_object_mut().unwrap().extend(record.as_object().unwrap().clone());
+        terminals.push(terminal);
+    }
+    let item = ws_item("w1", "Work", "/a", json!(saved));
+    let mut values = open_tab_values(json!(["zsh"]), "/a");
+    values.get_mut("spaces").unwrap()[0]["tabs"] = trees.iter().map(|t| json!({"id":t["id"]})).collect();
+    values.insert("trees".into(), json!([{"id":"s1", "tabs":trees}]));
+    values.insert("panes".into(), json!(panes));
+    values.insert("terminals".into(), json!(terminals));
+    let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+    describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
+    let runs = runs(&host);
+    (0..records.len()).map(|i| {
+        let pane = json!(format!("p{i}"));
+        assert!(runs.contains(&json!(["pane.split", {"direction":"right", "pane":pane, "argv":["claude"]}])), "{} is not restarted: {runs:?}", records[i]);
+        runs.contains(&json!(["pane.close", {"pane":pane}]))
+    }).collect()
+}
+
+// A record whose shell now has `argv` in front.
+fn in_front(argv: &[&str]) -> Value {
+    json!({"argv":["zsh"], "foreground":{"pid":7, "name":argv[0].trim_start_matches('-'), "argv":argv, "cwd":"/a"}})
+}
+
+#[gpui::test]
+fn workspaces_a_restarted_agents_old_pane_closes_when_only_a_shell_is_in_front(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let shells: &[&[&str]] = &[
+        &["-zsh"],
+        &["-bash"],
+        &["/bin/zsh", "-l"],
+        &["/bin/bash", "--login", "-i"],
+        &["sh"],
+        &["dash"],
+        &["/usr/bin/fish"],
+        &["/opt/homebrew/bin/nu", "-l"],
+        &[r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo"],
+        &["powershell.exe"],
+        &["PWSH.EXE"],
+        &[r"C:\WINDOWS\system32\cmd.exe"],
+        &["C:/Program Files/Git/usr/bin/bash.exe", "--login", "-i"],
+    ];
+    let records: Vec<_> = shells.iter().map(|argv| in_front(argv)).collect();
+    let kept: Vec<_> = closed_after_restart(cx, &records).into_iter().zip(shells).filter(|(closed, _)| !closed).map(|(_, argv)| argv).collect();
+    assert!(kept.is_empty(), "kept: {kept:?}");
+}
+
+#[gpui::test]
+fn workspaces_a_restarted_agents_old_pane_stays_while_a_program_runs_in_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let programs: &[&[&str]] = &[
+        &["vim", "a.rs"],
+        &[r"C:\Program Files\Neovim\bin\nvim.exe"],
+        &["node", "server.js"],
+        &["python3", "-m", "http.server"],
+        &["bash", "x.sh"],
+        &["/bin/zsh", "./build.sh"],
+        &["bash", "-x", "x.sh"],
+        &["pwsh", "-File", "x.ps1"],
+        &[r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoProfile", "-File", r"C:\my work\x.ps1"],
+        &["bash", "-c", "make"],
+        &["/bin/sh", "-lc", "npm run dev"],
+        &["fish", "-c", "make"],
+        &["powershell.exe", "-Command", "npm run dev"],
+        &["cmd.exe", "/c", "npm run dev"],
+        &[r"C:\Windows\System32\cmd.exe", "/d", "/k", "build.bat"],
+        &["ssh", "host"],
+        &["bashful"],
+        &[r"C:\tools\bash\server.exe"],
+    ];
+    let records: Vec<_> = programs.iter().map(|argv| in_front(argv)).collect();
+    let closed: Vec<_> = closed_after_restart(cx, &records).into_iter().zip(programs).filter(|(closed, _)| *closed).map(|(_, argv)| argv).collect();
+    assert!(closed.is_empty(), "closed: {closed:?}");
+}
+
+#[gpui::test]
+fn workspaces_a_restarted_agents_old_pane_stays_when_its_shell_got_the_command_in_one_word(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let shells: &[&[&str]] = &[&["fish", "--command=make"], &["fish", "-cmake"], &["nu", "--commands=make"]];
+    let records: Vec<_> = shells.iter().map(|argv| in_front(argv)).collect();
+    let closed: Vec<_> = closed_after_restart(cx, &records).into_iter().zip(shells).filter(|(closed, _)| *closed).map(|(_, argv)| argv).collect();
+    assert!(closed.is_empty(), "closed: {closed:?}");
+}
+
+#[gpui::test]
+fn workspaces_a_restarted_agents_old_pane_stays_when_nobody_can_say_what_runs_in_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let records = [
+        json!({}),
+        json!({"argv":[]}),
+        json!({"argv":[], "foreground":null}),
+        json!({"argv":["zsh"], "foreground":{"name":"vim", "argv":[]}}),
+        // The core answers null for a program it may not read, such as another user's (`sudo`).
+        json!({"argv":["zsh"], "foreground":null}),
+        json!({"argv":["pwsh.exe"], "foreground":null}),
+        // A name alone does not tell `bash` from `bash x.sh`.
+        json!({"argv":["zsh"], "foreground":{"name":"bash", "argv":[]}}),
+        json!({"argv":["zsh"], "foreground":{"name":"pwsh.exe", "argv":null}}),
+    ];
+    let closed: Vec<_> = closed_after_restart(cx, &records).into_iter().zip(&records).filter(|(closed, _)| *closed).map(|(_, r)| r.to_string()).collect();
+    assert!(closed.is_empty(), "closed: {closed:#?}");
+}
+
+
+// A Claude terminal put to sleep with its conversation `session`; what is left of it is the shell it started in.
+fn asleep_with(address: &str, session: &str) -> Value {
+    json!({"address":address, "argv":["bash"], "labels":{"h0x.agent":"claude", "h0x.session":session}, "state":"live", "asleep":true, "program":{"key":"shell", "agent":false, "shell":true}})
+}
+
+fn resumed(host: &Rc<RefCell<SessionsHost>>) -> Vec<String> {
+    host.borrow().cores.iter().filter(|a| a.get(1).is_some_and(|v| v == "resume")).filter_map(|a| a.last().cloned()).collect()
+}
+
+#[gpui::test]
+fn sessions_resume_goes_to_the_sleeping_terminal_that_has_the_conversation(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let argv = json!(["claude", "--resume", "x"]);
+    let replies = [("list", core_ok(json!({"sessions":[]}))), ("resume", core_ok(json!({"argv":argv})))];
+    let mut values = sessions_values(Value::Null, "C:\\Users\\me\\proj", "windows");
+    values.insert("panes".into(), json!([{"pane":"p1", "terminal":"t1", "tab":"tb1", "cwd":"C:\\Users\\me\\proj"}]));
+    for (agent, id, asleep, goes) in [("claude", "a1", true, true), ("claude", "a1", false, false), ("claude", "a10", true, false), ("codex", "a1", true, false)] {
+        let mut t1 = asleep_with("t1", "claude:a1");
+        t1["asleep"] = json!(asleep);
+        values.insert("terminals".into(), json!([{"address":"t0", "state":"live", "asleep":true}, t1]));
+        for command in ["resume", "resume-tab"] {
+            let host = sessions_host(&replies, &[]);
+            let setup = format!("{} this.command('{command}', cx);", session_target(None, "C:\\Users\\me\\proj", agent, id, "C:\\a1.jsonl"));
+            describe_sessions(cx, &staged, "mods/sessions", values.clone(), &host, &setup);
+            let what = format!("{command} {agent}:{id} asleep {asleep}");
+            if goes {
+                assert_eq!(runs(&host), [json!(["pane.focus", {"pane":"p1"}])], "{what}");
+                assert!(resumed(&host).is_empty(), "{what}");
+            } else {
+                assert_eq!(resumed(&host), [id], "{what}");
+                assert!(runs(&host).iter().all(|r| r[0] != "pane.focus"), "{what}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn sessions_resume_starts_no_second_copy_of_a_sleeping_terminal_without_a_pane(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = [("list", core_ok(json!({"sessions":[]}))), ("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))];
+    let mut values = sessions_values(Value::Null, "/fixture/project", "linux");
+    values.insert("panes".into(), json!([]));
+    values.insert("terminals".into(), json!([asleep_with("t1", "claude:a1")]));
+    let host = sessions_host(&replies, &[]);
+    let setup = format!("{} this.command('resume', cx);", session_target(None, "/fixture/project", "claude", "a1", "/p/a1.jsonl"));
+    describe_sessions(cx, &staged, "mods/sessions", values, &host, &setup);
+    let copies: Vec<_> = runs(&host).into_iter().filter(|r| r.to_string().contains("--resume")).collect();
+    assert!(copies.is_empty(), "t1 still has a1 and continues it when it wakes: {copies:?}");
+}
+
+#[gpui::test]
+fn sessions_resume_all_leaves_sleeping_agents_and_their_conversations_alone(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = sessions_values(Value::Null, "/fixture/project", "linux");
+    values.insert("spaces".into(), json!([{"id":"s1","index":1,"name":"Here","named":true,"folder":"/fixture/project","machine":null,"branch":null,"active":true,"status":null,"tabs":[{"id":"tb1"}]}]));
+    values.insert("panes".into(), json!([
+        {"pane":"p1", "terminal":"t1", "tab":"tb1", "cwd":"/fixture/project"},
+        {"pane":"p2", "terminal":"t2", "tab":"tb1", "cwd":"/fixture/project"}
+    ]));
+    let host = |argv: &str| sessions_host(&[("list", session_list()), ("resume", core_ok(json!({"argv":["claude", "--resume", argv]})))], &[]);
+    // Only a sleeping agent: nothing is stale.
+    values.insert("terminals".into(), json!([asleep_with("t2", "claude:a2")]));
+    let quiet = host("x");
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &quiet, "this.resumeAll(cx);");
+    assert!(!tree.contains("Resume all agents"), "{tree}");
+    assert!(runs(&quiet).is_empty());
+    // Beside one whose agent is gone. The newest session, a2, is the sleeping one's.
+    let mut stale = asleep_with("t1", "claude:old");
+    stale["asleep"] = json!(false);
+    values.insert("terminals".into(), json!([stale, asleep_with("t2", "claude:a2")]));
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &host("x"), "");
+    assert!(tree.contains("Resume all agents"), "{tree}");
+    let both = host("x");
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values, &both, "this.resumeAll(cx);");
+    assert!(!tree.contains("Resume all agents"), "{tree}");
+    assert!(!resumed(&both).contains(&"a2".to_owned()), "a2 belongs to t2");
+    assert_eq!(run_names(&both), ["pane.split", "pane.close"], "t1 alone is replaced");
+    assert!(runs(&both).iter().all(|r| r[1]["pane"] == "p1"), "{:?}", runs(&both));
+}
+
+#[gpui::test]
+fn workspaces_save_keeps_a_sleeping_agents_own_conversation(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = layout_values(Value::Null, "/fixture/project", "linux", "/fixture/project");
+    // The older one sleeps; the newest goes to the awake one.
+    values.get_mut("terminals").unwrap()[0] = asleep_with("t1", "claude:a1");
+    let host = sessions_host(&[("list", session_list())], &[]);
+    describe_ws(cx, &staged, values, &host, "this.save('Work', cx);");
+    let root = stored_items(&host)[0]["spaces"][0]["tabs"][0]["root"].clone();
+    assert_eq!((root["children"][0]["session"].clone(), root["children"][1]["children"][0]["session"].clone()), (json!("a1"), json!("a2")), "{root}");
+}
+
+#[gpui::test]
+fn workspaces_save_gives_no_other_pane_the_conversation_of_a_sleeping_agent_further_on(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = layout_values(Value::Null, "/fixture/project", "linux", "/fixture/project");
+    values.get_mut("terminals").unwrap()[1] = asleep_with("t2", "claude:a2");
+    let host = sessions_host(&[("list", session_list())], &[]);
+    describe_ws(cx, &staged, values, &host, "this.save('Work', cx);");
+    let root = stored_items(&host)[0]["spaces"][0]["tabs"][0]["root"].clone();
+    assert_eq!((root["children"][0]["session"].clone(), root["children"][1]["children"][0]["session"].clone()), (json!("a1"), json!("a2")), "{root}");
+}
+
+// Restores a saved tab holding one Claude pane while t4, in the second tab of s1, sleeps with conversation a1.
+fn restore_beside_sleeping(cx: &mut TestAppContext, folder: &str, leaf: Value) -> Rc<RefCell<SessionsHost>> {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = layout_values(Value::Null, "/fixture/project", "linux", "/fixture/project");
+    values.insert("spaces".into(), json!([{"id":"s1","index":1,"name":"Here","named":true,"folder":"/fixture/project","machine":null,"branch":null,"active":true,"status":null,"tabs":[{"id":"tb1"}, {"id":"tb2"}]}]));
+    values.get_mut("terminals").unwrap()[3] = asleep_with("t4", "claude:a1");
+    let item = ws_item("w1", "Work", folder, json!([{"name":"", "root":leaf}]));
+    let host = sessions_host(&[("list", session_list()), ("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[("workspaces", ws_store(&[item.clone()]))]);
+    describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
+    host
+}
+
+#[gpui::test]
+fn workspaces_with_a_sleeping_agent_are_found_open_and_start_nothing(cx: &mut TestAppContext) {
+    // By its address, and by its shape when the address changed.
+    for terminal in ["t4", "t70"] {
+        let host = restore_beside_sleeping(cx, "/fixture/project", json!({"agent":"claude", "session":"a1", "argv":["claude"], "cwd":null, "terminal":terminal}));
+        assert_eq!(runs(&host), [json!(["tab.select", {"id":"tb2"}]), json!(["space.select", {"id":"s1"}])], "{terminal}");
+        assert_eq!(toasts(&host), [json!("Already open")], "{terminal}");
+        assert!(resumed(&host).is_empty(), "{terminal}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_opened_elsewhere_do_not_resume_a_sleeping_terminals_conversation(cx: &mut TestAppContext) {
+    let host = restore_beside_sleeping(cx, "/fixture/other", json!({"agent":"claude", "session":"a1", "argv":["claude"], "cwd":"/fixture/other", "terminal":"t70"}));
+    assert!(resumed(&host).is_empty());
+    let made: Vec<_> = runs(&host).into_iter().filter(|r| r[0] == "space.new").collect();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0][1]["argv"], json!(["claude"]), "a new conversation");
+}
+
+#[gpui::test]
+fn workspaces_saved_with_a_resume_command_start_no_second_copy_of_a_sleeping_one(cx: &mut TestAppContext) {
+    let host = restore_beside_sleeping(cx, "/fixture/other", json!({"agent":"claude", "session":"a1", "argv":["claude", "--resume", "a1"], "cwd":"/fixture/other", "terminal":"t70"}));
+    let copies: Vec<_> = runs(&host).into_iter().filter(|r| r[1]["argv"].as_array().is_some_and(|a| a.contains(&json!("a1")))).collect();
+    assert!(copies.is_empty(), "t4 still has a1 and continues it when it wakes: {copies:?}");
+}
+
+#[gpui::test]
+fn agents_tabs_and_spaces_say_asleep_only_for_what_sleeps(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (entry, list) in [("mods/agents", "agents"), ("mods/tabs", "tabs"), ("mods/spaces", "spaces")] {
+        for (asleep, times) in [(Value::Null, 0), (json!(false), 0), (json!(true), 1)] {
+            let mut values = fixture(true, props(), updates("current", "current"));
+            // The row of a machine that is not connected says "asleep" too.
+            values.get_mut("spaces").unwrap().as_array_mut().unwrap().retain(|s| s["machine"].is_null());
+            let first = match list {
+                "tabs" => &mut values.get_mut("spaces").unwrap()[0]["tabs"][0],
+                _ => &mut values.get_mut(list).unwrap()[0],
+            };
+            first["asleep"] = asleep.clone();
+            let tree = describe_sessions(cx, &staged, entry, values, &sessions_host(&[], &[]), "");
+            assert_eq!(tree.matches("text \"asleep\"").count(), times, "{entry} {asleep}: {tree}");
         }
     }
 }
