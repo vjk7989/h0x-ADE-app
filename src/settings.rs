@@ -2741,4 +2741,103 @@ mod tests {
         assert_eq!(previous, 4 * PREVIOUS_THEMES.len());
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn a_change_writes_only_its_own_keys_and_keeps_everything_else_in_the_file() {
+        if !in_own_theme_home("a_change_writes_only_its_own_keys_and_keeps_everything_else_in_the_file") {
+            return;
+        }
+        let saved = || std::fs::read_to_string(path()).unwrap();
+        std::fs::write(path(), r#"{"zoom":1.1,"sounds":{"enabled":true},"mods":{"a":{"hash":"1","allow":true}}}"#).unwrap();
+        let from = load_person().unwrap();
+        // Meanwhile someone edits the file: other settings, one that can't be used, and keys of a newer version.
+        let edited = r#"{"zoom":1.1,"font_size":17.5,"scrollback_lines":"many","sounds":{"enabled":true,"done":"C:\\sounds\\ü ding.wav","volume":0.30},"voice":{"enabled":false,"shortcut":7,"later":[1,1.0]},"mods":{"a":{"hash":"1","allow":true},"b":{"hash":"2","allow":false,"by":"hand"}},"future":{"big":18446744073709551615,"whole":1.0,"deep":{"x":null}}}"#;
+        std::fs::write(path(), format!("\u{feff}{edited}")).unwrap();
+        let mut to = from.clone();
+        to.sounds.enabled = false;
+        to.voice.enabled = true;
+        to.theme = Some(serde_json::from_str(r#""sodium""#).unwrap());
+        to.mods.insert("c".into(), ModChoice { hash: "3".into(), allow: true });
+        write_changes(&from, &to).unwrap();
+        let mut want: serde_json::Value = serde_json::from_str(edited).unwrap();
+        want["sounds"]["enabled"] = false.into();
+        want["voice"]["enabled"] = true.into();
+        want["theme"] = "sodium".into();
+        want["mods"]["c"] = serde_json::json!({"hash": "3", "allow": true});
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), want);
+        for number in ["17.5", "18446744073709551615", "\"whole\": 1.0"] {
+            assert!(saved().contains(number), "{number}: {}", saved());
+        }
+        assert!(saved().contains("\"zoom\": 1.1") && !saved().contains("1.10"), "{}", saved());
+        // Back to what the file never says: the key goes, the hand-made ones stay.
+        write_changes(&to, &from).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), serde_json::from_str::<serde_json::Value>(edited).unwrap());
+        // Nothing changed here: nothing changes there.
+        write_changes(&to, &to).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), serde_json::from_str::<serde_json::Value>(edited).unwrap());
+        // The one that can't be used gives way only to its own change.
+        let mut lines = from.clone();
+        lines.scrollback_lines = SCROLLBACK_MAX;
+        write_changes(&from, &lines).unwrap();
+        assert_eq!(load_person().unwrap().scrollback_lines, SCROLLBACK_MAX);
+    }
+
+    #[test]
+    fn a_settings_file_with_a_mistake_or_that_cannot_be_read_is_never_written_over() {
+        if !in_own_theme_home("a_settings_file_with_a_mistake_or_that_cannot_be_read_is_never_written_over") {
+            return;
+        }
+        let (from, to) = (Person::default(), Person { zoom: 1.5, ..Default::default() });
+        for bad in [&b"{\"zoom\":1.2,"[..], b"{\"zoom\":1.2} x", b"{\"zoom\":1.2,\"zoom\":1.3}", b"[]", b"null", b"7", b"{\"font\":\"\xff\"}", &[0; 40]] {
+            std::fs::write(path(), bad).unwrap();
+            let why = write_changes(&from, &to).unwrap_err().to_string();
+            assert!(why.contains("settings.json"), "{why}");
+            assert!(write_person(&to).is_err());
+            assert_eq!(std::fs::read(path()).unwrap(), bad);
+        }
+        std::fs::write(path(), r#"{"zoom":1.2}"#).unwrap();
+        {
+            let _held = crate::persist::Held::unreadable(&path());
+            assert!(load_person().is_err());
+            assert!(write_changes(&from, &to).is_err() && write_person(&to).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), r#"{"zoom":1.2}"#);
+        std::fs::remove_file(path()).unwrap();
+        std::fs::create_dir_all(path().join("inside")).unwrap();
+        assert!(load_person().is_err() && write_changes(&from, &to).is_err());
+        assert!(path().join("inside").is_dir());
+    }
+
+    #[test]
+    fn a_blank_or_missing_settings_file_gets_all_the_settings() {
+        if !in_own_theme_home("a_blank_or_missing_settings_file_gets_all_the_settings") {
+            return;
+        }
+        // What was last known is not in the file any more, so all of it is written, not only the change.
+        let from = Person { zoom: 1.25, font_size: Some(15.0), ..Default::default() };
+        let to = Person { font: Some("Mono".into()), ..from.clone() };
+        for blank in ["", " \r\n\t\r\n"] {
+            std::fs::write(path(), blank).unwrap();
+            write_changes(&from, &to).unwrap();
+            assert_eq!(load_person().unwrap(), to, "{blank:?}");
+        }
+        std::fs::remove_file(path()).unwrap();
+        write_changes(&from, &to).unwrap();
+        assert_eq!(load_person().unwrap(), to);
+    }
+
+    #[test]
+    fn a_change_by_hand_and_one_in_the_app_both_count_and_the_app_s_wins_on_the_same_key() {
+        let person = |text: &str| parse_person(text).unwrap();
+        let from = person(r#"{"zoom":1.0,"font_size":14,"sounds":{"enabled":true,"done":"a.wav"}}"#);
+        let theirs = person(r#"{"zoom":1.4,"font_size":18,"sounds":{"enabled":true,"done":"b.wav"},"theme":"sodium"}"#);
+        let to = person(r#"{"zoom":1.2,"font_size":14,"sounds":{"enabled":false,"done":"a.wav"}}"#);
+        let both = person(r#"{"zoom":1.2,"font_size":18,"sounds":{"enabled":false,"done":"b.wav"},"theme":"sodium"}"#);
+        assert_eq!(with_changes(&theirs, &from, &to), both);
+        assert_eq!(with_changes(&theirs, &from, &from), theirs, "no change in the app");
+        assert_eq!(with_changes(&from, &from, &to), to, "no change by hand");
+        // Taken away here, changed there on another key.
+        let without = Person { font_size: None, ..from.clone() };
+        assert_eq!(with_changes(&theirs, &from, &without), Person { font_size: None, ..theirs.clone() });
+    }
 }

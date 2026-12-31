@@ -4294,6 +4294,184 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    fn shared_scratch(tag: &str) -> PathBuf {
+        let root = if cfg!(target_os = "linux") { PathBuf::from("/var/tmp") } else { std::env::temp_dir() };
+        let dir = root.join(format!("h0x-shared-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn told(store: &SharedStore) -> Vec<(String, String)> {
+        store.troubles.lock().unwrap().clone()
+    }
+
+    fn saved_json(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_failed_shared_write_keeps_the_newest_value_is_told_once_and_is_saved_by_itself_later() {
+        let dir = shared_scratch("fails");
+        let path = dir.join("shared.json");
+        let mut store = SharedStore::load(path.clone());
+        assert_eq!(store.saved().recv_blocking().unwrap(), Ok(()), "nothing was set");
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        for n in 1..=3 {
+            assert!(store.set("n".into(), json!(n)));
+            let why = store.saved().recv_blocking().unwrap().unwrap_err();
+            assert!(why.contains(&path.display().to_string()), "{why}");
+        }
+        assert!(store.saved().recv_blocking().unwrap().is_err(), "nothing new was set, but it is still not saved");
+        assert_eq!(store.values["n"], 3);
+        assert_eq!(told(&store).len(), 1, "{:?}", told(&store));
+        std::fs::remove_dir_all(&path).unwrap();
+        let since = std::time::Instant::now();
+        while !path.is_file() {
+            assert!(since.elapsed() < Duration::from_secs(30), "never tried again");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(store.saved().recv_blocking().unwrap(), Ok(()));
+        assert_eq!(saved_json(&path), json!({"n": 3}));
+        assert_eq!(told(&store).len(), 1);
+        // It fails again later: that is news. Closing meanwhile ends, and what works by then is saved.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        store.set("n".into(), json!(4));
+        assert!(store.saved().recv_blocking().unwrap().is_err());
+        assert_eq!(told(&store).len(), 2);
+        std::fs::remove_dir_all(&path).unwrap();
+        store.finish();
+        assert_eq!(saved_json(&path), json!({"n": 4}));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        store.set("n".into(), json!(5));
+        store.finish();
+        assert!(path.join("inside").is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_answers_only_when_everything_set_before_it_is_in_the_file() {
+        let dir = shared_scratch("order");
+        let path = dir.join("shared.json");
+        let mut store = SharedStore::load(path.clone());
+        for round in 0..20 {
+            for n in 0..50 {
+                store.set("n".into(), json!([round, n, "x".repeat(2000)]));
+            }
+            store.set(format!("k{round}"), json!(true));
+            assert_eq!(store.saved().recv_blocking().unwrap(), Ok(()));
+            let file = saved_json(&path);
+            assert_eq!((&file["n"][0], &file["n"][1], &file[format!("k{round}")]), (&json!(round), &json!(49), &json!(true)));
+        }
+        // Asked twice, and by someone who no longer waits.
+        store.set("last".into(), json!(1));
+        let (first, _) = (store.saved(), store.saved());
+        assert_eq!(first.recv_blocking().unwrap(), Ok(()));
+        store.finish();
+        assert!(told(&store).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_shared_file_that_cannot_be_read_is_told_and_never_written_over() {
+        let dir = shared_scratch("unreadable");
+        let path = dir.join("shared.json");
+        let unusable = |store: &mut SharedStore| {
+            assert!(store.values.is_empty());
+            assert!(store.set("n".into(), json!(1)));
+            assert_eq!(store.values["n"], 1, "it counts until the app closes");
+            let why = store.saved().recv_blocking().unwrap().unwrap_err();
+            assert!(why.contains(&path.display().to_string()), "{why}");
+            let told = told(store);
+            assert!(told.len() == 1 && told[0].1.contains(&path.display().to_string()), "{told:?}");
+        };
+        std::fs::write(&path, r#"{"kept":true}"#).unwrap();
+        let mut store = {
+            let _held = crate::persist::Held::unreadable(&path);
+            SharedStore::load(path.clone())
+        };
+        // Readable again meanwhile, and still not written over: what it holds was never read.
+        unusable(&mut store);
+        store.finish();
+        assert_eq!(saved_json(&path), json!({"kept": true}));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        unusable(&mut SharedStore::load(path.clone()));
+        assert!(path.join("inside").is_dir());
+        // Damaged, and it can't be put aside.
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, "{ cut").unwrap();
+        let mut store = {
+            let _held = crate::persist::Held::irreplaceable(&path);
+            SharedStore::load(path.clone())
+        };
+        unusable(&mut store);
+        store.finish();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ cut");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_shared_file_is_put_aside_whole_and_the_person_is_told_where() {
+        let dir = shared_scratch("damaged");
+        let path = dir.join("shared.json");
+        for bad in [&b""[..], b"{\"kept\":tr", b"\xff\xfe{}", b"\xef\xbb\xbf{\"kept\":true}", b"[]", b"null", &[0; 40]] {
+            std::fs::write(&path, bad).unwrap();
+            let mut store = SharedStore::load(path.clone());
+            let aside = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+            assert_eq!(std::fs::read(&aside).unwrap(), bad);
+            let said = told(&store);
+            assert!(said.len() == 1 && said[0].1.contains(&aside.display().to_string()), "{said:?}");
+            store.set("n".into(), json!(1));
+            assert_eq!(store.saved().recv_blocking().unwrap(), Ok(()));
+            store.finish();
+            assert_eq!(saved_json(&path), json!({"n": 1}));
+            assert_eq!(std::fs::read(&aside).unwrap(), bad);
+            std::fs::remove_file(aside).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_mod_that_awaits_shared_saved_gets_the_answer_or_the_reason() {
+        let dir = shared_scratch("mod-asks");
+        let path = dir.join("shared.json");
+        std::thread::spawn({
+            let path = path.clone();
+            move || {
+                use gpui_shell::HostArguments;
+                SHARED.with_borrow_mut(|s| *s = Some(SharedStore::load(path.clone())));
+                let host = module(Instance { name: "workspaces".into(), props: Value::Null }, 1);
+                let ask = || {
+                    let mut answer = host.begin("sharedSaved", &HostArguments::default()).unwrap_or_else(|e| panic!("{}", e.message()));
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    for _ in 0..2000 {
+                        if let std::task::Poll::Ready(done) = answer.as_mut().poll(&mut cx) {
+                            return done;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    panic!("no answer");
+                };
+                set_shared("n".into(), json!(1));
+                assert_eq!(ask().map_err(|e| e.message().to_string()), Ok(HostValue::Null));
+                assert_eq!(saved_json(&path), json!({"n": 1}));
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir_all(path.join("inside")).unwrap();
+                set_shared("n".into(), json!(2));
+                let why = ask().map_err(|e| e.message().to_string()).unwrap_err();
+                assert!(why.contains(&path.display().to_string()), "{why}");
+                finish_shared();
+            }
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

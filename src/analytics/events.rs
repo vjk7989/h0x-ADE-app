@@ -1913,4 +1913,283 @@ mod tests {
         let (booked, asked) = (code.find("book_saved(total)").unwrap(), code.find("if crate::analytics::booked_while_sharing()").unwrap());
         assert!(booked < asked && asked < code.find("event(\"token_saver_daily\"").unwrap(), "{code}");
     }
+
+    /// Runs the test `name` again in a process with an app home of its own: a flush writes there. True in that process.
+    fn in_own_home(name: &str) -> bool {
+        const CHILD: &str = "H0X_TEST_EVENTS_OWN_HOME";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let home = dir(&format!("home-{name}"));
+        std::fs::create_dir_all(&home).unwrap();
+        // Named from the crate's root: how the file is included decides the path.
+        let test = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.as_str(), "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("H0X_ADE_HOME", &home)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        false
+    }
+
+    /// Reads `address`'s turns up to the `upto`th, 30 tokens and half a dollar each. Its stored place says how many were read.
+    fn read_up_to(address: &str, started: SystemTime, upto: u64) -> usize {
+        read_up_to_while(address, started, upto, &|| ())
+    }
+
+    fn read_up_to_while(address: &str, started: SystemTime, upto: u64, during: &dyn Fn()) -> usize {
+        let redact = |_: &str| {
+            during();
+            None
+        };
+        let ctx = Ctx { dir: &usage_dir(), since: &|| Some(0), now: &now, token_saver: false, redact: &redact, emit: &|_, _, _| (), usage: &crate::activity::add_usage };
+        read_with(&ctx, &Job { started, ..job(address) }, false, |c| {
+            let done = (0..=upto).find(|n| *c == cursor_at(*n)).unwrap_or(0);
+            *c = cursor_at(upto);
+            vec![turn(Some("go")); (upto - done) as usize]
+        })
+    }
+
+    /// The app ended and starts again: only the files are left.
+    fn restart() {
+        UNSAVED.lock().unwrap().clear();
+        crate::activity::tests::forget_pending();
+    }
+
+    /// Tokens and cost in activity.json.
+    fn booked_in_file() -> (u64, f64) {
+        let Ok(text) = std::fs::read_to_string(usage_dir().join("activity.json")) else { return (0, 0.0) };
+        let file: Value = serde_json::from_str(&text).unwrap();
+        let days = file["days"].as_object().unwrap();
+        (days.values().map(|d| d["tokens"].as_u64().unwrap()).sum(), days.values().map(|d| d["cost_usd"].as_f64().unwrap_or(0.0)).sum())
+    }
+
+    #[test]
+    fn usage_is_booked_once_while_the_place_of_the_last_read_cannot_be_written() {
+        if !in_own_home("usage_is_booked_once_while_the_place_of_the_last_read_cannot_be_written") {
+            return;
+        }
+        let started = SystemTime::now();
+        let blocker = usage_dir().join("cursors.json.tmp");
+        for restarted in [false, true] {
+            let _ = std::fs::remove_dir_all(usage_dir());
+            restart();
+            std::fs::create_dir_all(&blocker).unwrap();
+            assert_eq!(read_up_to("u", started, 2), 2);
+            crate::activity::session_started();
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (0, 0.0), "the next start would read these turns again");
+            assert!(std::fs::read_to_string(usage_dir().join("activity.json")).unwrap().contains("\"sessions\": 1"), "the rest is written");
+            assert_eq!(read_up_to("u", started, 2), 0, "this run goes on from the place in memory");
+            assert_eq!(read_up_to("u", started, 3), 1);
+            crate::activity::finish();
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (0, 0.0));
+            if restarted {
+                restart();
+            }
+            std::fs::remove_dir(&blocker).unwrap();
+            assert_eq!(read_up_to("u", started, 4), if restarted { 4 } else { 1 });
+            crate::activity::finish();
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (120, 2.0), "restarted: {restarted}");
+            restart();
+            assert_eq!(read_up_to("u", started, 4), 0, "the place is saved now");
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (120, 2.0));
+        }
+    }
+
+    #[test]
+    fn turns_wait_while_the_place_of_the_last_read_cannot_be_read() {
+        if !in_own_home("turns_wait_while_the_place_of_the_last_read_cannot_be_read") {
+            return;
+        }
+        let started = SystemTime::now();
+        read_up_to("u", started, 2);
+        crate::activity::finish();
+        let file = usage_dir().join("cursors.json");
+        let before = std::fs::read(&file).unwrap();
+        {
+            let _held = crate::persist::Held::unreadable(&file);
+            for _ in 0..3 {
+                assert_eq!(read_up_to("u", started, 3), 0);
+                crate::activity::finish();
+            }
+            restart();
+            assert_eq!(read_up_to("u", started, 3), 0);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before, "not written over");
+        assert_eq!(booked_in_file(), (60, 1.0));
+        assert_eq!(read_up_to("u", started, 3), 1);
+        crate::activity::finish();
+        assert_eq!(booked_in_file(), (90, 1.5));
+    }
+
+    #[test]
+    fn usage_stays_until_the_record_can_be_written_whichever_file_works_first() {
+        if !in_own_home("usage_stays_until_the_record_can_be_written_whichever_file_works_first") {
+            return;
+        }
+        let started = SystemTime::now();
+        let (record, place) = (usage_dir().join("activity.json"), usage_dir().join("cursors.json.tmp"));
+        for blocked in [vec![&record], vec![&record, &place], vec![&place, &record]] {
+            let _ = std::fs::remove_dir_all(usage_dir());
+            restart();
+            for path in &blocked {
+                std::fs::create_dir_all(path.join("inside")).unwrap();
+            }
+            read_up_to("u", started, 2);
+            for path in &blocked {
+                crate::activity::finish();
+                crate::activity::finish();
+                std::fs::remove_dir_all(path).unwrap();
+            }
+            read_up_to("u", started, 3);
+            crate::activity::finish();
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (90, 1.5), "{blocked:?}");
+        }
+    }
+
+    #[test]
+    fn usage_is_not_lost_when_the_app_ends_while_the_record_cannot_be_written() {
+        if !in_own_home("usage_is_not_lost_when_the_app_ends_while_the_record_cannot_be_written") {
+            return;
+        }
+        let started = SystemTime::now();
+        let record = usage_dir().join("activity.json");
+        std::fs::create_dir_all(record.join("inside")).unwrap();
+        read_up_to("u", started, 2);
+        crate::activity::finish();
+        restart();
+        std::fs::remove_dir_all(&record).unwrap();
+        read_up_to("u", started, 3);
+        crate::activity::finish();
+        assert_eq!(booked_in_file(), (90, 1.5));
+    }
+
+    #[test]
+    fn usage_whose_place_was_saved_is_written_although_a_later_place_is_not() {
+        if !in_own_home("usage_whose_place_was_saved_is_written_although_a_later_place_is_not") {
+            return;
+        }
+        let started = SystemTime::now();
+        read_up_to("u", started, 1);
+        let blocker = usage_dir().join("cursors.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+        read_up_to("u", started, 2);
+        crate::activity::finish();
+        restart();
+        std::fs::remove_dir(&blocker).unwrap();
+        read_up_to("u", started, 2);
+        crate::activity::finish();
+        assert_eq!(booked_in_file(), (60, 1.0));
+    }
+
+    /// The window writes the record about once a minute, also while turns are being read.
+    #[test]
+    fn a_record_written_during_a_read_whose_place_then_cannot_be_saved_counts_nothing_twice() {
+        if !in_own_home("a_record_written_during_a_read_whose_place_then_cannot_be_saved_counts_nothing_twice") {
+            return;
+        }
+        let started = SystemTime::now();
+        let blocker = usage_dir().join("cursors.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+        read_up_to_while("u", started, 1, &crate::activity::finish);
+        crate::activity::finish();
+        restart();
+        std::fs::remove_dir(&blocker).unwrap();
+        read_up_to("u", started, 1);
+        crate::activity::finish();
+        assert_eq!(booked_in_file(), (30, 0.5));
+    }
+
+    #[test]
+    fn after_a_damaged_place_file_nothing_booked_is_booked_again_and_new_turns_count() {
+        if !in_own_home("after_a_damaged_place_file_nothing_booked_is_booked_again_and_new_turns_count") {
+            return;
+        }
+        let file = usage_dir().join("cursors.json");
+        let started = SystemTime::now() - Duration::from_secs(60);
+        read_up_to("old", started, 2);
+        let good = std::fs::read(&file).unwrap();
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend(&good);
+        let wrong_entry = json!({ "runs": { "old": { "at": "x" } } }).to_string().into_bytes();
+        for (what, bad) in [
+            ("empty", Vec::new()),
+            ("cut off", good[..good.len() / 2].to_vec()),
+            ("zeros", vec![0; 32]),
+            ("not text", b"\xff\xfe{}".to_vec()),
+            ("a BOM", bom),
+            ("no runs", b"{}".to_vec()),
+            ("runs of another shape", br#"{"runs":[]}"#.to_vec()),
+            ("one entry of another shape", wrong_entry),
+        ] {
+            let _ = std::fs::remove_dir_all(usage_dir());
+            restart();
+            read_up_to("old", started, 2);
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (60, 1.0), "{what}");
+            std::fs::write(&file, bad).unwrap();
+            restart();
+            read_up_to("old", started, 2);
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (60, 1.0), "{what}");
+            // From there on it counts, also after another start, and so does an agent begun since.
+            restart();
+            assert_eq!(read_up_to("old", started, 3), 1, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(read_up_to("new", SystemTime::now(), 2), 2, "{what}");
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (150, 2.5), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_place_file_that_cannot_be_replaced_either_books_nothing_again() {
+        if !in_own_home("a_damaged_place_file_that_cannot_be_replaced_either_books_nothing_again") {
+            return;
+        }
+        let started = SystemTime::now() - Duration::from_secs(60);
+        read_up_to("old", started, 2);
+        crate::activity::finish();
+        std::fs::write(usage_dir().join("cursors.json"), "{ nope").unwrap();
+        let blocker = usage_dir().join("cursors.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+        for _ in 0..3 {
+            restart();
+            read_up_to("old", started, 2);
+            crate::activity::finish();
+            assert_eq!(booked_in_file(), (60, 1.0));
+        }
+        std::fs::remove_dir(&blocker).unwrap();
+        crate::activity::finish();
+        assert_eq!(read_up_to("old", started, 3), 1);
+        crate::activity::finish();
+        assert_eq!(booked_in_file(), (90, 1.5));
+    }
+
+    #[test]
+    fn a_damaged_activity_record_is_told_once_with_the_place_it_went() {
+        if !in_own_home("a_damaged_activity_record_is_told_once_with_the_place_it_went") {
+            return;
+        }
+        std::fs::create_dir_all(usage_dir()).unwrap();
+        std::fs::write(usage_dir().join("activity.json"), "{ cut").unwrap();
+        for _ in 0..3 {
+            crate::activity::session_started();
+            crate::activity::finish();
+        }
+        let aside = std::fs::read_dir(usage_dir()).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().contains("damaged")).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ cut");
+        let told: Vec<_> = crate::mods::take_troubles().into_iter().filter(|(title, _)| title.contains("activity")).collect();
+        assert!(told.len() == 1 && told[0].1.contains(&aside.display().to_string()), "{told:?}");
+        assert!(crate::mods::take_troubles().is_empty(), "each once");
+    }
 }

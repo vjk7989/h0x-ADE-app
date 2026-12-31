@@ -8797,6 +8797,9 @@ pub(super) struct SessionsHost {
     pub(super) focus: Option<String>,
     // The app never shows the panes it is asked for (a restore that times out).
     pub(super) stuck: bool,
+    // `sharedSaved` never answers, or answers with this error.
+    pub(super) save_waits: bool,
+    pub(super) save_error: Option<String>,
 }
 
 impl SessionsHost {
@@ -9029,7 +9032,16 @@ pub(super) fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefC
         h.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
-    module = module.async_function("sharedSaved", |_| Ok(std::future::ready(Ok(HostValue::Null))));
+    let h = host.clone();
+    module = module.async_function("sharedSaved", move |_| {
+        let (waits, error) = (h.borrow().save_waits, h.borrow().save_error.clone());
+        Ok(async move {
+            if waits {
+                std::future::pending::<()>().await;
+            }
+            error.map_or(Ok(HostValue::Null), |e| Err(HostError::new(e)))
+        })
+    });
     for name in ["run", "openOverlay", "closeOverlay", "notify", "setAgentOrder", "installOpenCode", "openFile"] {
         let h = host.clone();
         module = module.function(name, move |a| {
@@ -9842,6 +9854,30 @@ fn workspaces_the_sixth_save_is_refused_and_writes_nothing(cx: &mut TestAppConte
     let tree = describe_ws(cx, &staged, sessions_values(Value::Null, "/fixture/project", "linux"), &host, "");
     assert_eq!(tree.matches("ws-row-").count(), 5, "{tree}");
     assert!(tree.contains("ws-row-w5") && !tree.contains("ws-row-w6"), "the first five: {tree}");
+}
+
+#[gpui::test]
+fn workspaces_says_saved_only_once_it_is_on_the_disk_and_why_when_it_is_not(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = [ws_item("w1", "Alpha", "/fixture/project", one_tab("/x"))];
+    for (action, name) in [("this.save('Work', cx);", "Work"), ("this.ask('over', 'w1', cx); this.ask('over', 'w1', cx);", "Alpha")] {
+        // A timer lets the promise jobs of the save run (see the empty-space test).
+        let setup = format!("cx.spawn(async (cx) => {{ await cx.sleep(50); {action} await cx.sleep(200); await cx.sleep(200); }});");
+        let save = |cx: &mut TestAppContext, waits: bool, error: Option<&str>| {
+            let host = sessions_host(&[("list", session_list())], &[("workspaces", ws_store(&old))]);
+            (host.borrow_mut().save_waits, host.borrow_mut().save_error) = (waits, error.map(str::to_owned));
+            describe_ws(cx, &staged, layout_values(Value::Null, "/fixture/project", "linux", "/fixture/project"), &host, &setup);
+            assert!(stored_items(&host).iter().any(|w| w["name"] == name), "{action}: it stays in the list");
+            host
+        };
+        assert_eq!(toasts(&save(cx, true, None)), Vec::<Value>::new(), "{action}: not known yet");
+        assert_eq!(toasts(&save(cx, false, None)), [json!(format!("Saved “{name}”"))]);
+        let said = notes(&save(cx, false, Some("the disk is full")));
+        assert_eq!(said.len(), 1, "{action}: {said:?}");
+        assert_eq!((&said[0]["title"], &said[0]["level"]), (&json!(format!("“{name}” is not saved yet")), &json!("error")));
+        assert!(said[0]["body"].as_str().unwrap().contains("the disk is full"), "{said:?}");
+    }
 }
 
 #[gpui::test]

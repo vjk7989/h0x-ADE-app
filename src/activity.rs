@@ -436,7 +436,7 @@ fn local_date() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
@@ -1165,5 +1165,57 @@ mod tests {
         crate::events::token_saver_daily(&Ok(serde_json::json!({"tokens_saved": 20, "outputs": 1})), true);
         assert_eq!(saved_today(), 500);
         assert_eq!(serde_json::from_str::<Saved>(&std::fs::read_to_string(&base).unwrap()).unwrap(), Saved { tokens: 20, outputs: 1 });
+    }
+
+    /// What a restart does to the numbers in memory.
+    pub(crate) fn forget_pending() {
+        *recorder() = Recorder::new();
+    }
+
+    #[test]
+    fn only_tokens_and_cost_are_held_back_while_the_place_of_the_last_read_is_not_saved() {
+        let mut mixed = Day { seconds: 5, sessions: 1, saved: 9, ..Default::default() };
+        mixed.add_usage("claude", 30, 0.5);
+        let mut usage_only = Day::default();
+        usage_only.add_usage("codex", 7, 0.25);
+        let mut days: BTreeMap<String, Day> = [("2026-12-30".to_string(), usage_only.clone()), ("2026-12-31".to_string(), mixed)].into();
+        let held = hold_usage(&mut days);
+        assert_eq!(days, [("2026-12-31".to_string(), Day { seconds: 5, sessions: 1, saved: 9, ..Default::default() })].into());
+        assert_eq!(held["2026-12-30"], usage_only);
+        assert_eq!((held["2026-12-31"].tokens, held["2026-12-31"].cost_usd, held["2026-12-31"].seconds, held["2026-12-31"].saved), (30, 0.5, 0, 0));
+        assert!(hold_usage(&mut days).is_empty(), "nothing left to hold");
+        assert!(hold_usage(&mut BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_record_is_named_where_it_went_with_its_bytes_and_a_good_one_names_nothing() {
+        let dir = scratch("aside-path");
+        std::fs::create_dir_all(&dir).unwrap();
+        let delta: BTreeMap<String, Day> = [("2026-12-31".to_string(), day(3, 1, 10))].into();
+        assert_eq!(write_merged(&dir, &delta, "2026-12-31", None).unwrap(), None, "none yet");
+        assert_eq!(write_merged(&dir, &delta, "2026-12-31", None).unwrap(), None, "a good one");
+        let good = std::fs::read(dir.join("activity.json")).unwrap();
+        for bad in [Vec::new(), good[..good.len() / 2].to_vec(), vec![0; 64], b"\xff\xfe{}".to_vec()] {
+            std::fs::write(dir.join("activity.json"), &bad).unwrap();
+            let aside = write_merged(&dir, &delta, "2026-12-31", None).unwrap().expect("put aside");
+            assert_eq!(std::fs::read(&aside).unwrap(), bad);
+            assert_eq!(read(&dir)["2026-12-31"], day(3, 1, 10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_base_that_cannot_be_read_books_nothing_and_the_next_one_books_the_change() {
+        let dir = scratch("saved-unreadable");
+        let at = |tokens| Saved { tokens, outputs: 1 };
+        assert_eq!(book_saved_in(&dir, at(1000)), Some(at(1000)));
+        let before = std::fs::read(dir.join("saved.json")).unwrap();
+        {
+            let _held = crate::persist::Held::unreadable(&dir.join("saved.json"));
+            assert_eq!(book_saved_in(&dir, at(1500)), None);
+        }
+        assert_eq!(std::fs::read(dir.join("saved.json")).unwrap(), before);
+        assert_eq!(book_saved_in(&dir, at(1500)), Some(Saved { tokens: 500, outputs: 0 }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

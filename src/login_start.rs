@@ -362,4 +362,18 @@ mod tests {
         assert!(write_autostart(&config, Path::new("/x/h0x-ade"), true).is_err());
         let _ = std::fs::remove_dir_all(&config);
     }
+
+    #[test]
+    fn turning_off_is_an_error_only_while_the_entry_is_still_listed() {
+        let why = "Access is denied.";
+        assert_eq!(reg_outcome(false, false, || true, why), Err("reg: Access is denied.".into()));
+        assert_eq!(reg_outcome(false, false, || false, why), Ok(()), "it was never on");
+        // Turning on that failed is an error whatever is listed (an entry of an older copy, say); a success asks nothing.
+        for listed in [false, true] {
+            assert_eq!(reg_outcome(true, false, || listed, ""), Err("reg: ".into()));
+        }
+        for on in [false, true] {
+            assert_eq!(reg_outcome(on, true, || panic!("not asked"), why), Ok(()));
+        }
+    }
 }
