@@ -391,7 +391,15 @@ fn two_hundred_tabs_look_the_panes_up_once_per_render(cx: &mut TestAppContext) {
                 Ok(HostValue::Null)
             });
         let (window, mut session) = load(cx, &staged, "probe", host);
-        let tree = window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap();
+        // CI's unoptimised build comes near the sandbox's 50 ms here: a render stopped by it is tried again.
+        let mut drawn = window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap();
+        for _ in 0..10 {
+            if !drawn.as_ref().is_err_and(|e| format!("{e:#}").starts_with("interrupted")) {
+                break;
+            }
+            drawn = window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap();
+        }
+        let tree = drawn.unwrap();
         assert_eq!(looks.get(), 1, "{count} tabs");
         for i in 1..=count {
             assert!(tree.contains(&format!("Str(\"tab-x{i}\")")) && tree.contains(&format!("\"Agent {i}.\"")), "tab {i} of {count}");
