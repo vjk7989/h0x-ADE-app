@@ -6884,3 +6884,76 @@ mod tests {
         assert_eq!(notifies.get(), 1, "subsequent 33ms tick must not emit a duplicate notification");
     }
 }
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::TerminalView;
+    use gpui::{AppContext as _, Context, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Render, Styled as _, Window, div, px};
+
+    struct Pointed(gpui::Entity<TerminalView>);
+    impl Render for Pointed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(400.)).h(px(100.)).child(self.0.clone())
+        }
+    }
+
+    /// A drawn terminal whose program tracks every move of the mouse, and what its core is sent: `typed` (takes the
+    /// size of a terminal shown in several windows) or `automatic`, with the text.
+    fn pointed(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Pointed>, &mut gpui::VisualTestContext, impl Fn() -> Vec<(&'static str, String)>) {
+        cx.update(gpui_base::init);
+        let (core, sent) = crate::core_link::recording();
+        let (root, cx) = cx.add_window_view(|_, cx| Pointed(cx.new(|cx| TerminalView::attach(core, "t1".into(), (40, 5), cx))));
+        cx.run_until_parked();
+        root.update(cx, |root, cx| root.0.update(cx, |t, cx| {
+            t.plug_in();
+            t.grid.borrow_mut().vt.write(b"\x1b[?1003h\x1b[?1006hhello");
+            cx.notify();
+        }));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        sent();
+        (root, cx, sent)
+    }
+
+    #[gpui::test]
+    fn the_click_that_brings_the_window_forward_only_picks_the_pane(cx: &mut gpui::TestAppContext) {
+        let (root, cx, sent) = pointed(cx);
+        let at = gpui::point(px(30.), px(10.));
+        let click = |first_mouse: bool, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(MouseDownEvent { position: at, modifiers: Modifiers::default(), button: MouseButton::Left, click_count: 1, first_mouse });
+            cx.simulate_event(MouseUpEvent { position: at, modifiers: Modifiers::default(), button: MouseButton::Left, click_count: 1 });
+            cx.run_until_parked();
+        };
+        let typed = |sent: Vec<(&'static str, String)>| sent.into_iter().filter(|(kind, _)| *kind == "typed").map(|(_, text)| text).collect::<Vec<_>>();
+        let focused = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| root.read(cx).0.read(cx).focus.is_focused(window));
+        assert!(!focused(cx));
+        click(true, cx);
+        assert!(focused(cx), "it picks the pane");
+        // Wayland says "first" also when only the keyboard came back.
+        let first = typed(sent());
+        assert_eq!(first.len(), if cfg!(target_os = "linux") { 2 } else { 0 }, "press and release go together or not at all: {first:?}");
+        assert!(root.read_with(cx, |root, cx| !root.0.read(cx).selecting), "and starts no selection");
+        click(false, cx);
+        let next = typed(sent());
+        assert!(next.len() == 2 && next[0].ends_with('M') && next[1].ends_with('m'), "the next click is the program's: {next:?}");
+    }
+
+    #[gpui::test]
+    fn a_pointer_passing_over_a_terminal_does_not_take_its_size(cx: &mut gpui::TestAppContext) {
+        let (_root, cx, sent) = pointed(cx);
+        for x in [20., 60., 100.] {
+            cx.simulate_mouse_move(gpui::point(px(x), px(10.)), None, Modifiers::default());
+        }
+        cx.run_until_parked();
+        let passed = sent();
+        assert!(!passed.is_empty() && passed.iter().all(|(kind, text)| *kind == "automatic" && text.starts_with("\x1b[<35;")), "the program sees it move: {passed:?}");
+        // Pressing and dragging is use of this window.
+        let down = gpui::point(px(20.), px(10.));
+        cx.simulate_mouse_down(down, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(gpui::point(px(120.), px(10.)), Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(gpui::point(px(120.), px(10.)), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let used: Vec<_> = sent().into_iter().filter(|(_, text)| text.starts_with("\x1b[<0;") || text.starts_with("\x1b[<32;")).collect();
+        assert_eq!(used.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), ["typed"; 3], "{used:?}");
+    }
+}

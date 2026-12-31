@@ -715,6 +715,23 @@ pub fn answering(answer: impl Fn(&str, &Value) -> Option<Result<Value, Value>> +
     Arc::new(core)
 }
 
+/// A core for tests that keeps what channel 1 is sent: `typed` or `automatic` input, `other` for the rest, with its text.
+#[cfg(test)]
+pub fn recording() -> (Arc<Core>, impl Fn() -> Vec<(&'static str, String)>) {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let mut core = Arc::into_inner(offline()).unwrap();
+    core.writer = writer;
+    core.routes = Arc::default();
+    core.routes.lock().unwrap().automatic_input.insert(1);
+    let sent = move || {
+        frames.try_iter().filter(|f| f[..4] == 1u32.to_le_bytes()).map(|f| {
+            let kind = match f[4] { DATA => "typed", AUTOMATIC_INPUT => "automatic", _ => "other" };
+            (kind, String::from_utf8_lossy(&f[HEADER..]).into_owned())
+        }).collect()
+    };
+    (Arc::new(core), sent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,5 +1324,77 @@ mod tests {
         assert_eq!(check(&hello(1, "9.9.9", &["terminal.run"])), Err(Mismatch::Missing(USES[1..].iter().map(|m| m.to_string()).collect())));
         // 0.10 is newer than 0.9 (numbers, not text).
         assert!(semver("0.10.0") > semver("0.9.3"));
+    }
+
+    #[test]
+    fn a_message_over_the_limit_ends_the_link_before_its_text_is_read() {
+        let header = |len: u32| {
+            let mut frame = encode(7, DATA, b"");
+            frame[5..9].copy_from_slice(&len.to_le_bytes());
+            frame
+        };
+        for len in [MAX_FRAME as u32 + 1, u32::MAX] {
+            let frame = [header(len), b"next".to_vec()].concat();
+            let mut left = frame.as_slice();
+            assert!(read_frame(&mut left).is_none(), "{len}");
+            assert_eq!(left, b"next", "{len}: refused by its length alone");
+        }
+        // The largest one allowed, whole and cut off.
+        let mut whole = header(MAX_FRAME as u32);
+        whole.resize(HEADER + MAX_FRAME, b'x');
+        assert!(read_frame(&mut &whole[..whole.len() - 1]).is_none());
+        assert_eq!(read_frame(&mut whole.as_slice()).unwrap().2.len(), MAX_FRAME);
+        // None in it, and none at all.
+        let mut two: &[u8] = &[encode(1, CLOSE, b""), encode(2, DATA, b"hi")].concat();
+        assert_eq!(read_frame(&mut two), Some((1, CLOSE, vec![])));
+        assert_eq!(read_frame(&mut two), Some((2, DATA, b"hi".to_vec())));
+        assert_eq!(read_frame(&mut two), None);
+        assert_eq!(read_frame(&mut &header(0)[..HEADER - 1]), None);
+    }
+
+    #[test]
+    fn only_a_silent_core_on_an_open_link_does_not_answer() {
+        let short = Duration::from_millis(200);
+        assert!(!answering(|_, _| None).answers(short));
+        assert!(offline().answers(short), "a closed link connects again by itself");
+        assert!(answering(|_, _| Some(Ok(json!({"pid": 1})))).answers(Duration::from_secs(5)));
+        assert!(answering(|_, _| Some(Err(json!({"message": "busy"})))).answers(Duration::from_secs(5)), "an error is an answer");
+    }
+
+    #[test]
+    fn a_core_whose_process_is_not_known_is_not_ended() {
+        assert_eq!(offline().end().unwrap_err(), "h0x-core is not connected; Hyper-0x ADE connects again by itself");
+        let unknown = "Couldn't restart h0x-core: it has not answered yet, so its process is not known";
+        let silent = answering(|_, _| None);
+        assert!(!silent.answers(Duration::from_millis(50)));
+        assert_eq!(silent.end().unwrap_err(), unknown);
+        for status in [Value::Null, json!({}), json!({"pid": null}), json!({"pid": "12"}), json!({"pid": -1}), json!({"pid": 4294967296u64})] {
+            let core = answering({
+                let status = status.clone();
+                move |_, _| Some(Ok(status.clone()))
+            });
+            assert!(core.answers(Duration::from_secs(5)));
+            assert_eq!(core.end().unwrap_err(), unknown, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_core_that_answered_once_is_ended_by_its_process() {
+        // A program of the test's own stands in for the core's process.
+        let mut child = if cfg!(windows) { crate::spawn::command("ping") } else { crate::spawn::command("sleep") };
+        let mut child = child.args(if cfg!(windows) { ["-n", "20", "127.0.0.1"].as_slice() } else { ["20"].as_slice() }).stdout(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let core = answering(move |method, _| (method == "server.status").then(|| Ok(json!({ "pid": pid }))));
+        assert!(core.answers(Duration::from_secs(5)));
+        let ended = core.end();
+        let left = child.try_wait().unwrap().is_none();
+        std::thread::sleep(Duration::from_millis(500));
+        let gone = child.try_wait().unwrap().is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(ended, Ok(()));
+        assert!(gone, "still running half a second later (at once: {left})");
+        core.routes.lock().unwrap().closed = true;
+        assert!(core.end().is_err(), "after the link closed the number may be another program's");
     }
 }

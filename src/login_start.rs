@@ -409,4 +409,45 @@ mod tests {
             assert_eq!(reg_outcome(on, true, || panic!("not asked"), why), Ok(()));
         }
     }
+
+    #[test]
+    fn a_homebrew_version_folder_maps_to_the_path_that_stays_after_an_update() {
+        for (exe, want) in [
+            ("/opt/homebrew/Cellar/hyper/0.1.60/bin/h0x-ade", "/opt/homebrew/opt/hyper/bin/h0x-ade"),
+            ("/home/linuxbrew/.linuxbrew/Cellar/hyper/0.1.60_1/libexec/app/h0x-ade", "/home/linuxbrew/.linuxbrew/opt/hyper/libexec/app/h0x-ade"),
+            // Only the last such folder is Homebrew's.
+            ("/data/Cellar/me/brew/Cellar/hyper/1/bin/h0x-ade", "/data/Cellar/me/brew/opt/hyper/bin/h0x-ade"),
+        ] {
+            assert_eq!(lasting(Path::new(exe)), Path::new(want), "{exe}");
+        }
+        for same in ["/opt/homebrew/opt/hyper/bin/h0x-ade", "/usr/bin/h0x-ade", "/opt/homebrew/Cellar", "/opt/homebrew/Cellar/hyper", "/opt/homebrew/Cellar/hyper/0.1.60", "/home/me/MyCellar/a/b/c/h0x-ade", "/home/me/cellar/a/b/c/h0x-ade", "h0x-ade", ""] {
+            assert_eq!(lasting(Path::new(same)), Path::new(same), "{same}");
+        }
+    }
+
+    #[test]
+    fn an_entry_for_one_homebrew_version_is_repaired_and_any_other_is_left() {
+        let config = scratch("homebrew");
+        let file = autostart_path(&config);
+        let exe = Path::new("/opt/homebrew/Cellar/hyper/0.1.61/bin/h0x-ade");
+        repair_autostart(&config, exe).unwrap();
+        assert!(!file.exists(), "start at login is off: nothing turns it on");
+
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = "[Desktop Entry]\nExec=\"/opt/homebrew/Cellar/hyper/0.1.60/bin/h0x-ade\"\n";
+        std::fs::write(&file, old).unwrap();
+        repair_autostart(&config, Path::new("/usr/bin/h0x-ade")).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old, "a copy that is not Homebrew's does not know the path");
+        repair_autostart(&config, exe).unwrap();
+        let repaired = desktop_entry(&lasting(exe));
+        assert!(!repaired.contains("Cellar") && !repaired.contains("0.1.6"), "{repaired}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), repaired);
+
+        for theirs in ["[Desktop Entry]\nExec=/home/me/h0x-ade --mine\n", ""] {
+            std::fs::write(&file, theirs).unwrap();
+            repair_autostart(&config, exe).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+        }
+        let _ = std::fs::remove_dir_all(&config);
+    }
 }

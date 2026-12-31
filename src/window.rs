@@ -9669,6 +9669,7 @@ export default class Files extends View {
     include!("window/voice_talk_tests.rs");
     include!("window/team_tests.rs");
     include!("window/keys_tests.rs");
+    include!("window/caller_tests.rs");
 
     #[test]
     fn pane_split_opens_in_the_given_folder_beside_the_named_pane() {

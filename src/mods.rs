@@ -28,6 +28,10 @@ mod click_tests_frame;
 mod click_tests_panels;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod conversation_tests;
+#[cfg(test)]
+mod text_tests;
 
 /// The frame's own mods (welcome, ...): the app's, not the person's. Written
 /// from the binary on every start, so no edit or broken mod can break them.
@@ -3394,6 +3398,41 @@ mod tests {
         assert_eq!(next[0]["installed"], true);
         assert_eq!(next[1]["key"], "claude-alt");
         assert_eq!(next[1]["installed"], true);
+    }
+
+    #[test]
+    fn a_check_for_agents_that_failed_is_an_error_and_is_asked_again() {
+        const NAME: &str = "mods::tests::a_check_for_agents_that_failed_is_an_error_and_is_asked_again";
+        const CHILD: &str = "H0X_ADE_TEST_FAILED_AGENT_CHECK";
+        if std::env::var_os(CHILD).is_none() {
+            // No program is found in its PATH, so no core of this computer is asked.
+            let empty = std::env::temp_dir().join(format!("h0x-mods-agent-check-{}", std::process::id()));
+            std::fs::create_dir_all(&empty).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1").env("PATH", &empty).env("H0X_ADE_HOME", &empty)
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(&empty);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        crate::core_bin::use_core(app_dir().join("no-core-here"));
+        let list = || vec![json!({"key": "one", "run": ["one"]}), json!({"key": "two", "run": ["two"]})];
+        let far = Some("far".to_owned());
+        let remembered = || SEEN.lock().unwrap().as_ref().is_some_and(|s| s.contains_key(&Some("far".to_owned())));
+        for _ in 0..2 {
+            assert!(known_agents(far.clone(), list()).is_err());
+            assert!(agent_installed(far.clone(), list(), "one").is_err(), "not known is not \"not installed\"");
+            assert!(!remembered());
+        }
+        // What an answer said stays for a minute; a change in the list asks again.
+        SEEN.lock().unwrap().get_or_insert_with(Default::default).insert(far.clone(), (std::time::Instant::now(), vec!["one".into(), "two".into()], vec!["two".into()]));
+        assert_eq!(agent_installed(far.clone(), list(), "two"), Ok(true));
+        assert_eq!(agent_installed(far.clone(), list(), "one"), Ok(false));
+        assert_eq!(agent_installed(far.clone(), list(), "no such key"), Ok(false));
+        assert!(known_agents(far.clone(), list()[..1].to_vec()).is_err());
+        assert_eq!(known_agents(far, vec![]), Ok(json!([])), "nothing to look for");
     }
 
     #[test]

@@ -1058,4 +1058,102 @@ mod lock_tests {
         std::fs::set_permissions(&lock, writable).unwrap();
         assert!(matches!(start, Start::Open(lock) if lock.is_none() || cfg!(unix)));
     }
+
+    #[test]
+    fn typed_values_stay_text_except_where_the_parameter_is_not_text() {
+        let args = |typed: &[&str]| parse_args(&typed.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap();
+        for name in ["1234", "true", "null", "1e3", "[1]", "{}", "\"quoted\"", "", " ", "-5", r"C:\1\true"] {
+            assert_eq!(args(&["--name", name]), json!({ "name": name }), "{name:?}");
+        }
+        assert_eq!(args(&["--task", "42", "--folder", "2024"]), json!({ "task": "42", "folder": "2024" }));
+        assert_eq!(args(&["--index", "2", "--confirmed", "true", "--argv", r#"["pi", "1"]"#]), json!({ "index": 2, "confirmed": true, "argv": ["pi", "1"] }));
+        // A parameter that is not text, given as text or as nothing.
+        assert_eq!(args(&["--index", "two", "--on", "null"]), json!({ "index": "two", "on": null }));
+        assert_eq!(args(&[r#"{"name": 1234}"#]), json!({ "name": 1234 }), "one JSON object says its own types");
+        assert_eq!(args(&[]), Value::Null);
+        assert!(parse_args(&["--name".into()]).unwrap_err().contains("--name needs a value"));
+        assert!(parse_args(&["name".into(), "x".into()]).unwrap_err().contains("expected --<arg>"));
+    }
+
+    // The window reads each of these with `as_bool`: as text it is no answer at all.
+    #[test]
+    fn a_yes_or_no_parameter_is_no_text() {
+        for flag in ["confirmed", "pinned", "on", "choose", "remember"] {
+            assert_eq!(parse_args(&[format!("--{flag}"), "true".into()]).unwrap(), json!({ flag: true }), "--{flag} true");
+        }
+    }
+
+    /// Two spaces here, one on machine `m`: `t1`..`t3` in panes `p1`..`p3`, `m/t1` in `m/p1`.
+    fn callers_model() -> Model {
+        use crate::model::Tab;
+        let mut model = Model::default();
+        model.add_space("sp1", "", "/one", Tab::new("tb1", "", "p1", "t1"));
+        model.add_space("sp2", "", "/two", Tab::new("tb2", "", "p2", "t2"));
+        model.add_space("m/sp1", "", "/far", Tab::new("m/tb1", "", "m/p1", "m/t1"));
+        model
+    }
+
+    #[test]
+    fn a_command_from_a_terminal_is_for_its_own_pane_tab_and_space() {
+        let model = callers_model();
+        assert_eq!(model.active.as_deref(), Some("m/sp1"), "another space is shown");
+        let aimed = |name: &str, args: Value, caller: &str| {
+            let mut args = args;
+            aim_at_caller(&model, name, &mut args, caller).map(|()| args)
+        };
+        for (name, args, want) in [
+            ("pane.close", json!(null), json!({"pane": "p1"})),
+            ("pane.split", json!({"direction": "right"}), json!({"direction": "right", "pane": "p1"})),
+            ("pane.zoom", json!({"pane": null}), json!({"pane": "p1"})),
+            ("team.only", json!({}), json!({"pane": "p1"})),
+            ("tab.close", json!({"confirmed": true}), json!({"confirmed": true, "id": "tb1"})),
+            ("tab.rename", json!({"name": "x"}), json!({"name": "x", "id": "tb1"})),
+            ("space.rename", json!({"name": "x"}), json!({"name": "x", "id": "sp1"})),
+            ("space.close", json!({}), json!({"id": "sp1"})),
+            ("tab.new", json!({}), json!({"space": "sp1"})),
+            ("agent.new", json!({"index": 1}), json!({"index": 1, "space": "sp1"})),
+            ("terminal.open", json!({}), json!({"space": "sp1"})),
+            ("terminal.open", json!({"place": "tab"}), json!({"place": "tab", "space": "sp1"})),
+            ("terminal.open", json!({"place": "right"}), json!({"place": "right", "pane": "p1"})),
+            ("terminal.keep", json!({"terminal": "t9", "place": "down"}), json!({"terminal": "t9", "place": "down", "pane": "p1"})),
+            ("terminal.paste", json!({}), json!({"terminal": "t1"})),
+            // Its own target wins, and a command about no place of the caller's stays as typed.
+            ("pane.close", json!({"pane": "p2"}), json!({"pane": "p2"})),
+            ("tab.close", json!({"id": "tb2"}), json!({"id": "tb2"})),
+            ("space.rename", json!({"id": "gone", "name": "x"}), json!({"id": "gone", "name": "x"})),
+            ("tab.new", json!({"space": "sp2"}), json!({"space": "sp2"})),
+            ("app.zoom_in", json!(null), json!(null)),
+            ("terminal.kill", json!({"terminal": "t2"}), json!({"terminal": "t2"})),
+        ] {
+            assert_eq!(aimed(name, args.clone(), "t1"), Ok(want), "{name} {args}");
+        }
+        // The same number on another computer is another terminal.
+        assert_eq!(aimed("tab.close", json!({}), "m/t1"), Ok(json!({"id": "m/tb1"})));
+        assert_eq!(aimed("tab.new", json!({}), "m/t1"), Ok(json!({"space": "m/sp1"})));
+        assert_eq!(aimed("pane.close", json!({}), "t2"), Ok(json!({"pane": "p2"})));
+    }
+
+    #[test]
+    fn a_command_from_a_terminal_without_a_pane_does_nothing_to_another_one() {
+        let model = callers_model();
+        for caller in ["t9", "m/t9", "other/t1", ""] {
+            for (name, args, hint) in [
+                ("pane.close", json!({}), "pass pane"),
+                ("tab.close", json!({"confirmed": true}), "pass id"),
+                ("space.close", json!({"confirmed": true}), "pass id"),
+                ("terminal.open", json!({"place": "right"}), "use place tab"),
+            ] {
+                let mut aimed = args.clone();
+                let error = aim_at_caller(&model, name, &mut aimed, caller).unwrap_err();
+                assert!(error.starts_with(&format!("{name}: your terminal {caller:?} has no pane")) && error.ends_with(hint), "{error}");
+                assert_eq!(aimed, args, "{name}");
+            }
+            // A new tab takes nothing from anyone.
+            let mut args = json!({});
+            assert_eq!(aim_at_caller(&model, "tab.new", &mut args, caller), Ok(()));
+            assert_eq!(args, json!({}));
+            // A target it names is enough.
+            assert_eq!(aim_at_caller(&model, "pane.close", &mut json!({"pane": "p2"}), caller), Ok(()));
+        }
+    }
 }

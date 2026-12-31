@@ -7533,4 +7533,57 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert!(quit_marker(version).is_file());
         assert_eq!(State::load().launching, None);
     }
+
+    #[test]
+    fn a_failed_core_update_stays_on_show_until_another_version_is_out_or_running() {
+        use std::io::{Read, Write};
+        if !in_own_home("a_failed_core_update_stays_on_show_until_another_version_is_out_or_running") {
+            return;
+        }
+        let offered = std::sync::Arc::new(Mutex::new("0.1.20"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn({
+            let offered = offered.clone();
+            move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let (mut request, mut byte) = (Vec::new(), [0]);
+                    while !request.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                        request.push(byte[0]);
+                    }
+                    let body = format!(r#"{{"version":"{}","generation":1}}"#, offered.lock().unwrap());
+                    let status = if request.starts_with(b"GET /latest/download/latest.json ") { "200 OK" } else { "404 Not Found" };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            }
+        });
+        // SAFETY: this child process runs only this test, and the server's thread reads no environment.
+        unsafe { std::env::set_var("H0X_CORE_RELEASES_URL", &url) };
+        crate::core_bin::use_core(PathBuf::from("/nonexistent/h0x-core"));
+        let fail = || CORE.lock().unwrap().error = Some("no space left".into());
+        let shown = || (core().ready.clone(), core().error.clone());
+        let failed = Some("no space left".to_owned());
+
+        set_core(Some("0.1.18".into()), None);
+        check_core().unwrap();
+        assert_eq!(shown(), (Some("0.1.20".into()), None));
+        fail();
+        check_core().unwrap();
+        assert_eq!(shown(), (Some("0.1.20".into()), failed.clone()), "the same version failed");
+        *offered.lock().unwrap() = "0.1.21";
+        check_core().unwrap();
+        assert_eq!(shown(), (Some("0.1.21".into()), None), "another version may work");
+        fail();
+        // A core that came nearer is still behind; one that reached it is done.
+        set_core(Some("0.1.20".into()), None);
+        assert_eq!(shown(), (Some("0.1.21".into()), failed));
+        set_core(Some("0.1.21".into()), None);
+        assert_eq!(shown(), (None, None));
+        check_core().unwrap();
+        assert_eq!(shown(), (None, None), "nothing newer");
+        set_core(None, None);
+        check_core().unwrap();
+        assert_eq!(shown(), (None, None), "no core, no check");
+    }
 }

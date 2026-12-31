@@ -2919,4 +2919,58 @@ mod tests {
         let without = Person { font_size: None, ..from.clone() };
         assert_eq!(with_changes(&theirs, &from, &without), Person { font_size: None, ..theirs.clone() });
     }
+
+    #[test]
+    fn an_edited_copy_of_each_earlier_theme_text_stays() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-theme-edited-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(PREVIOUS_THEMES.iter().filter(|(n, _)| *n == "win98").count(), 2);
+        for (name, previous) in PREVIOUS_THEMES {
+            let current = THEMES.iter().find(|(n, _)| n == name).unwrap().1;
+            let path = root.join(format!("{name}.json"));
+            let colour = previous.find("\"#").unwrap() + 2;
+            for edited in [
+                format!("{}123456{}", &previous[..colour], &previous[colour + 6..]),
+                previous.replacen("\"background\"", "\"background\" ", 1),
+                format!("{previous}\n"),
+                previous[..previous.len() - 3].to_owned(),
+            ] {
+                assert_ne!(&edited, previous);
+                std::fs::write(&path, &edited).unwrap();
+                install_theme(&path, name, current);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "{name}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_terminal_background_is_the_themes_own_or_the_panels() {
+        let file = |colour: serde_json::Value| {
+            let mut file: serde_json::Value = serde_json::from_str(THEMES.iter().find(|(n, _)| *n == "win98").unwrap().1).unwrap();
+            match colour {
+                serde_json::Value::Null => file["colors"].as_object_mut().unwrap().remove("terminal_background"),
+                colour => file["colors"].as_object_mut().unwrap().insert("terminal_background".into(), colour),
+            };
+            parse_theme_file("win98", &file.to_string()).map(|(p, o)| resolve(&p, &o))
+        };
+        let own = file("#102030".into()).unwrap();
+        assert_eq!((own["terminal_background"].as_str(), own["background"].as_str()), ("#102030", "#ffffff"), "the panels keep theirs");
+        let none = file(serde_json::Value::Null).unwrap();
+        assert_eq!(none["terminal_background"], none["background"]);
+        for bad in ["", "black", "#fff", "#12345g", "#1234567"] {
+            let error = file(bad.into()).unwrap_err();
+            assert!(error.contains("colors.terminal_background"), "{bad:?}: {error}");
+        }
+        assert!(file(5.into()).is_err());
+        for (name, theme) in PRESETS.iter().map(|n| (*n, resolve(preset(n).unwrap(), &BTreeMap::new()))) {
+            assert_eq!(theme["terminal_background"], theme["background"], "{name}");
+        }
+        // What the terminals are painted with, and that their text can be read on it.
+        let (_, win98) = shipped("win98");
+        assert_eq!(win98["terminal_background"], "#000000");
+        assert!(contrast_ratio(hex_rgb(&win98["terminal_foreground"]), 0) >= 7.0);
+        assert!(contrast_ratio(hex_rgb(&win98["foreground"]), hex_rgb(&win98["background"])) >= 7.0);
+    }
 }

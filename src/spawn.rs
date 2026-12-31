@@ -126,4 +126,54 @@ mod tests {
         assert!(!start_failed(Some(0xC000_012Du32 as i32)));
         assert!(!start_failed(Some(0xC000_0142u32 as i32)));
     }
+
+    use super::{command, output_within};
+    use std::time::{Duration, Instant};
+
+    /// `windows` in cmd, `unix` in sh.
+    fn shell(windows: &str, unix: &str) -> std::process::Command {
+        let (program, flag, line) = if cfg!(windows) { ("cmd", "/c", windows) } else { ("sh", "-c", unix) };
+        let mut cmd = command(program);
+        cmd.arg(flag).args(line.split(' ').filter(|_| cfg!(windows))).args(Some(line).filter(|_| cfg!(unix)));
+        cmd
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_program_that_prints_nothing_still_gives_its_exit_code() {
+        let out = output_within(&mut shell("exit 3", "exit 3"), LONG, 100).unwrap().unwrap();
+        assert_eq!((out.status.code(), out.stdout, out.stderr), (Some(3), vec![], vec![]));
+        assert!(output_within(&mut command("h0x-no-such-program"), LONG, 100).is_err());
+    }
+
+    #[test]
+    fn a_program_over_the_time_limit_is_stopped() {
+        let start = Instant::now();
+        let out = output_within(&mut shell("ping -n 15 127.0.0.1", "exec sleep 15"), Duration::from_millis(300), 100).unwrap();
+        assert!(out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        // A limit of nothing is over at once.
+        assert!(output_within(&mut shell("ping -n 15 127.0.0.1", "exec sleep 15"), Duration::ZERO, 100).unwrap().is_none());
+    }
+
+    #[test]
+    fn output_over_the_cap_is_dropped_and_the_program_still_ends() {
+        // Far more than a pipe holds, on both outputs.
+        let many = || shell("for /L %i in (1,1,6000) do @(echo 0123456789012345678901234567890123456789& echo 0123456789012345678901234567890123456789>&2)", "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2");
+        for keep in [0, 1, 100_000] {
+            let out = output_within(&mut many(), LONG, keep).unwrap().expect("a full pipe must not stop it");
+            assert!(out.status.success(), "{keep}: {:?}", out.status);
+            assert_eq!((out.stdout.len(), out.stderr.len()), (keep, keep));
+        }
+    }
+
+    #[test]
+    fn a_background_program_that_keeps_the_pipe_open_does_not_hold_the_answer() {
+        let start = Instant::now();
+        let out = output_within(&mut shell("echo done& start /b ping -n 12 127.0.0.1", "echo done; sleep 11 &"), LONG, 4096).unwrap().unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("done"), "{:?}", String::from_utf8_lossy(&out.stdout));
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    }
 }

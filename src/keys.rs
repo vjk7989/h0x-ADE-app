@@ -933,4 +933,23 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn a_byte_order_mark_before_the_keys_changes_nothing() {
+        if !in_own_home("a_byte_order_mark_before_the_keys_changes_nothing") {
+            return;
+        }
+        let text = r#"{"global": {"ctrl-alt-j": "tab.new"}}"#;
+        let marked = format!("\u{feff}{text}");
+        assert_eq!(super::parse(&marked).unwrap().len(), super::parse(text).unwrap().len());
+        std::fs::write(super::path(), text).unwrap();
+        let plain = super::listing();
+        assert!(plain.contains(&("global".into(), "ctrl-alt-j".into(), "tab.new".into())), "{plain:?}");
+        std::fs::write(super::path(), &marked).unwrap();
+        assert_eq!(super::listing(), plain);
+        // Nothing behind the mark is as wrong as an empty file, and a mark inside is no mark.
+        for bad in ["", "\u{feff}", "\u{feff}{", "{\u{feff}}"] {
+            assert!(super::parse(bad).is_err(), "{bad:?}");
+        }
+    }
 }
