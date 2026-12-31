@@ -237,22 +237,38 @@ fn secret_name(uid: &str) -> String {
 }
 
 /// The saved accounts. One bad entry (no uid or provider, or a uid unsafe for paths) is dropped
-/// on its own; a file that is not JSON at all is empty. `current` must name a kept account.
-fn load(dir: &Path) -> Store {
-    let json: Option<serde_json::Value> =
-        std::fs::read(dir.join("accounts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let Some(json) = json else { return Store::default() };
-    let accounts: Vec<Entry> = json["accounts"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(|e| serde_json::from_value::<Entry>(e.clone()).ok())
-                .filter(|e| valid_uid(&e.uid))
-                .collect()
-        })
-        .unwrap_or_default();
+/// on its own. `current` must name a kept account. None for a file that holds no list of accounts.
+fn read(dir: &Path) -> std::io::Result<Option<Store>> {
+    let bytes = match std::fs::read(dir.join("accounts.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Store::default())),
+        Err(e) => return Err(e),
+    };
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let Some(list) = json["accounts"].as_array() else { return Ok(None) };
+    let accounts: Vec<Entry> =
+        list.iter().filter_map(|e| serde_json::from_value::<Entry>(e.clone()).ok()).filter(|e| valid_uid(&e.uid)).collect();
     let current = json["current"].as_str().filter(|uid| accounts.iter().any(|e| e.uid == *uid)).map(str::to_string);
-    Store { current, accounts }
+    Ok(Some(Store { current, accounts }))
+}
+
+/// The accounts to show: none while the file can't be used.
+fn load(dir: &Path) -> Store {
+    read(dir).ok().flatten().unwrap_or_default()
+}
+
+/// The accounts to change. An unreadable file stops the change; a damaged one is put aside first.
+fn load_to_change(dir: &Path) -> Result<Store, String> {
+    let path = dir.join("accounts.json");
+    let read = read(dir).map_err(|e| format!("accounts: {} can't be read, so nothing was changed: {e}. Close the program that uses it, then try again.", path.display()))?;
+    if let Some(store) = read {
+        return Ok(store);
+    }
+    let kept = crate::window::aside(&path, "damaged");
+    std::fs::rename(&path, &kept).map_err(|e| format!("accounts: {} is damaged and can't be put aside: {e}", path.display()))?;
+    tracing::warn!("accounts.json is damaged; kept in {}", kept.display());
+    crate::mods::trouble("Your sign-ins could not be read", format!("accounts.json was damaged and was put aside as {}. Sign in again to go on; your settings and sessions are unchanged.", kept.display()));
+    Ok(Store::default())
 }
 
 /// A last check in the future (the clock was wrong) counts as now, so grace runs out 30 days
@@ -306,7 +322,7 @@ fn heal_marker_in(dir: &Path) {
 
 fn switch_in(dir: &Path, uid: &str) -> Result<(), String> {
     locked(|| {
-        let mut store = load(dir);
+        let mut store = load_to_change(dir)?;
         if !store.accounts.iter().any(|e| e.uid == uid) {
             return Err("unknown account".into());
         }
@@ -320,7 +336,7 @@ fn sign_out_in(dir: &Path, uid: &str) -> Result<(), String> {
         return Err("invalid account id".into());
     }
     locked(|| {
-        let mut store = load(dir);
+        let mut store = load_to_change(dir)?;
         let before = store.accounts.len();
         store.accounts.retain(|e| e.uid != uid);
         if store.current.as_deref() == Some(uid) {
@@ -344,8 +360,8 @@ fn remove_in(dir: &Path, uid: &str) -> Result<(), String> {
 /// Keeps a verified session and makes it current.
 fn store_session(dir: &Path, claims: &Claims, refresh_token: &str, now: u64) -> Result<Account, String> {
     locked(|| {
+        let mut store = load_to_change(dir)?;
         crate::secret::put(dir, &secret_name(&claims.uid), refresh_token).map_err(|e| format!("secret: {e}"))?;
-        let mut store = load(dir);
         let entry = Entry {
             uid: claims.uid.clone(),
             provider: claims.provider.clone(),
@@ -540,7 +556,14 @@ fn verify(refresh_token: &str, exchange: Exchange) -> Result<(Claims, String), S
 }
 
 fn refresh_all_in(dir: &Path, exchange: Exchange, now: u64) {
-    let uids: Vec<String> = locked(|| load(dir).accounts.into_iter().map(|e| e.uid).collect());
+    let store = match locked(|| load_to_change(dir)) {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::warn!("accounts not re-checked: {e}");
+            return crate::mods::trouble("Your sign-ins can't be read now", format!("{}. You are shown as signed out until it can be read.", e.trim_start_matches("accounts: ").trim_end_matches('.')));
+        }
+    };
+    let uids: Vec<String> = store.accounts.into_iter().map(|e| e.uid).collect();
     for uid in uids {
         let token = match crate::secret::get(dir, &secret_name(&uid)) {
             Ok(Some(token)) => token,
@@ -568,7 +591,7 @@ fn refresh_all_in(dir: &Path, exchange: Exchange, now: u64) {
                     continue;
                 };
                 locked(|| {
-                    let mut store = load(dir);
+                    let Ok(mut store) = load_to_change(dir) else { return };
                     if let Some(slot) = store.accounts.iter_mut().find(|e| e.uid == uid) {
                         let sealed = crate::secret::put(dir, &secret_name(&uid), &got.refresh_token);
                         if let Err(e) = sealed {

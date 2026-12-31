@@ -710,9 +710,12 @@ impl Setup {
                 }
                 // Remembered: next time HyperOx looks there first.
                 // A damaged settings.json is left as it is: the pick then counts for this run only.
-                if let Ok(mut person) = settings::load_person() {
+                let saved = settings::load_person().and_then(|mut person| {
                     person.core = Some(bin.to_string_lossy().into_owned());
-                    let _ = settings::write_person(&person);
+                    settings::write_person(&person).map_err(|e| e.to_string())
+                });
+                if let Err(e) = saved {
+                    crate::mods::trouble("The h0x-core you chose is not remembered", format!("{}: {e}. It is used until Hyper-0x closes. Correct the file or free some disk space, then choose it again.", settings::path().display()));
                 }
                 crate::core_bin::use_core(bin);
                 this.start(window, cx);

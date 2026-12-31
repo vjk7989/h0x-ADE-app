@@ -481,6 +481,9 @@ export function shared(key: string): unknown;
 /** Sets a shared value; every mod re-renders so it can react. */
 export function setShared(key: string, value: unknown): null;
 
+/** Resolves when every shared value set so far is on the disk; rejects with the reason when it can't be saved. */
+export function sharedSaved(): Promise<null>;
+
 /**
  * Waits for the next key command for this mod ("alt-s": "<mod>:<command>" in keys.json).
  * With "focusable": true in mod.json, pane.go can move onto this copy and send "focus".

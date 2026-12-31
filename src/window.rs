@@ -460,6 +460,12 @@ pub struct AppWindow {
     written_view: String,
     /// settings.json: zoom and sounds.
     person: settings::Person,
+    /// `person` as settings.json last had it: what differs is still to be saved.
+    saved_person: settings::Person,
+    /// What can't be read or saved now, by what it is: title, text, and whether the person was told.
+    problems: BTreeMap<String, (String, String, bool)>,
+    /// The core said that it can't save, and the person was told.
+    core_unsaved: bool,
     /// What the last command made or why it didn't (for callers that wait for it).
     reply: Option<Value>,
     /// The `where` label last written per terminal address.
@@ -604,6 +610,9 @@ impl AppWindow {
             layout_file_ok: true,
             written_view: String::new(),
             person: settings::Person::default(),
+            saved_person: settings::Person::default(),
+            problems: BTreeMap::new(),
+            core_unsaved: false,
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
@@ -960,25 +969,64 @@ impl AppWindow {
         cx.notify();
     }
 
-    fn report(&self, what: &str, message: &str) {
+    fn report(&mut self, what: &str, message: &str) {
         tracing::warn!("{what}.json not applied: {message}");
         let _ = std::fs::write(file(&format!("{what}.error")), format!("{what}.json was not applied: {message}\n"));
+        self.unusable(what, &format!("{what}.json"), message);
+    }
+
+    fn unusable(&mut self, what: &str, name: &str, message: &str) {
+        self.problem(what, format!("{name} can't be used"), format!("{}: {message}. What worked before, or the default, is used until the file is corrected; it is then read again by itself.", file(name).display()));
+    }
+
+    /// Told once, at the next poll if it is still there then.
+    fn problem(&mut self, what: &str, title: String, text: String) {
+        if self.problems.get(what).is_none_or(|(_, t, _)| *t != text) {
+            self.problems.insert(what.to_owned(), (title, text, false));
+        }
+    }
+
+    fn tell_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A scanner may have held the file for a moment.
+        if self.problems.get("settings-save").is_some_and(|(_, _, told)| !told) {
+            self.save_person();
+        }
+        let mut new = mods::take_troubles();
+        for (title, text, told) in self.problems.values_mut().filter(|p| !p.2) {
+            *told = true;
+            new.push((title.clone(), text.clone()));
+        }
+        for (title, text) in new {
+            self.error_toast(&title, &text, window, cx);
+        }
     }
 
     // ---- config files ------------------------------------------------------
 
     /// Changes settings.json from inside the app (the zoom keys). If the file
-    /// is broken mid-edit, the change applies for now without touching it.
+    /// can't be written or is broken mid-edit, the change applies and waits.
     fn write_person(&mut self, change: impl FnOnce(&mut settings::Person), window: &mut Window, cx: &mut Context<Self>) {
-        let broken = settings::load_person().is_err();
         change(&mut self.person);
-        if !broken {
-            if let Err(e) = settings::write_person(&self.person) {
-                tracing::warn!("cannot write settings.json: {e}");
-            }
-            self.watched.settings = mtime(&settings::path());
-        }
+        self.save_person();
         self.apply_look(window, cx);
+    }
+
+    fn save_person(&mut self) {
+        let known = settings::load_person().is_ok_and(|p| p == self.saved_person);
+        match settings::write_changes(&self.saved_person, &self.person) {
+            Ok(()) => {
+                self.saved_person = self.person.clone();
+                self.problems.remove("settings-save");
+                // Otherwise someone else changed the file too: it is read next.
+                if known {
+                    self.watched.settings = mtime(&settings::path());
+                }
+            }
+            Err(e) => {
+                tracing::warn!("cannot write settings.json: {e}");
+                self.problem("settings-save", "Settings not saved".into(), format!("{}: {e}. Your change counts while Hyper-0x is open and is saved as soon as that works. Correct the file or free some disk space.", settings::path().display()));
+            }
+        }
     }
 
     /// Runs with the shown layout's look (its root node) at the person's zoom.
@@ -1013,6 +1061,9 @@ impl AppWindow {
     }
 
     fn reload_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.person != self.saved_person {
+            self.save_person();
+        }
         let s_time = mtime(&settings::path());
         if s_time.is_none() || s_time != self.watched.settings {
             let loaded = settings::load_person();
@@ -1023,13 +1074,16 @@ impl AppWindow {
                     {
                         crate::events::found_via(answer);
                     }
-                    self.person = p;
+                    self.person = settings::with_changes(&p, &self.saved_person, &self.person);
+                    self.saved_person = p;
                     let wrong = settings::wrong_values();
                     if wrong.is_empty() {
+                        self.problems.remove("settings");
                         let _ = std::fs::remove_file(file("settings.error"));
                     } else {
                         let note = format!("settings.json: these values can't be used, so their defaults apply: {}", wrong.join(", "));
                         tracing::warn!("{note}");
+                        self.problem("settings", "Some settings can't be used".into(), format!("{note}. Correct them in {}.", settings::path().display()));
                         let _ = std::fs::write(file("settings.error"), note + "\n");
                     }
                 }
@@ -1044,6 +1098,7 @@ impl AppWindow {
             match crate::keys::load() {
                 Ok(bindings) => {
                     crate::keys::install(bindings, cx);
+                    self.problems.remove("keys");
                     let _ = std::fs::remove_file(file("keys.error"));
                 }
                 Err(e) => {
@@ -1059,6 +1114,7 @@ impl AppWindow {
         if p_time != self.watched.programs {
             match crate::programs::load() {
                 Ok(()) => {
+                    self.problems.remove("programs");
                     let _ = std::fs::remove_file(file("programs.error"));
                 }
                 Err(e) => self.report("programs", &e),
@@ -1082,6 +1138,7 @@ impl AppWindow {
                 Ok(n) => {
                     self.written_layout = text;
                     from_file = true;
+                    self.problems.remove("layout");
                     let _ = std::fs::remove_file(file("layout.error"));
                     n
                 }
@@ -1093,6 +1150,9 @@ impl AppWindow {
             },
             Err(e) => {
                 self.layout_file_ok = e.kind() == std::io::ErrorKind::NotFound;
+                if !self.layout_file_ok {
+                    self.report_layout(&e.to_string());
+                }
                 default_layout(name)
             }
         };
@@ -1118,10 +1178,11 @@ impl AppWindow {
         mods::set_shared("layout".into(), json!(name));
     }
 
-    fn report_layout(&self, message: &str) {
-        let name = &self.layout_name;
-        tracing::warn!("layouts/{name}.json not applied: {message}");
-        let _ = std::fs::write(file("layout.error"), format!("layouts/{name}.json was not applied: {message}\n"));
+    fn report_layout(&mut self, message: &str) {
+        let name = format!("layouts/{}.json", self.layout_name);
+        tracing::warn!("{name} not applied: {message}");
+        let _ = std::fs::write(file("layout.error"), format!("{name} was not applied: {message}\n"));
+        self.unusable("layout", &name, message);
     }
 
     /// Shows the layout `name`, or the next one after the current.
@@ -1192,6 +1253,7 @@ impl AppWindow {
                 self.picked_theme = state.theme.clone();
                 state.apply(&mut self.chrome);
                 self.write_state(&state);
+                self.problems.remove("layout");
                 let _ = std::fs::remove_file(file("layout.error"));
                 self.apply_look(window, cx);
                 self.sync(window, cx);
@@ -2154,9 +2216,12 @@ impl AppWindow {
             let Some(slot) = self.documents.get_mut(&machine) else { continue };
             let first = slot.document.is_none();
             slot.read_attempted = true;
+            let unsaved = format!("layout {machine}");
             let (document, version, replace, conflict) = match result {
                 Outcome::Read(d, v) => {
-                    let replace = !slot.available || slot.version != v || slot.document.is_none();
+                    // The layout this window already had: what changed here since is only not saved yet.
+                    let same = slot.version == v && slot.document.as_ref() == Some(&d);
+                    let replace = !same && (!slot.available || slot.version != v || slot.document.is_none());
                     let projection = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
                     let unsent = slot.document.as_ref().is_some_and(|old| old != &projection);
                     let conflict = replace && unsent && projection != d;
@@ -2164,6 +2229,13 @@ impl AppWindow {
                 }
                 Outcome::Written(d, v) => (d, v, false, false),
                 Outcome::Conflict(d, v) => (d, v, true, true),
+                Outcome::Unsaved(error) => {
+                    if slot.error.as_ref() != Some(&error) { tracing::warn!("layout on {machine:?} not saved: {error}"); }
+                    slot.error = Some(error.clone());
+                    let place = if machine.is_empty() { "this computer" } else { &machine };
+                    self.problem(&unsaved, "Your layout can't be saved".into(), format!("On {place}: {error}. It stays on screen and is saved as soon as that works. Free some disk space there."));
+                    continue;
+                }
                 error @ (Outcome::Unavailable(_) | Outcome::Undecodable(_) | Outcome::Blocked(_)) => {
                     let blocked = !matches!(&error, Outcome::Unavailable(_));
                     let error = match error {
@@ -2186,7 +2258,9 @@ impl AppWindow {
             slot.available = slot.connected;
             slot.blocked = false;
             if slot.connected { slot.error = None; slot.notified_error = None; }
+            let kept = slot.document.as_ref() == Some(&document) && !replace;
             slot.document = Some(document.clone());
+            if !kept { self.problems.remove(&unsaved); }
             if replace {
                 let on = (!machine.is_empty()).then_some(machine.as_str());
                 document.replace(&mut self.model, on);
@@ -2198,6 +2272,14 @@ impl AppWindow {
             }
         }
         if let Some(machines) = machines {
+            let error = machines["save_error"].as_str();
+            if error.is_some() != self.core_unsaved {
+                self.core_unsaved = error.is_some();
+                match error {
+                    Some(error) => self.error_toast("Hyper-0x can't save", &format!("{error} It tries again by itself."), window, cx),
+                    None => self.layout_notice("Saving works again", "", window, cx),
+                }
+            }
             // Temporary machines are agents' short-lived sandboxes: the app leaves them out.
             let kept = || machines["machines"].as_array().into_iter().flatten().filter(|m| m["temporary"] != true);
             let states = kept().filter_map(|m| Some((m["name"].as_str()?, m["state"].as_str()?))).collect::<HashMap<_, _>>();
@@ -4868,6 +4950,7 @@ impl AppWindow {
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_documents(false, window, cx);
+        self.tell_problems(window, cx);
         for notice in crate::update::take_notices() {
             let spec = json!({"kind":"toast", "notification":{"title":"Updates","body":notice.text,"level":notice.level}});
             self.open_overlay(mods::new_overlay_id(), spec, window, cx);

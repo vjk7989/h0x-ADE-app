@@ -238,6 +238,7 @@ pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Call
         shared.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
+    module = module.async_function("sharedSaved", |_| Ok(std::future::ready(Ok(HostValue::Null))));
     for name in ["run", "playSound", "setAgentOrder", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes", "openLink", "copyText", "accountSwitch", "accountSignOut", "accountRemove", "accountCancelSignIn", "accountSignInLink", "installOpenCode", "openFile"] {
         let calls = calls.clone();
         module = module.function(name, move |a| {
@@ -9028,6 +9029,7 @@ pub(super) fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefC
         h.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
+    module = module.async_function("sharedSaved", |_| Ok(std::future::ready(Ok(HostValue::Null))));
     for name in ["run", "openOverlay", "closeOverlay", "notify", "setAgentOrder", "installOpenCode", "openFile"] {
         let h = host.clone();
         module = module.function(name, move |a| {
@@ -11862,6 +11864,7 @@ pub(super) fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<Todo
         h.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
+    module = module.async_function("sharedSaved", |_| Ok(std::future::ready(Ok(HostValue::Null))));
     for name in ["run", "openOverlay", "closeOverlay", "notify", "playSound", "openLink", "copyText", "accountSwitch", "accountSignOut", "accountRemove", "accountCancelSignIn", "accountSignInLink", "installOpenCode", "openFile"] {
         let h = host.clone();
         module = module.function(name, move |a| {

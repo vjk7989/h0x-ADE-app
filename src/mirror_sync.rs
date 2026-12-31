@@ -58,6 +58,8 @@ pub enum Outcome {
     Read(Document, u64),
     Written(Document, u64),
     Conflict(Document, u64),
+    /// The core answers but can't store the layout; the next round writes again.
+    Unsaved(String),
     Undecodable(String),
     Blocked(String),
     Unavailable(String),
@@ -103,6 +105,7 @@ pub fn round_timeout(core: &Core, work: Work, timeout: Duration) -> (String, Out
                 Ok((d, v)) => Outcome::Conflict(d, v),
                 Err(e) => e,
             },
+            Err(e) if core_link::error_kind(&e) == Some("internal") => Outcome::Unsaved(format!("{e:#}")),
             Err(e) => rpc_error(e),
         },
         None => match read(core, &work.machine, timeout) {

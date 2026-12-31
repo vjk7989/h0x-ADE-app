@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, closeOverlay, notify, theme } from "h0x";
+import { props, closeOverlay, notify, theme, sharedSaved } from "h0x";
 import { MAX, read, counts, saveNew, saveOver, remove, restore, importOld } from "./snapshot.js";
 
 // "now", "5m", "3h", "2d", "4mo", "1y".
@@ -40,6 +40,16 @@ export default class Workspaces extends View {
 
   say(title, body = "", level = "info") {
     notify({ title, body, level });
+  }
+
+  // "Saved" is said once it is on the disk.
+  async saySaved(name) {
+    try {
+      await sharedSaved();
+      this.say(`Saved “${name}”`, "", "success");
+    } catch (e) {
+      this.say(`“${name}” is not saved yet`, String(e?.message ?? e), "error");
+    }
   }
 
   // Runs a task that holds the buttons off; `label` shows while it runs. The dialog closes after `close` ones.
@@ -92,7 +102,7 @@ export default class Workspaces extends View {
       const r = await saveOver(id);
       if (r === "empty") this.say("Nothing to save", "No space has a terminal.", "warning");
       else if (r === "missing") this.say("That workspace is gone", "", "warning");
-      else this.say(`Saved “${item.name}”`, "", "success");
+      else await this.saySaved(item.name);
     }, false);
   }
 
@@ -102,7 +112,7 @@ export default class Workspaces extends View {
       const r = await saveNew(name);
       if (r === "full") this.say(`${MAX} workspaces are saved`, "Delete one or save over one.", "warning");
       else if (r === "empty") this.say("Nothing to save", "No space has a terminal.", "warning");
-      else this.say(`Saved “${r.name}”`, "", "success");
+      else await this.saySaved(r.name);
     }, false);
   }
 

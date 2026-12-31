@@ -12,6 +12,13 @@ One window, even after a fast double start.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- A change to your spaces, tabs or splits that can't be saved, on a full disk for example, stays on screen and is saved later. Before, it jumped back.
+- Workspaces says "Saved" only once the workspace is on the disk. A setting that can't be saved stays in use, says so, and is saved as soon as that works.
+- Changing the zoom keeps what you changed in settings.json by hand, and the settings of a newer version.
+- A damaged accounts, activity or shared data file is put aside, and the app says where. A mistake in settings.json, keys.json, programs.json or a layout is shown once.
+- If h0x-core can't save your terminals, the app says why, and again when it works.
+- Tokens and cost are not counted twice when the disk is full.
+- Turning off start at login says so if Windows does not allow it.
 
 ## [0.1.56] - 2026-12-31
 

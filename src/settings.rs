@@ -998,7 +998,7 @@ pub fn color_or_literal(v: &str) -> Hsla {
 /// Reads settings.json (writing the defaults if it's missing), or says why it can't be used.
 pub fn load_person() -> Result<Person, String> {
     let p = path();
-    if !p.exists() {
+    if matches!(p.try_exists(), Ok(false)) {
         let _ = crate::persist::write_atomic(&p, serde_json::to_string_pretty(&Person::default()).unwrap() + "\n");
     }
     parse_person(&std::fs::read_to_string(&p).map_err(|e| e.to_string())?)
@@ -1064,25 +1064,60 @@ fn checked(person: Person) -> Result<Person, String> {
     Ok(person)
 }
 
+/// Makes settings.json say what `person` says, as [`write_changes`] does.
 pub fn write_person(person: &Person) -> std::io::Result<()> {
-    let mut text = serde_json::to_string_pretty(person).unwrap_or_default();
-    // A value in the file that can't be used stays there while its setting is still the default.
-    let old = std::fs::read_to_string(path()).unwrap_or_default();
-    if let Ok(serde_json::Value::Object(mut wrong)) = serde_json::from_str(old.trim_start_matches('\u{feff}')) {
-        wrong.retain(|key, value| !usable(key, value));
-        if !wrong.is_empty() {
-            // Read back from the text, so numbers keep the digits they have above.
-            let mut new: serde_json::Value = serde_json::from_str(&text)?;
-            let default: serde_json::Value = serde_json::from_str(&serde_json::to_string(&Person::default())?)?;
-            for (key, value) in wrong {
-                if new.get(&key) == default.get(&key) {
-                    new[key.as_str()] = value;
-                }
+    let from = std::fs::read_to_string(path()).ok().and_then(|text| parse_person(&text).ok()).unwrap_or_default();
+    write_changes(&from, person)
+}
+
+/// Writes what differs between `from` and `to` into settings.json and leaves the rest of the file: changes made to
+/// it meanwhile, values that can't be used, and keys of a newer version. A file that can't be used is not written over.
+pub fn write_changes(from: &Person, to: &Person) -> std::io::Result<()> {
+    let text = match std::fs::read_to_string(path()) {
+        Ok(text) if text.trim().is_empty() => serde_json::to_string_pretty(to)?,
+        Ok(text) => {
+            parse_person(&text).map_err(|e| std::io::Error::other(format!("settings.json has a mistake: {e}")))?;
+            let mut all = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+            carry(&mut all, &keys_of(from), &keys_of(to));
+            serde_json::to_string_pretty(&all)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::to_string_pretty(to)?,
+        Err(e) => return Err(std::io::Error::new(e.kind(), format!("settings.json can't be read: {e}"))),
+    };
+    crate::persist::write_atomic(&path(), text + "\n")
+}
+
+/// `theirs` with what differs between `from` and `to`.
+pub fn with_changes(theirs: &Person, from: &Person, to: &Person) -> Person {
+    let mut all = keys_of(theirs);
+    carry(&mut all, &keys_of(from), &keys_of(to));
+    serde_json::from_value(all.into()).unwrap_or_else(|_| theirs.clone())
+}
+
+type Keys = serde_json::Map<String, serde_json::Value>;
+
+/// Through the text, so numbers keep the digits they have in the file.
+fn keys_of(person: &Person) -> Keys {
+    serde_json::to_string(person).and_then(|text| serde_json::from_str(&text)).unwrap_or_default()
+}
+
+fn carry(all: &mut Keys, from: &Keys, to: &Keys) {
+    use serde_json::Value::Object;
+    for key in from.keys().chain(to.keys()) {
+        let (old, new) = (from.get(key), to.get(key));
+        if old == new {
+            continue;
+        }
+        match (new, all.get_mut(key), old) {
+            (None, ..) => {
+                all.remove(key);
             }
-            text = serde_json::to_string_pretty(&new)?;
+            (Some(Object(new)), Some(Object(here)), Some(Object(old))) => carry(here, old, new),
+            (Some(new), ..) => {
+                all.insert(key.clone(), new.clone());
+            }
         }
     }
-    crate::persist::write_atomic(&path(), text + "\n")
 }
 
 /// Installs new settings; returns whether anything changed.

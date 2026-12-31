@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -218,7 +218,14 @@ pub fn book_saved(now: Saved) -> Option<Saved> {
 
 fn book_saved_in(dir: &Path, now: Saved) -> Option<Saved> {
     let path = dir.join("saved.json");
-    let last = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok()).unwrap_or_default();
+    let last = match std::fs::read(&path) {
+        Ok(text) => serde_json::from_slice::<Saved>(&text).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        Err(e) => {
+            tracing::warn!("cannot read the tokens-saved base: {e}");
+            return None;
+        }
+    };
     let delta = Saved { tokens: now.tokens.saturating_sub(last.tokens), outputs: now.outputs.saturating_sub(last.outputs) };
     if now != last {
         let stored = std::fs::create_dir_all(dir).and_then(|()| crate::persist::write_atomic(&path, serde_json::to_string(&now).unwrap_or_default()));
@@ -261,29 +268,52 @@ fn add_to(slot: &mut Day, d: &Day) {
 }
 
 fn flush(today: &str) {
+    let dir = crate::mods::app_dir().join("usage");
+    let cursors_saved = crate::events::cursors_saved(&dir);
     let (taken, total) = {
         let mut r = recorder();
         r.last_flush = Some(Instant::now());
-        (std::mem::take(&mut r.pending), r.pending_total.take())
+        let mut taken = std::mem::take(&mut r.pending);
+        if !cursors_saved {
+            r.pending = hold_usage(&mut taken);
+        }
+        (taken, r.pending_total.take())
     };
     if taken.is_empty() && total.is_none() {
         return;
     }
-    let dir = crate::mods::app_dir().join("usage");
-    if let Err(e) = write_merged(&dir, &taken, today, total) {
-        tracing::warn!("cannot save the activity record: {e}");
-        // Kept for the next flush.
-        let mut r = recorder();
-        r.pending_total = r.pending_total.or(total);
-        for (k, d) in &taken {
-            add_to(r.pending.entry(k.clone()).or_default(), d);
+    match write_merged(&dir, &taken, today, total) {
+        Ok(None) => {}
+        Ok(Some(aside)) => crate::mods::trouble("Your activity record was damaged", format!("It was put aside as {}. Hours, tokens and cost in Profile start again from now.", aside.display())),
+        Err(e) => {
+            tracing::warn!("cannot save the activity record: {e}");
+            // Kept for the next flush.
+            let mut r = recorder();
+            r.pending_total = r.pending_total.or(total);
+            for (k, d) in &taken {
+                add_to(r.pending.entry(k.clone()).or_default(), d);
+            }
         }
     }
 }
 
+/// Takes tokens and cost out of `days`. While it is not saved how far the turns were read, the next start
+/// reads them again, so they must not be in the file yet.
+fn hold_usage(days: &mut BTreeMap<String, Day>) -> BTreeMap<String, Day> {
+    let mut held = BTreeMap::new();
+    for (key, day) in days.iter_mut() {
+        let usage = Day { tokens: std::mem::take(&mut day.tokens), cost_usd: std::mem::take(&mut day.cost_usd), by_agent: std::mem::take(&mut day.by_agent), ..Default::default() };
+        if usage != Day::default() {
+            held.insert(key.clone(), usage);
+        }
+    }
+    days.retain(|_, day| *day != Day::default());
+    held
+}
+
 /// Adds `delta` to what the file holds now (another HyperOx may have written meanwhile) and
-/// drops the old days. A damaged file is renamed aside and a fresh one started.
-fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: Option<u64>) -> std::io::Result<()> {
+/// drops the old days. A damaged file is renamed aside and a fresh one started; returns where it went.
+fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: Option<u64>) -> std::io::Result<Option<PathBuf>> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("activity.json");
     // Only a missing file is empty; bytes that are not text are damage; any other error (permissions,
@@ -296,7 +326,7 @@ fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: O
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(None),
         Err(e) => return Err(e),
     };
-    let mut kept_total = None;
+    let (mut kept_total, mut aside) = (None, None);
     let mut days = match read {
         None => BTreeMap::new(),
         Some(Some(file)) => {
@@ -308,14 +338,17 @@ fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: O
             static ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let n = ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            std::fs::rename(&path, dir.join(format!("activity.damaged-{nanos}-{n}.json")))?;
+            let kept = dir.join(format!("activity.damaged-{nanos}-{n}.json"));
+            std::fs::rename(&path, &kept)?;
+            aside = Some(kept);
             BTreeMap::new()
         }
     };
     merge(&mut days, delta);
     prune(&mut days, today);
     let body = serde_json::to_string_pretty(&File { version: 1, days, saved_total_at: total.or(kept_total) }).map_err(std::io::Error::other)?;
-    crate::persist::write_atomic(&path, body)
+    crate::persist::write_atomic(&path, body)?;
+    Ok(aside)
 }
 
 fn merge(days: &mut BTreeMap<String, Day>, delta: &BTreeMap<String, Day>) {

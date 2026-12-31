@@ -623,9 +623,22 @@ impl Ctx<'_> {
 }
 
 fn read_with(ctx: &Ctx, job: &Job, finish: bool, read: impl FnOnce(&mut TurnCursor) -> Vec<Turn>) -> usize {
-    let mut store = Cursors::load(ctx.dir);
-    let mut cursor = store.runs.remove(&job.address).map(|r| r.cursor).unwrap_or_default();
-    let turns = read(&mut cursor);
+    // Without the place where the last read stopped, the same turns would be booked again: they wait.
+    let mut store = match Cursors::read(ctx.dir) {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::warn!("turns not read, cursors.json can't be read: {e}");
+            return 0;
+        }
+    };
+    let saved = store.runs.remove(&job.address);
+    // Its place was in a damaged file: what it used until now may be booked already.
+    let unknown = saved.is_none() && store.lost_ms.is_some_and(|at| unix_ms(job.started) < at);
+    let mut cursor = saved.map(|r| r.cursor).unwrap_or_default();
+    let mut turns = read(&mut cursor);
+    if unknown {
+        turns.clear();
+    }
     let mut sent = 0;
     for t in &turns {
         (ctx.usage)(job.kind, t.input.saturating_add(t.output), t.cost_usd.unwrap_or(0.0));
@@ -719,12 +732,27 @@ fn unix_secs() -> u64 {
 /// Where each running agent's reads stopped (`usage/cursors.json`, keyed by the core's terminal id,
 /// which outlives an app restart), so a quit and restart, or the next read, never sends a turn
 /// twice and the run keeps its trace id.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Cursors {
     runs: HashMap<String, RunCursor>,
+    /// When a damaged file was found (unix ms): runs begun before it have no place to go on from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lost_ms: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Cursors that could not be written, by folder. Reads go on from these instead of the older file.
+static UNSAVED: Mutex<BTreeMap<PathBuf, Cursors>> = Mutex::new(BTreeMap::new());
+
+/// Writes what an earlier save could not; whether nothing is left to write.
+pub fn cursors_saved(dir: &Path) -> bool {
+    let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    if unsaved.get(dir).is_some_and(|c| c.write(dir).is_ok()) {
+        unsaved.remove(dir);
+    }
+    !unsaved.contains_key(dir)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct RunCursor {
     /// Unix seconds of the last read; old entries of runs that never ended are dropped.
     at: u64,
@@ -767,29 +795,48 @@ impl RunCursor {
 }
 
 impl Cursors {
-    /// The stored runs. An unreadable file is empty; one entry of the wrong shape is dropped alone.
+    /// The stored runs, none while the file can't be read.
     fn load(dir: &Path) -> Self {
-        let value: Value = std::fs::read_to_string(dir.join("cursors.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let runs = value
-            .get("runs")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, v)| Some((k.clone(), serde_json::from_value(v.clone()).ok()?)))
-            .collect();
-        Self { runs }
+        Self::read(dir).unwrap_or_default()
+    }
+
+    /// The stored runs. A damaged file is empty; one entry of the wrong shape is dropped alone.
+    fn read(dir: &Path) -> std::io::Result<Self> {
+        if let Some(unsaved) = UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
+            return Ok(unsaved.clone());
+        }
+        let text = match std::fs::read(dir.join("cursors.json")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let value: Value = serde_json::from_slice(&text).unwrap_or_default();
+        let stored = value["runs"].as_object();
+        let runs: HashMap<String, RunCursor> =
+            stored.into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), serde_json::from_value(v.clone()).ok()?))).collect();
+        let lost = stored.is_none_or(|s| s.len() != runs.len());
+        let lost_ms = if lost { Some(unix_ms(SystemTime::now())) } else { value["lost_ms"].as_u64() };
+        Ok(Self { runs, lost_ms })
     }
 
     fn save(&mut self, dir: &Path) {
         let keep = unix_secs().saturating_sub(7 * 24 * 3600);
         self.runs.retain(|_, r| r.at >= keep);
-        let (file, tmp) = (dir.join("cursors.json"), dir.join("cursors.json.tmp"));
-        let _ = std::fs::create_dir_all(dir);
-        if let Ok(text) = serde_json::to_string(self)
-            && std::fs::write(&tmp, text).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &file);
+        let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+        match self.write(dir) {
+            Ok(()) => drop(unsaved.remove(dir)),
+            Err(e) => {
+                tracing::warn!("cannot save cursors.json: {e}");
+                unsaved.insert(dir.to_owned(), self.clone());
+            }
         }
+    }
+
+    fn write(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("cursors.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(self)?)?;
+        std::fs::rename(&tmp, dir.join("cursors.json"))
     }
 }
 
