@@ -829,7 +829,8 @@ export default class Probe extends View {
             let fails = p["terminal"] == "t5" && tries.fetch_add(1, Ordering::SeqCst) == 0;
             Some(if fails { Err(json!({ "message": r"C:\gone is no folder" })) } else { Ok(Value::Null) })
         });
-        let (view, cx) = open(cx, core, &[("sp1", &[1]), ("sp1", &[2]), ("sp1", &[3]), ("sp1", &[4]), ("sp1", &[5]), ("sp1", &[6])]);
+        // A tab added behind goes right after the shown one: this makes tb1 to tb6 in order.
+        let (view, cx) = open(cx, core, &[("sp1", &[1]), ("sp1", &[6]), ("sp1", &[5]), ("sp1", &[4]), ("sp1", &[3]), ("sp1", &[2])]);
         let six: Vec<Value> = (1..=6).map(|n| sleeping(&format!("t{n}"))).collect();
         list(&view, &six, cx);
         assert_eq!(wakes(&calls), ["t1", "t2", "t3"]);

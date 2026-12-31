@@ -7115,7 +7115,7 @@ mod tests {
         };
         away(cx);
         // The first listing is what was there before HyperOx started: no news.
-        tend(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(true, window, cx)));
         assert!(notices(cx).is_empty());
         // One block: one notice for t1 naming the agent.
         label(cx, "t1", "1");
@@ -7198,7 +7198,7 @@ mod tests {
         let tend = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(false, window, cx)));
         let notices = |cx: &mut gpui::VisualTestContext| cx.shown_system_notifications().into_iter().filter(|n| n.title.to_string() == "Safe agents blocked a call").count();
         let toasts = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast).count());
-        tend(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.tend_terminals(true, window, cx)));
         let shown = toasts(cx);
         // The notice and the toast both come.
         label(cx, "1");
