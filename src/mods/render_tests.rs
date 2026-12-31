@@ -4416,11 +4416,15 @@ fn machines_page_offers_pair_phone_and_no_android_download_when_machines_fail_or
 }
 
 pub(super) const FOUND_VIA_QUESTION: &str = "How did you find Hyper-0x?";
-pub(super) const FOUND_VIA: [(&str, &str, &str); 6] = [
-    ("w-found-friend", "Friend", "friend"),
+pub(super) const FOUND_VIA: [(&str, &str, &str); 10] = [
     ("w-found-x", "X / Twitter", "x"),
+    ("w-found-linkedin", "LinkedIn", "linkedin"),
+    ("w-found-youtube", "YouTube", "youtube"),
+    ("w-found-substack", "Substack", "substack"),
+    ("w-found-medium", "Medium", "medium"),
     ("w-found-github", "GitHub", "github"),
     ("w-found-search", "Search", "search"),
+    ("w-found-friend", "Friend", "friend"),
     ("w-found-other", "Other", "other"),
     ("w-found-skip", "Skip", "skip"),
 ];

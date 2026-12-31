@@ -59,6 +59,10 @@ One window, even after a fast double start. Closing can free your memory, and op
 - Files and Changes keep refreshing after a slow load was cut off, after a change of folder, and after many folders.
 - The tab bar no longer shows an error when there are many tabs.
 
+### Changed
+
+- "How did you find Hyper-0x?" also offers LinkedIn, YouTube, Substack and Medium, each answer has a small icon, and they can be picked with the keyboard.
+
 ## [0.1.56] - 2026-12-31
 
 Clearer messages, small windows, and no question about the core after an install. Bundles h0x-core 0.1.34.

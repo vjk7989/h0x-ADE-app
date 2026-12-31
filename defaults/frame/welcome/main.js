@@ -25,6 +25,20 @@ const PANELS = [
   { id: "todo", icon: "list-checks", title: "To-do", about: "Your to-do lists, kept as Markdown files. Tick tasks off with Space." },
 ];
 
+// "How did you find Hyper-0x?": the kept answer, its label, its icon.
+const FOUND = [
+  ["x", "X / Twitter", I("found-x")],
+  ["linkedin", "LinkedIn", I("found-linkedin")],
+  ["youtube", "YouTube", I("found-youtube")],
+  ["substack", "Substack", I("found-substack")],
+  ["medium", "Medium", I("found-medium")],
+  ["github", "GitHub", "icons/gh.svg"],
+  ["search", "Search", "mods/workspace-chrome/search.svg"],
+  ["friend", "Friend", I("found-friend")],
+  ["other", "Other", I("found-other")],
+  ["skip", "Skip", null],
+];
+
 // The welcome's violet: by the lightness of the window it is drawn on.
 function violet(t) {
   const n = parseInt(t.popover.slice(1, 7), 16);
@@ -600,7 +614,15 @@ export default class Welcome extends View {
 
   pageFour(t) {
     const pal = bound("app.palette");
-    const found = (id, label, value) => this.button(t, id, label, false, (_e, cx) => this.setFoundVia(value, cx));
+    const found = ([value, label, icon]) => {
+      const content = icon ? h_flex().gap(6).items_center().child(svg(icon).size(14).flex_none()).child(label) : label;
+      // The answered button goes away: the welcome takes the keyboard back.
+      return this.button(t, `w-found-${value}`, content, false, (_e, cx) => { this.handle.focus(); this.setFoundVia(value, cx); })
+        .tab_index(0)
+        .focus((s) => s.bg(t.hover).text_color(t.foreground))
+        // Enter answers; it must not also reach the welcome, which would finish.
+        .on_key_down((e, cx) => { if (e.key === "enter") cx.stop_propagation(); });
+    };
     return v_flex()
       .gap(16)
       // Asked once, first on this page: answer or skip, then it is gone for good.
@@ -616,12 +638,7 @@ export default class Welcome extends View {
               h_flex()
                 .gap(4)
                 .flex_wrap()
-                .child(found("w-found-friend", "Friend", "friend"))
-                .child(found("w-found-x", "X / Twitter", "x"))
-                .child(found("w-found-github", "GitHub", "github"))
-                .child(found("w-found-search", "Search", "search"))
-                .child(found("w-found-other", "Other", "other"))
-                .child(found("w-found-skip", "Skip", "skip")),
+                .children(FOUND.map(found)),
             ),
         ),
       )
