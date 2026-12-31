@@ -14,6 +14,10 @@ One window, even after a fast double start.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
 - On Windows the app starts on a computer without Microsoft's Visual C++ package. Before, it did not open there.
 - The Windows setup file also installs the tool for worktrees. Before, worktrees said that `h0x-wt` is not installed.
+- With no space open, a new terminal or agent from the + menu, the command palette or a key starts a space. Before, it failed with "no space yet".
+- `h0x-ade do` run inside a terminal, without a target, acts on that terminal's own pane, tab or space. Before, `pane.close` could close the pane you were looking at.
+- Ctrl/Cmd+W in What's new, Feedback or another of the app's windows closes that window, not the terminal behind it.
+- `h0x-ade do` keeps text such as `--name 1234` or `--name true` as text.
 
 ## [0.1.56] - 2026-12-31
 

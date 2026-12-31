@@ -490,6 +490,8 @@ pub struct AppWindow {
     folders_checked: HashMap<String, FolderCheck>,
     /// When HyperOx started each terminal: a listing already in flight can't know them yet.
     born: RefCell<HashMap<String, Instant>>,
+    /// The terminal the `h0x-ade do` being run came from.
+    caller: Option<String>,
     /// Connection epoch: ignore replies from an old connection.
     core_generation: u64,
     checking_closed: bool,
@@ -624,6 +626,7 @@ impl AppWindow {
             cwds: HashMap::new(),
             folders_checked: HashMap::new(),
             born: RefCell::new(HashMap::new()),
+            caller: None,
             core_generation: 0,
             checking_closed: false,
             documents_watching: false,
@@ -3321,7 +3324,7 @@ impl AppWindow {
 
     /// Gives a running terminal without a pane (a sub-agent, say) one in the
     /// shown space and focuses it; already in a pane: focuses that.
-    fn keep_terminal(&mut self, addr: &str, place: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
+    fn keep_terminal(&mut self, addr: &str, place: &str, at: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
         self.auto_panes.remove(addr);
         if let Some(p) = self.model.pane_of(addr) {
             self.model.focus_pane(&p);
@@ -3329,13 +3332,14 @@ impl AppWindow {
         }
         if !self.live.contains_key(addr) { return Err(format!("no running terminal {addr:?}")); }
         if self.changing_terminals.contains(addr) { return Err("This terminal already has a pane change in progress.".into()); }
-        let space = self.model.active_space().map(|p| p.id.clone()).ok_or("no space to keep it in")?;
+        let space = at.as_deref().and_then(|n| self.model.space(n).or_else(|| self.model.space_of(n)))
+            .or_else(|| self.model.active_space()).map(|p| p.id.clone()).ok_or("no space to keep it in")?;
         let machine = self.machine_of(&space);
         if addr.split_once('/').map(|(m, _)| m) != machine.as_deref() {
             return Err("A terminal's pane must stay on its own machine.".into());
         }
         self.require_document(machine.as_deref())?;
-        let target = matches!(place, "right" | "down").then(|| self.model.focused_pane()).flatten();
+        let target = matches!(place, "right" | "down").then(|| at.or_else(|| self.model.focused_pane())).flatten();
         let ctx = target.as_deref().and_then(|p| self.model.tab_of(p)).map(|t| t.id.clone())
             .unwrap_or_else(|| self.model.fresh_id_on("tb", machine.as_deref()));
         let pane = self.model.fresh_id_on("p", machine.as_deref());
@@ -3549,9 +3553,11 @@ impl AppWindow {
             "pane.close" => Self::arg(&args, "pane").is_none(),
             _ => false,
         };
-        if implicit_close && self.overlays.iter().any(|o| o.kind.modal_keys())
-        {
-            self.run("overlay.close", json!({}), window, cx);
+        let top = self.overlays.iter().rev().find(|o| o.kind.modal_keys())
+            .or_else(|| self.overlays.iter().rev().find(|o| o.frame && o.focus.contains_focused(window, cx)))
+            .map(|o| o.id.clone());
+        if implicit_close && let Some(id) = top {
+            self.run("overlay.close", json!({ "id": id }), window, cx);
         } else {
             self.run(name, args, window, cx);
         }
@@ -3635,6 +3641,11 @@ impl AppWindow {
             return json!({ "error": format!("unknown command {name:?}: see `h0x-ade commands`; a mod's are <mod>.<command> and need the mod loaded") });
         };
         if let Err(error) = crate::commands::validate_args(command, &args) {
+            return json!({ "error": error });
+        }
+        if let Some(caller) = self.caller.take()
+            && let Err(error) = crate::control::aim_at_caller(&self.model, name, &mut args, &caller)
+        {
             return json!({ "error": error });
         }
         // pane.go from a mod block starts at the block, not at the terminal block focused before it.
@@ -3783,7 +3794,7 @@ impl AppWindow {
                 let r = match Self::owned(a, "mod") {
                     Some(m) => self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null)),
                     // A person's new tab with no space open starts one, as space.new does.
-                    None if person && a.get("space").is_none() && self.model.active_space().is_none() => {
+                    None if person && Self::arg(a, "space").is_none_or(str::is_empty) && self.model.active_space().is_none() => {
                         self.new_space("", Self::owned(a, "folder"), Some(name), Self::argv(a), Self::arg(a, "task"), None, window)
                     }
                     None => self.new_tab(Self::owned(a, "space"), name, Self::owned(a, "folder"), Self::argv(a), Self::arg(a, "task"), window),
@@ -3936,19 +3947,24 @@ impl AppWindow {
             "terminal.open" => {
                 let argv = Self::argv(a);
                 let r = match Self::arg(a, "place").unwrap_or("tab") {
-                    "right" => self.split(None, Axis::Row, argv, Self::owned(a, "folder"), window),
-                    "down" => self.split(None, Axis::Column, argv, Self::owned(a, "folder"), window),
+                    "right" => self.split(Self::owned(a, "pane"), Axis::Row, argv, Self::owned(a, "folder"), window),
+                    "down" => self.split(Self::owned(a, "pane"), Axis::Column, argv, Self::owned(a, "folder"), window),
                     _ => {
                         let name = Self::owned(a, "name")
                             .or_else(|| argv.as_ref().and_then(|v| v.first()).map(|p| p.rsplit('/').next().unwrap_or(p).to_owned()))
                             .unwrap_or_else(|| "shell".into());
-                        self.new_tab(None, &name, Self::owned(a, "folder"), argv, None, window)
+                        if person && self.model.active_space().is_none() {
+                            self.new_space("", Self::owned(a, "folder"), Some(&name), argv, None, None, window)
+                        } else {
+                            self.new_tab(Self::owned(a, "space"), &name, Self::owned(a, "folder"), argv, None, window)
+                        }
                     }
                 };
                 self.answer(r);
             }
             "terminal.keep" => {
-                let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), window, cx);
+                let at = Self::owned(a, "pane").or_else(|| Self::owned(a, "space"));
+                let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), at, window, cx);
                 self.answer(r);
             }
             "terminal.park" => {
@@ -4077,8 +4093,16 @@ impl AppWindow {
                 return;
             }
             "terminal.copy" | "terminal.copy_screen" | "terminal.paste" | "terminal.paste_image" => {
-                if let Some(t) = self.focused_terminal(window, cx) {
-                    t.view.update(cx, |v, cx| match name {
+                // Only a command from a terminal names one here: its paste goes to itself.
+                let view = match Self::arg(a, "terminal") {
+                    Some(t) => match self.shown_terminal_view(t, window, cx) {
+                        Ok(view) => Some(view),
+                        Err(_) => return self.fail(format!("terminal {t:?} is not shown in this window")),
+                    },
+                    None => self.focused_terminal(window, cx).map(|t| t.view.clone()),
+                };
+                if let Some(view) = view {
+                    view.update(cx, |v, cx| match name {
                         "terminal.paste" => v.paste(cx),
                         "terminal.paste_image" => v.paste_image(cx),
                         "terminal.copy_screen" => { let _ = v.copy_screen(cx); }
@@ -4109,10 +4133,13 @@ impl AppWindow {
                 let Some(agent) = crate::programs::slots().into_iter().nth(slot - 1) else {
                     return self.fail(format!("no agent in slot {slot}"));
                 };
-                let Some(space) = self.model.active_space().map(|s| (s.id.clone(), s.machine.clone())) else {
-                    return self.fail("no space yet: make one first (space.new)");
+                let chosen = Self::arg(a, "space").and_then(|id| self.model.space(id)).or_else(|| self.model.active_space());
+                // With no space open, a person's agent starts one (tab.new does it).
+                let (space, on) = match chosen {
+                    Some(s) => (Some(s.id.clone()), s.machine.clone()),
+                    None if person => (None, None),
+                    None => return self.fail("no space yet: make one first (space.new)"),
                 };
-                let (space, on) = space;
                 let list = crate::programs::startable();
                 let key = agent["key"].as_str().unwrap_or_default().to_owned();
                 let name = agent["name"].as_str().unwrap_or_default().to_owned();
@@ -4809,7 +4836,10 @@ impl AppWindow {
     fn control(&mut self, cmd: Value, window: &mut Window, cx: &mut Context<Self>) -> Value {
         if let Some(name) = cmd.get("do").and_then(Value::as_str) {
             let args = cmd.get("args").cloned().unwrap_or(Value::Null);
-            return self.run_as(name, args, false, window, cx);
+            self.caller = AppWindow::owned(&cmd, "caller");
+            let reply = self.run_as(name, args, false, window, cx);
+            self.caller = None;
+            return reply;
         }
         if cmd.get("commands").is_some() {
             return crate::commands::listing();
@@ -6103,7 +6133,7 @@ fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
-        "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
+        "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")) && AppWindow::arg(args, "pane").is_none(),
         _ => false,
     }
 }

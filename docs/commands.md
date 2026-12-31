@@ -13,7 +13,7 @@ h0x-ade do pane.split '{"direction":"right"}'
 ```
 
 Arguments can be named flags or one JSON object. Required arguments are marked below.
-Actions use the current selection unless you give an explicit target.
+Actions use the current selection unless you give an explicit target; run inside a terminal, `h0x-ade do` takes that terminal's own pane, tab or space instead.
 Some actions close terminals; read their descriptions before running them.
 Mods can add their own actions, which are not listed here.
 

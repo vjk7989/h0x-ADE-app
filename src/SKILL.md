@@ -5,6 +5,8 @@ and keeps them alive when the window closes. Use `h0x-ade` only to change
 what the person sees. For starting, reading, messaging, waiting on or cleaning
 up agents and programs, read `h0x-core --skill` and use h0x-core.
 Your terminal address is `$H0X_TERMINAL_ID`; it is not a pane ID.
+A command without a target (`pane`, `id`, `space`) acts on your own pane, tab or
+space; `ls` shows the IDs of the others.
 
 ## Inspect before acting
 
