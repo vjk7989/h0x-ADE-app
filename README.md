@@ -261,7 +261,7 @@ Hindsight is the memory engine under Pavii Memory. Each download comes under its
 
 - It works with Claude Code tabs that Hyper-0x starts on this computer: not with `claude` typed into a shell, other agents or other machines.
 - Sessions that an agent opens itself with `h0x-core` get no memory, and neither does Claude started with your own `--settings`.
-- While the engine runs, any program on this computer can read, add, change and delete the notes, and so make the engine call your model: it listens on `127.0.0.1:9177` without a login. It keeps running when you close the app and stops after an hour without Claude activity.
+- While the engine runs, any program on this computer can read, add, change and delete the notes, and so make the engine call your model: it listens on `127.0.0.1:9177` without a login. Closing all terminals stops it; if you keep them running when you close the app, it keeps running too, and stops after an hour without Claude activity.
 - Switching it off drops the turns that are not saved yet.
 - Use either this or separately installed Pavii Memory hooks, not both.
 

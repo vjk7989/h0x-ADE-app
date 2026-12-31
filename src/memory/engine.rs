@@ -95,7 +95,7 @@ struct Record {
 /// What operations keep between calls; holding its lock also keeps them one at a time.
 #[derive(Default)]
 struct Work {
-    /// Set by `off`: a late `refresh` must not resume.
+    /// Set by `off` and `stop_for_close`: a late `refresh` must not resume or start.
     off: bool,
     node_found: bool,
     model: Option<(String, String)>,
@@ -198,6 +198,18 @@ impl Engine {
             return Err("The memory engine could not be stopped, so setup did not start".into());
         }
         Ok(())
+    }
+
+    /// All terminals are closing: `stop` without `pause`, whose later `resume` would drop unsaved turns.
+    pub fn stop_for_close(&self) -> Result<(), String> {
+        let mut work = self.lock();
+        work.off = true;
+        // Without it, whatever answers on the port is not ours.
+        if !root(&self.app_dir).join("data").join("server.pid").exists() {
+            return Ok(());
+        }
+        let stopped = self.command(&["stop"]);
+        if stopped && !self.engine_left() { Ok(()) } else { Err("The memory engine could not be stopped".into()) }
     }
 
     /// Saves the model and, while memory is on, restarts the engine with it; an engine that cannot be stopped is an
@@ -699,6 +711,21 @@ pub(in crate::memory) mod tests {
             }
             true
         }
+
+        /// `stop_for_close` with server.pid there, which goes while `stop` runs, as the real one does it.
+        fn closes(&self) -> Result<(), String> {
+            let pid = self.root().join("data").join("server.pid");
+            std::fs::write(&pid, "1").unwrap();
+            let hang = self.flag("stop.hang");
+            std::thread::scope(|scope| {
+                let close = scope.spawn(|| self.engine.stop_for_close());
+                let began = self.waits_for("stop");
+                std::fs::remove_file(&pid).unwrap();
+                std::fs::remove_file(&hang).unwrap();
+                assert!(began);
+                close.join().unwrap()
+            })
+        }
     }
 
     impl Drop for Fake {
@@ -1167,6 +1194,72 @@ pub(in crate::memory) mod tests {
         let refused = "The memory engine could not be stopped, so setup did not start";
         assert_eq!(fake.engine.stop_for_setup(), Err(refused.into()));
         assert_eq!(fake.calls(), ["stop"]);
+    }
+
+    #[test]
+    fn closing_stops_only_our_engine_until_the_next_run_and_loses_nothing() {
+        let mut fake = Fake::new("close Jos\u{e9} \u{65e5}\u{672c}");
+        let data = fake.root().join("data");
+        fake.engine.set_model("ollama", "llama", "").unwrap();
+        fake.calls();
+
+        let never = fake.dir.join("never set up");
+        let bare = Engine { node: fake.engine.node.clone(), port: fake.engine.port, ..Engine::new(never.clone()) };
+        assert_eq!(bare.stop_for_close(), Ok(()));
+        assert!(!never.exists());
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let free = std::mem::replace(&mut fake.engine.port, other.local_addr().unwrap().port());
+        assert_eq!(fake.engine.stop_for_close(), Ok(()));
+        assert!(fake.calls().is_empty(), "no server.pid, so not ours");
+        assert!(other.accept().is_err(), "nor is it asked");
+        fake.engine.port = free;
+
+        std::fs::write(data.join("unsaved"), "a turn").unwrap();
+        std::fs::write(data.join("activity"), "").unwrap();
+        assert_eq!(fake.closes(), Ok(()));
+        assert_eq!(fake.calls(), ["stop"], "never a pause");
+        assert_eq!(std::fs::read_to_string(data.join("unsaved")).unwrap(), "a turn");
+        assert!(!data.join("disabled").exists());
+
+        fake.engine.agent_launched();
+        fake.engine.refresh();
+        fake.engine.start();
+        assert_eq!(fake.engine.stop_for_close(), Ok(()), "closed again");
+        assert!(fake.calls().is_empty(), "nothing starts it in this run");
+
+        let next = Engine { node: fake.engine.node.clone(), port: free, ..Engine::new(fake.engine.app_dir.clone()) };
+        assert_eq!(next.refresh().state, State::Starting);
+        assert_eq!(fake.calls(), ["status --json", "start"], "no resume, which would drop unsaved turns");
+    }
+
+    #[test]
+    fn closing_says_plainly_that_the_engine_was_not_stopped() {
+        let mut fake = Fake::new("close failed");
+        let refused: Result<(), String> = Err("The memory engine could not be stopped".into());
+        let pid = fake.root().join("data").join("server.pid");
+        // `stop` exits 0 also when it leaves the engine and this file alone.
+        for text in ["1", "", "{\"pid\": \u{0}"] {
+            std::fs::write(&pid, text).unwrap();
+            assert_eq!(fake.engine.stop_for_close(), refused, "{text:?}");
+            assert_eq!(fake.calls(), ["stop"], "{text:?}");
+            assert_eq!(std::fs::read_to_string(&pid).unwrap(), text);
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = std::mem::replace(&mut fake.engine.port, listener.local_addr().unwrap().port());
+        assert_eq!(fake.closes(), refused, "the port still answers");
+        assert_eq!(fake.calls(), ["stop"]);
+        fake.engine.port = free;
+
+        // As Node ends when cli.mjs is missing. For `off` that means nothing is installed; here an engine runs.
+        std::fs::remove_dir_all(fake.root().join("app")).unwrap();
+        fake.flag("stop.fail");
+        assert_eq!(fake.closes(), refused);
+        fake.calls();
+        fake.engine.agent_launched();
+        fake.engine.refresh();
+        assert!(fake.calls().is_empty(), "nothing starts after a failed stop either");
     }
 
     #[test]

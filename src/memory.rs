@@ -60,6 +60,15 @@ pub fn agents_working(working: bool) {
     shared().working.store(working, Ordering::Relaxed);
 }
 
+/// Stops the engine as all terminals close; waits at most 15 s. Blocks: not on the window thread.
+pub fn stop_for_close() -> Result<(), String> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(shared().engine.stop_for_close());
+    });
+    receive.recv_timeout(Duration::from_secs(15)).unwrap_or_else(|_| Err("The memory engine did not stop in time".into()))
+}
+
 /// How an action ended.
 pub type Done = Result<(), String>;
 
@@ -446,7 +455,7 @@ pub fn terminal_env(app_dir: &Path) -> Option<[(&'static str, String); 4]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::engine::tests::Fake;
     use super::*;
     use gpui::TestAppContext;
@@ -454,7 +463,7 @@ mod tests {
     const MODEL_KEY: &str = "sk-marker-77d2";
 
     /// A `Memory` whose engine runs the stand-in `node` of the engine's tests, and that engine's folder.
-    struct Stand {
+    pub(crate) struct Stand {
         fake: Fake,
         /// The stand-in's script, answers and flags.
         bin: PathBuf,
@@ -839,8 +848,25 @@ mod tests {
     }
 
     impl Stand {
+        /// Makes a stand-in the one `Memory` of this process, with an engine running.
+        pub(crate) fn of_this_process(tag: &str) -> Self {
+            let stand = Stand::new(tag, false);
+            assert!(MEMORY.set(stand.memory.clone()).is_ok(), "nothing asked for it before");
+            std::fs::write(stand.server_pid(), "1").unwrap();
+            stand
+        }
+
+        pub(crate) fn server_pid(&self) -> PathBuf {
+            root(&self.home).join("data").join("server.pid")
+        }
+
+        /// The commands since the last look.
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.fake.calls()
+        }
+
         /// Creates `name` (`<command>.fail` or `<command>.hang`) next to the stand-in's script.
-        fn flag(&self, name: &str) -> PathBuf {
+        pub(crate) fn flag(&self, name: &str) -> PathBuf {
             let flag = self.bin.join(name);
             std::fs::write(&flag, "").unwrap();
             flag
