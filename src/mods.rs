@@ -1793,7 +1793,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .async_function("watchFolder", |a| {
             let path = a.string(0)?.to_owned();
             crate::mod_files::check(Path::new(&path), &crate::mod_files::allowed_roots()).map_err(HostError::new)?;
-            Ok(async move { crate::files::next_change(path).await.map(|v| to_host(&json!(v))).map_err(HostError::new) })
+            let holder = a.string(1).ok().map(str::to_owned);
+            Ok(async move { crate::files::next_change(path, holder).await.map(|v| to_host(&json!(v))).map_err(HostError::new) })
         })
         .async_function("nextCommand", move |_| {
             let rx = commands.clone();

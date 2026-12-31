@@ -23,6 +23,8 @@ function location() {
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
 }
 const key = () => JSON.stringify(location());
+// A load cut off at the runtime's time limit never clears its mark; after this long it is loaded over.
+const STUCK_MS = 120000;
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
 
@@ -85,16 +87,19 @@ export default class Changes extends View {
   watch(root, cx) {
     if (this.on || this.watched === root) return;
     this.watched = root;
+    this.holder ??= `changes:${Math.random()}`;
+    // The wait this panel leaves ends with an error, which is not this one's.
+    const loop = this.loop = {};
     cx.spawn(async (cx) => {
       try {
         while (this.watched === root) {
-          await watchFolder(root);
+          await watchFolder(root, this.holder);
           if (this.watched !== root) return;
           // Changed while a list is being read: that one may miss it.
           if (this.loading) this.again = true;
           else this.refresh(cx);
         }
-      } catch { this.watched = null; }
+      } catch { if (this.loop === loop) this.watched = null; }
     });
   }
 
@@ -111,13 +116,14 @@ export default class Changes extends View {
       this.loading = false;
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
-    if (!cwd || this.loading || this.busy) return;
-    const context = this.context;
-    this.loading = true;
+    if (!cwd || this.busy || (this.loading && Date.now() - this.loading.at < STUCK_MS)) return;
+    const context = this.context, mark = this.loading = { at: Date.now() };
+    // False once another folder or a later load took over.
+    const latest = () => this.current(context) && this.loading === mark;
     cx.spawn(async (cx) => {
       try {
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, readOnly: true });
-        if (!this.current(context)) return;
+        if (!latest()) return;
         if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = "Not a git repository"; return; }
         // readOnly also writes nothing under .git: the folder watch would see it, and every refresh would start the next one.
         const root = top.stdout.trim(), git = (args) => exec("git", args, { cwd: root, on, readOnly: true });
@@ -144,7 +150,7 @@ export default class Changes extends View {
           const stat = stats[path] ?? { add: 0, del: 0 };
           files.push({ path, status: s, fresh, ...stat });
         }
-        if (!this.current(context)) return;
+        if (!latest()) return;
         this.root = root; this.on = on; this.hasHead = head.code === 0; this.files = files; this.limited = entries.length > 1000; this.error = null;
         this.watch(root, cx);
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
@@ -154,9 +160,9 @@ export default class Changes extends View {
           try { await this.load(this.open, context); }
           catch { if (this.current(context)) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
         }
-      } catch (e) { if (this.current(context)) this.error = String(e); }
+      } catch (e) { if (latest()) this.error = String(e); }
       finally {
-        if (this.context === context) {
+        if (this.loading === mark) {
           this.loading = false;
           if (this.again) { this.again = false; this.refresh(cx); }
         }
@@ -232,7 +238,8 @@ export default class Changes extends View {
   }
 
   render(cx) {
-    if (key() !== this.context?.key) this.refresh(cx);
+    // The reset sets the message field, which drawing may not.
+    if (key() !== this.context?.key) cx.timer.after(0, (cx) => { this.refresh(cx); cx.notify(); });
     const t = theme(), size = settings().font_size, add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     return v_flex().id("changes").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)

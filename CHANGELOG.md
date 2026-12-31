@@ -53,6 +53,11 @@ One window, even after a fast double start. Closing can free your memory, and op
 - Downloads that stop moving end with a message; slow ones have an hour instead of ten minutes.
 - A shell profile or a git hook that leaves a program running no longer holds up the start or a commit.
 - When h0x-core stops answering, the app says so and can restart it. Your programs keep running.
+- A mod that starts a task while it draws no longer ends the app.
+- Very deeply nested Markdown or HTML, and a text the reader fails on, are shown as plain text instead of ending the app.
+- A panel no longer waits for ever for an answer that cannot be read.
+- Files and Changes keep refreshing after a slow load was cut off, after a change of folder, and after many folders.
+- The tab bar no longer shows an error when there are many tabs.
 
 ## [0.1.56] - 2026-12-31
 

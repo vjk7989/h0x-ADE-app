@@ -509,5 +509,7 @@ export function nextCommand(): Promise<string>;
  * Shared by every mod. Files also refreshes on its 10-second timer.
  *   cx.spawn(async (cx) => { for (;;) { await watchFolder(dir); this.reload(); cx.notify(); } });
  * Watch what you show, not a whole home folder (node_modules is a lot of events).
+ * A view that shows one folder at a time passes its own `holder` name: waiting on
+ * another folder under that name rejects its earlier wait and lets that folder go.
  */
-export function watchFolder(path: string): Promise<string[]>;
+export function watchFolder(path: string, holder?: string): Promise<string[]>;

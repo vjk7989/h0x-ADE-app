@@ -67,6 +67,9 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
         .from_utf8()
         .read_from(&mut cursor)
         .map_err(|e| SharedString::from(format!("{:?}", e)))?;
+    if too_deep(&dom.document) {
+        return Ok(super::plain(source, cx));
+    }
 
     let mut paragraph = Paragraph::default();
     // NOTE: The outer paragraph is not used.
@@ -78,6 +81,19 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
         source: source.to_string().into(),
         blocks: Arc::new(vec![node]),
     })
+}
+
+/// HyperOx: walked without recursion, before anything that recurses sees the tree.
+pub(super) fn too_deep(root: &Rc<Node>) -> bool {
+    let mut nodes = vec![(root.clone(), 0)];
+    while let Some((node, depth)) = nodes.pop() {
+        if depth > super::MAX_DEPTH {
+            return true;
+        }
+        let children = node.children.borrow();
+        nodes.extend(children.iter().map(|child| (child.clone(), depth + 1)));
+    }
+    false
 }
 
 fn cleanup_html(source: &str) -> Vec<u8> {

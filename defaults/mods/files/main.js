@@ -111,6 +111,9 @@ function badName(name, siblings) {
   return null;
 }
 
+// A load cut off at the runtime's time limit never clears its mark; after this long it is loaded over.
+const STUCK_MS = 120000;
+
 export default class Files extends View {
   init(_props, cx) {
     this.saved = new Map(); this.drafts = new Map(); this.edits = new Map();
@@ -152,9 +155,10 @@ export default class Files extends View {
   watch(root, cx) {
     if (this.on || this.watched === root) return;
     this.watched = root;
+    this.holder ??= `files:${Math.random()}`;
     const context = this.context;
     cx.spawn(async cx => {
-      try { while (this.context === context) { await watchFolder(root); if (this.current(context)) this.refresh(cx); } }
+      try { while (this.context === context) { await watchFolder(root, this.holder); if (this.current(context)) this.refresh(cx); } }
       catch { if (this.context === context) this.watched = null; }
     });
   }
@@ -163,10 +167,10 @@ export default class Files extends View {
     return this.context === context && key() === context.key;
   }
 
-  async loadFolder(path, context) {
+  async loadFolder(path, context, mark) {
     const { on, cwd: root } = context;
     const entries = await directory(path ? `${root}/${path}` : root, on);
-    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    if (!this.current(context) || (mark && this.loading !== mark) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
@@ -192,15 +196,16 @@ export default class Files extends View {
     }
     this.check(cx);
     this.flush(cx);
-    if (!cwd || this.loading) return;
-    const context = this.context;
-    this.loading = true;
+    if (!cwd || (this.loading && Date.now() - this.loading.at < STUCK_MS)) return;
+    const context = this.context, mark = this.loading = { at: Date.now() };
+    // False once another folder or a later load took over.
+    const latest = () => this.current(context) && this.loading === mark;
     this.limited = false;
     cx.spawn(async cx => {
       try {
         for (const path of ["", ...this.folders]) {
-          if (!this.current(context)) return;
-          await this.loadFolder(path, context);
+          if (!latest()) return;
+          await this.loadFolder(path, context, mark);
         }
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, readOnly: true }).catch(() => null);
         const marks = {};
@@ -212,10 +217,10 @@ export default class Files extends View {
             marks[`${top.stdout.trim()}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
         }
-        if (!this.current(context)) return;
+        if (!latest()) return;
         this.marks = marks; this.error = null; this.watch(cwd, cx);
-      } catch (e) { if (this.current(context)) this.error = String(e); }
-      finally { if (this.context === context) this.loading = false; cx.notify(); }
+      } catch (e) { if (latest()) this.error = String(e); }
+      finally { if (this.loading === mark) this.loading = false; cx.notify(); }
     });
   }
 
