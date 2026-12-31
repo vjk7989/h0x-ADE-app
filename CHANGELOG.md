@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-## [0.1.61] - 2026-12-31
+## [0.1.61] - 2027-01-01
 
-One window, even after a fast double start. Closing can free your memory, and opening brings your terminals back.
+One window, even after a fast double start. Closing can free your memory, and opening brings your terminals back. Bundles h0x-core 0.1.36.
 
 ### Added
 
