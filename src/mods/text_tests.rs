@@ -55,6 +55,13 @@ fn nested(kind: &str, n: usize) -> String {
 
 #[gpui::test]
 fn text_nested_a_hundred_levels_is_formatted_and_one_more_level_is_plain(cx: &mut TestAppContext) {
+    if std::env::var(CHILD).is_err() {
+        // Half the stack of the window's thread (8 MB), where a text is drawn; a test's own has 2 MB.
+        let out = crate::spawn::output_within(alone("text_nested_a_hundred_levels_is_formatted_and_one_more_level_is_plain", "all").env("RUST_MIN_STACK", "4194304"), Duration::from_secs(60), 1 << 16).unwrap();
+        let out = out.expect("still busy");
+        assert!(out.status.success(), "{} {} {}", out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        return;
+    }
     cx.update(gpui_base::init);
     // The text in it is a level, and so is its paragraph; a list has two for each of its own, and HTML has its page and body.
     for (kind, html, most) in [("quote", false, 98), ("list", false, 49), ("b", false, 98), ("div", true, 97)] {
