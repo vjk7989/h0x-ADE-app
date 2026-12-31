@@ -9411,6 +9411,106 @@ export default class Files extends View {
     include!("window/voice_talk_tests.rs");
     include!("window/team_tests.rs");
 
+    #[test]
+    fn pane_split_opens_in_the_given_folder_beside_the_named_pane() {
+        in_own_process("pane_split_folder");
+    }
+
+    #[gpui::test]
+    fn pane_split_folder(cx: &mut gpui::TestAppContext) {
+        use serde_json::{Value, json};
+        if !running_alone("pane_split_folder") { return; }
+        let (view, cx, team) = open_team(cx, 1800.0, 900.0);
+        let far = |view: &TeamView, cx: &mut gpui::VisualTestContext| {
+            team_open_machine(view, "box", cx);
+            view.update(cx, |this, _| {
+                this.model.add_space("sp2", "", "/far", super::Tab::new("tb9", "", "p9", "box/t9"));
+                this.model.spaces[1].machine = Some("box".into());
+            });
+        };
+        // The folder of t1, `folder` as given, the folder asked of the core (null: its own default).
+        let cases = [
+            (Some("/live"), None, json!("/live")),
+            (None, None, json!("/tmp")),
+            (Some("/live"), Some(Value::Null), json!("/live")),
+            (Some("/live"), Some(json!("/srv/my app")), json!("/srv/my app")),
+            (Some("/live"), Some(json!(r"C:\Users\me\my project")), json!(r"C:\Users\me\my project")),
+            (Some("/live"), Some(json!("")), Value::Null),
+        ];
+        for (live, folder, want) in cases {
+            team_reset(&view, &team, cx);
+            // Another computer's pane has the focus.
+            far(&view, cx);
+            view.update(cx, |this, _| {
+                this.cwds.clear();
+                this.cwds.extend(live.map(|f| ("t1".to_owned(), f.to_owned())));
+                assert_eq!(this.model.focused_pane().as_deref(), Some("p9"));
+            });
+            let mut args = json!({"direction": "right", "pane": "p1", "argv": ["htop"]});
+            if let Some(folder) = &folder { args["folder"] = folder.clone(); }
+            let reply = team_run(&view, "pane.split", args, cx);
+            assert_eq!(reply["terminal"], "t2", "{folder:?}: {reply}");
+            let run = team.lock().unwrap().runs.clone();
+            assert_eq!(run.len(), 1, "{folder:?}");
+            assert_eq!((&run[0]["cwd"], &run[0]["on"], &run[0]["argv"]), (&want, &Value::Null, &json!(["htop"])), "{live:?} {folder:?}");
+            assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | t2)", "sp2: box/t9"], "{folder:?}");
+        }
+        // The other way round: this computer is shown, the named pane is on the other one.
+        team_reset(&view, &team, cx);
+        far(&view, cx);
+        view.update(cx, |this, _| assert!(this.model.focus_pane("p1")));
+        let reply = team_run(&view, "pane.split", json!({"direction": "down", "pane": "p9", "folder": "/far/my app"}), cx);
+        assert_eq!(reply["terminal"], "box/t2", "{reply}");
+        let run = team.lock().unwrap().runs.clone();
+        assert_eq!((run.len(), &run[0]["cwd"], &run[0]["on"]), (1, &json!("/far/my app"), &json!("box")));
+        assert_eq!(team_tabs(&view, cx), ["sp1: t1", "sp2: (box/t9 / box/t2)"]);
+
+        // The order a restore asks in: the row first, then the splits inside its second pane.
+        team_reset(&view, &team, cx);
+        let mut panes = vec!["p1".to_owned()];
+        for (beside, direction) in [(0, "right"), (1, "right"), (2, "right"), (1, "down"), (4, "down"), (5, "right")] {
+            let reply = team_run(&view, "pane.split", json!({"direction": direction, "pane": panes[beside], "folder": "/srv"}), cx);
+            panes.push(reply["pane"].as_str().unwrap_or_else(|| panic!("{reply}")).to_owned());
+        }
+        assert_eq!(team_tabs(&view, cx), ["sp1: (t1 | (t2 / t5 / (t6 | t7)) | t3 | t4)"]);
+    }
+
+    #[test]
+    fn pane_split_of_a_pane_that_is_not_there_starts_nothing_and_a_mod_starts_no_terminal() {
+        in_own_process("pane_split_target");
+    }
+
+    #[gpui::test]
+    fn pane_split_target(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("pane_split_target") { return; }
+        let view_js = "import { View, div } from \"gpui-kit\";\nexport default class Side extends View { render() { return div(); } }\n";
+        let layout = json!({"id": "context", "type": "block", "content": {"tab": "active"}});
+        let (view, cx, team) = open_team_mod(cx, "side", view_js, layout, 1800.0, 900.0);
+        let screen = team_screen(&view, &["tb1"], cx);
+        for gone in ["gone", "", "t1"] {
+            for more in [json!({"folder": "/srv/app"}), json!({}), json!({"mod": "side"})] {
+                let mut args = json!({"direction": "right", "pane": gone});
+                args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                let reply = team_run(&view, "pane.split", args.clone(), cx);
+                assert_eq!(reply["error"], format!("no pane {gone:?}"), "{args}");
+            }
+        }
+        assert!(team.lock().unwrap().runs.is_empty());
+        assert_eq!(team_tabs(&view, cx), ["sp1: t1"]);
+        assert_eq!(team_screen(&view, &["tb1"], cx), screen, "the focused pane is as it was");
+
+        let reply = team_run(&view, "pane.split", json!({"direction": "down", "pane": "p1", "mod": "side", "props": {"path": "a b.txt"}}), cx);
+        let pane = reply["pane"].as_str().unwrap_or_else(|| panic!("{reply}")).to_owned();
+        view.update(cx, |this, _| {
+            let tab = this.model.tab("tb1").unwrap();
+            let crate::layout::Content::Mod { name, props } = tab.root.find(&pane).and_then(|n| n.content()).unwrap() else { panic!("not a mod pane") };
+            assert_eq!((name.as_str(), props), ("side", &json!({"path": "a b.txt"})));
+        });
+        assert_eq!(team_tabs(&view, cx), ["sp1: (t1 / ?)"]);
+        assert!(team.lock().unwrap().runs.is_empty(), "a mod is no terminal");
+    }
+
     /// The whole path, in a real window: a layout names the toast mod, a
     /// notification opens it with its props, and it can close itself (as one
     /// that hands notifications to the system does). Unknown: the shipped toast.

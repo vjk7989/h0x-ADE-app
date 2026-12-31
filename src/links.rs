@@ -747,6 +747,37 @@ mod tests {
     }
 
     #[test]
+    fn a_name_and_line_in_a_network_folder_is_answered_without_the_files_there() {
+        // Every shape of a share, by its text alone; no path is opened.
+        for share in [r"\\h0x.invalid\share", "//h0x.invalid/share", r"\\?\UNC\h0x.invalid\share", r"\\h0x.invalid\share\a b\src"] {
+            assert!(network(Path::new(share)), "{share}");
+        }
+        // The same kind of path to a folder of this disk, so nothing here can reach a network.
+        let dir = std::env::temp_dir().join(format!("h0x-links-netdir-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for (file, text) in [(".git", "gitdir: x\n"), ("Makefile", "x\n"), ("a.rs", "x\n"), ("a b.md", "x\n"), ("sub/Dockerfile", "x\n")] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let net = if cfg!(windows) { dir.canonicalize().unwrap() } else { PathBuf::from(format!("/{}", dir.display())) }.join("sub");
+        assert!(network(&net) && net.join("Dockerfile").is_file(), "{net:?}");
+        // The folder's own file, one at the git root and one that is nowhere: all alike.
+        for link in ["Dockerfile:12", "Makefile:12:5", "Nowhere:12", "localhost:8080"] {
+            assert_eq!(resolve_with_line(link, Some(&net)), Some((Target::Url(link.into()), None)), "{link}");
+        }
+        for link in ["Dockerfile", "a.rs:12:5", "./a.rs", "$PWD/Dockerfile"] {
+            assert_eq!(resolve_with_line(link, Some(&net)), None, "{link}");
+        }
+        assert_eq!(bare_file_line("Dockerfile:12", 2, Some(&net)), None);
+        assert_eq!(quoted_file("\"a b.md\"", 2, Some(&net)), None);
+        // An ordinary folder still finds both.
+        let line = |link: &str, cwd: &Path| resolve_with_line(link, Some(cwd));
+        assert_eq!(line("Dockerfile:12", &dir.join("sub")), Some((Target::File(dir.join("sub").join("Dockerfile")), Some(12))));
+        assert_eq!(line("Makefile:12:5", &dir.join("sub")), Some((Target::File(dir.join("Makefile")), Some(12))));
+        assert_eq!(resolve_with_line("Makefile:12", None), Some((Target::Url("Makefile:12".into()), None)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn git_root_takes_the_nearest_repo_and_a_file_as_the_folder_never_a_share() {
         let dir = std::env::temp_dir().join(format!("h0x-links-roots-{}", std::process::id()));
         let inner = dir.join("vendor").join("lib");
