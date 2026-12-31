@@ -3582,6 +3582,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn attaching_a_sleeping_terminal_shows_no_end_and_waking_attaches_again(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let core = crate::core_link::offline();
+        let view = cx.new(|cx| super::TerminalView::attach(core.clone(), "t1".into(), (40, 5), cx));
+        let ends = cx.new(|cx| {
+            cx.subscribe(&view, |count: &mut usize, _, event: &super::TerminalEvent, _| {
+                *count += matches!(event, super::TerminalEvent::Ended) as usize;
+            }).detach();
+            0usize
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let error = crate::core_link::RpcError(json!({ "message": "t1 is asleep", "data": { "kind": "asleep" } }));
+            view.attached(Err(error.into()), (40, 5), cx);
+            assert!(view.ended.is_none(), "{:?}", view.ended);
+            // Its stream closed with a reason of its own.
+            view.ended = Some("asleep".into());
+            let card = super::Asleep { name: "docs".into(), folder: "/src".into(), comes_back: String::new(), error: None, waking: false };
+            view.set_asleep(Some(card), core.clone(), cx);
+            assert!(view.ended.is_none() && view.asleep.is_some());
+            view.lost = true;
+            view.set_asleep(None, core, cx);
+            assert!(view.asleep.is_none() && !view.lost, "attached anew");
+        });
+        cx.run_until_parked();
+        assert_eq!(ends.read_with(cx, |count, _| *count), 0);
+    }
+
+    #[gpui::test]
     fn terminal_attaches_only_after_its_first_fit(cx: &mut gpui::TestAppContext) {
         use gpui::*;
 

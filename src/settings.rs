@@ -1291,6 +1291,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_or_damaged_closing_choice_means_ask_and_harms_no_other_setting() {
+        use super::*;
+        for (saved, want) in [
+            (r#""close""#, OnClose::Close), (r#""keep""#, OnClose::Keep), (r#""ask""#, OnClose::Ask),
+            (r#""Close""#, OnClose::Ask), (r#""""#, OnClose::Ask), (r#""sometimes""#, OnClose::Ask),
+            ("null", OnClose::Ask), ("true", OnClose::Ask), ("7", OnClose::Ask), (r#"["close"]"#, OnClose::Ask), (r#"{"close":true}"#, OnClose::Ask),
+        ] {
+            let person: Person = serde_json::from_str(&format!(r#"{{"zoom":1.5,"on_close":{saved},"start_at_login":true}}"#)).unwrap_or_else(|e| panic!("{saved}: {e}"));
+            assert_eq!(person.on_close, want, "{saved}");
+            assert!(person.start_at_login && person.zoom == 1.5, "{saved}");
+            // Asking is the default and is not written.
+            let written = serde_json::to_value(&person).unwrap();
+            assert_eq!(written.get("on_close").and_then(|v| v.as_str()), match want { OnClose::Ask => None, OnClose::Close => Some("close"), OnClose::Keep => Some("keep") }, "{saved}");
+        }
+        assert_eq!(serde_json::from_str::<Person>("{}").unwrap().on_close, OnClose::Ask);
+    }
+
+    #[test]
     fn odd_notifications_values_load_or_fail_exactly_like_the_sounds_setting() {
         use super::*;
         // The same odd value under `notifications` (flag `desktop`) and under `sounds` (flag `enabled`).
