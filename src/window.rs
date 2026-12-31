@@ -3249,10 +3249,11 @@ impl AppWindow {
         self.require_document(on)?;
         let labels = spawn_labels(space, ctx, on, program);
         let token_saver = Some(token_saver_flag());
-        let (addr, cwd) = run_following_folder(cwd, follow, on, |cwd| match self.core.run(argv.clone(), cwd.clone(), labels.clone(), on, size, crate::terminal::initial_display(window), token_saver) {
+        let claude = crate::programs::starts_claude(program);
+        let (addr, cwd) = run_following_folder(cwd, follow, on, |cwd| match self.core.run(argv.clone(), cwd.clone(), labels.clone(), on, size, crate::terminal::initial_display(window), token_saver, claude) {
             // An agent on a machine without `sh` (Windows): in its PowerShell instead.
             Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => {
-                self.core.run(Self::powershell_argv(&argv), cwd, labels.clone(), on, size, crate::terminal::initial_display(window), token_saver)
+                self.core.run(Self::powershell_argv(&argv), cwd, labels.clone(), on, size, crate::terminal::initial_display(window), token_saver, claude)
             }
             r => r,
         })
@@ -3400,9 +3401,10 @@ impl AppWindow {
             more["name"] = name.into();
         }
         let token_saver = Some(token_saver_flag());
+        let claude = crate::programs::starts_claude(&argv);
         let run = Self::agent_argv(Some(argv), task, on, route.as_ref()).ok_or("session.new needs argv")?;
         let cwd = Some(folder).filter(|f| !f.is_empty());
-        let start = |run: Vec<String>| self.core.run_with(more.clone(), run, cwd.clone(), labels.clone(), on, None, crate::terminal::initial_display(window), token_saver);
+        let start = |run: Vec<String>| self.core.run_with(more.clone(), run, cwd.clone(), labels.clone(), on, None, crate::terminal::initial_display(window), token_saver, claude);
         let addr = match start(run.clone()) {
             // An agent on a machine without `sh` (Windows): in its PowerShell instead.
             Err(e) if on.is_some() && run.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => start(Self::powershell_argv(&run)),

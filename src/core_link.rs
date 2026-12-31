@@ -624,7 +624,8 @@ impl Core {
         }
     }
 
-    /// Starts a program in a new core terminal and returns its address (`tN`).
+    /// Starts a program in a new core terminal and returns its address (`tN`). `claude`: the program asked for is
+    /// Claude, which `argv` may hide in a shell.
     /// Starts a terminal, here or on another machine (`on`: its name in `h0x-core machine ls`).
     pub fn run(
         &self,
@@ -635,8 +636,9 @@ impl Core {
         size: Option<(u16, u16)>,
         display: Value,
         token_saver: Option<&str>,
+        claude: bool,
     ) -> Result<String> {
-        self.run_with(json!({}), argv, cwd, labels, on, size, display, token_saver)
+        self.run_with(json!({}), argv, cwd, labels, on, size, display, token_saver, claude)
     }
 
     /// `run` with more `terminal.run` parameters (`parent`, `name`).
@@ -651,16 +653,17 @@ impl Core {
         size: Option<(u16, u16)>,
         display: Value,
         token_saver: Option<&str>,
+        claude: bool,
     ) -> Result<String> {
         let mut env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
         // The core's `claude` shim reads it to choose its HyperOx settings.
         if let Some(v) = token_saver {
             env["H0X_TOKEN_SAVER"] = v.into();
-            // Pavii Memory: this computer only, its files are here.
-            if on.is_none() && crate::settings::get().pavii_memory {
-                for (key, value) in crate::memory::terminal_env(&crate::mods::app_dir()).into_iter().flatten() {
-                    env[key] = value.into();
-                }
+        }
+        // Pavii Memory: this computer only, its files are here.
+        if claude && on.is_none() && crate::settings::get().pavii_memory {
+            for (key, value) in crate::memory::terminal_env(&crate::mods::app_dir()).into_iter().flatten() {
+                env[key] = value.into();
             }
         }
         // No pane for new sessions: the core then tells an agent nothing about them.
@@ -1281,14 +1284,15 @@ mod tests {
             routes.lock().unwrap().replies.remove(&request["id"].as_u64().unwrap()).unwrap()
                 .send(Ok(json!({"address": "t1"}))).unwrap();
         });
-        assert_eq!(core.run(vec![], None, json!({}), None, Some((80, 24)), display, None).unwrap(), "t1");
+        assert_eq!(core.run(vec![], None, json!({}), None, Some((80, 24)), display, None, false).unwrap(), "t1");
         peer.join().unwrap();
     }
 
     /// The `terminal.run` params that `core.run` sends for `argv` on `on` with `token_saver`.
     fn run_params(argv: &[&str], on: Option<&str>, token_saver: Option<&str>) -> Value {
-        let argv = argv.iter().map(|s| s.to_string()).collect();
-        sent_params(|core| core.run(argv, None, json!({}), on, None, json!({}), token_saver))
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let claude = crate::programs::starts_claude(&argv);
+        sent_params(|core| core.run(argv, None, json!({}), on, None, json!({}), token_saver, claude))
     }
 
     /// The `terminal.run` params that `start` sends.
@@ -1391,22 +1395,22 @@ mod tests {
             assert!(out.status.success() && log.contains("1 passed"), "{log}");
             return;
         }
-        // `claude` with Token Saver on and off, on another machine, and a launch that is not Claude's.
-        let cases = [(None, Some("1")), (None, Some("0")), (Some("box"), Some("1")), (None, None)];
+        // With Token Saver on and off, on another machine, and launches that are not Claude's.
+        let cases = [("claude", None, Some("1")), ("claude", None, Some("0")), ("claude", Some("box"), Some("1")), ("codex", None, Some("1")), ("bash", None, None)];
         let launch = |pavii_memory| {
             crate::settings::set(crate::settings::Settings { pavii_memory, ..Default::default() });
-            cases.map(|(on, saver)| run_params(&["claude"], on, saver)["env"].clone())
+            cases.map(|(program, on, saver)| run_params(&[program], on, saver)["env"].clone())
         };
         let (off, on) = (launch(false), launch(true));
         let memory = crate::memory::terminal_env(&crate::mods::app_dir()).unwrap();
-        for ((machine, saver), (off, on)) in cases.into_iter().zip(off.into_iter().zip(on)) {
+        for ((program, machine, saver), (off, on)) in cases.into_iter().zip(off.into_iter().zip(on)) {
             let mut want = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
             if let Some(v) = saver { want["H0X_TOKEN_SAVER"] = v.into(); }
-            assert_eq!(off, want, "{machine:?} {saver:?}");
-            if machine.is_none() && saver.is_some() {
+            assert_eq!(off, want, "{program} {machine:?} {saver:?}");
+            if machine.is_none() && program == "claude" {
                 for (key, value) in &memory { want[*key] = value.as_str().into(); }
             }
-            assert_eq!(on, want, "{machine:?} {saver:?}");
+            assert_eq!(on, want, "{program} {machine:?} {saver:?}");
         }
     }
 
@@ -1487,11 +1491,11 @@ mod tests {
     fn pavii_memory_follows_claude_by_full_path_resumed_and_as_a_session_but_no_other_program() {
         let Some(root) = in_pavii_memory_home("pavii_memory_follows_claude_by_full_path_resumed_and_as_a_session_but_no_other_program", &[]) else { return };
         set_pavii_memory(true);
-        // The flag as the window works it out from the program asked for.
+        // As the window works it out from the program asked for.
         let launch = |argv: &[&str], on: Option<&str>, more: &Value| {
             let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-            let saver = crate::programs::token_saver_env(true, &argv);
-            sent_params(|core| core.run_with(more.clone(), argv, None, json!({}), on, None, json!({}), saver))
+            let claude = crate::programs::starts_claude(&argv);
+            sent_params(|core| core.run_with(more.clone(), argv, None, json!({}), on, None, json!({}), Some("1"), claude))
         };
         let session = json!({"parent": "t7", "name": "Fix Jos\u{e9}'s \"build\""});
         let id = "0b9f0c1e-5a57-4c0e-9d0f-0123456789ab";
@@ -1513,11 +1517,11 @@ mod tests {
                 assert_eq!(there["env"], pavii_memory_env(Some("1"), None), "on another machine: {argv:?} {more}");
             }
         }
-        // `claude.cmd` by its full path is no Claude launch for Token Saver either.
+        // `claude.cmd` by its full path is no Claude launch.
         let others: [&[&str]; 8] = [&[], &[""], &["codex"], &["claude-code"], &["npx", "claude"], &["zsh", "-c", "claude"], &["pwsh.exe", "-c", "claude"], &[r"C:\Users\Jane Doe\AppData\Roaming\npm\claude.cmd"]];
         for argv in others {
             for more in [&json!({}), &session] {
-                assert_eq!(launch(argv, None, more)["env"], pavii_memory_env(None, None), "{argv:?} {more}");
+                assert_eq!(launch(argv, None, more)["env"], pavii_memory_env(Some("1"), None), "{argv:?} {more}");
             }
         }
     }
