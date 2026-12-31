@@ -2770,14 +2770,16 @@ mod tests {
         assert!(view.read_with(cx, |v, _| v.agreed && !super::blocked(v.ask, v.agreed)), "the box unlocks Sign in and Skip");
     }
 
-    /// A PATH that holds only an `open` and `xdg-open` that write the link they get to `<home>/opened`.
+    /// A PATH that holds only an `open`, `xdg-open` and `osascript` that write the link they get to `<home>/opened`.
     #[cfg(unix)]
     fn fake_openers(child: &mut std::process::Command, home: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         let bin = home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for opener in ["open", "xdg-open"] {
-            std::fs::write(bin.join(opener), "#!/bin/sh\necho \"$1\" >> \"$H0X_ADE_HOME/opened\"\n").unwrap();
+        let argument = "#!/bin/sh\necho \"$1\" >> \"$H0X_ADE_HOME/opened\"\n";
+        let input = "#!/bin/sh\nread -r line\nline=${line#'open location \"'}\necho \"${line%?}\" >> \"$H0X_ADE_HOME/opened\"\n";
+        for (opener, script) in [("open", argument), ("xdg-open", argument), ("osascript", input)] {
+            std::fs::write(bin.join(opener), script).unwrap();
             std::fs::set_permissions(bin.join(opener), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         child.env("PATH", bin);
