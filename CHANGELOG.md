@@ -12,6 +12,11 @@ One window, even after a fast double start.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- A mod that starts a task while it draws no longer ends the app.
+- Very deeply nested Markdown or HTML, and a text the reader fails on, are shown as plain text instead of ending the app.
+- A panel no longer waits for ever for an answer that cannot be read.
+- Files and Changes keep refreshing after a slow load was cut off, after a change of folder, and after many folders.
+- The tab bar no longer shows an error when there are many tabs.
 
 ## [0.1.56] - 2026-12-31
 

@@ -19,13 +19,95 @@ use crate::text::{
 /// Parse Markdown into a tree of nodes.
 pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
     let options = cx.markdown_extensions.parse_options();
-    let mut root =
-        markdown::to_mdast(source, &options).map_err(|e| SharedString::from(e.to_string()))?;
+    let Some(mut root) = to_mdast(source, &options)? else {
+        return Ok(super::plain(source, cx));
+    };
     let mut prose = options;
     prose.constructs.math_text = false;
     prose.constructs.math_flow = false;
     flatten_unclaimed_math(&mut root, source, &prose, cx);
     Ok(ast_to_document(source, root, cx))
+}
+
+/// HyperOx: the parser's tree, or `None` when it nests too deeply to be walked.
+fn to_mdast(source: &str, options: &ParseOptions) -> Result<Option<Node>, SharedString> {
+    // `ParseOptions` cannot cross threads (it can hold callbacks, unused here).
+    let constructs = &options.constructs;
+    let tilde = options.gfm_strikethrough_single_tilde;
+    let dollar = options.math_text_single_dollar;
+    let read = move || -> Result<Option<Node>, SharedString> {
+        let options = ParseOptions {
+            constructs: constructs.clone(),
+            gfm_strikethrough_single_tilde: tilde,
+            math_text_single_dollar: dollar,
+            ..ParseOptions::default()
+        };
+        let mut root = markdown::to_mdast(source, &options)
+            .map_err(|e| SharedString::from(e.to_string()))?;
+        if !too_deep(&root) {
+            return Ok(Some(root));
+        }
+        // Dropping a deep tree recurses too, so take it apart level by level.
+        let mut nodes = root.children_mut().map(std::mem::take).unwrap_or_default();
+        while let Some(mut node) = nodes.pop() {
+            if let Some(children) = node.children_mut() {
+                nodes.append(children);
+            }
+        }
+        Ok(None)
+    };
+    // The parser itself recurses over its own tree. Every level takes one of
+    // these bytes, so their count bounds the stack it can need.
+    let marks = source
+        .bytes()
+        .filter(|byte| b"*_~[<>-+.)".contains(byte))
+        .count();
+    if marks <= 500 {
+        return read();
+    }
+    std::thread::scope(|scope| {
+        match std::thread::Builder::new()
+            .stack_size(marks.saturating_mul(1024).saturating_add(1 << 20))
+            .spawn_scoped(scope, read)
+        {
+            Ok(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => Ok(None),
+        }
+    })
+}
+
+fn too_deep(root: &Node) -> bool {
+    let mut nodes = vec![(root, 0)];
+    while let Some((node, depth)) = nodes.pop() {
+        let Some(children) = node.children() else {
+            continue;
+        };
+        // Paired inline tags nest without nesting in the tree.
+        let mut open = std::collections::HashMap::new();
+        let mut tags = 0;
+        for child in children {
+            if let Some((closing, name, attrs)) = inline_html_tag(child)
+                && inline_html_mark(&name, attrs).is_some()
+            {
+                let count = open.entry(name).or_insert(0usize);
+                if !closing {
+                    *count += 1;
+                    tags += 1;
+                } else if *count > 0 {
+                    *count -= 1;
+                    tags -= 1;
+                }
+            }
+            let depth = depth + 1 + tags;
+            if depth > super::MAX_DEPTH {
+                return true;
+            }
+            nodes.push((child, depth));
+        }
+    }
+    false
 }
 
 /// Math parsing is on by default, so prose that merely contains two dollar
@@ -75,7 +157,7 @@ fn reparse_as_prose(node: &Node, source: &str, options: &ParseOptions) -> Option
     if !may_hold_inline_markup(literal) {
         return None;
     }
-    let Ok(Node::Root(mut root)) = markdown::to_mdast(literal, options) else {
+    let Ok(Some(Node::Root(mut root))) = to_mdast(literal, options) else {
         return None;
     };
     let [Node::Paragraph(paragraph)] = root.children.as_mut_slice() else {

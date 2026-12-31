@@ -1117,7 +1117,8 @@ All of it is in `h0x.d.ts`. In short:
   resolves with the folder or null.
 - Files: `readTextFile(path, { on })` (here, or on that machine),
   `writeTextFile(path, text, expected)` (here only), `removeAppFile(path)` (one file inside `appHome()`), and
-  `watchFolder(dir)` (here only; poll a remote space's folder): resolves with the changed paths the next time anything
+  `watchFolder(dir, holder?)` (here only; poll a remote space's folder; a view showing one folder passes its own
+  `holder` name, so its wait on the folder it left ends): resolves with the changed paths the next time anything
   under `dir` changes. On Linux, Git-ignored directories and Git objects are skipped,
   and trees above 4096 non-ignored directories reject the watch; use a timer fallback.
   macOS and Windows watch recursively, including ignored directories.
