@@ -1764,6 +1764,177 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A client that connects and sends nothing.
+    fn silent(port: u16) -> TcpStream {
+        TcpStream::connect(("127.0.0.1", port)).unwrap()
+    }
+
+    /// True if the other side closes `stream` within `wait`.
+    fn closed_within(stream: &mut TcpStream, wait: Duration) -> bool {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        stream.set_read_timeout(Some(wait)).unwrap();
+        !matches!(stream.read(&mut [0; 512]), Err(e) if matches!(e.kind(), WouldBlock | TimedOut))
+    }
+
+    #[test]
+    fn with_every_place_taken_by_silent_clients_only_the_oldest_makes_room_for_the_real_callback() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("full");
+        let (result, _) = run_sign_in(&dir, &exchange_ok("u1"), Duration::from_secs(20), |port, state| {
+            let (soon, short) = (Duration::from_secs(2), Duration::from_millis(150));
+            let start = Instant::now();
+            let mut clients: Vec<TcpStream> = (0..MAX_CONNS).map(|_| silent(port)).collect();
+            assert!(!closed_within(&mut clients[0], short), "{MAX_CONNS} fit");
+            clients.push(silent(port));
+            assert!(closed_within(&mut clients[0], soon), "one more closes the oldest");
+            assert!(!closed_within(&mut clients[1], short), "and only that one");
+            let ok = post(port, "/callback", &format!("state={state}&refresh_token=rt0"));
+            assert!(ok.contains("303") && ok.contains("result=ok"), "{ok}");
+            assert!(closed_within(&mut clients[1], soon), "the callback took the place of the next oldest");
+            assert!(!closed_within(&mut clients[2], short));
+            assert!(start.elapsed() < CONN_DEADLINE, "nobody was let go for being slow");
+        });
+        assert_eq!(result.unwrap().uid, "u1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_and_timeout_work_with_more_silent_clients_than_places() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("full-end");
+        for (want, wait) in [("cancelled", Duration::from_secs(20)), ("timeout", Duration::from_millis(500))] {
+            // The clients stay connected until the sign-in has ended.
+            let (tx, rx) = mpsc::channel();
+            let start = Instant::now();
+            let (result, _) = run_sign_in(&dir, &exchange_ok("u1"), wait, move |port, _| {
+                tx.send((0..MAX_CONNS + 8).map(|_| silent(port)).collect::<Vec<_>>()).unwrap();
+                if want == "cancelled" {
+                    std::thread::sleep(Duration::from_millis(200));
+                    cancel_sign_in();
+                }
+            });
+            assert_eq!(result, Err(want.to_string()));
+            assert!(start.elapsed() < Duration::from_secs(3), "{want}: {:?}", start.elapsed());
+            drop(rx);
+        }
+        assert_eq!(load(&dir), Store::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const ENDED: &str = "This sign-in has ended. Start it again in Hyper-0x ADE.";
+
+    #[test]
+    fn an_ended_sign_in_keeps_its_port_and_tells_a_late_tab_while_a_new_one_works() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("ended");
+        let long = Duration::from_secs(20);
+        let mut old: Vec<(u16, String)> = Vec::new();
+        for (want, wait, body) in [("cancelled", long, "error=cancelled"), ("cancelled", long, ""), ("timeout", Duration::from_millis(200), ""), ("ok", long, "refresh_token=rt")] {
+            let start = Instant::now();
+            let (result, url) = run_sign_in(&dir, &exchange_ok("u1"), wait, move |port, state| {
+                if !body.is_empty() {
+                    post(port, "/callback", &format!("state={state}&{body}"));
+                } else if want == "cancelled" {
+                    cancel_sign_in();
+                }
+            });
+            assert!(start.elapsed() < Duration::from_secs(3), "{want}: {:?}", start.elapsed());
+            assert_eq!(result.map_or_else(|e| e, |_| "ok".into()), want);
+            let (port, state) = (url_part(&url, "port").parse::<u16>().unwrap(), url_part(&url, "state"));
+            assert!(old.iter().all(|(other, _)| *other != port), "a port of its own");
+            old.push((port, state));
+            let before = load(&dir);
+            for (port, state) in &old {
+                assert!(TcpListener::bind(("127.0.0.1", *port)).is_err(), "{want}: the port is still held");
+                let late = post(*port, "/callback", &format!("state={state}&refresh_token=late"));
+                assert!(late.starts_with("HTTP/1.1 410 Gone\r\n") && late.contains(ENDED), "{want}: {late}");
+            }
+            assert_eq!(load(&dir), before, "{want}: a late answer changes nothing");
+            assert_eq!(sign_in_link(), None);
+        }
+        assert_eq!(crate::secret::get(&dir, "account.u1").unwrap().as_deref(), Some("rt-new"));
+        // Silent clients do not keep the message from a late tab either.
+        let _clients: Vec<TcpStream> = (0..MAX_CONNS).map(|_| silent(old[0].0)).collect();
+        let start = Instant::now();
+        assert!(post(old[0].0, "/", "").contains(ENDED));
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_answer_during_the_check_of_the_first_is_told_the_sign_in_has_ended() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("second-answer");
+        let link = std::cell::RefCell::new(String::new());
+        let checked = std::cell::RefCell::new(Vec::new());
+        let answer = |url: &str, token: &str| {
+            let body = format!("state={}&refresh_token={token}", url_part(url, "state"));
+            post(url_part(url, "port").parse().unwrap(), "/callback", &body)
+        };
+        let exchange = |token: &str| {
+            checked.borrow_mut().push(token.to_string());
+            let late = answer(&link.borrow(), "late");
+            assert!(late.starts_with("HTTP/1.1 410 Gone\r\n") && late.contains(ENDED), "{late}");
+            exchange_ok("u1")(token)
+        };
+        let open = |url: &str| {
+            *link.borrow_mut() = url.to_string();
+            let url = url.to_string();
+            std::thread::spawn(move || answer(&url, "first"));
+        };
+        let result = sign_in_in(&dir, open, &exchange, Duration::from_secs(20));
+        assert_eq!(result.unwrap().uid, "u1");
+        assert_eq!(*checked.borrow(), ["first"]);
+        assert_eq!(crate::secret::get(&dir, "account.u1").unwrap().as_deref(), Some("first-new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tab_connected_before_the_time_limit_that_answers_after_it_is_told_the_sign_in_has_ended() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("late-tab");
+        let (tx, rx) = mpsc::channel();
+        let (result, _) = run_sign_in(&dir, &exchange_ok("u1"), Duration::from_millis(300), move |port, state| {
+            let mut tab = silent(port);
+            std::thread::sleep(Duration::from_millis(900));
+            let body = format!("state={state}&refresh_token=late");
+            let _ = write!(tab, "POST /callback HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let mut reply = String::new();
+            let _ = tab.read_to_string(&mut reply);
+            tx.send(reply).unwrap();
+        });
+        assert_eq!(result, Err("timeout".to_string()));
+        assert_eq!(load(&dir), Store::default());
+        let reply = rx.recv().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 410 Gone\r\n") && reply.contains(ENDED), "{reply:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_attempts_in_a_row_each_get_a_port_and_the_last_one_signs_in() {
+        let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("many");
+        let mut ports = std::collections::HashSet::new();
+        for n in 0..60 {
+            let port = std::cell::Cell::new(0u16);
+            let open = |url: &str| {
+                port.set(url_part(url, "port").parse().unwrap());
+                cancel_sign_in();
+            };
+            let result = sign_in_in(&dir, open, &exchange_ok("u1"), Duration::from_secs(20));
+            assert_eq!(result, Err("cancelled".to_string()), "attempt {n}");
+            assert!(ports.insert(port.get()), "attempt {n} has a port of its own");
+        }
+        let (result, _) = run_sign_in(&dir, &exchange_ok("u1"), Duration::from_secs(20), |port, state| {
+            post(port, "/callback", &format!("state={state}&refresh_token=rt"));
+        });
+        assert_eq!(result.unwrap().uid, "u1");
+        for port in ports {
+            assert!(post(port, "/callback", "").contains(ENDED), "{port}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_marker_path_that_is_a_directory_counts_as_done_and_nothing_panics() {
         let dir = scratch("marker-is-dir");

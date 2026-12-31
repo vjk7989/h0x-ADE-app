@@ -2025,4 +2025,161 @@ mod tests {
         assert_eq!(main.matches("\"app_closed\"").count(), 1);
         assert!(main.contains("if analytics::shared_all_session() { analytics::event(\"app_closed\","), "app_closed is guarded");
     }
+
+    #[test]
+    fn a_path_outside_the_home_folder_is_blanked_whatever_surrounds_it() {
+        for path in [
+            "\"/opt/Acme/plan.txt\"",
+            "'/opt/Acme/plan.txt'",
+            "`/opt/Acme/plan.txt`",
+            "(/opt/Acme/plan.txt)",
+            "[/opt/Acme/plan.txt]",
+            "{D:\\Acme\\plan.txt}",
+            "<D:\\Acme\\plan.txt>",
+            "“D:\\Acme\\plan.txt”",
+            "‘D:/Acme/plan.txt’",
+            "@/opt/Acme/plan.txt",
+            "dir:/opt/Acme/plan.txt",
+            "dir=D:\\Acme\\plan.txt",
+            "|D:\\Acme\\plan.txt|",
+            "file:/opt/Acme/plan.txt",
+            "file:///opt/Acme/plan.txt",
+            "FILE://localhost/D:/Acme/plan.txt",
+            "\\\\server\\Acme\\plan.txt",
+            "//server/Acme/plan.txt",
+            "\\\\server/Acme/plan.txt",
+            "\\\\?\\D:\\Acme\\plan.txt",
+            "\\\\?\\UNC\\server\\Acme\\plan.txt",
+            "D:\\Acme/plans\\a.txt",
+            "D:\\My Acme\\New plans\\a b.txt",
+            "\"D:\\acme folder\\new plans\"",
+            "'/opt/acme folder/new plans'",
+            "/opt/書類/秘密 計画.txt",
+            "D:\\Документы\\Анна Б\\План.txt",
+            "/opt/Acme/a:/srv/Acme/b",
+        ] {
+            for home in ["", "/home/me", "C:\\Users\\me"] {
+                assert_eq!(scrub_failure(&format!("cannot read {path} now"), home), "cannot read [path] now", "{path} | {home}");
+                assert_eq!(scrub_failure(path, home), "[path]", "{path} | {home}");
+                assert_eq!(scrub_failure(&format!("{path} is gone"), home), "[path] is gone", "{path} | {home}");
+                assert_eq!(scrub_failure(&format!("it was {path}"), home), "it was [path]", "{path} | {home}");
+            }
+        }
+        assert_eq!(
+            scrub_failure("moved /opt/Acme/a.txt to D:\\Acme b\\c.txt and \"\\\\server\\Acme\\x y\" or C:\\Users\\me\\d.txt", "C:\\Users\\me"),
+            "moved [path] to [path] and [path] or ~\\d.txt"
+        );
+    }
+
+    /// The texts of `cases` that still show a folder named Acme.
+    fn still_shown<'a>(cases: &[&'a str], home: &str) -> Vec<(&'a str, String)> {
+        cases.iter().map(|text| (*text, scrub_failure(text, home))).filter(|(_, out)| out.contains("Acme")).collect()
+    }
+
+    #[test]
+    fn a_path_inside_the_quotes_and_brackets_of_other_languages_is_blanked() {
+        let left = still_shown(&["no „/opt/Acme/a.txt“", "no «/opt/Acme/a.txt»", "no 「/opt/Acme/a.txt」", "no （/opt/Acme/a.txt）", "no 路径：/opt/Acme/a.txt"], "");
+        assert!(left.is_empty(), "{left:#?}");
+    }
+
+    #[test]
+    fn a_path_right_after_an_option_or_a_local_link_scheme_is_blanked() {
+        let left = still_shown(&["cc -L/opt/Acme/lib failed", "connect unix:///opt/Acme/a.sock failed"], "");
+        assert!(left.is_empty(), "{left:#?}");
+    }
+
+    #[test]
+    fn a_rooted_path_with_mixed_separators_is_blanked() {
+        let left = still_shown(&["no \\Acme/plans/a.txt", "no /Acme\\plans\\a.txt"], "");
+        assert!(left.is_empty(), "{left:#?}");
+    }
+
+    #[test]
+    fn a_path_whose_first_folder_has_a_space_is_blanked() {
+        let left = still_shown(&["no /My Acme/plans/a.txt", "no '/My Acme/plans/a.txt'"], "");
+        assert!(left.is_empty(), "{left:#?}");
+    }
+
+    #[test]
+    fn the_home_folder_is_shortened_only_as_a_whole_name() {
+        for home in ["/home/me", "C:\\Users\\me"] {
+            for (rest, want) in [("", "in ~"), (".", "in ~."), (": x", "in ~: x"), (" is gone", "in ~ is gone"), ("/a", "in ~/a"), ("\\a", "in ~\\a"), ("/My Files/b.txt: x", "in ~/My Files/b.txt: x")] {
+                assert_eq!(scrub_failure(&format!("in {home}{rest}"), home), want, "{home}{rest}");
+            }
+            assert_eq!(scrub_failure(&format!("in '{home}' or ({home})"), home), "in '~' or (~)");
+            for rest in ["2/a", "é/a", "日本/a", "_b/a", "-b/a", ".b/a", " B/a", " b/a/c"] {
+                assert_eq!(scrub_failure(&format!("in {home}{rest}"), home), "in [path]", "{home}{rest}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_neighbour_named_like_the_home_folder_with_a_sign_or_an_accent_is_blanked() {
+        // The last one is an accent stored as its own character, as macOS may write it.
+        let texts = ["+old", "~1", "$", "#2", "\u{301}"].map(|rest| format!("in /home/me{rest}/Acme"));
+        let left = still_shown(&texts.each_ref().map(String::as_str), "/home/me");
+        assert!(left.is_empty(), "{left:#?}");
+    }
+
+    #[test]
+    fn a_path_that_climbs_out_of_the_home_folder_is_blanked() {
+        let left = still_shown(&["in /home/me/../Acme/a.txt", "in /home/me/b/../../Acme/a.txt"], "/home/me");
+        assert!(left.is_empty(), "{left:#?}");
+    }
+
+    #[test]
+    fn links_versions_times_codes_and_ordinary_text_stay_readable() {
+        for text in [
+            "get https://h.test/a/b.zip 404",
+            "http://[::1]:80/a/b and wss://h.test/x/y",
+            "v0.1.56 at 12:30:05 on 2026-12-31T10:20:30Z",
+            "and/or 3/4 n/a: 0x80070005 (os error 5)",
+            "h0x_ade::update::swap in src/update.rs:12:5",
+            "error: disk full; try again",
+        ] {
+            for home in ["", "/home/me", "C:\\Users\\me"] {
+                assert_eq!(scrub_failure(text, home), text);
+            }
+        }
+        assert_eq!(scrub_failure("no /opt/a/b (os error 5)", ""), "no [path] (os error 5)");
+        assert_eq!(scrub_failure("no D:\\a\\b: code 5", ""), "no [path] code 5");
+    }
+
+    #[test]
+    fn the_reason_after_a_quoted_path_stays_readable() {
+        for (text, want) in [
+            ("no '/opt/a/b' because access is denied: code 5", "because access is denied: code 5"),
+            ("no \"D:\\a b\\c\" after a timeout: code 5", "after a timeout: code 5"),
+            ("no '/opt/a/b' 404", "404"),
+        ] {
+            let out = scrub_failure(text, "");
+            assert!(out.ends_with(want), "{text} -> {out}");
+        }
+    }
+
+    #[test]
+    fn a_blank_text_is_empty_and_a_cut_never_splits_a_character() {
+        for blank in ["", " ", " \t\r\n ", "\u{a0}\u{3000}"] {
+            assert_eq!(scrub_failure(blank, "/home/me"), "");
+        }
+        let text = "é /home/me/日本 😀 “/opt/é/ü” ~é";
+        let whole = scrub_text_max(text, "/home/me", usize::MAX);
+        assert_eq!(whole, "é ~/日本 😀 [path] ~é");
+        for max in 0..=whole.chars().count() + 1 {
+            assert_eq!(scrub_text_max(text, "/home/me", max), whole.chars().take(max).collect::<String>(), "{max}");
+        }
+    }
+
+    #[test]
+    fn a_very_long_text_is_shortened_in_linear_time() {
+        // Not optimised, the same work takes longer; work that grows with the square would take minutes.
+        let limit = Duration::from_secs(if cfg!(debug_assertions) { 3 } else { 1 });
+        for piece in ["(/opt/a/b ", "/home/alice/a ", "@a:", "word "] {
+            let text = piece.repeat(300_000 / piece.len());
+            let start = Instant::now();
+            let out = scrub_failure(&text, "/home/alice");
+            assert!(start.elapsed() < limit, "{piece:?} took {:?}", start.elapsed());
+            assert!(out.chars().count() <= STRING_MAX && !out.contains("alice") && !out.contains("/a/b"), "{out}");
+        }
+    }
 }

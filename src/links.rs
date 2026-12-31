@@ -1836,4 +1836,62 @@ mod tests {
         assert_eq!(bare_file(&elsewhere, at, Some(&sub)), None, "{elsewhere}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Runs itself again in child processes whose PATH holds only stand-ins, or nothing, so no browser opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_link_reaches_the_opener_whole_and_on_macos_never_as_an_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        const NAME: &str = "a_private_link_reaches_the_opener_whole_and_on_macos_never_as_an_argument";
+        const CHILD: &str = "H0X_TEST_LINKS_PRIVATE";
+        let url = "https://a.test/login/?client=x&port=51000&state=aZ0-_'$(id)%22#é";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            for refused in ["", "https://a.test/\"b", "https://a.test/\\b", "https://a.test/\nb", "https://a.test/\rb", "file:///a/b", "javascript:1", "a-b:c"] {
+                open_private(refused);
+            }
+            open_private(url);
+            // The stand-ins run on their own: wait for the valid link, then a little for any other.
+            let dir = PathBuf::from(dir);
+            for _ in 0..500 {
+                if !dir.join("bin/open").exists() || std::fs::read_to_string(dir.join("seen")).is_ok_and(|s| s.ends_with('\n')) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            return;
+        }
+        for present in [true, false] {
+            let dir = std::env::temp_dir().join(format!("h0x-links-private-{present}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            if present {
+                let first_argument = "printf '%s\\n' \"${0##*/} $# $1\" >> \"$H0X_TEST_LINKS_PRIVATE/seen\"";
+                let input = "IFS= read -r line; printf '%s\\n' \"${0##*/} $# $line\" >> \"$H0X_TEST_LINKS_PRIVATE/seen\"";
+                for (name, text) in [("open", first_argument), ("xdg-open", first_argument), ("osascript", input)] {
+                    let path = dir.join("bin").join(name);
+                    std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("links::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+                .env(CHILD, &dir)
+                .env("H0X_ADE_HOME", &dir)
+                .env("PATH", dir.join("bin"))
+                .output()
+                .unwrap();
+            let seen = std::fs::read_to_string(dir.join("seen")).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&dir);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            let want = match (present, cfg!(target_os = "macos")) {
+                (false, _) => String::new(),
+                (true, true) => format!("osascript 0 open location \"{url}\"\n"),
+                (true, false) => format!("xdg-open 1 {url}\n"),
+            };
+            assert_eq!(seen, want);
+        }
+    }
 }
