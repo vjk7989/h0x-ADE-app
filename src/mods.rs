@@ -31,6 +31,8 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod conversation_tests;
 #[cfg(test)]
+mod inbox_tests;
+#[cfg(test)]
 mod text_tests;
 
 /// The frame's own mods (welcome, ...): the app's, not the person's. Written

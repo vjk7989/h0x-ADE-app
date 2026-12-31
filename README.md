@@ -62,7 +62,7 @@ Each agent runs in a normal terminal, so anything you can start from a shell wor
 | Themes and layouts | Themes such as darkmatter, Sodium, Voltage and Phosphor, plus switchable layouts you can clone and change. |
 | Mods | Small JavaScript programs that add panels, overlays and windows. Scriptable UI. |
 | Signed releases and in-app updates | Every file is signed and checked before it installs. A bad update rolls back by itself. |
-| Workspaces (0.1.34, coming with the next release) | Save the space you are in (tabs, panes, folders and running agents) and bring it back later. Up to 5 saved. |
+| Workspaces (0.1.34, coming with the next release) | Save the whole window (spaces, tabs, panes, folders and running agents), or just the shown tab, and bring it back later. It shows what will start first. Up to 5 saved. |
 
 ### With an account
 

@@ -120,9 +120,17 @@ export function read() {
   return out;
 }
 
-/** Stores the list (newest first). */
+const newerStore = () => {
+  const version = own(plain(shared(KEY)), "version");
+  return typeof version === "number" && version > 2;
+};
+
+/** Stores the list (newest first). False, with nothing written, when a newer app's store is there: it holds what this
+ * one would drop. */
 export function write(items) {
+  if (newerStore()) return false;
   setShared(KEY, { version: 2, items });
+  return true;
 }
 
 /** The counts of spaces, tabs and panes of a stored workspace, for its row. */
@@ -135,8 +143,8 @@ export function counts(item) {
  * (no space has a terminal). Spaces are in the sidebar's order, on every machine; `active` and `activeTab` are indexes
  * of the shown space and of each space's shown tab. Each agent pane has its agent (label h0x.agent), argv and folder;
  * a program pane (not a shell) its argv, folder and `shell: false`; a shell pane its argv and folder; every pane the
- * core address of its terminal. `session` is filled in by saveNew / saveOver. */
-export function capture() {
+ * core address of its terminal. `session` is filled in by saveNew / saveOver. `tabOnly`: the shown space's shown tab alone. */
+export function capture(tabOnly) {
   const all = trees() ?? [];
   const ps = panes();
   const ts = terminals();
@@ -153,11 +161,13 @@ export function capture() {
   let active = 0;
   const out = [];
   for (const s of spaces()) {
-    const tabs = (all.find((t) => t.id === s.id)?.tabs ?? []).map((x) => ({ id: x.id, name: x.name ?? "", root: shape(x.root, leaf) })).filter((x) => x.root);
+    if (tabOnly && !s.active) continue;
+    const shown = s.tabs?.find((x) => x.active)?.id;
+    const saved = (all.find((t) => t.id === s.id)?.tabs ?? []).filter((x) => !tabOnly || x.id === (shown ?? s.tabs?.[0]?.id));
+    const tabs = saved.map((x) => ({ id: x.id, name: x.name ?? "", root: shape(x.root, leaf) })).filter((x) => x.root);
     if (!tabs.length) continue;
     // The first MAX_SPACES in the sidebar's order are kept; `active` then always names a kept one (0 if the shown one is later).
     if (out.length >= MAX_SPACES) break;
-    const shown = s.tabs?.find((x) => x.active)?.id;
     const at = tabs.findIndex((x) => x.id === shown);
     if (s.active) active = out.length;
     out.push({ name: s.name || (s.folder ? base(s.folder) : ""), machine: s.machine ?? null, folder: s.folder ?? "", activeTab: Math.max(0, at), tabs: tabs.map(({ name, root }) => ({ name, root })) });
@@ -187,14 +197,17 @@ async function assign(on, folder, items) {
 }
 
 // What an agent pane starts: its session's resume argv, once per session id;
-// else (no session, gone, an older core) `fresh`. `lost` gets the agent of a session that did not come back.
-async function launch(on, item, fresh, started, lost) {
-  if (item.session && !started.has(used(on, item.agent, item.session))) {
-    started.add(used(on, item.agent, item.session));
-    const r = await ask(on, "resume", [item.agent, item.session]);
+// else (no session, gone, an older core) `fresh`. `lost` gets the agent that starts without its session.
+async function launch(on, item, fresh, { started, lost, resumed }) {
+  const key = used(on, item.agent, item.session);
+  if (item.session && !started.has(key)) {
+    started.add(key);
+    // Restore uses the answer the list showed.
+    if (!resumed.has(key)) resumed.set(key, await ask(on, "resume", [item.agent, item.session]));
+    const r = resumed.get(key);
     if (!r.error && Array.isArray(r.argv) && r.argv.length) return r.argv;
   }
-  if (item.session) lost.push(item.agent);
+  if (item.session && fresh?.length) lost.push(item.agent);
   return fresh?.length ? fresh : undefined;
 }
 
@@ -320,8 +333,8 @@ function command(argv) {
 
 // A snapshot with each agent pane's session found (asks the core: never call while drawing). `missed`: how many
 // agents' sessions could not be looked up.
-async function snapshot() {
-  const snap = capture();
+async function snapshot(tabOnly) {
+  const snap = capture(tabOnly);
   if (!snap) return null;
   snap.missed = 0;
   for (const sp of snap.spaces) {
@@ -338,30 +351,31 @@ const newId = (items) => {
   }
 };
 
-/** Saves the whole window as a new workspace named `name` (empty: the shown space's name). Answers the item, "full"
- * (MAX are saved: nothing is written, never one dropped) or "empty" (nothing to save). `missed` on the item: agents
+/** Saves the whole window (`tabOnly`: the shown tab) as a new workspace named `name` (empty: the shown space's name,
+ * for a tab its own first). Answers the item, "full"
+ * (MAX are saved: nothing is written, never one dropped), "empty" (nothing to save) or "newer" (see write()). `missed` on the item: agents
  * saved without their session because it could not be looked up. */
-export async function saveNew(name) {
+export async function saveNew(name, tabOnly) {
   if (read().length >= MAX) return "full";
-  const snap = await snapshot();
+  const snap = await snapshot(tabOnly);
   if (!snap) return "empty";
   const items = read();
   if (items.length >= MAX) return "full";
   const now = Date.now();
   const item = {
     id: newId(items),
-    name: (name ?? "").trim().slice(0, 80) || snap.spaces[snap.active].name || "Workspace",
+    name: (name ?? "").trim().slice(0, 80) || (tabOnly && snap.spaces[0].tabs[0].name) || snap.spaces[snap.active].name || "Workspace",
     created: now,
     saved: now,
     active: snap.active,
     spaces: snap.spaces,
   };
-  write([item, ...items]);
+  if (!write([item, ...items])) return "newer";
   return { ...item, missed: snap.missed };
 }
 
 /** Replaces a workspace's spaces with the window's (name and creation time kept; it moves to the top). Answers the
- * item, "missing" (no such workspace) or "empty". */
+ * item, "missing" (no such workspace), "empty" or "newer". */
 export async function saveOver(id) {
   if (!read().some((x) => x.id === id)) return "missing";
   const snap = await snapshot();
@@ -370,21 +384,21 @@ export async function saveOver(id) {
   const old = items.find((x) => x.id === id);
   if (!old) return "missing";
   const item = { ...old, saved: Date.now(), active: snap.active, spaces: snap.spaces };
-  write([item, ...items.filter((x) => x.id !== id)]);
+  if (!write([item, ...items.filter((x) => x.id !== id)])) return "newer";
   return { ...item, missed: snap.missed };
 }
 
-/** Deletes a workspace. True when it was there. */
+/** Deletes a workspace. True when it was there, or "newer". */
 export function remove(id) {
   const items = read();
   const rest = items.filter((x) => x.id !== id);
   if (rest.length === items.length) return false;
-  write(rest);
-  return true;
+  return write(rest) || "newer";
 }
 
 /** Once per install: the layouts Sessions kept (shared "sessions", under each machine and folder, the older home of
- * this) become workspaces, up to MAX in all. The old value is left as it was. Returns { added, skipped }. */
+ * this) become workspaces, up to MAX in all. The old value is left as it was. Returns { added, skipped }, with
+ * `newer` when nothing could be written. */
 export function importOld() {
   if (shared(`${KEY}.imported`) === true) return { added: 0, skipped: 0, done: true };
   const items = read();
@@ -412,6 +426,7 @@ export function importOld() {
       added += 1;
     }
   }
+  if (added + skipped && newerStore()) return { added: 0, skipped: 0, newer: true };
   if (added) write(items);
   setShared(`${KEY}.imported`, true);
   return { added, skipped };
@@ -468,13 +483,18 @@ function runsAgent(record, leaf) {
   return Boolean(have) && have === want;
 }
 
+// The app's own flags and scripts: anything else in a saved wrapper would run without being shown.
+const FLAGS = ["-ic", "-lic", "-c"];
+const WRAPS = ['"$@"; exec "$0" -i', '"$@"; exec "$0" -li', "command $argv[2..]; exec $argv[1] -i", "command $argv[2..]; exec $argv[1] -li"];
+
 // The saved wrapper (`zsh -ic '"$@"; exec "$0" -i' zsh <cmd>`, or on Windows `pwsh -NoExit -Command <line>`) around a
 // new command, so a restarted agent runs in the person's shell as the app starts one; a saved argv that had no wrapper
-// gives the command as it is.
-function rewrap(saved, cmd) {
+// gives the command as it is. So does one whose shell is a path other than what the replaced terminal (`record`) runs.
+function rewrap(saved, cmd, record) {
   if (!Array.isArray(saved) || command(saved) === saved) return cmd;
+  if (/[\\/:]/.test(saved[0]) && saved[0] !== record?.argv?.[0]) return cmd;
   if (saved.length === 4 && saved[1] === "-NoExit") return [saved[0], "-NoExit", "-Command", psLine(cmd)];
-  return [...saved.slice(0, 4), ...cmd];
+  return FLAGS.includes(saved[1]) && WRAPS.includes(saved[2]) ? [...saved.slice(0, 4), ...cmd] : cmd;
 }
 
 // An agent pane whose terminal lives but is only a shell now (the core replaces a lost program by a shell that keeps
@@ -558,7 +578,8 @@ function dead(saved, live) {
 }
 
 // After a restore each saved pane that came back is learned under the terminal that now shows it, so the next restore
-// finds it by address. Only the addresses change: not the name, the times or the place in the list.
+// finds it by address. Only the addresses change: not the name, the times or the place in the list. False when they
+// could not be written.
 function relearn(item, got) {
   let changed = false;
   const spaces = item.spaces.map((sp, i) => {
@@ -578,18 +599,18 @@ function relearn(item, got) {
     });
     return { ...sp, tabs };
   });
-  if (!changed) return;
+  if (!changed) return true;
   const items = read();
   const at = items.findIndex((x) => x.id === item.id);
-  if (at >= 0) {
-    items[at] = { ...items[at], spaces };
-    write(items);
-  }
+  // Deleted or saved over meanwhile: what is stored now stays.
+  if (at < 0 || JSON.stringify(items[at].spaces) !== JSON.stringify(item.spaces)) return true;
+  items[at] = { ...items[at], spaces };
+  return write(items);
 }
 
-// The saved space's tabs in an open space: a tab that is open already is kept as it is, the others start. Answers
-// { space, tabs: [tab id per saved tab] }, or null on a timeout.
-async function fill(cx, target, sp, start, made) {
+// Which of a saved space's tabs an open space has already (`ids`), which start (`todo`, indexes), and the panes whose
+// agent is only a shell now (`revive`).
+function sortTabs(target, sp) {
   const ids = [];
   const todo = [];
   const taken = new Set();
@@ -616,13 +637,20 @@ async function fill(cx, target, sp, start, made) {
     }
     todo.push(i);
   });
+  return { ids, todo, revive };
+}
+
+// The saved space's tabs in an open space: a tab that is open already is kept as it is, the others start. Answers
+// { space, tabs: [tab id per saved tab] }, or null on a timeout.
+async function fill(cx, target, sp, start, made) {
+  const { ids, todo, revive } = sortTabs(target, sp);
   // Each such agent starts again in the pane's place (a new pane beside it, then the shell's pane closes if idle).
   for (const { leaf, terminal } of revive) {
     const pane = panes().find((p) => p.terminal === terminal);
-    const at = pane && (await start(leaf));
+    const at = pane && (await start(leaf, pane.cwd || undefined));
     if (!at?.argv) continue;
     const seen = new Set(panes().map((p) => p.pane));
-    run("pane.split", { direction: "right", pane: pane.pane, argv: rewrap(leaf.argv, at.argv) });
+    run("pane.split", { direction: "right", pane: pane.pane, argv: rewrap(leaf.argv, at.argv, terminals().find((x) => x.address === terminal)) });
     if (!(await until(cx, () => panes().find((p) => p.tab === pane.tab && !seen.has(p.pane))))) return null;
     if (atShell(terminals().find((x) => x.address === terminal))) {
       run("pane.close", { pane: pane.pane });
@@ -644,9 +672,10 @@ async function fill(cx, target, sp, start, made) {
 // A new space from the saved one: its first tab makes the space, the others follow.
 async function create(cx, sp, start, made) {
   const [head, ...rest] = sp.tabs;
-  const at = await start(first(head.root));
   // With a program, space.new reads machine "" as the shown computer: a local space then starts as a shell.
-  const away = !sp.machine && (spaces().find((s) => s.active) ?? spaces()[0])?.machine;
+  const away = !sp.machine && shownMachine();
+  // space.new runs the first pane's program in the space's folder, not the pane's.
+  const at = await start(first(head.root), away ? undefined : sp.folder);
   const before = new Set(spaces().map((s) => s.id));
   run("space.new", { name: sp.name || base(sp.folder || "") || "Space", ...(sp.folder ? { folder: sp.folder } : {}), ...(sp.machine ? { machine: sp.machine } : away ? { machine: "" } : {}), ...(head.name ? { tab: head.name } : {}), ...(at.argv && !away ? { argv: at.argv } : {}) });
   const space = await until(cx, () => spaces().find((s) => !before.has(s.id)));
@@ -673,47 +702,134 @@ async function create(cx, sp, start, made) {
   return { space: space.id, tabs: ids };
 }
 
+// A tree's leaves in the order create(), addTab() and grow() start them.
+const later = (node) => (node.children ? [...node.children.slice(1).map(first), ...node.children.flatMap(later)] : []);
+const order = (root) => [first(root), ...later(root)];
+
+const shownMachine = () => (spaces().find((s) => s.active) ?? spaces()[0])?.machine;
+const offline = (on) => Boolean(on) && !machines().some((m) => m.name === on && m.layout === "ready");
+
+// The open space a saved one is filled into (none: a new one is made), of those nobody took yet; of several, the one
+// that already runs the saved panes.
+function spaceFor(sp, claimed) {
+  const same = spaces().filter((s) => !claimed.has(s.id) && (s.machine ?? null) === sp.machine && norm(s.folder) === norm(sp.folder));
+  return same.find((s) => sp.tabs.some((t) => leaves(t.root).some((l) => open(l, s)))) ?? same[0];
+}
+
+async function context(resumed = new Map()) {
+  const known = await knownAgents().catch(() => []);
+  return { known, started: new Set(held()), lost: [], closed: 0, resumed };
+}
+
+// What a saved pane starts, and where (no argv: the default shell). The list and the restore both ask here.
+// `where`: the folder it runs in when that is not the saved one.
+async function startOf(leaf, sp, ctx, where) {
+  const on = sp.machine;
+  const folder = where ?? (leaf.cwd || sp.folder);
+  const own = ctx.known.find((p) => p.key === leaf.agent)?.run;
+  // A saved command naming a conversation already held would start a second copy of it.
+  const prefix = used(on, leaf.agent, "");
+  const copy = (w) => [...ctx.started].some((k) => k.startsWith(prefix) && w.includes(k.slice(prefix.length)));
+  const saved = leaf.argv?.length ? inside(leaf.argv) : own;
+  const fresh = leaf.agent && saved?.some(copy) ? own : saved;
+  // An agent resumes or restarts; a program that is not a shell starts from its argv; a plain shell is the default one.
+  const argv = leaf.agent ? await launch(on, leaf, fresh, ctx) : leaf.shell === false && leaf.argv?.length ? command(leaf.argv) : undefined;
+  // An agent with no command to start: a shell at most takes its place.
+  if (leaf.agent && !argv) ctx.closed += 1;
+  return { ...(folder ? { folder } : {}), ...(argv ? { argv } : {}) };
+}
+
+const approval = (machine, folder, argv) => JSON.stringify([machine, folder ?? "", argv]);
+const CHANGED = Symbol("changed");
+
+/** What restore would start now, without starting or writing anything: { starts: [{ machine, folder, agent (its name,
+ * or null), argv, lost (without its earlier conversation) }], skipped: { machine: count }, resumed (the core's
+ * `session resume` answers, for restore), closed (agents with no command to start) }. It stops asking the core once `wanted` answers false. */
+export async function preview(stored, wanted) {
+  const item = itemOf(stored);
+  const starts = [];
+  const skipped = Object.create(null); // a machine can have any name
+  if (!item) return { starts, skipped, closed: 0, resumed: new Map() };
+  const ctx = await context();
+  const claimed = new Set();
+  // The machine shown when each space's turn comes: a space made or given a tab is shown.
+  let shown = shownMachine();
+  for (const sp of item.spaces) {
+    if (offline(sp.machine)) {
+      skipped[sp.machine] = (skipped[sp.machine] ?? 0) + 1;
+      continue;
+    }
+    const target = spaceFor(sp, claimed);
+    // [leaf, the folder it runs in when not the saved one], in restore's order.
+    let todo;
+    if (target) {
+      claimed.add(target.id);
+      const sorted = sortTabs(target, sp);
+      const revive = sorted.revive.flatMap((x) => {
+        const pane = panes().find((p) => p.terminal === x.terminal);
+        return pane ? [[x.leaf, pane.cwd || undefined]] : [];
+      });
+      todo = [...revive, ...sorted.todo.flatMap((i) => order(sp.tabs[i].root)).map((leaf) => [leaf])];
+      if (sorted.todo.length) shown = sp.machine;
+    } else {
+      todo = sp.tabs.flatMap((t) => order(t.root)).map((leaf) => [leaf]);
+      if (sp.machine || !shown) todo[0][1] = sp.folder;
+      shown = sp.machine;
+    }
+    for (const [leaf, where] of todo) {
+      if (!wanted()) return { starts, skipped, resumed: ctx.resumed };
+      const before = ctx.lost.length;
+      const at = await startOf(leaf, sp, ctx, where);
+      if (at.argv) starts.push({ machine: sp.machine, folder: at.folder ?? "", agent: leaf.agent ? ctx.known.find((p) => p.key === leaf.agent)?.name ?? leaf.agent : null, argv: at.argv, lost: ctx.lost.length > before });
+    }
+  }
+  return { starts, skipped, closed: ctx.closed, resumed: ctx.resumed };
+}
+
 /** Restores a workspace (an item of read()) alongside what is open; nothing is closed. Each saved space, in order:
  * the space with the same machine and folder is filled in, else a new one is made on its machine (a machine that is
  * not connected is skipped). A saved tab with a pane still there (live, shown, same program) is left alone; the
  * others start, each agent resumed in its session when it has one (once), else started from its saved argv, a program
- * from its argv. At the end each space's saved tab and then the saved space are shown. Answers
- * { state: "ok" | "already" | "timeout", spaces, tabs, skipped: { machine: count }, lost }: `already` when
- * nothing had to start; `lost` names the agents that started without their session. Runs as the caller's task (cx.spawn): it stops with the view that started it. */
-export async function restore(cx, stored) {
+ * from its argv. Nothing with an argv starts unless `plan` (preview's answer) listed it. At the end each space's saved
+ * tab and then the saved space are shown. Answers
+ * { state: "ok" | "already" | "timeout" | "changed", spaces, tabs, skipped: { machine: count }, lost }: `already` when
+ * nothing had to start; `changed` (with `opened`) when something was about to start that was not listed; `lost` names the agents that started without their session. Runs as the caller's task (cx.spawn): it stops with the view that started it. */
+export async function restore(cx, stored, plan) {
   // An item of either version, as read() would give it.
   const item = itemOf(stored);
   if (!item) return { state: "already", spaces: 0, tabs: 0, skipped: {} };
-  const known = await knownAgents().catch(() => []);
-  const started = new Set(held());
-  const made = { spaces: 0, reused: 0, tabs: 0, restarted: 0, lost: [] };
-  const skipped = {};
+  const ctx = await context(plan?.resumed);
+  const listed = new Set((plan?.starts ?? []).map((x) => approval(x.machine, x.folder, x.argv)));
+  const made = { spaces: 0, reused: 0, tabs: 0, restarted: 0, lost: ctx.lost };
+  const skipped = Object.create(null); // a machine can have any name
   const got = [];
+  const before = new Set(panes().map((p) => p.pane));
+  // `opened`: something had started when it stopped.
+  const changed = () => ({ state: "changed", ...made, skipped, opened: panes().some((p) => !before.has(p.pane)) });
   // Each saved space takes its own open space: one nobody took yet (a space this restore made counts as taken).
   const claimed = new Set();
   for (const sp of item.spaces) {
     const on = sp.machine;
-    if (on && !machines().some((m) => m.name === on && m.layout === "ready")) {
+    if (offline(on)) {
       skipped[on] = (skipped[on] ?? 0) + 1;
       got.push(null);
       continue;
     }
-    const start = async (leaf) => {
-      const folder = leaf.cwd || sp.folder;
-      const own = known.find((p) => p.key === leaf.agent)?.run;
-      // A saved command naming a conversation already held would start a second copy of it.
-      const prefix = used(on, leaf.agent, "");
-      const copy = (w) => [...started].some((k) => k.startsWith(prefix) && w.includes(k.slice(prefix.length)));
-      const saved = leaf.argv?.length ? inside(leaf.argv) : own;
-      const fresh = leaf.agent && saved?.some(copy) ? own : saved;
-      // An agent resumes or restarts; a program that is not a shell starts from its argv; a plain shell is the default one.
-      const argv = leaf.agent ? await launch(on, leaf, fresh, started, made.lost) : leaf.shell === false && leaf.argv?.length ? command(leaf.argv) : undefined;
-      return { ...(folder ? { folder } : {}), ...(argv ? { argv } : {}) };
+    // Listed as not connected: it starts nothing, not even a shell.
+    if (on && plan?.skipped?.[on]) return changed();
+    const start = async (leaf, where) => {
+      const at = await startOf(leaf, sp, ctx, where);
+      if (at.argv && !listed.has(approval(on, at.folder, at.argv))) throw CHANGED;
+      return at;
     };
-    const same = spaces().filter((s) => !claimed.has(s.id) && (s.machine ?? null) === on && norm(s.folder) === norm(sp.folder));
-    // Of several, the one that already runs the saved panes.
-    const target = same.find((s) => sp.tabs.some((t) => leaves(t.root).some((l) => open(l, s)))) ?? same[0];
-    const done = target ? await fill(cx, target, sp, start, made) : await create(cx, sp, start, made);
+    const target = spaceFor(sp, claimed);
+    let done;
+    try {
+      done = target ? await fill(cx, target, sp, start, made) : await create(cx, sp, start, made);
+    } catch (e) {
+      if (e !== CHANGED) throw e;
+      return changed();
+    }
     if (!done) return { state: "timeout", ...made, skipped };
     claimed.add(done.space);
     got.push(done);
@@ -724,8 +840,8 @@ export async function restore(cx, stored) {
   });
   const shown = got[item.active] ?? got.find(Boolean);
   if (shown) run("space.select", { id: shown.space });
-  relearn(item, got);
+  const newer = !relearn(item, got);
   const none = !made.spaces && !made.tabs && !made.restarted && !Object.keys(skipped).length;
-  const names = (keys) => keys.map((key) => known.find((p) => p.key === key)?.name ?? key);
-  return { state: none ? "already" : "ok", spaces: made.spaces + made.reused, tabs: made.tabs, restarted: made.restarted, skipped, lost: names(made.lost) };
+  const names = (keys) => keys.map((key) => ctx.known.find((p) => p.key === key)?.name ?? key);
+  return { state: none ? "already" : "ok", spaces: made.spaces + made.reused, tabs: made.tabs, restarted: made.restarted, skipped, lost: names(made.lost), closed: ctx.closed, newer };
 }

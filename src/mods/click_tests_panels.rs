@@ -7,10 +7,11 @@
 use super::render_tests::{
     Calls, Empty, MINUTE, Staged, TODO_LISTS, TODO_TASKS, TODO_TWO_LISTS, TODO_WORK,
     TODO_WORK_TEXT, advance, closed, core_error, core_ok, files_creates, files_disk, files_module,
-    files_values, files_values_in, fixture, git_ok, idle_agent, layout_values, module, notes,
-    now_ms, one_tab, panel_layout, props, run_names, runs, session_list, sessions_host,
-    sessions_module, sessions_values, stored_items, toasts, todo_element, todo_host, todo_policy,
-    todo_values, updates, write_probe, ws_item, ws_on, ws_store,
+    files_values, files_values_in, fixture, git_ok, idle_agent, layout_values, list_then_open,
+    listed, module, notes, now_ms, one_tab, panel_layout, props, run_names, runs, saved_tabs,
+    session_list, sessions_host, sessions_module, sessions_values, shown_tab_values, slow_core,
+    started, stored_items, toasts, todo_element, todo_host, todo_policy, todo_values, updates,
+    with_cloud, write_probe, ws_item, ws_on, ws_store,
 };
 use gpui::TestAppContext;
 use gpui_shell::{
@@ -1944,6 +1945,248 @@ fn workspaces_a_row_click_restores_it_and_closes_the_dialog_and_a_machine_away_i
         "{said:?}"
     );
     assert!(closed(&host));
+}
+
+#[gpui::test]
+fn workspaces_a_row_click_lists_what_can_start_in_full_and_only_open_starts_it(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long: Vec<String> = (0..60).map(|i| format!("--option-{i}=value")).collect();
+    let program = [vec!["serve".to_owned()], long].concat();
+    let wrapper = ["zsh", "-ic", "\"$@\"; exec \"$0\" -i", "zsh"].map(str::to_owned);
+    let wrapped = [&wrapper[..], &program[..]].concat();
+    let resume = json!(["claude", "--resume", "a1"]);
+    let mut item = ws_item(
+        "w1",
+        "Work",
+        "/fixture/other",
+        json!([
+            {"name":"", "root":{"agent":"claude", "session":"a1", "argv":["claude"], "cwd":"/fixture/other"}},
+            {"name":"", "root":{"cwd":"/fixture/other"}}
+        ]),
+    );
+    let far = ws_on(
+        "w2",
+        "Far",
+        json!("cloud"),
+        "Far",
+        "/srv/my app",
+        json!([{"name":"", "root":{"cwd":"/srv/my app", "argv":wrapped, "shell":false}}]),
+    );
+    item["spaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(far["spaces"][0].clone());
+    let store = ws_store(&[item]);
+    let shown = [
+        "This computer · /fixture/other · claude".to_owned(),
+        "claude --resume a1".to_owned(),
+        "cloud · /srv/my app".to_owned(),
+        program.join(" "),
+    ];
+    let cases: [(&[(&str, &str)], bool); 3] = [
+        (&[("ws-row-w1", "click")], false),
+        (&[("ws-row-w1", "click"), ("ws-cancel", "click")], false),
+        (&[("ws-row-w1", "click"), ("ws-start", "click")], true),
+    ];
+    for (steps, starts) in cases {
+        let mut values = sessions_values(Value::Null, "/fixture/project", "linux");
+        with_cloud(&mut values);
+        let host = sessions_host(
+            &[("resume", core_ok(json!({"argv":resume})))],
+            &[("workspaces", store.clone())],
+        );
+        let trees = press_sessions(cx, &staged, "mods/workspaces", values, &host, steps, 500);
+        let last = trees.last().unwrap();
+        pressed(last, steps);
+        let list = trees
+            .iter()
+            .find(|t| !listed(t).is_empty())
+            .expect("the list is shown");
+        assert_eq!(listed(list), shown, "{steps:?}");
+        assert!(
+            list.contains("\"ws-start\"") && !list.contains("\"ws-row-w1\""),
+            "{list}"
+        );
+        for text in &shown {
+            let line = holder(list, text);
+            assert!(
+                [".truncate", ".line_clamp", "nowrap", ".overflow_hidden"]
+                    .iter()
+                    .all(|cut| !line.contains(cut)),
+                "nothing is cut: {line}"
+            );
+        }
+        let asked = |host: &Rc<RefCell<super::render_tests::SessionsHost>>| {
+            let h = host.borrow();
+            h.cores.iter().filter(|a| a[1] == "resume").count()
+        };
+        assert_eq!(asked(&host), 1, "{steps:?}: asked once, not again on Open");
+        if starts {
+            assert_eq!(started(&host), [resume.clone(), json!(program)]);
+            assert_eq!(toasts(&host), vec![json!("Restored “Work”")]);
+            assert!(closed(&host));
+        } else {
+            let h = host.borrow();
+            assert!(h.effects.is_empty(), "{steps:?}: {:?}", h.effects);
+            assert_eq!(h.shared["workspaces"], store, "{steps:?}");
+            assert_eq!(
+                last.contains("\"ws-row-w1\""),
+                steps.len() == 2,
+                "{steps:?}: Cancel goes back to the rows"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn workspaces_cancel_leaves_looking_and_a_late_answer_shows_no_list(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = json!([{"name":"", "root":{"agent":"claude", "session":"a1", "argv":["claude"], "cwd":"/a"}}]);
+    let store = ws_store(&[ws_item("w1", "Work", "/a", agent)]);
+    let host = sessions_host(&[], &[("workspaces", store.clone())]);
+    let reply = core_ok(json!({"argv":["claude", "--resume", "a1"]}));
+    let values = sessions_values(Value::Null, "/a", "linux");
+    let (module, open) = slow_core(values, &host, reply);
+    let steps = [("ws-row-w1", "click"), ("ws-cancel", "click")];
+    let policy = policy(&staged, module);
+    let mut clicking = Clicking::new(cx, &staged, "mods/workspaces", policy, &steps);
+    let before = clicking.renders(cx, 6, 150);
+    assert!(
+        before.iter().any(|t| t.contains("Looking\u{2026}")),
+        "it says what it waits for"
+    );
+    pressed(before.last().unwrap(), &steps);
+    open.close();
+    clicking.renders(cx, 4, 150);
+    let last = clicking.finish(cx);
+    assert!(
+        listed(&last).is_empty()
+            && last.contains("\"ws-row-w1\"")
+            && !last.contains("Looking\u{2026}"),
+        "{last}"
+    );
+    let h = host.borrow();
+    assert!(h.effects.is_empty(), "{:?}", h.effects);
+    assert_eq!(h.shared["workspaces"], store);
+}
+
+#[gpui::test]
+fn workspaces_save_this_tab_keeps_only_the_shown_tab_and_opens_again_through_the_list(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let steps = [("ws-new-tab", "click"), ("ws-name-save", "click")];
+    let tabs = saved_tabs("/fixture/project");
+    // An empty name is the tab's; a tab without one is called after its space.
+    for (machine, shown, name, tab) in [
+        (Value::Null, "tb1", "Agents", &tabs[0]),
+        (json!("cloud"), "tb2", "Here", &tabs[1]),
+    ] {
+        let host = sessions_host(&[("list", session_list())], &[]);
+        let values = shown_tab_values(machine.clone(), shown);
+        let trees = press_sessions(cx, &staged, "mods/workspaces", values, &host, &steps, 150);
+        pressed(trees.last().unwrap(), &steps);
+        assert_eq!(host.borrow().shared["workspaces"]["version"], json!(2));
+        assert_eq!(toasts(&host), vec![json!(format!("Saved “{name}”"))]);
+        let items = stored_items(&host);
+        assert_eq!(items.len(), 1, "{shown}");
+        let mut item = items[0].clone();
+        for key in ["id", "created", "saved"] {
+            assert!(item.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        }
+        let space = json!({"name":"Here", "machine":machine, "folder":"/fixture/project", "activeTab":0, "tabs":[tab]});
+        assert_eq!(
+            item,
+            json!({"name":name, "active":0, "spaces":[space]}),
+            "{shown}: one space, one tab, no other field"
+        );
+        if shown == "tb1" {
+            let resume = json!(["claude", "--resume", "a2"]);
+            let host = sessions_host(&[("resume", core_ok(json!({"argv":resume})))], &[]);
+            let values = sessions_values(Value::Null, "/fixture/project", "linux");
+            let (list, _) = list_then_open(cx, &staged, values, &host, &items[0], |_| {});
+            let agent = [
+                "This computer · /fixture/project · claude",
+                "claude --resume a2",
+            ];
+            assert_eq!(list, [agent, agent].concat());
+            assert_eq!(
+                run_names(&host),
+                [
+                    "tab.new",
+                    "pane.split",
+                    "pane.split",
+                    "tab.select",
+                    "space.select"
+                ]
+            );
+        }
+    }
+
+    // Only a mod is in the tab.
+    let host = sessions_host(&[("list", session_list())], &[]);
+    let values = shown_tab_values(Value::Null, "tb3");
+    let trees = press_sessions(cx, &staged, "mods/workspaces", values, &host, &steps, 150);
+    pressed(trees.last().unwrap(), &steps);
+    assert_eq!(toasts(&host), vec![json!("Nothing to save")]);
+    assert!(stored_items(&host).is_empty());
+
+    // Cancelled, then New…: the whole window.
+    let steps = [
+        ("ws-new-tab", "click"),
+        ("ws-name-cancel", "click"),
+        ("ws-new", "click"),
+        ("ws-name-save", "click"),
+    ];
+    let host = sessions_host(&[("list", session_list())], &[]);
+    let values = shown_tab_values(Value::Null, "tb1");
+    let trees = press_sessions(cx, &staged, "mods/workspaces", values, &host, &steps, 150);
+    pressed(trees.last().unwrap(), &steps);
+    let spaces = stored_items(&host)[0]["spaces"].clone();
+    assert_eq!(
+        (spaces[0]["name"].clone(), spaces[1]["tabs"].clone()),
+        (json!("Other"), tabs)
+    );
+    assert_eq!(toasts(&host), vec![json!("Saved “Here”")]);
+}
+
+#[gpui::test]
+fn workspaces_save_over_says_the_whole_window_replaces_the_row_while_it_asks(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let says = "Replaces it with the whole window";
+    let items = [
+        ws_item("w1", "A tab", "/fixture/project", one_tab("/x")),
+        ws_item("w2", "Other", "/fixture/project", one_tab("/x")),
+    ];
+    let host = sessions_host(
+        &[("list", session_list())],
+        &[("workspaces", ws_store(&items))],
+    );
+    let steps = [("ws-over-w1", "click"), ("ws-over-w1", "click")];
+    let values = shown_tab_values(Value::Null, "tb1");
+    let trees = press_sessions(cx, &staged, "mods/workspaces", values, &host, &steps, 150);
+    let last = trees.last().unwrap();
+    pressed(last, &steps);
+    assert!(!trees[0].contains(says) && !last.contains(says), "{last}");
+    let asking = trees.iter().find(|t| t.contains("Replace?")).unwrap();
+    assert_eq!(asking.matches(says).count(), 1, "only that row: {asking}");
+    let saved = stored_items(&host);
+    assert_eq!(
+        (
+            saved[0]["name"].clone(),
+            saved[0]["spaces"].as_array().unwrap().len()
+        ),
+        (json!("A tab"), 2)
+    );
+    assert_eq!(saved[1], items[1]);
 }
 
 // ---- chrome and status bar ----

@@ -15,6 +15,8 @@
     "cmd-[": "agent.prev",
     "cmd-shift-l": "layout.switch",
     "cmd-shift-j": "tabs.todo",
+    "cmd-shift-i": "mod.open:inbox",
+    "cmd-shift-g": "agent.waiting",
     "cmd-n": "space.new",
     "cmd-p": "mod.open:picker",
     "cmd-shift-p": "app.palette",
@@ -71,6 +73,7 @@
   },
   "terminal": {
     "cmd-f": "terminal.search",
+    "cmd-shift-h": "terminal.hints",
     "cmd-c": "terminal.copy",
     "cmd-v": "terminal.paste",
     "ctrl-v": "terminal.paste_image",

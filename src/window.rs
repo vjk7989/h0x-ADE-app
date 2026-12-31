@@ -368,6 +368,18 @@ const WELCOME: &str = "frame-welcome";
 /// The What's new window's overlay id (one at a time).
 const WHATS_NEW: &str = "frame-whatsnew";
 
+/// How long notices that follow one of their kind are collected.
+const GATHER: Duration = Duration::from_secs(2);
+/// The desktop notice tags of the collected ones (no address has a colon); the first is its toast's action too.
+const MANY_BLOCKED: &str = "agents:blocked";
+const MANY_DONE: &str = "agents:done";
+
+/// The first notice's toast, and everyone it and the later ones were about, in order.
+struct Burst {
+    toast: String,
+    addrs: Vec<String>,
+}
+
 struct Overlay {
     id: String,
     kind: OverlayKind,
@@ -447,6 +459,10 @@ pub struct AppWindow {
     /// A text file clicked in a terminal, waiting for the files panel to show.
     pending_open: Option<(PathBuf, Option<u32>)>,
     toast_scroll: ScrollHandle,
+    /// Notices being collected since the first of their kind (`ring`).
+    bursts: HashMap<model::Alert, Burst>,
+    /// Where a click on the "agents finished" desktop notice goes.
+    last_finished: Option<String>,
     folders: BTreeMap<String, Found>,
     /// Mods placed once; later the layout decides where (or whether) they show.
     seen: BTreeSet<String>,
@@ -612,6 +628,8 @@ impl AppWindow {
             overlays: Vec::new(),
             pending_open: None,
             toast_scroll: ScrollHandle::new(),
+            bursts: HashMap::new(),
+            last_finished: None,
             folders: mods::scan().into_iter().map(|f| (f.id.clone(), f)).collect(),
             seen,
             bounds: Default::default(),
@@ -1657,12 +1675,33 @@ impl AppWindow {
     }
 
     /// Makes `addr` the shown agent; a pane showing it also becomes the focused pane.
-    fn focus_agent(&mut self, addr: &str) {
-        if let Some(p) = self.model.pane_of(addr) {
+    /// One with no pane and no agent view to be in is peeked, as the agents list does.
+    fn focus_agent(&mut self, addr: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.model.pane_of(addr);
+        let nowhere = pane.is_none() && !self.shows_agent();
+        if let Some(p) = pane {
             self.model.focus_pane(&p);
         }
         self.focused_pane = None;
         self.agent = Some(addr.to_owned());
+        if nowhere {
+            self.peek_terminal(addr, window, cx);
+        } else {
+            self.close_overlay("terminal-peek", window, cx);
+        }
+    }
+
+    /// The agent the person has in front: the peeked one, else what the agent view or the focused pane shows.
+    fn agent_in_front(&self) -> Option<String> {
+        let peeked = self.overlays.iter().find(|o| o.id == "terminal-peek").and_then(|o| o.layout.as_ref());
+        if let Some(address) = peeked.and_then(|l| l.terminals().first().and_then(|n| n.terminal())) {
+            return Some(address.to_owned());
+        }
+        if self.shows_agent() {
+            return self.shown_agent();
+        }
+        let pane = self.model.focused_pane()?;
+        self.swapped.get(&pane).cloned().or_else(|| self.model.address_of(&pane))
     }
 
     /// The parent chain's top: the agent a sub-agent belongs to in the agent order.
@@ -2107,7 +2146,7 @@ impl AppWindow {
                     if ctx.only && zoomed {
                         info["hidden"] = json!(self.hidden_sessions(addr, &ctx.id));
                         info["needs_you"] = json!(self.live.iter()
-                            .filter(|(a, r)| matches!(r["status"].as_str(), Some("blocked" | "error")) && self.descends(a, addr))
+                            .filter(|(a, r)| waits(r) && self.descends(a, addr))
                             .count());
                     }
                     panes.push(info);
@@ -2588,8 +2627,10 @@ impl AppWindow {
         changed |= self.share_seen(cx);
         // Changes already made before HyperOx started aren't news.
         if self.listed_once {
+            // The first of its kind gets the notice of its own: the longest wait, as `waiting_order` has it.
+            alerts.sort_by_cached_key(|(addr, ..)| (self.live.get(addr).and_then(|r| r["status_ms"].as_u64()).unwrap_or(u64::MAX), addr.clone()));
             for (addr, alert, looking) in alerts {
-                self.alert(&addr, alert, looking, window, cx);
+                self.ring(&addr, alert, looking, window, cx);
             }
         }
         self.track_folders(cx);
@@ -2634,26 +2675,35 @@ impl AppWindow {
     /// Tells the person an agent needs them or finished: HyperOx's sounds, a
     /// toast (drawn by the `toast` mod; click it to go there) unless they're
     /// looking at that agent, and a system notification when HyperOx isn't in front.
-    fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         if settings::get().sounds.enabled {
             crate::sound::play(if alert == model::Alert::Done { "done" } else { "blocked" });
         }
-        // Needing the person brings a settled tab back.
+        self.unsettle_for(addr, cx);
+        (!looking).then(|| self.notice(addr, alert, window, cx))
+    }
+
+    /// Needing the person brings a settled tab back.
+    fn unsettle_for(&mut self, addr: &str, cx: &mut Context<Self>) {
         if let Some(ctx) = self.model.pane_of(&self.root_agent(addr)).and_then(|p| self.model.tab_of(&p)).map(|c| c.id.clone())
             && self.model.unsettle(&ctx)
         {
             self.save();
             self.publish(cx);
         }
-        if looking {
-            return;
-        }
-        let rec = self.live.get(addr);
+    }
+
+    fn notice_name(&self, addr: &str) -> String {
         let app = self.model.agents.get(addr).and_then(|a| a.app.clone());
-        let name = rec
+        self.live.get(addr)
             .and_then(|r| r.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
             .or_else(|| app.as_deref().map(crate::programs::name))
-            .unwrap_or_else(|| "An agent".into());
+            .unwrap_or_else(|| "An agent".into())
+    }
+
+    /// The toast and desktop notice about one agent; returns the toast's id.
+    fn notice(&mut self, addr: &str, alert: model::Alert, window: &mut Window, cx: &mut Context<Self>) -> String {
+        let name = self.notice_name(addr);
         // A sub-agent lives where its top agent does.
         let home = self.root_agent(addr);
         let place = self.model.pane_of(&home).and_then(|pane| {
@@ -2670,20 +2720,93 @@ impl AppWindow {
             "title": title, "body": place, "level": level,
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
-        if wants_desktop_notice(window.is_window_active(), looking, settings::get().notifications.desktop) {
-            let body = place.as_deref().unwrap_or("");
-            // macOS keeps osascript: GPUI's notifications there need an app bundle and the person's OK.
-            #[cfg(target_os = "macos")]
-            crate::os_notice::show(&title, body);
-            // The tag is the terminal: a newer notice for it replaces the older, and a click comes back to `notice_answered`.
-            #[cfg(not(target_os = "macos"))]
-            cx.show_system_notification(SystemNotification {
-                tag: addr.to_owned().into(),
-                title: title.clone().into(),
-                body: body.to_owned().into(),
-                actions: vec![SystemNotificationAction { id: NOTICE_OPEN.into(), label: "Open".into() }],
-            });
+        self.desktop_notice(addr, &title, place.as_deref().unwrap_or(""), window, cx);
+        let id = mods::new_overlay_id();
+        self.open_overlay(id.clone(), json!({ "kind": "toast", "notification": notification }), window, cx);
+        id
+    }
+
+    /// The system notification, when HyperOx isn't in front.
+    fn desktop_notice(&self, tag: &str, title: &str, body: &str, window: &Window, cx: &mut Context<Self>) {
+        if !wants_desktop_notice(window.is_window_active(), false, settings::get().notifications.desktop) {
+            return;
         }
+        // macOS keeps osascript: GPUI's notifications there need an app bundle and the person's OK.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (tag, cx);
+            crate::os_notice::show(title, body);
+        }
+        // A newer notice under a tag replaces the older, and a click comes back to `notice_answered`.
+        #[cfg(not(target_os = "macos"))]
+        cx.show_system_notification(SystemNotification {
+            tag: tag.to_owned().into(),
+            title: title.to_owned().into(),
+            body: body.to_owned().into(),
+            actions: vec![SystemNotificationAction { id: NOTICE_OPEN.into(), label: "Open".into() }],
+        });
+    }
+
+    /// `alert`, but those that follow one of their kind wait, silent, and become one notice.
+    fn ring(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if alert == model::Alert::Guard || looking {
+            self.alert(addr, alert, looking, window, cx);
+            return;
+        }
+        if let Some(burst) = self.bursts.get_mut(&alert) {
+            if !burst.addrs.iter().any(|a| a == addr) {
+                burst.addrs.push(addr.to_owned());
+            }
+            self.unsettle_for(addr, cx);
+            return;
+        }
+        let Some(toast) = self.alert(addr, alert, looking, window, cx) else { return };
+        self.bursts.insert(alert, Burst { toast, addrs: vec![addr.to_owned()] });
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(GATHER).await;
+            let _ = this.update_in(cx, |this, window, cx| this.gathered(alert, window, cx));
+        })
+        .detach();
+    }
+
+    /// The collecting is over: one notice for those it is still true of.
+    fn gathered(&mut self, alert: model::Alert, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Burst { toast, mut addrs }) = self.bursts.remove(&alert) else { return };
+        if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let first = addrs[0].clone();
+        let looking = if self.window_active { self.visible_addresses() } else { Vec::new() };
+        addrs.retain(|addr| {
+            !looking.contains(addr)
+                && self.live.get(addr).is_some_and(|rec| match alert {
+                    model::Alert::Done => matches!(self.model.status(addr), Some("idle" | "done")),
+                    _ => waits(rec),
+                })
+        });
+        // The first one's own notice already says it.
+        if addrs.is_empty() || addrs == [first] {
+            return;
+        }
+        if let [only] = &addrs[..] {
+            self.close_overlay(&toast, window, cx);
+            self.notice(only, alert, window, cx);
+            return;
+        }
+        let n = addrs.len();
+        let (title, level, tag, action) = if alert == model::Alert::Done {
+            self.last_finished = addrs.last().cloned();
+            (format!("{n} agents finished"), "info", MANY_DONE, json!({ "name": "agent.focus", "args": { "terminal": addrs[n - 1] } }))
+        } else {
+            (format!("{n} agents need you"), "error", MANY_BLOCKED, json!({ "name": MANY_BLOCKED }))
+        };
+        let mut body = addrs.iter().take(3).map(|a| self.notice_name(a)).collect::<Vec<_>>().join(", ");
+        if n > 3 {
+            body = format!("{body} +{}", n - 3);
+        }
+        self.close_overlay(&toast, window, cx);
+        self.desktop_notice(tag, &title, &body, window, cx);
+        let notification = json!({ "title": title, "body": body, "level": level, "action": action });
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);
     }
 
@@ -2692,10 +2815,23 @@ impl AppWindow {
         let Some(addr) = notice_terminal(response) else { return };
         cx.activate(true);
         window.activate_window();
+        if addr == MANY_BLOCKED {
+            self.show_inbox(window, cx);
+            return;
+        }
+        let finished = self.last_finished.clone().filter(|_| addr == MANY_DONE);
+        let addr = finished.as_deref().unwrap_or(addr);
         if self.live.contains_key(addr) {
             self.run("agent.focus", json!({ "terminal": addr }), window, cx);
         } else {
             self.layout_notice("That terminal has ended", "", window, cx);
+        }
+    }
+
+    /// For the merged "need you" notices: `mod.open` would close an inbox that is already up.
+    fn show_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.overlays.iter().any(|o| o.id == "mod-inbox") {
+            self.run("mod.open", json!({ "name": "inbox" }), window, cx);
         }
     }
 
@@ -4291,6 +4427,11 @@ impl AppWindow {
                 t.view.update(cx, |view, cx| view.open_search(window, cx));
                 return;
             }
+            "terminal.hints" => {
+                let Some(t) = self.focused_terminal(window, cx) else { return self.fail("no focused terminal to label") };
+                t.view.update(cx, |view, cx| view.toggle_hints(window, cx));
+                return;
+            }
             "terminal.copy" | "terminal.copy_screen" | "terminal.paste" | "terminal.paste_image" => {
                 // Only a command from a terminal names one here: its paste goes to itself.
                 let view = match Self::arg(a, "terminal") {
@@ -4322,7 +4463,7 @@ impl AppWindow {
                 if !self.live.contains_key(&t) {
                     return self.fail(format!("no running terminal {t:?}"));
                 }
-                self.focus_agent(&t);
+                self.focus_agent(&t, window, cx);
             }
             "agent.new" => {
                 let slot = match crate::programs::slot_number(a.get("index")) {
@@ -4375,7 +4516,17 @@ impl AppWindow {
                     None => n - 1,
                 };
                 let addr = order[next].clone();
-                self.focus_agent(&addr);
+                self.focus_agent(&addr, window, cx);
+            }
+            "agent.waiting" => {
+                let order = waiting_order(&self.live);
+                if order.is_empty() {
+                    self.layout_notice("No agent needs you", "", window, cx);
+                    return;
+                }
+                let front = self.agent_in_front();
+                let next = front.and_then(|c| order.iter().position(|a| *a == c)).map_or(0, |i| (i + 1) % order.len());
+                self.focus_agent(&order[next], window, cx);
             }
             // ---- layout
             "layout.switch" => {
@@ -5048,6 +5199,7 @@ impl AppWindow {
 
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
+            Request::Run { name, .. } if name == MANY_BLOCKED => self.show_inbox(window, cx),
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
@@ -6215,6 +6367,18 @@ struct FolderCheck {
 /// Changes made outside HyperOx (a commit in another app): looked for this often,
 /// in repos, while the window is in front.
 const FOLDER_FALLBACK: Duration = Duration::from_secs(60);
+
+/// Whether the agent waits for the person, by the `inbox` mod's rule.
+fn waits(rec: &Value) -> bool {
+    rec["state"] == "live" && !sleep::is_asleep(rec) && matches!(rec["status"].as_str(), Some("blocked" | "error"))
+}
+
+/// Those that wait, in the inbox's order: longest first, without a time last, then by address.
+fn waiting_order(live: &HashMap<String, Value>) -> Vec<String> {
+    let mut order: Vec<(u64, &String)> = live.iter().filter(|(_, r)| waits(r)).map(|(a, r)| (r["status_ms"].as_u64().unwrap_or(u64::MAX), a)).collect();
+    order.sort();
+    order.into_iter().map(|(_, a)| a.clone()).collect()
+}
 
 /// An agent working, or a program other than the shell in front (an agent
 /// between turns isn't, even started from a shell).
@@ -9741,6 +9905,7 @@ export default class Files extends View {
     include!("window/keys_tests.rs");
     include!("window/caller_tests.rs");
     include!("window/idle_parent_tests.rs");
+    include!("window/notices_tests.rs");
 
     #[test]
     fn pane_split_opens_in_the_given_folder_beside_the_named_pane() {

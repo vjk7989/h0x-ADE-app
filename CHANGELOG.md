@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Ctrl+Shift+G (Cmd+Shift+G on a Mac) goes to the agent that has waited for you longest; Ctrl+Shift+I / Cmd+Shift+I opens the inbox; Ctrl+Shift+H / Cmd+Shift+H labels what is on screen so you can copy it.
+- Several agents that need you, or finish, within two seconds make one notice after the first.
+
 ### Fixed
 
 - An agent is no longer shown as idle, or announced as finished, while its sub-agent still works or waits for an answer, and an app update counts it as working.
