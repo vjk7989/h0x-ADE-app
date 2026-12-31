@@ -5914,15 +5914,16 @@ mod tests {
     #[test]
     fn dropped_paths_with_shell_syntax_or_line_ends_stay_literal_or_are_refused() {
         let q = |shell: Quoting, v: &[&str]| super::quote_paths(v.iter().map(|s| s.to_string()), shell);
-        // fish: `$`, `(`, `;` and line ends sit inside single quotes, which fish reads verbatim.
-        assert_eq!(q(Quoting::Fish, &["/a $HOME (id); b\nc\rd.png"]), "'/a $HOME (id); b\nc\rd.png' ");
+        // fish: `$`, `(` and `;` sit inside single quotes, which fish reads verbatim; a line end is refused.
+        assert_eq!(q(Quoting::Fish, &["/a $HOME (id); b\nc\rd.png"]), "");
+        assert_eq!(q(Quoting::Fish, &["/a $HOME (id); b c d.png"]), "'/a $HOME (id); b c d.png' ");
         assert_eq!(q(Quoting::Fish, &[r"/a\'b.png"]), r"'/a\\\'b.png' ");
-        // POSIX: substitutions and line ends sit inside the quotes too.
-        assert_eq!(q(Quoting::Posix, &["/a\nb.png", "/c\rd.png"]), "'/a\nb.png' '/c\rd.png' ");
+        // POSIX: substitutions sit inside the quotes too; line ends are refused.
+        assert_eq!(q(Quoting::Posix, &["/a\nb.png", "/c\rd.png"]), "");
         assert_eq!(q(Quoting::Posix, &["/a $(id) `id`.png"]), "'/a $(id) `id`.png' ");
-        // PowerShell: `$()`, backticks, line ends and all five single quotes stay one verbatim literal.
+        // PowerShell: `$()`, backticks and all five single quotes stay one verbatim literal; line ends are refused.
         assert_eq!(q(Quoting::PowerShell, &["C:/a $(calc) `n.png"]), "'C:/a $(calc) `n.png' ");
-        assert_eq!(q(Quoting::PowerShell, &["C:/a\nb\r.png"]), "'C:/a\nb\r.png' ");
+        assert_eq!(q(Quoting::PowerShell, &["C:/a\nb\r.png"]), "");
         assert_eq!(
             q(Quoting::PowerShell, &["a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f"]),
             "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f' "
@@ -5938,6 +5939,146 @@ mod tests {
         for bad in ["/a\nb", "/a\rb", "/a\tb", "/caf\u{e9}.png", "-"] {
             assert_eq!(q(Quoting::Unknown, &[bad]), "", "{bad:?}");
         }
+    }
+
+    #[test]
+    fn dropped_names_with_any_control_character_are_left_out_for_every_shell() {
+        let q = |shell: Quoting, v: &[&str]| super::quote_paths(v.iter().map(|s| s.to_string()), shell);
+        let controls: Vec<char> = (0..=0x1f).chain([0x7f]).chain(0x80..=0x9f).map(|n| char::from_u32(n).unwrap()).collect();
+        for shell in [Quoting::Posix, Quoting::Fish, Quoting::PowerShell, Quoting::Cmd, Quoting::Unknown] {
+            for &c in &controls {
+                let (first, middle, last) = (format!("{c}/a"), format!("/a{c}b.png"), format!(r"C:\a{c}"));
+                for name in [&first, &middle, &last, &c.to_string()] {
+                    assert_eq!(q(shell, &[name]), "", "{shell:?} {name:?}");
+                }
+                assert_eq!(q(shell, &[&first, "/z", &middle, "/y", &last, "/x"]), "/z /y /x ", "{shell:?} U+{:04X}", c as u32);
+                assert_eq!(q(shell, &[&first, &middle, &last]), "", "{shell:?} U+{:04X}", c as u32);
+            }
+        }
+        // Unusual characters that are no control characters are still quoted.
+        for name in ["/a\u{a0}b", "/\u{65e5}\u{1f469}\u{200d}\u{1f4bb}", "/e\u{301}", "/\u{5e9}\u{202b}\u{645}\u{202c}", "/a\u{2028}b", "//server/share/r\u{e9}sum\u{e9} 1.png", r"\\server\share\a 1.png"] {
+            for shell in [Quoting::Posix, Quoting::PowerShell] {
+                assert_eq!(q(shell, &[name]), format!("'{name}' "), "{shell:?}");
+            }
+            assert_eq!(q(Quoting::Cmd, &[name]), format!("\"{name}\" "));
+        }
+    }
+
+    #[test]
+    fn the_notice_counts_only_dropped_names_with_a_control_character() {
+        let title = |v: &[&str]| super::left_out_notice(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|(title, _)| title);
+        assert_eq!(title(&[]), None);
+        // Refused for another reason, or not at all.
+        assert_eq!(title(&["", "-x", "/a;b", "%x%", "a&b", "it's.png", "/a\u{2028}b", r"\\server\share\new.png"]), None);
+        assert_eq!(title(&["/ok", "/a\u{7}b\u{7}\n", "%x%"]).as_deref(), Some("Left out 1 file"));
+        assert_eq!(title(&["/a\n", "/ok", "\u{85}/b"]).as_deref(), Some("Left out 2 files"));
+        let many: Vec<String> = (0..100).map(|n| format!("/{n}\t")).collect();
+        let (title, body) = super::left_out_notice(&many).unwrap();
+        assert_eq!(title, "Left out 100 files");
+        assert_eq!(body, "A file name with a control character can't be typed into a terminal.");
+    }
+
+    /// Every notice title `view` gives from now on.
+    fn notice_titles(view: &gpui::Entity<super::TerminalView>, cx: &mut gpui::TestAppContext) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+        let titles = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = titles.clone();
+        cx.update(|cx| {
+            cx.subscribe(view, move |_, event: &super::TerminalEvent, _| {
+                if let super::TerminalEvent::Notice { title, .. } = event {
+                    seen.borrow_mut().push(title.clone());
+                }
+            })
+            .detach();
+        });
+        titles
+    }
+
+    #[gpui::test]
+    fn files_dropped_or_pasted_here_are_typed_without_the_left_out_ones(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let view = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "t1".into(), (40, 5), cx));
+        cx.run_until_parked();
+        let titles = notice_titles(&view, cx);
+        view.update(cx, |view, _| {
+            view.quoting = Quoting::Posix;
+            view.grid.borrow_mut().vt.write(b"\x1b[?2004h");
+            view.sent.take();
+        });
+        for (names, typed, notice) in [
+            (&["/a.png", "/b\n.png", "/c d.png"][..], Some("/a.png '/c d.png' "), Some("Left out 1 file")),
+            (&["/a\u{1b}", "/b\u{9b}"], None, Some("Left out 2 files")),
+            (&["", "/it's.png"], Some(r"'/it'\''s.png' "), None),
+            (&[""], None, None),
+        ] {
+            for pasted in [false, true] {
+                let paths: Vec<std::path::PathBuf> = names.iter().map(Into::into).collect();
+                view.update(cx, |view, cx| {
+                    if pasted {
+                        cx.write_to_clipboard(ClipboardItem { entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths.into()))] });
+                        view.paste(cx);
+                    } else {
+                        view.dropped(paths, cx);
+                    }
+                });
+                cx.run_until_parked();
+                let sent: Vec<String> = view.read_with(cx, |view, _| view.sent.take()).into_iter().map(|b| String::from_utf8(b).unwrap()).collect();
+                let want: Vec<String> = typed.iter().map(|t| format!("\x1b[200~{t}\x1b[201~")).collect();
+                assert_eq!(sent, want, "{names:?} pasted {pasted}");
+                assert_eq!(titles.take(), Vec::from_iter(notice), "{names:?} pasted {pasted}");
+            }
+        }
+    }
+
+    // The core in use is process-wide: runs in a child process.
+    #[gpui::test]
+    fn files_dropped_on_another_computer_give_the_same_notice(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        const CHILD: &str = "H0X_TEST_DROPPED_THERE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "terminal::tests::files_dropped_on_another_computer_give_the_same_notice", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("h0x-dropped-there-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A core whose `put --json <address> <file>` answers with what the file says, and fails without the file.
+        let core = dir.join(if cfg!(windows) { "h0x-core.cmd" } else { "h0x-core" });
+        std::fs::write(&core, if cfg!(windows) { "@type \"%~4\"\r\n" } else { "#!/bin/sh\ncat \"$4\"\n" }).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&core, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::core_bin::use_core(core);
+        let file = |name: &str, there: &str| {
+            std::fs::write(dir.join(name), json!({ "path": there }).to_string()).unwrap();
+            dir.join(name)
+        };
+        let (plain, spaced) = (file("1", "/tmp/a.png"), file("2", "/tmp/c d.png"));
+        let (bell, c1) = (file("3", "/tmp/a\u{7}.png"), file("4", "/tmp/b\u{9b}.png"));
+        let gone = dir.join("gone.png");
+
+        let view = cx.new(|cx| super::TerminalView::attach(crate::core_link::offline(), "remote/t1".into(), (40, 5), cx));
+        cx.run_until_parked();
+        let titles = notice_titles(&view, cx);
+        view.update(cx, |view, _| {
+            view.quoting = Quoting::Posix;
+            view.sent.take();
+        });
+        for (files, typed, notices) in [
+            (vec![&plain, &bell, &spaced], Some("/tmp/a.png '/tmp/c d.png' "), &["Left out 1 file"][..]),
+            (vec![&bell, &c1], None, &["Left out 2 files"]),
+            (vec![&gone, &plain], Some("/tmp/a.png "), &["Couldn't send gone.png"]),
+            (vec![&gone, &c1], None, &["Left out 1 file", "Couldn't send gone.png"]),
+        ] {
+            view.update(cx, |view, cx| view.dropped(files.iter().map(|f| f.to_path_buf()).collect(), cx));
+            cx.run_until_parked();
+            let sent: Vec<String> = view.read_with(cx, |view, _| view.sent.take()).into_iter().map(|b| String::from_utf8(b).unwrap()).collect();
+            assert_eq!(sent, Vec::from_iter(typed), "{files:?}");
+            assert_eq!(titles.take(), notices, "{files:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -2025,6 +2025,43 @@ mod tests {
     }
 
     #[test]
+    fn bracketed_paste_keeps_only_tab_and_line_ends_of_all_control_characters() {
+        let (plain, mut wrapped) = (Vt::new(20, 3), Vt::new(20, 3));
+        wrapped.write(b"\x1b[?2004h");
+        let inner = |text: &str| {
+            let out = String::from_utf8(wrapped.paste_bytes(text)).unwrap();
+            out.strip_prefix("\x1b[200~").and_then(|t| t.strip_suffix("\x1b[201~")).expect("wrapped").to_owned()
+        };
+        let controls: Vec<char> = (0..=0x1f).chain([0x7f]).chain(0x80..=0x9f).map(|n| char::from_u32(n).unwrap()).collect();
+        assert_eq!(controls.len(), 65);
+        for &c in &controls {
+            let text = format!("{c}a{c}{c}b{c}");
+            let kept = matches!(c, '\t' | '\n' | '\r');
+            assert_eq!(inner(&text), if kept { text.clone() } else { "ab".to_owned() }, "U+{:04X}", c as u32);
+            assert_eq!(inner(&c.to_string()), if kept { c.to_string() } else { String::new() }, "U+{:04X} alone", c as u32);
+            let typed = if c == '\n' { "\ra\r\rb\r".to_owned() } else { text.clone() };
+            assert_eq!(plain.paste_bytes(&text), typed.as_bytes(), "U+{:04X} without bracketed paste", c as u32);
+        }
+        assert_eq!(inner(&controls.iter().collect::<String>()), "\t\n\r");
+        // The neighbours of the ranges, and text that only looks unusual.
+        for text in [
+            "",
+            " ~\u{a0}",
+            "\u{1f469}\u{200d}\u{1f4bb} \u{1f1ee}\u{1f1f3} \u{2764}\u{fe0f}",
+            "e\u{301} n\u{303}\u{323}",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{202b}\u{645}\u{631}\u{62d}\u{628}\u{627}\u{202c}\u{200f}",
+            "a\u{2028}b\u{2029}c\u{feff}\u{ad}",
+            "\r\n\tif x:\r\n\t\ty\n\n",
+        ] {
+            assert_eq!(inner(text), text, "{text:?}");
+        }
+        // Pieces of the end marker stay text whatever stood between them.
+        for &c in controls.iter().filter(|c| !matches!(c, '\t' | '\n' | '\r')) {
+            assert_eq!(inner(&format!("\x1b{c}[20{c}1~\u{9b}{c}201{c}~")), "[201~201~", "U+{:04X}", c as u32);
+        }
+    }
+
+    #[test]
     fn terminal_search_matches_case_insensitively_and_wraps_navigation() {
         let mut vt = Vt::new(32, 4);
         vt.write(b"Needle here\r\nnot this\r\nneedle again");
@@ -3281,6 +3318,103 @@ mod tests {
         // Direct data still works after the refusals.
         vt.write(b"\x1b_Ga=T,f=100,i=7,q=2;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==\x1b\\");
         assert_eq!(vt.placements().len(), 1);
+    }
+
+    /// A black 1-bit PNG; without its rows it is only a header and an empty data chunk.
+    fn black_png(width: u32, height: u32, rows: bool) -> Vec<u8> {
+        use std::io::Write;
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::One);
+        let mut writer = encoder.write_header().unwrap();
+        if rows {
+            let mut stream = writer.stream_writer().unwrap();
+            let row = vec![0; width.div_ceil(8) as usize];
+            for _ in 0..height {
+                stream.write_all(&row).unwrap();
+            }
+            stream.finish().unwrap();
+        } else {
+            writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+        }
+        drop(writer);
+        bytes
+    }
+
+    /// The size and pixels `decode_png` gives; None if it refuses.
+    fn decoded(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        let mut out = GhosttySysImage { width: 0, height: 0, data: std::ptr::null_mut(), data_len: 0 };
+        unsafe {
+            if !decode_png(std::ptr::null_mut(), std::ptr::null(), png.as_ptr(), png.len(), &mut out) {
+                assert!(out.data.is_null(), "a refused image leaves nothing behind");
+                return None;
+            }
+            let pixels = std::slice::from_raw_parts(out.data, out.data_len).to_vec();
+            ghostty_free(std::ptr::null(), out.data, out.data_len);
+            Some((out.width, out.height, pixels))
+        }
+    }
+
+    #[test]
+    fn a_png_is_decoded_up_to_the_side_limit_and_refused_past_it() {
+        for (width, height) in [(1, 1), (10_000, 1), (1, 10_000)] {
+            let (w, h, pixels) = decoded(&black_png(width, height, true)).unwrap_or_else(|| panic!("{width}x{height} refused"));
+            assert_eq!((w, h), (width, height));
+            assert!(pixels == [0, 0, 0, 255].repeat(10_000.min(width as usize * height as usize)), "{width}x{height}");
+        }
+        // Whole pictures: only their size can refuse them.
+        for (width, height) in [(10_001, 1), (1, 10_001)] {
+            assert!(decoded(&black_png(width, height, true)).is_none(), "{width}x{height}");
+        }
+        for (width, height) in [(u32::MAX, 1), (1, u32::MAX), (u32::MAX, u32::MAX), (i32::MAX as u32, i32::MAX as u32)] {
+            assert!(decoded(&black_png(width, height, false)).is_none(), "{width}x{height}");
+        }
+    }
+
+    /// Each picture is whole, so only the storage limit can refuse it; its 4 MB of rows pack into a few KB.
+    #[test]
+    fn a_png_past_the_image_storage_limit_is_refused_within_the_side_limit() {
+        // One pixel too many, one row too many, and the largest side.
+        for (width, height) in [(8_283, 4_051), (8_192, 4_097), (10_000, 3_356)] {
+            assert!(width <= MAX_PNG_SIDE && height <= MAX_PNG_SIDE);
+            assert!(u64::from(width) * u64::from(height) * 4 > IMAGE_STORAGE_LIMIT);
+            assert!(decoded(&black_png(width, height, true)).is_none(), "{width}x{height}");
+        }
+        assert_eq!(8_283 * 4_051 * 4, IMAGE_STORAGE_LIMIT + 4);
+    }
+
+    #[test]
+    fn an_empty_broken_or_truncated_png_is_refused() {
+        let whole = black_png(64, 64, true);
+        assert!(decoded(&whole).is_some());
+        // Up to the end of the picture data: what is after it (the end chunk) is not needed.
+        let data_end = whole.len() - 12;
+        for end in [0, 1, 8, 20, 33, 40, data_end - 5] {
+            assert!(decoded(&whole[..end]).is_none(), "the first {end} bytes");
+        }
+        let mut broken = whole.clone();
+        broken[16] ^= 1;
+        assert!(decoded(&broken).is_none(), "a header that does not match its checksum");
+        assert!(decoded(b"GIF89a").is_none());
+        assert!(decoded(&black_png(64, 64, false)).is_none(), "no picture data");
+    }
+
+    #[test]
+    fn a_refused_png_draws_nothing_and_the_next_small_image_still_draws() {
+        use base64::Engine;
+        let mut vt = Vt::new(20, 5);
+        vt.resize(20, 5, 8, 16);
+        let mut show = |id: u32, png: &[u8]| {
+            let data = base64::engine::general_purpose::STANDARD.encode(png);
+            vt.write(format!("\x1b_Ga=T,f=100,i={id};{data}\x1b\\").as_bytes());
+            let drawn = vt.placements().iter().any(|p| p.image == id);
+            (drawn, String::from_utf8(vt.take_replies()).unwrap().contains("OK"))
+        };
+        for (id, png) in [(1, black_png(10_001, 1, true)), (2, black_png(u32::MAX, u32::MAX, false)), (3, b"not a png".to_vec()), (4, Vec::new())] {
+            assert_eq!(show(id, &png), (false, false), "image {id}");
+        }
+        assert_eq!(show(5, &black_png(8, 8, true)), (true, true));
     }
 
     /// Core reads 7501 reports and answers `7501;?` itself. Should one reach the
