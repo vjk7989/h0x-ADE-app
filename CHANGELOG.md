@@ -13,6 +13,10 @@ One window, even after a fast double start.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
 
+### Changed
+
+- "How did you find Hyper-0x?" also offers LinkedIn, YouTube, Substack and Medium, each answer has a small icon, and they can be picked with the keyboard.
+
 ## [0.1.56] - 2026-12-31
 
 Clearer messages, small windows, and no question about the core after an install. Bundles h0x-core 0.1.34.
