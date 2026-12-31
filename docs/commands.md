@@ -552,6 +552,12 @@ Update h0x-core to its latest release of this generation; terminals keep running
 
 No arguments.
 
+## `app.restart_core`
+
+End an h0x-core that no longer answers; a new one starts and your programs keep running.
+
+No arguments.
+
 ## `app.reset`
 
 The escape hatch: set the shown layout and keys aside, back to the default screen.

@@ -12,6 +12,22 @@ One window, even after a fast double start.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- Resume all closes an old pane only after its agent is there, and never one where another program runs.
+- A conversation that is open already is shown instead of opened a second time, and each saved agent keeps its own conversation.
+- Restoring a workspace names the agents that came back without their earlier conversation. Saving one says when a conversation could not be found.
+- Removing a worktree on Windows looks for new changes again before it closes the space.
+- Removing a worktree that has changes also says when a submodule has commits that aren't pushed, before anything is lost.
+- A new worktree or a restored workspace on this computer starts its program here, also while another computer is shown.
+- The Windows setup file installs everything h0x-core needs for worktrees, and adds it to an older install.
+- Token Saver off is off in every terminal, also for a Claude typed by hand.
+- An agent started in a split finds the same programs as one started in a new tab.
+- Start at login keeps working after a Homebrew update.
+- A failed h0x-core update no longer holds back the next version.
+- A short connection problem is no longer remembered as "agent not installed": the app says that it could not check.
+- Changes says when its list may be old, and reads again when files change while it loads.
+- Downloads that stop moving end with a message; slow ones have an hour instead of ten minutes.
+- A shell profile or a git hook that leaves a program running no longer holds up the start or a commit.
+- When h0x-core stops answering, the app says so and can restart it. Your programs keep running.
 
 ## [0.1.56] - 2026-12-31
 

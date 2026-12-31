@@ -197,6 +197,8 @@ impl EventLines {
 #[derive(Default)]
 struct Routes {
     closed: bool,
+    /// The core's process, once `answers` has asked.
+    pid: Option<u32>,
     automatic_input: HashSet<u32>,
     replies: HashMap<u64, mpsc::Sender<Result<Value, Value>>>,
     streams: HashMap<u32, async_channel::Sender<Stream>>,
@@ -486,6 +488,38 @@ impl Core {
         }
     }
 
+    /// Whether the core answers within `timeout`. A closed link is no silence: the app reconnects.
+    pub fn answers(&self, timeout: Duration) -> bool {
+        match self.call_timeout("server.status", json!({}), timeout) {
+            Ok(status) => {
+                self.routes.lock().unwrap().pid = status["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+                true
+            }
+            Err(e) => e.downcast_ref::<RpcError>().is_some() || self.routes.lock().unwrap().closed,
+        }
+    }
+
+    /// Ends the core process, for one that hangs: its holder keeps the programs, and the reconnect starts a new core.
+    pub fn end(&self) -> std::result::Result<(), String> {
+        let pid = {
+            let routes = self.routes.lock().unwrap();
+            // Open link: the process is still the core, not another one with its number.
+            if routes.closed {
+                return Err("h0x-core is not connected; Hyper-0x ADE connects again by itself".into());
+            }
+            routes.pid
+        };
+        let pid = pid.ok_or("Couldn't restart h0x-core: it has not answered yet, so its process is not known")?.to_string();
+        let mut kill = crate::spawn::command(crate::update::system(if cfg!(windows) { "taskkill" } else { "kill" }));
+        kill.args(if cfg!(windows) { ["/F", "/PID"].as_slice() } else { ["-9"].as_slice() }).arg(&pid);
+        match crate::spawn::output_within(&mut kill, Duration::from_secs(5), 4096) {
+            Ok(Some(out)) if out.status.success() => Ok(()),
+            Ok(Some(out)) => Err(format!("Couldn't restart h0x-core: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Ok(None) => Err("Couldn't restart h0x-core: it did not end".into()),
+            Err(e) => Err(format!("Couldn't restart h0x-core: {e}")),
+        }
+    }
+
     /// Starts a program in a new core terminal and returns its address (`tN`).
     /// Starts a terminal, here or on another machine (`on`: its name in `h0x-core machine ls`).
     pub fn run(
@@ -515,7 +549,7 @@ impl Core {
         token_saver: Option<&str>,
     ) -> Result<String> {
         let mut env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "h0x"});
-        // Claude launches only: the core's shim reads it to choose its HyperOx settings.
+        // The core's `claude` shim reads it to choose its HyperOx settings.
         if let Some(v) = token_saver {
             env["H0X_TOKEN_SAVER"] = v.into();
         }

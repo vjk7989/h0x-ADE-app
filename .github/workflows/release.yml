@@ -213,6 +213,7 @@ jobs:
           echo "$sha  $zip" | sha256sum -c -
           "$SYSTEMROOT/System32/tar.exe" -xf "$(cygpath -w "$zip")" -C "$(cygpath -w "$PWD/dist/h0x-core")"
           test -s dist/h0x-core/conpty/conpty.dll
+          test -s dist/h0x-core/h0x-core-tools/h0x-wt.exe
           dist/h0x-core/h0x-core.exe update --from "$(cygpath -w "$PWD/$zip")" --check
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           tar -xzf dist/h0x-ade-windows-x86_64.tar.gz -C dist
@@ -238,7 +239,12 @@ jobs:
           Assert (Test-Path "$ade\h0x-ade.exe") 'h0x-ade.exe installed'
           Assert (Test-Path "$ade\h0x-voice.exe") 'h0x-voice.exe installed'
           Assert (Test-Path "$core\h0x-core.exe") 'h0x-core.exe installed'
-          Assert (Test-Path "$core\conpty\conpty.dll") 'conpty installed'
+          # Every file of the core package, with the same content (its LICENSE goes to the notices).
+          foreach ($file in Get-ChildItem dist/h0x-core -Recurse -File) {
+            $name = $file.FullName.Substring((Resolve-Path dist/h0x-core).Path.Length + 1)
+            $at = if ($name -eq 'LICENSE') { "$core\THIRD-PARTY-NOTICES\LICENSE" } else { "$core\$name" }
+            Assert ((Test-Path $at) -and (Get-FileHash $at).Hash -eq (Get-FileHash $file.FullName).Hash) "core package file $name installed"
+          }
           # h0x-ade is a GUI-subsystem exe: PowerShell's & closes its stdout, so capture it through a file.
           Start-Process -FilePath "$ade\h0x-ade.exe" -ArgumentList '--version' -NoNewWindow -Wait -RedirectStandardOutput "$env:RUNNER_TEMP\ade-version.txt"
           Assert ((Get-Content "$env:RUNNER_TEMP\ade-version.txt" -Raw).Trim() -eq "h0x-ade $version") 'h0x-ade --version'
@@ -248,7 +254,10 @@ jobs:
           Assert (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) 'HyperOx.lnk')) 'Start menu shortcut'
           $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
           Assert (@(Get-ChildItem $uninstall | Where-Object { $_.PSChildName -like 'h0x-ade*' }).Count -eq 1) 'uninstall entry'
+          # Setups before 0.1.61 left the core's tools out: an upgrade adds them.
+          Remove-Item "$core\h0x-core-tools" -Recurse
           Install
+          Assert (Test-Path "$core\h0x-core-tools\h0x-wt.exe") 'h0x-wt.exe after upgrade'
           Assert (Test-Path "$ade\h0x-ade.exe") 'h0x-ade.exe after upgrade'
           Assert (Test-Path "$ade\h0x-voice.exe") 'h0x-voice.exe after upgrade'
           Assert (Test-Path "$core\h0x-core.exe") 'h0x-core.exe after upgrade'

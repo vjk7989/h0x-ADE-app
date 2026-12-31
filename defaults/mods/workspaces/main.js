@@ -69,10 +69,19 @@ export default class Workspaces extends View {
         // One toast for all of it: what came back, and the spaces on machines that are not connected.
         const gone = Object.entries(r.skipped).map(([machine, n]) => `${machine} isn't connected: ${plural(n, "space")} skipped`);
         const back = r.spaces ? [plural(r.spaces, "space"), r.tabs ? plural(r.tabs, "new tab") : "", r.restarted ? `${plural(r.restarted, "agent")} restarted` : ""].filter(Boolean).join(", ") : "";
-        if (gone.length) this.say(r.spaces ? `Restored “${item.name}” in part` : `Couldn't restore “${item.name}”`, [...gone, back].filter(Boolean).join(". "), "warning");
-        else this.say(`Restored “${item.name}”`, back, "success");
+        const lost = [
+          r.lost.length ? `Started without their earlier conversation: ${r.lost.join(", ")}` : "",
+          r.busy.length ? `Not started, another program runs in the pane: ${r.busy.join(", ")}` : "",
+        ];
+        const body = [...gone, back, ...lost].filter(Boolean).join(". ");
+        if (gone.length) this.say(r.spaces ? `Restored “${item.name}” in part` : `Couldn't restore “${item.name}”`, body, "warning");
+        else this.say(`Restored “${item.name}”`, body, lost.some(Boolean) ? "warning" : "success");
       }
     }, true);
+  }
+
+  saved(name, missed) {
+    this.say(`Saved “${name}”`, missed ? `The conversation of ${plural(missed, "agent")} could not be found, so ${missed === 1 ? "it starts" : "they start"} without it. Save again to retry.` : "", missed ? "warning" : "success");
   }
 
   // The second click of "Save over" / the bin.
@@ -92,7 +101,7 @@ export default class Workspaces extends View {
       const r = await saveOver(id);
       if (r === "empty") this.say("Nothing to save", "No space has a terminal.", "warning");
       else if (r === "missing") this.say("That workspace is gone", "", "warning");
-      else this.say(`Saved “${item.name}”`, "", "success");
+      else this.saved(item.name, r.missed);
     }, false);
   }
 
@@ -102,7 +111,7 @@ export default class Workspaces extends View {
       const r = await saveNew(name);
       if (r === "full") this.say(`${MAX} workspaces are saved`, "Delete one or save over one.", "warning");
       else if (r === "empty") this.say("Nothing to save", "No space has a terminal.", "warning");
-      else this.say(`Saved “${r.name}”`, "", "success");
+      else this.saved(r.name, r.missed);
     }, false);
   }
 

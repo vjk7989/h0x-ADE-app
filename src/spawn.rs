@@ -2,7 +2,10 @@
 //! program it starts (git, h0x-core, curl) would open a window of its own.
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     #[allow(unused_mut)]
@@ -14,6 +17,58 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// How long an ended program's output is waited for: a background program it left behind keeps the pipe open.
+const LAST_OUTPUT: Duration = Duration::from_secs(2);
+
+/// Runs `cmd` without input. None: it took longer than `limit` and was stopped.
+/// At most `keep` bytes of each output are kept; the rest is read and dropped.
+pub fn output_within(cmd: &mut Command, limit: Duration, keep: usize) -> std::io::Result<Option<Output>> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let start = Instant::now();
+    let out = drain(child.stdout.take().unwrap(), keep);
+    let err = drain(child.stderr.take().unwrap(), keep);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let end = Instant::now() + LAST_OUTPUT;
+    let read = |(kept, ended): (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>)| {
+        let _ = ended.recv_timeout(end.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *kept.lock().unwrap())
+    };
+    Ok(Some(Output { status, stdout: read(out), stderr: read(err) }))
+}
+
+fn drain(mut from: impl Read + Send + 'static, keep: usize) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (done, ended) = mpsc::channel();
+    let into = kept.clone();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 16384];
+        loop {
+            match from.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut into = into.lock().unwrap();
+                    let room = keep.saturating_sub(into.len()).min(n);
+                    into.extend_from_slice(&buffer[..room]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+    (kept, ended)
 }
 
 /// Lets a child that cannot start (low memory) return an exit code instead of

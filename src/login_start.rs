@@ -102,9 +102,46 @@ pub fn write_autostart(config: &Path, exe: &Path, on: bool) -> Result<(), String
     if on { write_file(&path, &desktop_entry(exe)) } else { remove_file(&path) }
 }
 
+/// Homebrew keeps each version in a folder of its own and removes it after an update:
+/// `<prefix>/Cellar/<name>/<version>/...` is `<prefix>/opt/<name>/...` whatever the version.
+fn lasting(exe: &Path) -> PathBuf {
+    let parts: Vec<_> = exe.components().collect();
+    let Some(at) = parts.iter().rposition(|p| p.as_os_str() == "Cellar").filter(|at| parts.len() > at + 3) else { return exe.to_owned() };
+    let mut path: PathBuf = parts[..at].iter().collect();
+    path.push("opt");
+    path.push(parts[at + 1]);
+    path.extend(&parts[at + 3..]);
+    path
+}
+
+/// An autostart entry an earlier version wrote for one Homebrew version is written again.
+fn repair_autostart(config: &Path, exe: &Path) -> Result<(), String> {
+    match std::fs::read_to_string(autostart_path(config)) {
+        Ok(text) if text.contains("/Cellar/") && lasting(exe) != exe => write_autostart(config, &lasting(exe), true),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn repair() {
+    let fixed = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| repair_autostart(&config_home()?, &exe));
+    if let Err(e) = fixed {
+        tracing::warn!("start at login: {e}");
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn config_home() -> Result<PathBuf, String> {
+    Ok(match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(c) => PathBuf::from(c),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?).join(".config"),
+    })
+}
+
 /// Turns start at login on or off for this platform.
 pub fn apply(on: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Through a link (Homebrew's, the CLI's) to the program itself.
+    let exe = std::env::current_exe().map(|exe| if cfg!(windows) { exe } else { exe.canonicalize().unwrap_or(exe) }).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -117,15 +154,11 @@ pub fn apply(on: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME").ok_or("no HOME")?;
-        return write_launch_agent(Path::new(&home), &exe, on);
+        return write_launch_agent(Path::new(&home), &lasting(&exe), on);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            Some(c) => PathBuf::from(c),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or("no HOME")?).join(".config"),
-        };
-        write_autostart(&config, &exe, on)
+        write_autostart(&config_home()?, &lasting(&exe), on)
     }
 }
 

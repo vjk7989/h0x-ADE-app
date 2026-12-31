@@ -136,34 +136,23 @@ fn usual_dirs(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// The most output kept of a program this file runs.
+const KEEP: usize = 1 << 20;
+/// How long a core install or update may take. Its downloads end by themselves when nothing
+/// arrives; this is for one that hangs, and long enough for a slow connection.
+const CORE_LIMIT: Duration = Duration::from_secs(60 * 60);
+
 /// The PATH the person's login shell sets up, or None if it doesn't answer quickly.
 fn login_shell_path() -> Option<std::ffi::OsString> {
     if cfg!(windows) {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = Command::new(shell)
-        .args(["-lc", "printf 'h0x-path[%s]h0x-path' \"$PATH\""])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut cmd = Command::new(shell);
+    cmd.args(["-lc", "printf 'h0x-path[%s]h0x-path' \"$PATH\""]);
     // A slow or interactive shell profile must not hold up the app.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if child.try_wait().ok()?.is_some() {
-            break;
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let mut out = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
-    login_path_answer(&out)
+    let out = crate::spawn::output_within(&mut cmd, Duration::from_secs(3), KEEP).ok()??;
+    login_path_answer(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// The PATH inside the probe's frame: a chatty profile prints around it, and a shell that
@@ -241,12 +230,18 @@ fn run_installer(file: &Path, version: &str) -> Result<(), String> {
     for var in releases_site_vars(crate::update::OVERRIDES) {
         cmd.env_remove(var);
     }
-    let out = cmd.env("H0X_CORE_VERSION", version).stdin(Stdio::null()).output().map_err(|e| format!("cannot run the installer: {e}"))?;
+    let out = crate::spawn::output_within(cmd.env("H0X_CORE_VERSION", version), CORE_LIMIT, KEEP)
+        .map_err(|e| format!("cannot run the installer: {e}"))?
+        .ok_or_else(|| took_too_long("The installer"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(if err.is_empty() { "the installer failed".into() } else { err });
     }
     Ok(())
+}
+
+fn took_too_long(what: &str) -> String {
+    format!("{what} took longer than {} minutes and was stopped. Check the connection, then try again.", CORE_LIMIT.as_secs() / 60)
 }
 
 /// The installer's signature binds the file name, not the version: the core that
@@ -279,7 +274,10 @@ pub fn update_detailed(at_least: Option<&str>) -> Result<String, UpdateError> {
     if let Some(v) = at_least {
         cmd.args(["--version", v]);
     }
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| UpdateError { message: format!("cannot run h0x-core update: {e}"), rolled_back: false })?;
+    let failed = |message| UpdateError { message, rolled_back: false };
+    let out = crate::spawn::output_within(&mut cmd, CORE_LIMIT, KEEP)
+        .map_err(|e| failed(format!("cannot run h0x-core update: {e}")))?
+        .ok_or_else(|| failed(took_too_long("The update")))?;
     parse_update(out.status.success(), &out.stdout, &out.stderr)
 }
 

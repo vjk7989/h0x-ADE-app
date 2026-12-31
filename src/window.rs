@@ -878,6 +878,19 @@ impl AppWindow {
                 }
             }
         }));
+        w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+            // A core that hangs keeps its link open: only asking shows it.
+            let mut missed = 0u32;
+            loop {
+                cx.background_executor().timer(CORE_ASK).await;
+                let Ok((core, generation)) = this.update(cx, |this, _| (this.core.clone(), this.core_generation)) else { break };
+                let answers = cx.background_executor().spawn(async move { core.answers(CORE_ANSWER) }).await;
+                if this.update_in(cx, |this, window, cx| {
+                    missed = if answers || generation != this.core_generation { 0 } else { missed + 1 };
+                    this.core_silent(missed, window, cx);
+                }).is_err() { break; }
+            }
+        }));
         Self::note_core(&w.core);
         w.sync(window, cx);
         w.restore_focus(window, cx);
@@ -925,6 +938,26 @@ impl AppWindow {
         // Its mod's name is its id, so `overlay.close --id frame-welcome` ends it (one at a time).
         self.remove_overlay(WELCOME, window, cx);
         self.open_overlay(WELCOME.into(), spec, window, cx);
+    }
+
+    /// Says that the core does not answer after `missed` unanswered calls in a row (again every
+    /// few minutes while it lasts), and takes that back once it answers.
+    fn core_silent(&mut self, missed: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.overlays.iter().any(|o| o.id == CORE_SILENT);
+        if missed == 0 && shown {
+            self.remove_overlay(CORE_SILENT, window, cx);
+        }
+        if shown || missed < 3 || missed % 12 != 3 {
+            return;
+        }
+        let note = json!({
+            "title": "h0x-core doesn't answer",
+            "body": "Terminals stand still until it does. Restarting it keeps your programs running.",
+            "level": "error",
+            "timeout": 24 * 60 * 60 * 1000,
+            "actions": [{ "label": "Restart h0x-core", "name": "app.restart_core" }],
+        });
+        self.open_overlay(CORE_SILENT.into(), json!({ "kind": "toast", "notification": note }), window, cx);
     }
 
     /// Tells the updater which core this is and who owns it (off the UI thread).
@@ -3024,7 +3057,7 @@ impl AppWindow {
         let argv = argv.unwrap_or_default();
         self.require_document(on)?;
         let labels = spawn_labels(space, ctx, on, program);
-        let token_saver = token_saver_flag(program);
+        let token_saver = Some(token_saver_flag());
         let (addr, cwd) = run_following_folder(cwd, follow, on, |cwd| match self.core.run(argv.clone(), cwd.clone(), labels.clone(), on, size, crate::terminal::initial_display(window), token_saver) {
             // An agent on a machine without `sh` (Windows): in its PowerShell instead.
             Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => {
@@ -3175,7 +3208,7 @@ impl AppWindow {
         if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
             more["name"] = name.into();
         }
-        let token_saver = token_saver_flag(&argv);
+        let token_saver = Some(token_saver_flag());
         let run = Self::agent_argv(Some(argv), task, on, route.as_ref()).ok_or("session.new needs argv")?;
         let cwd = Some(folder).filter(|f| !f.is_empty());
         let start = |run: Vec<String>| self.core.run_with(more.clone(), run, cwd.clone(), labels.clone(), on, None, crate::terminal::initial_display(window), token_saver);
@@ -3226,6 +3259,7 @@ impl AppWindow {
             .and_then(|_| self.initial_size(&root, &new, window));
         let argv = session_argv(argv, on.as_deref());
         let program = argv.clone().unwrap_or_default();
+        let argv = if starts_agent(&program) { Self::agent_argv(argv, None, on.as_deref(), None) } else { argv };
         let (addr, _) = self.spawn(argv, &program, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
         self.model.split(&target, axis, &new, &addr);
         Ok(json!({ "pane": new, "terminal": addr }))
@@ -4088,11 +4122,15 @@ impl AppWindow {
                 cx.spawn_in(window, async move |this, cx| {
                     let found = cx.background_executor().spawn(async move { mods::agent_installed(on, list, &key) }).await;
                     let _ = this.update_in(cx, |this, window, cx| {
-                        if found {
-                            this.run("tab.new", json!({ "name": name, "space": space, "argv": run }), window, cx);
-                        } else {
-                            let (title, body) = agent_missing(&name, machine.as_deref());
-                            this.error_toast(&title, &body, window, cx);
+                        match found {
+                            Ok(true) => {
+                                this.run("tab.new", json!({ "name": name, "space": space, "argv": run }), window, cx);
+                            }
+                            Ok(false) => {
+                                let (title, body) = agent_missing(&name, machine.as_deref());
+                                this.error_toast(&title, &body, window, cx);
+                            }
+                            Err(why) => this.error_toast(&format!("Couldn't check for {name}. Try again."), &why, window, cx),
                         }
                     });
                 })
@@ -4343,6 +4381,11 @@ impl AppWindow {
                 Ok(on) => self.write_person(|p| p.start_at_login = on, window, cx),
                 Err(e) => return self.fail(e),
             },
+            "app.restart_core" => {
+                if let Err(e) = self.core.end() {
+                    return self.fail(e);
+                }
+            }
             "app.quit" => cx.quit(),
             "app.update" => {
                 // A running voice helper is a program in the folder being replaced.
@@ -5942,6 +5985,12 @@ fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool) -> b
 /// saved layout stays as it was.
 pub static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How often the core is asked whether it still answers, and how long it has for that.
+const CORE_ASK: Duration = Duration::from_secs(15);
+const CORE_ANSWER: Duration = Duration::from_secs(10);
+/// The id of the notice that it does not.
+const CORE_SILENT: &str = "core-silent";
+
 /// The repo a folder is in (a worktree counts as its main checkout's), else the
 /// folder itself, and the branch; and whether it is a repo (or git couldn't say).
 fn folder_info(cwd: &str, home: &str, on: Option<&str>) -> (model::FolderInfo, bool) {
@@ -6288,6 +6337,11 @@ fn is_agent(rec: &Value) -> bool {
     })
 }
 
+/// Whether `argv` is an agent itself, not a shell that already runs one.
+fn starts_agent(argv: &[String]) -> bool {
+    crate::programs::agent(argv).is_some() && crate::programs::of(None, &argv[..1])["shell"] != true
+}
+
 /// A new terminal's labels (docs/labels.md): `h0x.agent` when `program` starts a known agent.
 fn spawn_labels(space: &str, tab: &str, on: Option<&str>, program: &[String]) -> Value {
     let mut labels = json!({ "h0x.space": crate::mirror::local(space, on), "h0x.tab": crate::mirror::local(tab, on), "h0x.seen": "0" });
@@ -6301,9 +6355,10 @@ fn spawn_labels(space: &str, tab: &str, on: Option<&str>, program: &[String]) ->
     labels
 }
 
-/// `H0X_TOKEN_SAVER` (`1` on, `0` off) for a Claude launch of `program`: the core's `claude` shim adds the hooks from it.
-fn token_saver_flag(program: &[String]) -> Option<&'static str> {
-    crate::programs::token_saver_env(crate::settings::get().token_saver, program)
+/// `H0X_TOKEN_SAVER` (`1` on, `0` off) for every terminal: the core's `claude` shim adds its hooks
+/// (ADR-129) unless this is `0`, also for a Claude typed by hand.
+fn token_saver_flag() -> &'static str {
+    if crate::settings::get().token_saver { "1" } else { "0" }
 }
 
 /// The name a person gave a terminal (`h0x.name`), else the one it was started with.
@@ -7618,9 +7673,9 @@ mod tests {
         super::unix_agent_argv(sh, cmd, cfg!(target_os = "macos"))
     }
 
-    /// The `H0X_TOKEN_SAVER` value a launch of `program` carries, under Token Saver `on`.
-    fn flag(on: bool, program: &[String]) -> Option<&'static str> {
-        with_token_saver_setting(on, || super::token_saver_flag(program))
+    /// The `H0X_TOKEN_SAVER` value a terminal gets, under Token Saver `on`.
+    fn flag(on: bool) -> &'static str {
+        with_token_saver_setting(on, super::token_saver_flag)
     }
 
     #[test]
@@ -7635,7 +7690,7 @@ mod tests {
             assert_eq!(crate::programs::agent(&run).as_deref(), Some("claude"));
             assert!(!run.iter().any(|a| a.contains("PostToolUse") || a.contains("hook session")), "{run:?}");
             // On: `H0X_TOKEN_SAVER=1`; off: `H0X_TOKEN_SAVER=0`.
-            assert_eq!(flag(saver, &program), Some(if saver { "1" } else { "0" }));
+            assert_eq!(flag(saver), if saver { "1" } else { "0" });
         }
     }
 
@@ -7653,7 +7708,7 @@ mod tests {
             let blank = with_token_saver_setting(saver, || super::AppWindow::agent_argv(Some(words(&["claude"])), Some(" \n\t"), Some("box"), None)).unwrap();
             assert_eq!(blank[4..], words(&["claude"])[..]);
             // The flag goes with the launch to the other machine too.
-            assert_eq!(flag(saver, &words(&["claude"])), Some(if saver { "1" } else { "0" }));
+            assert_eq!(flag(saver), if saver { "1" } else { "0" });
         }
         // No `sh` there (Windows): its PowerShell starts the same words, quotes and `$` in the task included.
         let run = super::AppWindow::agent_argv(Some(words(&["claude"])), Some(task), Some("box"), None).unwrap();
@@ -7662,7 +7717,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_argv_is_unchanged_whatever_token_saver_is_and_the_flag_is_for_claude_only() {
+    fn agent_argv_is_unchanged_whatever_token_saver_is() {
         // ADR-129: the core shim adds the hooks; a launch gains nothing in argv, off or on.
         let claude = [(words(&["claude"]), None), (words(&["claude", "--resume"]), Some("go")), (words(&["CLAUDE.EXE"]), Some("go")), (words(&[r"C:\Program Files\claude\claude.exe"]), Some("go")), (words(&["claude", "--settings", "{}"]), Some("go"))];
         let others = [(words(&["codex"]), Some("go")), (words(&["claude-code"]), None), (words(&["pwsh.exe"]), None)];
@@ -7675,10 +7730,6 @@ mod tests {
                     let run = with_token_saver_setting(saver, || super::AppWindow::agent_argv(Some(argv.clone()), *task, on, None));
                     assert_eq!(run.as_ref(), Some(&before), "{saver} {argv:?} {on:?}");
                 }
-            }
-            for saver in [true, false] {
-                let want = claude.iter().any(|(c, _)| c == argv).then_some(if saver { "1" } else { "0" });
-                assert_eq!(flag(saver, argv), want, "{saver} {argv:?}");
             }
         }
         // No program or an empty one: nothing to start either way.
@@ -7695,7 +7746,7 @@ mod tests {
         // Nothing set on this thread: the default settings, so Token Saver is on.
         assert!(crate::settings::get().token_saver);
         for program in [words(&["claude"]), words(&[r"C:\Program Files\claude\claude.exe", "--resume"])] {
-            assert_eq!(super::token_saver_flag(&program), Some("1"), "{program:?}");
+            assert_eq!(super::token_saver_flag(), "1");
             let local = super::AppWindow::agent_argv(Some(program.clone()), None, None, None);
             assert_eq!(local, Some(local_agent_argv(program.clone())), "{program:?}");
             let remote = super::AppWindow::agent_argv(Some(program.clone()), Some(" "), Some("box"), None);
@@ -7708,10 +7759,10 @@ mod tests {
             let original = crate::settings::get();
             crate::settings::set(crate::settings::Settings::compose(&person, &look, false));
             let run = super::AppWindow::agent_argv(Some(words(&["claude"])), None, None, None);
-            let sent = super::token_saver_flag(&words(&["claude"]));
+            let sent = super::token_saver_flag();
             crate::settings::set((*original).clone());
             // ADR-129: the argv is the same on or off; only the env flag differs.
-            assert_eq!(sent, Some(if on { "1" } else { "0" }), "{text}");
+            assert_eq!(sent, if on { "1" } else { "0" }, "{text}");
             assert_eq!(run, Some(local_agent_argv(words(&["claude"]))), "{text}");
             let remote = with_token_saver_setting(on, || super::AppWindow::agent_argv(Some(words(&["claude"])), None, Some("box"), None));
             assert_eq!(remote, Some(crate::remote_shell::launch(words(&["claude"]))), "remote {text}");
@@ -7754,18 +7805,9 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_launch_gets_the_env_flag_for_the_setting_and_no_other_launch_does() {
-        let sent = |on: bool, program: &[&str]| flag(on, &words(program));
-        // Here and on another machine the flag is the same: `1` on, `0` off.
-        assert_eq!((sent(true, &["claude"]), sent(true, &["claude", "go"]), sent(false, &["claude"])), (Some("1"), Some("1"), Some("0")));
-        // Another program: no flag. The person's own `--settings` still gets it (the shim then adds nothing).
-        for (saver, program) in [(false, &["codex"][..]), (true, &["codex"]), (true, &["pwsh.exe"]), (true, &[])] {
-            assert_eq!(sent(saver, program), None, "{saver} {program:?}");
-        }
-        for program in [&["claude", "--settings", "{}"][..], &["claude", "--settings=x.json"]] {
-            assert_eq!(sent(true, program), Some("1"), "{program:?}");
-            assert_eq!(sent(false, program), Some("0"), "{program:?}");
-        }
+    fn every_terminal_gets_the_env_flag_for_the_setting() {
+        // Whatever runs in it: a Claude typed by hand reads it too, and the shim takes "not set" as on.
+        assert_eq!((flag(true), flag(false)), ("1", "0"));
         // Never a secret, scope or argv in the labels.
         let text = with_token_saver_setting(true, || super::spawn_labels("sp1", "tb1", None, &words(&["claude"]))).to_string();
         assert!(!text.contains("H0X_SCOPE") && !text.contains("hook session"), "{text}");
@@ -7774,10 +7816,7 @@ mod tests {
     #[test]
     fn the_flag_reads_the_setting_at_each_launch_when_toggled_between_two() {
         let program = words(&["claude", "go"]);
-        let first = flag(true, &program);
-        let second = flag(false, &program);
-        let third = flag(true, &program);
-        assert_eq!((first, second, third), (Some("1"), Some("0"), Some("1")));
+        assert_eq!((flag(true), flag(false), flag(true)), ("1", "0", "1"));
         // The argv is the same for both launches, here and on another machine.
         for on in [None, Some("box")] {
             let a = with_token_saver_setting(true, || super::AppWindow::agent_argv(Some(program.clone()), None, on, None));
@@ -7794,21 +7833,19 @@ mod tests {
         let remote = super::session_argv(Some(words(&[r"C:\Program Files\claude\claude.exe"])), Some("box")).unwrap();
         assert_eq!(remote, words(&[r"C:\Program Files\claude\claude.exe"]), "no session id on another machine");
         for saver in [true, false] {
-            let want = Some(if saver { "1" } else { "0" });
-            assert_eq!((flag(saver, &local), flag(saver, &remote)), (want, want), "{saver}");
+            assert_eq!(flag(saver), if saver { "1" } else { "0" });
             let labels = with_token_saver_setting(saver, || super::spawn_labels("sp1", "tb1", None, &local));
             assert_eq!(labels["h0x.session"], format!("claude:{}", local[2]), "{saver}");
             assert!(labels.get("h0x.ts").is_none() && !labels.to_string().contains("H0X_TOKEN_SAVER"), "{labels}");
         }
-        // Not Claude after session_argv: still no flag.
+        // Not Claude: no session id is added.
         for p in [words(&["codex"]), words(&["npx", "claude"]), words(&["claude.cmd"])] {
-            let p = super::session_argv(Some(p), None).unwrap();
-            assert_eq!((flag(true, &p), flag(false, &p)), (None, None), "{p:?}");
+            assert_eq!(super::session_argv(Some(p.clone()), None), Some(p));
         }
     }
 
     #[test]
-    fn the_flag_is_sent_exactly_when_the_launch_starts_claude() {
+    fn the_flag_follows_the_setting_for_every_program_and_the_labels_never_change() {
         let programs = [
             (&["claude"][..], true),
             (&["claude.exe", "go"], true),
@@ -7828,8 +7865,8 @@ mod tests {
         for (program, claude) in programs {
             let program = words(program);
             for saver in [true, false] {
-                let want = claude.then_some(if saver { "1" } else { "0" });
-                assert_eq!(flag(saver, &program), want, "{saver} {program:?}");
+                assert_eq!(crate::programs::starts_claude(&program), claude, "{program:?}");
+                assert_eq!(flag(saver), if saver { "1" } else { "0" });
                 for machine in [None, Some("box")] {
                     let labels = with_token_saver_setting(saver, || super::spawn_labels("sp1", "tb1", machine, &program));
                     assert!(labels.get("h0x.ts").is_none());
@@ -7851,7 +7888,7 @@ mod tests {
             assert_eq!(cmd.iter().filter(|a| *a == "--settings").count(), 0, "{cmd:?}");
             assert_eq!(cmd, &words(&[program[0].as_str(), "--model", "haiku", "go"])[..]);
             assert!(!run.iter().any(|a| a.contains("H0X_SCOPE") || a.contains("PostToolUse") || a.contains("SessionStart")), "{run:?}");
-            assert_eq!(flag(saver, &program), Some(if saver { "1" } else { "0" }));
+            assert_eq!(flag(saver), if saver { "1" } else { "0" });
         }
     }
 

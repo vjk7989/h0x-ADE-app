@@ -98,6 +98,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.settings", &[opt("section")], "Open the settings (section: profile, look, agents, alerts, updates)."),
     cmd("app.check_updates", &[], "Look for a newer Hyper-0x ADE and h0x-core now."),
     cmd("app.update_core", &[], "Update h0x-core to its latest release of this generation; terminals keep running."),
+    cmd("app.restart_core", &[], "End an h0x-core that no longer answers; a new one starts and your programs keep running."),
     cmd("app.reset", &[], "The escape hatch: set the shown layout and keys aside, back to the default screen."),
     cmd("app.theme", &[req("name")], "Use a theme (a preset or themes/<name>.json)."),
     cmd("app.zoom_in", &[], "Make everything bigger."),

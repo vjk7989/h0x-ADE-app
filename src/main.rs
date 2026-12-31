@@ -247,6 +247,8 @@ fn main() {
     // Only a window launch: never a subcommand, and never a second launch that just raises the first.
     #[cfg(windows)]
     os_notice::ensure_start_menu_shortcut();
+    #[cfg(target_os = "linux")]
+    login_start::repair();
     gpui_platform::application()
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
         .with_assets(gpui_shell::AppAssets::new(mods::app_dir()).following_links())
