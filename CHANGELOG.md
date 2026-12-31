@@ -17,6 +17,12 @@ One window, even after a fast double start. Closing can free your memory, and op
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- On Windows, a folder or file link that leads to a network share is no longer opened or looked into by the Files panel or by links in a terminal.
+- A folder on another computer is no longer treated as a folder of this one by the Files panel and by mods.
+- The note that tells an agent which files you edited leaves out invisible characters in their names.
+- A mail link opens with its recipients, subject and text only.
+- Holding Ctrl (Cmd on macOS) over a link shows where it goes.
+- A line with hidden or invisible text has no Copy button.
 - On Windows the app starts on a computer without Microsoft's Visual C++ package. Before, it did not open there.
 - With no space open, a new terminal or agent from the + menu, the command palette or a key starts a space. Before, it failed with "no space yet".
 - `h0x-ade do` run inside a terminal, without a target, acts on that terminal's own pane, tab or space. Before, `pane.close` could close the pane you were looking at.

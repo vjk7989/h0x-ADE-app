@@ -2127,9 +2127,10 @@ impl AppWindow {
                     "shown": null, "agent": self.shown_agent(), "cwd": self.cwds.get(address) }));
             }
             let pane = ctx.focused_pane()?;
-            let cwd = (if self.shows_agent() { self.shown_agent() } else { m.address_of(&pane) }).and_then(|a| self.cwds.get(&a).cloned());
+            let from = if self.shows_agent() { self.shown_agent() } else { m.address_of(&pane) };
+            let cwd = from.as_ref().and_then(|a| self.cwds.get(a).cloned());
             Some(json!({ "space": p.id, "tab": ctx.id, "terminal": m.address_of(&pane), "shown": self.swapped.get(&pane),
-                "pane": pane, "agent": self.shown_agent(), "cwd": cwd }))
+                "pane": pane, "agent": self.shown_agent(), "cwd": cwd, "cwd_of": from }))
         });
         let machines = self.documents.iter().map(|(name, slot)| json!({
             "name": (!name.is_empty()).then_some(name), "layout": slot.layout(),

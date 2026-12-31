@@ -1124,7 +1124,8 @@ impl Vt {
     }
 
     /// The whole line (rows the terminal wrapped, joined, the last one without trailing blanks)
-    /// that viewport row `row` belongs to, and the viewport row it ends on.
+    /// that viewport row `row` belongs to, and the viewport row it ends on. None for a line with
+    /// concealed text (SGR 8): it would be copied without being seen.
     pub fn logical_line(&self, row: u16) -> Option<(String, u16)> {
         if row >= self.rows {
             return None;
@@ -1144,10 +1145,22 @@ impl Vt {
         }
         let mut text = String::new();
         for r in first..=last {
+            if self.concealed(r) {
+                return None;
+            }
             let part = self.link_row(r)?.text;
             text.push_str(if r < last { &part } else { part.trim_end() });
         }
         Some((text, (last - top) as u16))
+    }
+
+    fn concealed(&self, y: u32) -> bool {
+        let Some(mut r) = self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, 0, y) else { return false };
+        (0..self.cols).any(|x| {
+            r.x = x;
+            let mut style = GhosttyStyle { size: std::mem::size_of::<GhosttyStyle>(), ..Default::default() };
+            unsafe { ghostty_grid_ref_style(&r, &mut style) == GHOSTTY_SUCCESS && style.invisible }
+        })
     }
 
     /// The link at a viewport cell: a link the program marked (OSC 8), or a

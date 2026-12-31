@@ -153,6 +153,9 @@ pub fn check(path: &Path, roots: &[String]) -> Result<(), String> {
 /// The real path: symlinks and `..` resolved. Names that don't exist yet are
 /// kept as written; `..` after them, or no existing folder at all, is None.
 fn real(path: &Path) -> Option<PathBuf> {
+    if crate::links::linked_away(path) {
+        return None;
+    }
     let path = crate::persist::resolve_target(path).ok()?;
     let mut tail = Vec::new();
     let mut base = path.as_path();
@@ -824,8 +827,7 @@ mod tests {
     #[test]
     fn a_unc_terminal_folder_never_opens_its_share() {
         crate::mods::publish_panes(serde_json::json!([{"pane": "p1", "terminal": "t1", "cwd": r"\\server\share\x"}]));
-        let expected = if cfg!(windows) { vec![PathBuf::from(r"\\server\share\x")] } else { Vec::new() };
-        assert_eq!(crate::mods::local_pane_folders(), expected);
+        assert!(crate::mods::local_pane_folders().is_empty());
         crate::mods::publish_panes(serde_json::json!([]));
         let roots = [r"\\?\UNC\server\share\x".to_owned()];
         assert!(allowed(r"\\server\share\x\a.txt", &roots, true));
