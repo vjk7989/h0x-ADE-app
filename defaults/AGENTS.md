@@ -18,7 +18,7 @@ from the same parts you have.
 
 - **`h0x-ade`**, the window: spaces, tabs, layouts, panels.
 - **`h0x-core`**, which runs every terminal and agent. They keep
-  running when the window closes or updates. You can use `h0x-core` yourself:
+  running when the window updates, and when it closes if the person keeps them. You can use `h0x-core` yourself:
   start a terminal, read its screen, send it text, wait for an agent
   (`h0x-core --help`). The Hyper-0x app is one client of it.
 

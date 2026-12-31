@@ -729,7 +729,7 @@ impl Setup {
         match &self.need {
             Need::Install => (
                 "Hyper-0x ADE needs h0x-core".into(),
-                "h0x-core runs your terminals and agents, and keeps them alive when this window closes. Hyper-0x couldn't find it on this computer.".into(),
+                "h0x-core runs your terminals and agents, apart from this window. Hyper-0x couldn't find it on this computer.".into(),
                 format!("Install it for me puts it in {CORE_PLACE}, like its own installer, after checking the release's signature."),
             ),
             Need::Connect(error) => (

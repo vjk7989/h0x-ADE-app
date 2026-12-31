@@ -360,6 +360,9 @@ impl OverlayKind {
     }
 }
 
+/// In the app's folder: the damaged-spaces message already shown.
+const SET_ASIDE: &str = "set-aside.txt";
+
 /// The first-run welcome's overlay id.
 const WELCOME: &str = "frame-welcome";
 /// The What's new window's overlay id (one at a time).
@@ -468,8 +471,8 @@ pub struct AppWindow {
     problems: BTreeMap<String, (String, String, bool)>,
     /// The core said that it can't save, and the person was told.
     core_unsaved: bool,
-    /// The core said that damaged spaces were put aside.
-    core_set_aside: bool,
+    /// The core's last word on damaged spaces, kept on disk: told once for each put-aside file.
+    core_set_aside: String,
     /// What the last command made or why it didn't (for callers that wait for it).
     reply: Option<Value>,
     /// The `where` label last written per terminal address.
@@ -624,7 +627,7 @@ impl AppWindow {
             saved_person: settings::Person::default(),
             problems: BTreeMap::new(),
             core_unsaved: false,
-            core_set_aside: false,
+            core_set_aside: std::fs::read_to_string(file(SET_ASIDE)).unwrap_or_default(),
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
@@ -1803,7 +1806,11 @@ impl AppWindow {
         }
         self.synced_model_pane = model_pane;
         self.focused_pane = focused.clone();
-        let may_focus = !self.keys_held && !self.overlays.iter().any(|o| o.kind.modal_keys());
+        // The welcome is not modal, yet a pane that arrives late must not take the keyboard from
+        // it: while it is open, the keyboard moves between panes only once it is in a terminal.
+        let welcome_waits = self.overlays.iter().any(|o| o.id == WELCOME)
+            && !self.terms.values().any(|t| t.view.read(cx).owns_keyboard_focus(window, cx));
+        let may_focus = !self.keys_held && !welcome_waits && !self.overlays.iter().any(|o| o.kind.modal_keys());
         // The tab shown again (`layout.select` back from another stack child): its
         // focused pane gets the keyboard, which went to the window while it was hidden.
         let tab_shown = self.shows_tab();
@@ -2374,10 +2381,18 @@ impl AppWindow {
             }
         }
         if let Some(machines) = machines {
-            if let Some(aside) = machines["set_aside"].as_str()
-                && !std::mem::replace(&mut self.core_set_aside, true)
-            {
-                self.error_toast("Your spaces could not be loaded", aside, window, cx);
+            // A restarted core no longer says it, so the next damaged file is told again.
+            let aside = machines["set_aside"].as_str().unwrap_or_default();
+            if aside != self.core_set_aside {
+                self.core_set_aside = aside.to_owned();
+                if aside.is_empty() {
+                    let _ = std::fs::remove_file(file(SET_ASIDE));
+                } else {
+                    write_atomic(&file(SET_ASIDE), aside);
+                    let kept = aside.find("The old file").map_or("", |at| &aside[at..]);
+                    let body = format!("Your terminals come back. Only the names and layout of your spaces and tabs are lost. {kept}");
+                    self.error_toast("Your spaces could not be loaded", &body, window, cx);
+                }
             }
             let error = machines["save_error"].as_str();
             if error.is_some() != self.core_unsaved {
@@ -4990,8 +5005,9 @@ impl AppWindow {
             // The keyboard never ends up nowhere: back to a dialog still open,
             // else the pane, else the window (where the app's keys work). A
             // window in the background had none to give back (one that had it:
-            // `restore_focus` runs on its own when its focus goes).
-            if o.kind.modal_keys() {
+            // `restore_focus` runs on its own when its focus goes). The welcome
+            // kept the pane waiting, so its end always hands the keyboard over.
+            if o.kind.modal_keys() || o.id == WELCOME {
                 self.restore_focus(window, cx);
             }
             cx.notify();
@@ -11321,6 +11337,7 @@ export default class Probe extends View { render() { return div().child("probe")
             cx.update(|window, cx| view.update(cx, |this, cx| this.documents_updated(Some(json!({ "machines": [], "set_aside": aside })), vec![], window, cx)));
         }
         assert_eq!(told(&view, "Your spaces could not be loaded", cx), 1, "once, though it stays in the list");
+        assert_eq!(std::fs::read_to_string(super::file(super::SET_ASIDE)).unwrap(), aside, "kept, so a restart does not tell it again");
         assert_eq!(polls(Some(Value::Null), cx), (0, 0));
         assert_eq!(polls(Some(json!("No space left on device.")), cx), (1, 0));
         assert_eq!(polls(None, cx), (1, 1));

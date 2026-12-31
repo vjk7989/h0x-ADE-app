@@ -13,6 +13,11 @@ One window, even after a fast double start. Closing can free your memory, and op
 
 ### Fixed
 
+- Confirmations, such as "Close space?" and the question when you close the app, show their text again.
+- On the first start, the keys reach the welcome, not the terminal behind it.
+- The note about damaged saved spaces is shown once, and says that your terminals come back.
+- In a confirmation, Tab and Shift+Tab reach "Remember my choice" and every button.
+- The Medium logo in the welcome is no longer cut off.
 - An agent conversation open on another computer no longer counts as open here: Resume all agents, saving a workspace and restoring one keep it.
 - Saving a workspace no longer fails while one of its terminals is not listed yet.
 - `app.quit --remember true` remembers the answer.

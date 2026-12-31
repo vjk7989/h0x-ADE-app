@@ -68,8 +68,8 @@ Usage:
   h0x-ade --skill                Agent Skill: driving the window, and where h0x-core fits
   h0x-ade --version
 
-The terminals run in h0x-core, which keeps them alive when the
-window closes. `h0x-core --help`: start, read, wait on and talk to terminals and
+The terminals run in h0x-core, which runs them apart from
+this window. `h0x-core --help`: start, read, wait on and talk to terminals and
 agents. The app shows them and arranges them in spaces and tabs.
 
 Home: ~/.config/h0x-ade (H0X_ADE_HOME picks another).
