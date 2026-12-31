@@ -58,6 +58,11 @@ One window, even after a fast double start. Closing can free your memory, and op
 - A panel no longer waits for ever for an answer that cannot be read.
 - Files and Changes keep refreshing after a slow load was cut off, after a change of folder, and after many folders.
 - The tab bar no longer shows an error when there are many tabs.
+- An event message from h0x-core that never ends no longer fills memory: after 16 MB the app subscribes again.
+- Output for closed terminals is no longer kept in memory.
+- A burst of status changes plays one attention sound at a time, not one over another.
+- On Linux, the temporary sound folder is checked before each use and made again if its rights changed.
+- `h0x-ade ls` and `h0x-ade do` write unusual control characters in names as `\u00XX`, so your terminal does not act on them.
 
 ### Changed
 
