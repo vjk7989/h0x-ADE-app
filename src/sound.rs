@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(windows))]
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,10 @@ pub fn play(sound: &str) {
     let attention = matches!(sound.as_str(), "done" | "blocked");
     // Settings are local to the UI thread; resolve them before handing playback off.
     let chosen = if attention { custom(&sound) } else { Some(resolve(&sound)) };
-    std::thread::spawn(move || {
+    static DONE_PLAYING: AtomicBool = AtomicBool::new(false);
+    static BLOCKED_PLAYING: AtomicBool = AtomicBool::new(false);
+    let busy = attention.then(|| if sound == "done" { &DONE_PLAYING } else { &BLOCKED_PLAYING });
+    start(busy, move || {
         if let Some(path) = chosen {
             match play_file(&path) {
                 Ok(()) => return,
@@ -45,6 +49,19 @@ pub fn play(sound: &str) {
         // A custom attention sound that can't play (moved, other OS) falls back to the bundled one.
         if attention && let Err(e) = bundled(&sound).and_then(|p| play_file(&p)) {
             tracing::warn!("sound {sound}: {e}");
+        }
+    });
+}
+
+/// Runs `job` on its own thread, unless an earlier one still holds `busy`.
+fn start(busy: Option<&'static AtomicBool>, job: impl FnOnce() + Send + 'static) {
+    if busy.is_some_and(|b| b.swap(true, Ordering::SeqCst)) {
+        return;
+    }
+    std::thread::spawn(move || {
+        job();
+        if let Some(busy) = busy {
+            busy.store(false, Ordering::SeqCst);
         }
     });
 }
@@ -63,10 +80,33 @@ fn custom(sound: &str) -> Option<PathBuf> {
 
 /// The bundled sound, written once to a private temp file players can open.
 fn bundled(sound: &str) -> Result<PathBuf, String> {
-    static DIR: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    static DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
     let (name, bytes) = if sound == "done" { ("done", DONE) } else { ("blocked", BLOCKED) };
-    let dir = DIR.get_or_init(|| private_dir(&std::env::temp_dir())).as_ref().map_err(Clone::clone)?;
-    write_new(dir, name, bytes)
+    let mut kept = DIR.lock().unwrap_or_else(|e| e.into_inner());
+    write_new(&kept_dir(&mut kept, &std::env::temp_dir())?, name, bytes)
+}
+
+/// The folder made earlier while it is still ours alone, else a new one.
+fn kept_dir(kept: &mut Option<PathBuf>, base: &Path) -> Result<PathBuf, String> {
+    if let Some(dir) = kept.as_ref().filter(|d| is_private(d)) {
+        return Ok(dir.clone());
+    }
+    let dir = private_dir(base)?;
+    *kept = Some(dir.clone());
+    Ok(dir)
+}
+
+/// A real folder (not a link) that only this user can enter.
+fn is_private(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        meta.is_dir() && meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o777 == 0o700
+    }
+    #[cfg(not(unix))]
+    meta.is_dir()
 }
 
 /// A fresh directory only this user can enter. `create_dir` fails on anything that
@@ -176,6 +216,40 @@ mod tests {
         // No directory to write into.
         assert!(write_new(&base.join("gone"), "done", b"abc").unwrap_err().starts_with("cannot write "));
         assert!(!base.join("gone").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_sound_still_playing_is_not_started_again() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (started, starts) = std::sync::mpsc::channel();
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        for _ in 0..50 {
+            let (started, wait) = (started.clone(), wait.clone());
+            start(Some(&BUSY), move || {
+                started.send(()).unwrap();
+                let _ = wait.lock().unwrap().recv();
+            });
+        }
+        drop((started, finish));
+        assert_eq!(starts.iter().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_remade_with_other_rights_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = base("remade");
+        let mut kept = None;
+        let first = kept_dir(&mut kept, &base).unwrap();
+        assert_eq!(kept_dir(&mut kept, &base).unwrap(), first);
+        std::fs::remove_dir(&first).unwrap();
+        std::fs::create_dir(&first).unwrap();
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let second = kept_dir(&mut kept, &base).unwrap();
+        assert_ne!(second, first);
+        assert!(is_private(&second));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

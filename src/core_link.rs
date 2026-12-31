@@ -14,6 +14,10 @@ use std::time::Duration;
 const HEADER: usize = 9;
 /// A core drops a client rather than queue more than this for it (its `MAX_CONTROL`).
 const MAX_FRAME: usize = 64 << 20;
+/// An event line still without its end past this is not waited for.
+const MAX_LINE: usize = 16 << 20;
+/// Output kept for attaches still waiting for their reply; a core sends 256 KiB a channel without credit.
+const MAX_EARLY: usize = 16 << 20;
 pub const DATA: u8 = 0;
 pub const CREDIT: u8 = 1;
 pub const CLOSE: u8 = 2;
@@ -108,6 +112,8 @@ impl EventLines {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Pushed {
+        // What was kept has no line end.
+        let scanned = self.pending.len();
         self.pending.extend_from_slice(bytes);
         let mut consumed = 0;
         let mut pushed = Pushed::default();
@@ -115,6 +121,7 @@ impl EventLines {
             .pending
             .iter()
             .enumerate()
+            .skip(scanned)
             .filter(|(_, b)| **b == b'\n')
             .map(|(i, _)| {
                 let line = serde_json::from_slice::<Value>(&self.pending[consumed..i]).unwrap_or_default();
@@ -213,6 +220,93 @@ struct Routes {
     streams: HashMap<u32, async_channel::Sender<Stream>>,
     /// Frames for a channel whose attach reply hasn't been handled yet.
     early: HashMap<u32, Vec<Stream>>,
+    early_bytes: usize,
+    /// Attach and subscribe calls under way: only then is `early` filled.
+    opening: usize,
+    /// Event channels, each with the length of its unfinished line.
+    unfinished: HashMap<u32, usize>,
+}
+
+impl Routes {
+    /// Hands a frame to its channel. True: an event line passed `MAX_LINE`, so
+    /// the channel ended here and the core is to be told.
+    fn deliver(&mut self, channel: u32, item: Stream) -> bool {
+        if let (Some(line), Stream::Data(bytes)) = (self.unfinished.get_mut(&channel), &item) {
+            *line = match bytes.iter().rposition(|&b| b == b'\n') {
+                Some(end) => bytes.len() - end - 1,
+                None => *line + bytes.len(),
+            };
+            if *line > MAX_LINE {
+                tracing::warn!("an event line passed {MAX_LINE} bytes: subscribing again");
+                if let Some(tx) = self.streams.get(&channel) {
+                    let _ = tx.try_send(Stream::Closed(Value::Null));
+                }
+                self.forget(channel);
+                return true;
+            }
+        }
+        let closing = matches!(item, Stream::Closed(_));
+        match self.streams.get(&channel) {
+            Some(tx) => {
+                let _ = tx.try_send(item);
+            }
+            None if self.opening > 0 => {
+                let len = match &item { Stream::Data(bytes) => bytes.len(), _ => 0 };
+                if self.early_bytes + len <= MAX_EARLY {
+                    self.early_bytes += len;
+                    self.early.entry(channel).or_default().push(item);
+                }
+            }
+            None => {}
+        }
+        if closing {
+            self.automatic_input.remove(&channel);
+            self.streams.remove(&channel);
+            self.unfinished.remove(&channel);
+        }
+        false
+    }
+
+    fn take_early(&mut self, channel: u32) -> Vec<Stream> {
+        let items = self.early.remove(&channel).unwrap_or_default();
+        self.early_bytes -= items.iter().map(|i| match i { Stream::Data(bytes) => bytes.len(), _ => 0 }).sum::<usize>();
+        items
+    }
+
+    fn open(&mut self, channel: u32, tx: async_channel::Sender<Stream>) {
+        self.streams.insert(channel, tx);
+        for item in self.take_early(channel) {
+            self.deliver(channel, item);
+        }
+    }
+
+    fn forget(&mut self, channel: u32) {
+        self.streams.remove(&channel);
+        self.automatic_input.remove(&channel);
+        self.unfinished.remove(&channel);
+        self.take_early(channel);
+    }
+}
+
+/// An attach or subscribe call under way.
+struct Opening<'a>(&'a Mutex<Routes>);
+
+impl<'a> Opening<'a> {
+    fn new(routes: &'a Mutex<Routes>) -> Self {
+        routes.lock().unwrap().opening += 1;
+        Opening(routes)
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut r = self.0.lock().unwrap();
+        r.opening -= 1;
+        if r.opening == 0 {
+            r.early.clear();
+            r.early_bytes = 0;
+        }
+    }
 }
 
 /// The supported core API generation; a generation change requires a matching app update.
@@ -414,6 +508,7 @@ impl Core {
 
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (lost_tx, lost) = async_channel::bounded::<()>(1);
+        let closer = writer.clone();
         let core = Arc::new(Core {
             hello: hello.get("result").cloned().unwrap_or(Value::Null),
             writer,
@@ -442,16 +537,8 @@ impl Core {
                     CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
                     _ => continue,
                 };
-                let closing = matches!(item, Stream::Closed(_));
-                match r.streams.get(&channel) {
-                    Some(tx) => {
-                        let _ = tx.try_send(item);
-                    }
-                    None => r.early.entry(channel).or_default().push(item),
-                }
-                if closing {
-                    r.automatic_input.remove(&channel);
-                    r.streams.remove(&channel);
+                if r.deliver(channel, item) {
+                    let _ = closer.send(encode(channel, CLOSE, &[]));
                 }
             }
             // The core went away: tell every pane, and fail calls still waiting.
@@ -592,18 +679,20 @@ impl Core {
     /// One subscription includes local and forwarded remote events.
     /// The event stream, and its snapshot (`seq`, `terminals`) to apply it to.
     pub fn subscribe(&self) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
+        let _opening = Opening::new(&self.routes);
         let result = self.call("events.subscribe", json!({}))?;
         let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("subscription returned no channel"))? as u32;
         let (tx, rx) = async_channel::unbounded();
         let mut r = self.routes.lock().unwrap();
-        for item in r.early.remove(&channel).unwrap_or_default() { let _ = tx.try_send(item); }
-        r.streams.insert(channel, tx);
+        r.unfinished.insert(channel, 0);
+        r.open(channel, tx);
         drop(r);
         self.credit(channel, 1024 * 1024);
         Ok((channel, rx, result))
     }
 
     pub fn attach(&self, terminal: &str, cols: u16, rows: u16, display: Value) -> Result<Attached> {
+        let _opening = Opening::new(&self.routes);
         let result = self.call(
             "terminal.attach",
             json!({"terminal": terminal, "cols": cols, "rows": rows, "history": 2000, "display": display}),
@@ -611,13 +700,10 @@ impl Core {
         let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("attach returned no channel"))? as u32;
         let (tx, rx) = async_channel::unbounded();
         let mut r = self.routes.lock().unwrap();
-        for item in r.early.remove(&channel).unwrap_or_default() {
-            let _ = tx.try_send(item);
-        }
-        r.streams.insert(channel, tx);
         if self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "automatic_input")) && result["automatic_input"] == true {
             r.automatic_input.insert(channel);
         }
+        r.open(channel, tx);
         Ok(Attached { channel, stream: rx, terminal: result["terminal"].clone() })
     }
 
@@ -656,10 +742,7 @@ impl Core {
     }
 
     pub fn detach(&self, channel: u32) {
-        let mut routes = self.routes.lock().unwrap();
-        routes.streams.remove(&channel);
-        routes.automatic_input.remove(&channel);
-        drop(routes);
+        self.routes.lock().unwrap().forget(channel);
         self.send(channel, CLOSE, &[]);
     }
 }
@@ -1082,6 +1165,57 @@ mod tests {
         old.push(b"{\"method\":\"mis");
         let mut replacement = EventLines::default();
         assert!(replacement.push(b"{\"method\":\"missed\"}\n").docs);
+    }
+
+    #[test]
+    fn an_event_line_without_an_end_ends_the_subscription() {
+        let core = answering(|_, _| Some(Ok(json!({"channel": 7}))));
+        let (channel, events, _) = core.subscribe().unwrap();
+        let mut lines = EventLines::default();
+        let mut ended = false;
+        for _ in 0..20 * 16 {
+            ended |= core.routes.lock().unwrap().deliver(channel, Stream::Data(vec![b'x'; 64 << 10]));
+        }
+        let mut closed = false;
+        while let Ok(item) = events.try_recv() {
+            match item {
+                Stream::Data(bytes) => { lines.push(&bytes); }
+                _ => closed = true,
+            }
+        }
+        assert!(ended && closed);
+        assert!(lines.pending.len() <= MAX_LINE);
+        let r = core.routes.lock().unwrap();
+        assert!(r.streams.is_empty() && r.early.is_empty() && r.unfinished.is_empty());
+    }
+
+    #[test]
+    fn output_for_detached_channels_is_not_kept_and_first_output_is() {
+        let (writer, frames) = mpsc::channel::<Vec<u8>>();
+        let mut core = Arc::into_inner(offline()).unwrap();
+        core.writer = writer;
+        core.routes = Arc::default();
+        let routes = core.routes.clone();
+        std::thread::spawn(move || {
+            let mut channel = 0;
+            for frame in frames {
+                let Ok(request) = serde_json::from_slice::<Value>(&frame[HEADER..]) else { continue };
+                let Some(id) = request["id"].as_u64() else { continue };
+                channel += 1;
+                let mut r = routes.lock().unwrap();
+                r.deliver(channel, Stream::Data(b"first".to_vec()));
+                let _ = r.replies.remove(&id).unwrap().send(Ok(json!({"channel": channel})));
+            }
+        });
+        for _ in 0..1000 {
+            let attached = core.attach("t1", 80, 24, json!({})).unwrap();
+            assert!(matches!(attached.stream.try_recv(), Ok(Stream::Data(bytes)) if bytes == b"first"));
+            core.detach(attached.channel);
+            core.routes.lock().unwrap().deliver(attached.channel, Stream::Data(b"late".to_vec()));
+        }
+        let r = core.routes.lock().unwrap();
+        assert!(r.early.is_empty() && r.streams.is_empty());
+        assert_eq!((r.early_bytes, r.opening), (0, 0));
     }
 
     #[test]
