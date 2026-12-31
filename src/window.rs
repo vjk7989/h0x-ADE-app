@@ -461,6 +461,12 @@ pub struct AppWindow {
     written_view: String,
     /// settings.json: zoom and sounds.
     person: settings::Person,
+    /// `person` as settings.json last had it: what differs is still to be saved.
+    saved_person: settings::Person,
+    /// What can't be read or saved now, by what it is: title, text, and whether the person was told.
+    problems: BTreeMap<String, (String, String, bool)>,
+    /// The core said that it can't save, and the person was told.
+    core_unsaved: bool,
     /// What the last command made or why it didn't (for callers that wait for it).
     reply: Option<Value>,
     /// The `where` label last written per terminal address.
@@ -611,6 +617,9 @@ impl AppWindow {
             layout_file_ok: true,
             written_view: String::new(),
             person: settings::Person::default(),
+            saved_person: settings::Person::default(),
+            problems: BTreeMap::new(),
+            core_unsaved: false,
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
@@ -970,25 +979,64 @@ impl AppWindow {
         cx.notify();
     }
 
-    fn report(&self, what: &str, message: &str) {
+    fn report(&mut self, what: &str, message: &str) {
         tracing::warn!("{what}.json not applied: {message}");
         let _ = std::fs::write(file(&format!("{what}.error")), format!("{what}.json was not applied: {message}\n"));
+        self.unusable(what, &format!("{what}.json"), message);
+    }
+
+    fn unusable(&mut self, what: &str, name: &str, message: &str) {
+        self.problem(what, format!("{name} can't be used"), format!("{}: {message}. What worked before, or the default, is used until the file is corrected; it is then read again by itself.", file(name).display()));
+    }
+
+    /// Told once, at the next poll if it is still there then.
+    fn problem(&mut self, what: &str, title: String, text: String) {
+        if self.problems.get(what).is_none_or(|(_, t, _)| *t != text) {
+            self.problems.insert(what.to_owned(), (title, text, false));
+        }
+    }
+
+    fn tell_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A scanner may have held the file for a moment.
+        if self.problems.get("settings-save").is_some_and(|(_, _, told)| !told) {
+            self.save_person();
+        }
+        let mut new = mods::take_troubles();
+        for (title, text, told) in self.problems.values_mut().filter(|p| !p.2) {
+            *told = true;
+            new.push((title.clone(), text.clone()));
+        }
+        for (title, text) in new {
+            self.error_toast(&title, &text, window, cx);
+        }
     }
 
     // ---- config files ------------------------------------------------------
 
     /// Changes settings.json from inside the app (the zoom keys). If the file
-    /// is broken mid-edit, the change applies for now without touching it.
+    /// can't be written or is broken mid-edit, the change applies and waits.
     fn write_person(&mut self, change: impl FnOnce(&mut settings::Person), window: &mut Window, cx: &mut Context<Self>) {
-        let broken = settings::load_person().is_err();
         change(&mut self.person);
-        if !broken {
-            if let Err(e) = settings::write_person(&self.person) {
-                tracing::warn!("cannot write settings.json: {e}");
-            }
-            self.watched.settings = mtime(&settings::path());
-        }
+        self.save_person();
         self.apply_look(window, cx);
+    }
+
+    fn save_person(&mut self) {
+        let known = settings::load_person().is_ok_and(|p| p == self.saved_person);
+        match settings::write_changes(&self.saved_person, &self.person) {
+            Ok(()) => {
+                self.saved_person = self.person.clone();
+                self.problems.remove("settings-save");
+                // Otherwise someone else changed the file too: it is read next.
+                if known {
+                    self.watched.settings = mtime(&settings::path());
+                }
+            }
+            Err(e) => {
+                tracing::warn!("cannot write settings.json: {e}");
+                self.problem("settings-save", "Settings not saved".into(), format!("{}: {e}. Your change counts while Hyper-0x is open and is saved as soon as that works. Correct the file or free some disk space.", settings::path().display()));
+            }
+        }
     }
 
     /// Runs with the shown layout's look (its root node) at the person's zoom.
@@ -1023,6 +1071,9 @@ impl AppWindow {
     }
 
     fn reload_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.person != self.saved_person {
+            self.save_person();
+        }
         let s_time = mtime(&settings::path());
         if s_time.is_none() || s_time != self.watched.settings {
             let loaded = settings::load_person();
@@ -1033,13 +1084,16 @@ impl AppWindow {
                     {
                         crate::events::found_via(answer);
                     }
-                    self.person = p;
+                    self.person = settings::with_changes(&p, &self.saved_person, &self.person);
+                    self.saved_person = p;
                     let wrong = settings::wrong_values();
                     if wrong.is_empty() {
+                        self.problems.remove("settings");
                         let _ = std::fs::remove_file(file("settings.error"));
                     } else {
                         let note = format!("settings.json: these values can't be used, so their defaults apply: {}", wrong.join(", "));
                         tracing::warn!("{note}");
+                        self.problem("settings", "Some settings can't be used".into(), format!("{note}. Correct them in {}.", settings::path().display()));
                         let _ = std::fs::write(file("settings.error"), note + "\n");
                     }
                 }
@@ -1054,6 +1108,7 @@ impl AppWindow {
             match crate::keys::load() {
                 Ok(bindings) => {
                     crate::keys::install(bindings, cx);
+                    self.problems.remove("keys");
                     let _ = std::fs::remove_file(file("keys.error"));
                 }
                 Err(e) => {
@@ -1069,6 +1124,7 @@ impl AppWindow {
         if p_time != self.watched.programs {
             match crate::programs::load() {
                 Ok(()) => {
+                    self.problems.remove("programs");
                     let _ = std::fs::remove_file(file("programs.error"));
                 }
                 Err(e) => self.report("programs", &e),
@@ -1092,6 +1148,7 @@ impl AppWindow {
                 Ok(n) => {
                     self.written_layout = text;
                     from_file = true;
+                    self.problems.remove("layout");
                     let _ = std::fs::remove_file(file("layout.error"));
                     n
                 }
@@ -1103,6 +1160,9 @@ impl AppWindow {
             },
             Err(e) => {
                 self.layout_file_ok = e.kind() == std::io::ErrorKind::NotFound;
+                if !self.layout_file_ok {
+                    self.report_layout(&e.to_string());
+                }
                 default_layout(name)
             }
         };
@@ -1128,10 +1188,11 @@ impl AppWindow {
         mods::set_shared("layout".into(), json!(name));
     }
 
-    fn report_layout(&self, message: &str) {
-        let name = &self.layout_name;
-        tracing::warn!("layouts/{name}.json not applied: {message}");
-        let _ = std::fs::write(file("layout.error"), format!("layouts/{name}.json was not applied: {message}\n"));
+    fn report_layout(&mut self, message: &str) {
+        let name = format!("layouts/{}.json", self.layout_name);
+        tracing::warn!("{name} not applied: {message}");
+        let _ = std::fs::write(file("layout.error"), format!("{name} was not applied: {message}\n"));
+        self.unusable("layout", &name, message);
     }
 
     /// Shows the layout `name`, or the next one after the current.
@@ -1174,7 +1235,19 @@ impl AppWindow {
     }
 
     fn check_layout_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(text) = std::fs::read_to_string(layout_path(&self.layout_name)) else { return };
+        let text = match std::fs::read_to_string(layout_path(&self.layout_name)) {
+            Ok(text) => text,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.problems.remove("layout-read");
+                } else if self.layout_file_ok {
+                    // Otherwise it was told when it was loaded.
+                    self.unusable("layout-read", &format!("layouts/{}.json", self.layout_name), &e.to_string());
+                }
+                return;
+            }
+        };
+        self.problems.remove("layout-read");
         if text == self.written_layout {
             return;
         }
@@ -1202,6 +1275,7 @@ impl AppWindow {
                 self.picked_theme = state.theme.clone();
                 state.apply(&mut self.chrome);
                 self.write_state(&state);
+                self.problems.remove("layout");
                 let _ = std::fs::remove_file(file("layout.error"));
                 self.apply_look(window, cx);
                 self.sync(window, cx);
@@ -1241,7 +1315,7 @@ impl AppWindow {
             self.write_state(&state);
         }
         let edited = layout_sync::without_clicks(&self.file_chrome, &self.chrome);
-        if edited != self.file_chrome && self.layout_file_ok && !shipped_layouts().contains(&self.layout_name.as_str()) {
+        if edited != self.file_chrome && self.layout_file_ok && !self.problems.contains_key("layout-read") && !shipped_layouts().contains(&self.layout_name.as_str()) {
             let path = layout_path(&self.layout_name);
             // Someone (an agent) changed the file since we read it: theirs
             // wins; the watcher loads it next.
@@ -2099,6 +2173,10 @@ impl AppWindow {
             if !slot.ready() { continue; }
             let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
             let write = (self.drag.is_none() && slot.available && slot.document.as_ref() != Some(&doc)).then_some(doc);
+            // Nothing is left to save: undone. A failure after it is a new one.
+            if self.drag.is_none() && write.is_none() && slot.available && self.problems.remove(&format!("layout {machine}")).is_some() {
+                slot.error = None;
+            }
             if write.is_none() && slot.available && !slot.dirty { continue; }
             let (tx, rx) = std::sync::mpsc::channel();
             slot.pending = Some(rx);
@@ -2181,9 +2259,12 @@ impl AppWindow {
             let Some(slot) = self.documents.get_mut(&machine) else { continue };
             let first = slot.document.is_none();
             slot.read_attempted = true;
+            let unsaved = format!("layout {machine}");
             let (document, version, replace, conflict) = match result {
                 Outcome::Read(d, v) => {
-                    let replace = !slot.available || slot.version != v || slot.document.is_none();
+                    // The layout this window already had: what changed here since is only not saved yet.
+                    let same = slot.version == v && slot.document.as_ref() == Some(&d);
+                    let replace = !same && (!slot.available || slot.version != v || slot.document.is_none());
                     let projection = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
                     let unsent = slot.document.as_ref().is_some_and(|old| old != &projection);
                     let conflict = replace && unsent && projection != d;
@@ -2191,6 +2272,13 @@ impl AppWindow {
                 }
                 Outcome::Written(d, v) => (d, v, false, false),
                 Outcome::Conflict(d, v) => (d, v, true, true),
+                Outcome::Unsaved(error) => {
+                    if slot.error.as_ref() != Some(&error) { tracing::warn!("layout on {machine:?} not saved: {error}"); }
+                    slot.error = Some(error.clone());
+                    let place = if machine.is_empty() { "this computer" } else { &machine };
+                    self.problem(&unsaved, "Your layout can't be saved".into(), format!("On {place}: {error}. It stays on screen and is saved as soon as that works. Free some disk space there."));
+                    continue;
+                }
                 error @ (Outcome::Unavailable(_) | Outcome::Undecodable(_) | Outcome::Blocked(_)) => {
                     let blocked = !matches!(&error, Outcome::Unavailable(_));
                     let error = match error {
@@ -2213,7 +2301,9 @@ impl AppWindow {
             slot.available = slot.connected;
             slot.blocked = false;
             if slot.connected { slot.error = None; slot.notified_error = None; }
+            let kept = slot.document.as_ref() == Some(&document) && !replace;
             slot.document = Some(document.clone());
+            if !kept { self.problems.remove(&unsaved); }
             if replace {
                 let on = (!machine.is_empty()).then_some(machine.as_str());
                 document.replace(&mut self.model, on);
@@ -2225,6 +2315,14 @@ impl AppWindow {
             }
         }
         if let Some(machines) = machines {
+            let error = machines["save_error"].as_str();
+            if error.is_some() != self.core_unsaved {
+                self.core_unsaved = error.is_some();
+                match error {
+                    Some(error) => self.error_toast("Hyper-0x can't save", &format!("{error} It tries again by itself."), window, cx),
+                    None => self.layout_notice("Saving works again", "", window, cx),
+                }
+            }
             // Temporary machines are agents' short-lived sandboxes: the app leaves them out.
             let kept = || machines["machines"].as_array().into_iter().flatten().filter(|m| m["temporary"] != true);
             let states = kept().filter_map(|m| Some((m["name"].as_str()?, m["state"].as_str()?))).collect::<HashMap<_, _>>();
@@ -4932,6 +5030,7 @@ impl AppWindow {
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_documents(false, window, cx);
+        self.tell_problems(window, cx);
         for notice in crate::update::take_notices() {
             let spec = json!({"kind":"toast", "notification":{"title":"Updates","body":notice.text,"level":notice.level}});
             self.open_overlay(mods::new_overlay_id(), spec, window, cx);
@@ -10733,5 +10832,394 @@ export default class Probe extends View { render() { return div().child("probe")
             "popup lost its left margin: left = {:?}",
             bounds.left(),
         );
+    }
+
+    /// How many notices with this title are open (none closes by itself in these tests).
+    fn told(view: &gpui::Entity<super::AppWindow>, title: &str, cx: &mut gpui::VisualTestContext) -> usize {
+        view.update(cx, |this, _| this.overlays.iter().filter(|o| o.kind == super::OverlayKind::Toast && this.copies[&o.slot].inst.props["title"] == title).count())
+    }
+
+    /// Reads the changed files and polls twice, as the window does.
+    fn look_again(view: &gpui::Entity<super::AppWindow>, cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            for _ in 0..2 {
+                this.reload_config(window, cx);
+                this.check_layout_file(window, cx);
+                this.tell_problems(window, cx);
+            }
+        }));
+    }
+
+    /// Later than the last write, so its time differs.
+    fn write_later(path: &std::path::Path, text: impl AsRef<[u8]>) {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn each_new_problem_in_a_file_of_the_person_is_told_once() {
+        in_own_process("file_problems_told_once");
+    }
+
+    #[gpui::test]
+    fn file_problems_told_once(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("file_problems_told_once") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        let home = crate::mods::app_dir();
+        look_again(&view, cx);
+        for name in ["settings.json", "keys.json", "programs.json", "layouts/test.json"] {
+            let path = home.join(name);
+            let good = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+            let title = format!("{name} can't be used");
+            let mut say = |text: &str, want: usize, when: &str| {
+                write_later(&path, text);
+                look_again(&view, cx);
+                assert_eq!(told(&view, &title, cx), want, "{name}: {when}");
+            };
+            say(&good, 0, "nothing wrong");
+            say("{ nope", 1, "a mistake");
+            say("{ nope", 1, "saved again with the same mistake");
+            say("{\"a\":", 2, "another mistake");
+            say(&good, 2, "corrected");
+            say("{ nope", 3, "a mistake after a good one is new");
+            say(&good, 3, "corrected again");
+            // Corrected before the next poll.
+            for text in ["{ nope", good.as_str()] {
+                write_later(&path, text);
+                cx.update(|window, cx| view.update(cx, |this, cx| {
+                    this.reload_config(window, cx);
+                    this.check_layout_file(window, cx);
+                }));
+            }
+            look_again(&view, cx);
+            assert_eq!(told(&view, &title, cx), 3, "{name}: gone before the poll");
+        }
+        // One value that can't be used is a problem of its own.
+        for (text, want) in [(r#"{"zoom":"big"}"#, 1), (r#"{"zoom":"big","font_size":"huge"}"#, 2), (r#"{"zoom":1.0}"#, 2)] {
+            write_later(&home.join("settings.json"), text);
+            look_again(&view, cx);
+            assert_eq!(told(&view, "Some settings can't be used", cx), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_programs_file_that_is_not_text_is_told() {
+        in_own_process("programs_not_text");
+    }
+
+    #[gpui::test]
+    fn programs_not_text(cx: &mut gpui::TestAppContext) {
+        not_text(cx, "programs_not_text", "programs.json");
+    }
+
+    #[test]
+    fn a_layout_file_that_is_not_text_is_told() {
+        in_own_process("layout_not_text");
+    }
+
+    #[gpui::test]
+    fn layout_not_text(cx: &mut gpui::TestAppContext) {
+        not_text(cx, "layout_not_text", "layouts/test.json");
+    }
+
+    #[test]
+    fn a_settings_and_a_keys_file_that_is_not_text_are_told() {
+        in_own_process("settings_not_text");
+        in_own_process("keys_not_text");
+    }
+
+    #[gpui::test]
+    fn settings_not_text(cx: &mut gpui::TestAppContext) {
+        not_text(cx, "settings_not_text", "settings.json");
+    }
+
+    #[gpui::test]
+    fn keys_not_text(cx: &mut gpui::TestAppContext) {
+        not_text(cx, "keys_not_text", "keys.json");
+    }
+
+    fn not_text(cx: &mut gpui::TestAppContext, alone: &str, name: &str) {
+        use serde_json::json;
+        if !running_alone(alone) {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        look_again(&view, cx);
+        let path = crate::mods::app_dir().join(name);
+        write_later(&path, b"\xff\xfe{\0}\0");
+        look_again(&view, cx);
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xff\xfe{\0}\0");
+        assert_eq!(told(&view, &format!("{name} can't be used"), cx), 1);
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_saved_stays_in_use_and_is_saved_later() {
+        in_own_process("setting_saved_later");
+    }
+
+    #[gpui::test]
+    fn setting_saved_later(cx: &mut gpui::TestAppContext) {
+        use serde_json::{Value, json};
+        if !running_alone("setting_saved_later") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        let path = crate::settings::path();
+        let saved = || serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let by_hand = |key: &str, value: Value| {
+            let mut all = saved();
+            all[key] = value;
+            write_later(&path, all.to_string());
+        };
+        let zoom = |to: f32, cx: &mut gpui::VisualTestContext| cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.zoom = to, window, cx)));
+        let in_use = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| (this.person.zoom, this.person.font_size));
+        const TITLE: &str = "Settings not saved";
+        look_again(&view, cx);
+        // A change by hand the window has not read yet, then one in the app.
+        by_hand("font_size", json!(16.0));
+        zoom(1.25, cx);
+        look_again(&view, cx);
+        assert_eq!(in_use(cx), (1.25, Some(16.0)));
+        assert_eq!((&saved()["zoom"], &saved()["font_size"]), (&json!(1.25), &json!(16.0)));
+        {
+            let _held = crate::persist::Held::irreplaceable(&path);
+            zoom(1.5, cx);
+            for _ in 0..3 {
+                look_again(&view, cx);
+            }
+            assert_eq!((in_use(cx).0, &saved()["zoom"]), (1.5, &json!(1.25)));
+            assert_eq!(told(&view, TITLE, cx), 1);
+            by_hand("font_size", json!(18.0));
+            by_hand("future", json!({"a": 1}));
+            look_again(&view, cx);
+            assert_eq!(in_use(cx), (1.5, Some(18.0)), "both count");
+            assert_eq!(told(&view, TITLE, cx), 1);
+        }
+        look_again(&view, cx);
+        assert_eq!((&saved()["zoom"], &saved()["font_size"], &saved()["future"]), (&json!(1.5), &json!(18.0), &json!({"a": 1})));
+        assert_eq!(in_use(cx), (1.5, Some(18.0)));
+        assert_eq!(told(&view, TITLE, cx), 1, "nothing new to tell");
+        // Held only for a moment: saved at the next poll, and nothing is told.
+        {
+            let _held = crate::persist::Held::irreplaceable(&path);
+            zoom(1.75, cx);
+        }
+        look_again(&view, cx);
+        assert_eq!((&saved()["zoom"], told(&view, TITLE, cx)), (&json!(1.75), 1));
+        // It fails again: that is new.
+        let held = crate::persist::Held::irreplaceable(&path);
+        zoom(2.0, cx);
+        look_again(&view, cx);
+        assert_eq!(told(&view, TITLE, cx), 2);
+        drop(held);
+        look_again(&view, cx);
+        assert_eq!(saved()["zoom"], 2.0);
+    }
+
+    #[test]
+    fn a_setting_changed_while_the_file_has_a_mistake_waits_for_the_correction() {
+        in_own_process("setting_waits_for_correction");
+    }
+
+    #[gpui::test]
+    fn setting_waits_for_correction(cx: &mut gpui::TestAppContext) {
+        use serde_json::{Value, json};
+        if !running_alone("setting_waits_for_correction") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        let path = crate::settings::path();
+        look_again(&view, cx);
+        write_later(&path, "{\"zoom\": 1.5,");
+        look_again(&view, cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.write_person(|p| p.font_size = Some(17.0), window, cx)));
+        for _ in 0..3 {
+            look_again(&view, cx);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"zoom\": 1.5,");
+        assert_eq!(view.update(cx, |this, _| this.person.font_size), Some(17.0));
+        assert_eq!((told(&view, "settings.json can't be used", cx), told(&view, "Settings not saved", cx)), (1, 1));
+        write_later(&path, "{\"zoom\": 1.5}");
+        look_again(&view, cx);
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({"zoom": 1.5, "font_size": 17.0}));
+        assert_eq!(view.update(cx, |this, _| (this.person.zoom, this.person.font_size)), (1.5, Some(17.0)));
+        assert_eq!((told(&view, "settings.json can't be used", cx), told(&view, "Settings not saved", cx)), (1, 1));
+    }
+
+    #[test]
+    fn a_layout_the_core_cannot_store_stays_on_screen_and_is_written_again() {
+        in_own_process("layout_not_stored");
+    }
+
+    #[gpui::test]
+    fn layout_not_stored(cx: &mut gpui::TestAppContext) {
+        use crate::mirror::Document;
+        use serde_json::{Value, json};
+        if !running_alone("layout_not_stored") {
+            return;
+        }
+        #[derive(Default)]
+        struct Stored { full: bool, version: u64, doc: Value, asked: usize }
+        const UNSAVED: &str = "Your layout can't be saved";
+        const ELSEWHERE: &str = "Layout changed elsewhere";
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        cx.run_until_parked();
+        let stored = std::sync::Arc::new(std::sync::Mutex::new(Stored { version: 1, ..Default::default() }));
+        let core = {
+            let stored = stored.clone();
+            crate::core_link::answering(move |method, params| {
+                let mut s = stored.lock().unwrap();
+                let error = |kind: &str| Some(Err(json!({ "message": format!("cannot save the layout ({kind})"), "data": { "kind": kind } })));
+                match method {
+                    "doc.get" => Some(Ok(json!({ "version": s.version, "value": s.doc }))),
+                    "doc.set" => {
+                        s.asked += 1;
+                        if s.full { return error("internal"); }
+                        if params["version"] != s.version { return error("conflict"); }
+                        (s.version, s.doc) = (s.version + 1, params["value"].clone());
+                        Some(Ok(json!({ "version": s.version })))
+                    }
+                    _ => error("unavailable"),
+                }
+            })
+        };
+        view.update(cx, |this, _| {
+            this.model.add_space("sp1", "Mine", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            stored.lock().unwrap().doc = serde_json::to_value(Document::capture(&this.model, None)).unwrap();
+            this.core = core;
+            this.documents_watching = true;
+            this.documents.entry(String::new()).or_default().connection(true, None, None);
+        });
+        let round = |refresh: bool, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.update(cx, |this, cx| {
+                this.flush_documents(refresh, window, cx);
+                this.tell_problems(window, cx);
+            }));
+            cx.run_until_parked();
+        };
+        let rename = |to: &str, cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.model.space_mut("sp1").unwrap().name = to.into());
+        let shown = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.model.space_mut("sp1").unwrap().name.clone());
+        round(false, cx);
+        assert_eq!((shown(cx).as_str(), stored.lock().unwrap().asked), ("Mine", 0));
+
+        stored.lock().unwrap().full = true;
+        rename("Renamed", cx);
+        for _ in 0..4 {
+            round(false, cx);
+        }
+        assert_eq!((shown(cx).as_str(), stored.lock().unwrap().asked), ("Renamed", 4), "each round tries again");
+        assert_eq!(told(&view, UNSAVED, cx), 1);
+        // The connection comes back with the layout from before: what is not saved stays.
+        view.update(cx, |this, _| {
+            let slot = this.documents.get_mut("").unwrap();
+            slot.connection(false, Some(1), None);
+            slot.connection(true, Some(2), None);
+        });
+        for _ in 0..3 {
+            round(true, cx);
+            assert_eq!(shown(cx), "Renamed");
+        }
+        assert_eq!((told(&view, UNSAVED, cx), told(&view, ELSEWHERE, cx)), (1, 0));
+
+        stored.lock().unwrap().full = false;
+        for _ in 0..3 {
+            round(false, cx);
+        }
+        assert_eq!(stored.lock().unwrap().doc["spaces"][0]["name"], "Renamed");
+        let asked = stored.lock().unwrap().asked;
+        round(false, cx);
+        assert_eq!(stored.lock().unwrap().asked, asked, "it is saved");
+
+        // Another window changes it.
+        let elsewhere = |name: &str| {
+            let mut s = stored.lock().unwrap();
+            s.version += 1;
+            s.doc["spaces"][0]["name"] = json!(name);
+        };
+        elsewhere("Theirs");
+        round(true, cx);
+        round(false, cx);
+        assert_eq!((shown(cx).as_str(), told(&view, ELSEWHERE, cx)), ("Theirs", 0));
+
+        // It fails again, which is new, and then someone else changes it: theirs arrives, and is told.
+        stored.lock().unwrap().full = true;
+        rename("Mine again", cx);
+        for _ in 0..3 {
+            round(false, cx);
+        }
+        assert_eq!((shown(cx).as_str(), told(&view, UNSAVED, cx)), ("Mine again", 2));
+        stored.lock().unwrap().full = false;
+        elsewhere("Theirs again");
+        for _ in 0..3 {
+            round(false, cx);
+        }
+        assert_eq!((shown(cx).as_str(), told(&view, ELSEWHERE, cx)), ("Theirs again", 1));
+        assert_eq!(stored.lock().unwrap().doc["spaces"][0]["name"], "Theirs again");
+    }
+
+    #[test]
+    fn a_layout_another_computer_cannot_store_is_told_with_its_name() {
+        in_own_process("remote_layout_not_stored");
+    }
+
+    #[gpui::test]
+    fn remote_layout_not_stored(cx: &mut gpui::TestAppContext) {
+        use crate::mirror_sync::Outcome;
+        use serde_json::json;
+        if !running_alone("remote_layout_not_stored") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            for machine in ["", "cloud"] {
+                this.documents.entry(machine.into()).or_default().connection(true, Some(1), None);
+            }
+            for _ in 0..3 {
+                this.documents_updated(None, vec![(String::new(), Outcome::Unsaved("the disk is full".into())), ("cloud".into(), Outcome::Unsaved("the disk is full".into()))], window, cx);
+                this.tell_problems(window, cx);
+            }
+            let bodies: Vec<String> = this.overlays.iter().filter_map(|o| this.copies.get(&o.slot)).filter(|c| c.inst.props["title"] == "Your layout can't be saved").map(|c| c.inst.props["body"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(bodies.len(), 2, "one for each: {bodies:?}");
+            assert_eq!(bodies.iter().filter(|b| b.contains("cloud")).count(), 1, "{bodies:?}");
+            assert!(bodies.iter().all(|b| b.contains("the disk is full")), "{bodies:?}");
+        }));
+    }
+
+    #[test]
+    fn a_core_that_cannot_save_is_told_when_it_starts_and_when_it_ends() {
+        in_own_process("core_cannot_save");
+    }
+
+    #[gpui::test]
+    fn core_cannot_save(cx: &mut gpui::TestAppContext) {
+        use serde_json::{Value, json};
+        if !running_alone("core_cannot_save") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "agent": "focused" } }));
+        let polls = |error: Option<Value>, cx: &mut gpui::VisualTestContext| {
+            let mut listed = json!({ "machines": [] });
+            if let Some(error) = error {
+                listed["save_error"] = error;
+            }
+            for _ in 0..4 {
+                cx.update(|window, cx| view.update(cx, |this, cx| {
+                    this.documents_updated(Some(listed.clone()), vec![], window, cx);
+                    // A round that brings no machines says nothing about it.
+                    this.documents_updated(None, vec![], window, cx);
+                    this.tell_problems(window, cx);
+                }));
+            }
+            (told(&view, "Hyper-0x can't save", cx), told(&view, "Saving works again", cx))
+        };
+        assert_eq!(polls(None, cx), (0, 0), "an older core, or nothing wrong");
+        assert_eq!(polls(Some(Value::Null), cx), (0, 0));
+        assert_eq!(polls(Some(json!("No space left on device.")), cx), (1, 0));
+        assert_eq!(polls(None, cx), (1, 1));
+        assert_eq!(polls(Some(json!("No space left on device.")), cx), (2, 1));
+        assert_eq!(polls(None, cx), (2, 2));
     }
 }

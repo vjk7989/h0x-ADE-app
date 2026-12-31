@@ -20,6 +20,12 @@ pub fn reg_delete_args() -> Vec<String> {
     ["delete", RUN_KEY, "/v", "HyperOx", "/f"].iter().map(|s| s.to_string()).collect()
 }
 
+/// Whether `reg` did it. Turning off what was never on fails too, and is fine: then nothing is listed.
+#[cfg(any(windows, test))]
+fn reg_outcome(on: bool, done: bool, listed: impl FnOnce() -> bool, why: &str) -> Result<(), String> {
+    if done || (!on && !listed()) { Ok(()) } else { Err(format!("reg: {why}")) }
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -108,11 +114,10 @@ pub fn apply(on: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let args = if on { reg_add_args(&exe) } else { reg_delete_args() };
-        let out = std::process::Command::new("reg").args(&args).creation_flags(0x0800_0000).output().map_err(|e| format!("reg: {e}"))?;
-        // Turning off what was never on is fine.
-        if out.status.success() || !on { return Ok(()); }
-        return Err(format!("reg: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        let reg = |args: &[String]| std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output();
+        let out = reg(&if on { reg_add_args(&exe) } else { reg_delete_args() }).map_err(|e| format!("reg: {e}"))?;
+        let listed = || reg(&["query", RUN_KEY, "/v", "HyperOx"].map(String::from)).map_or(true, |o| o.status.success());
+        return reg_outcome(on, out.status.success(), listed, String::from_utf8_lossy(&out.stderr).trim());
     }
     #[cfg(target_os = "macos")]
     {
@@ -356,5 +361,19 @@ mod tests {
         assert!(write_autostart(&config, Path::new("/x/h0x-ade"), false).is_err());
         assert!(write_autostart(&config, Path::new("/x/h0x-ade"), true).is_err());
         let _ = std::fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn turning_off_is_an_error_only_while_the_entry_is_still_listed() {
+        let why = "Access is denied.";
+        assert_eq!(reg_outcome(false, false, || true, why), Err("reg: Access is denied.".into()));
+        assert_eq!(reg_outcome(false, false, || false, why), Ok(()), "it was never on");
+        // Turning on that failed is an error whatever is listed (an entry of an older copy, say); a success asks nothing.
+        for listed in [false, true] {
+            assert_eq!(reg_outcome(true, false, || listed, ""), Err("reg: ".into()));
+        }
+        for on in [false, true] {
+            assert_eq!(reg_outcome(on, true, || panic!("not asked"), why), Ok(()));
+        }
     }
 }

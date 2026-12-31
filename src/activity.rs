@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -218,7 +218,14 @@ pub fn book_saved(now: Saved) -> Option<Saved> {
 
 fn book_saved_in(dir: &Path, now: Saved) -> Option<Saved> {
     let path = dir.join("saved.json");
-    let last = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok()).unwrap_or_default();
+    let last = match std::fs::read(&path) {
+        Ok(text) => serde_json::from_slice::<Saved>(&text).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        Err(e) => {
+            tracing::warn!("cannot read the tokens-saved base: {e}");
+            return None;
+        }
+    };
     let delta = Saved { tokens: now.tokens.saturating_sub(last.tokens), outputs: now.outputs.saturating_sub(last.outputs) };
     if now != last {
         let stored = std::fs::create_dir_all(dir).and_then(|()| crate::persist::write_atomic(&path, serde_json::to_string(&now).unwrap_or_default()));
@@ -261,6 +268,8 @@ fn add_to(slot: &mut Day, d: &Day) {
 }
 
 fn flush(today: &str) {
+    let dir = crate::mods::app_dir().join("usage");
+    crate::events::save_cursors(&dir);
     let (taken, total) = {
         let mut r = recorder();
         r.last_flush = Some(Instant::now());
@@ -269,21 +278,24 @@ fn flush(today: &str) {
     if taken.is_empty() && total.is_none() {
         return;
     }
-    let dir = crate::mods::app_dir().join("usage");
-    if let Err(e) = write_merged(&dir, &taken, today, total) {
-        tracing::warn!("cannot save the activity record: {e}");
-        // Kept for the next flush.
-        let mut r = recorder();
-        r.pending_total = r.pending_total.or(total);
-        for (k, d) in &taken {
-            add_to(r.pending.entry(k.clone()).or_default(), d);
+    match write_merged(&dir, &taken, today, total) {
+        Ok(None) => {}
+        Ok(Some(aside)) => crate::mods::trouble("Your activity record was damaged", format!("It was put aside as {}. Hours, tokens and cost in Profile start again from now.", aside.display())),
+        Err(e) => {
+            tracing::warn!("cannot save the activity record: {e}");
+            // Kept for the next flush.
+            let mut r = recorder();
+            r.pending_total = r.pending_total.or(total);
+            for (k, d) in &taken {
+                add_to(r.pending.entry(k.clone()).or_default(), d);
+            }
         }
     }
 }
 
 /// Adds `delta` to what the file holds now (another HyperOx may have written meanwhile) and
-/// drops the old days. A damaged file is renamed aside and a fresh one started.
-fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: Option<u64>) -> std::io::Result<()> {
+/// drops the old days. A damaged file is renamed aside and a fresh one started; returns where it went.
+fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: Option<u64>) -> std::io::Result<Option<PathBuf>> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("activity.json");
     // Only a missing file is empty; bytes that are not text are damage; any other error (permissions,
@@ -296,7 +308,7 @@ fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: O
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(None),
         Err(e) => return Err(e),
     };
-    let mut kept_total = None;
+    let (mut kept_total, mut aside) = (None, None);
     let mut days = match read {
         None => BTreeMap::new(),
         Some(Some(file)) => {
@@ -308,14 +320,17 @@ fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: O
             static ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
             let n = ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            std::fs::rename(&path, dir.join(format!("activity.damaged-{nanos}-{n}.json")))?;
+            let kept = dir.join(format!("activity.damaged-{nanos}-{n}.json"));
+            std::fs::rename(&path, &kept)?;
+            aside = Some(kept);
             BTreeMap::new()
         }
     };
     merge(&mut days, delta);
     prune(&mut days, today);
     let body = serde_json::to_string_pretty(&File { version: 1, days, saved_total_at: total.or(kept_total) }).map_err(std::io::Error::other)?;
-    crate::persist::write_atomic(&path, body)
+    crate::persist::write_atomic(&path, body)?;
+    Ok(aside)
 }
 
 fn merge(days: &mut BTreeMap<String, Day>, delta: &BTreeMap<String, Day>) {
@@ -403,7 +418,7 @@ fn local_date() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
@@ -1132,5 +1147,42 @@ mod tests {
         crate::events::token_saver_daily(&Ok(serde_json::json!({"tokens_saved": 20, "outputs": 1})), true);
         assert_eq!(saved_today(), 500);
         assert_eq!(serde_json::from_str::<Saved>(&std::fs::read_to_string(&base).unwrap()).unwrap(), Saved { tokens: 20, outputs: 1 });
+    }
+
+    /// What a restart does to the numbers in memory.
+    pub(crate) fn forget_pending() {
+        *recorder() = Recorder::new();
+    }
+
+    #[test]
+    fn a_damaged_record_is_named_where_it_went_with_its_bytes_and_a_good_one_names_nothing() {
+        let dir = scratch("aside-path");
+        std::fs::create_dir_all(&dir).unwrap();
+        let delta: BTreeMap<String, Day> = [("2026-12-31".to_string(), day(3, 1, 10))].into();
+        assert_eq!(write_merged(&dir, &delta, "2026-12-31", None).unwrap(), None, "none yet");
+        assert_eq!(write_merged(&dir, &delta, "2026-12-31", None).unwrap(), None, "a good one");
+        let good = std::fs::read(dir.join("activity.json")).unwrap();
+        for bad in [Vec::new(), good[..good.len() / 2].to_vec(), vec![0; 64], b"\xff\xfe{}".to_vec()] {
+            std::fs::write(dir.join("activity.json"), &bad).unwrap();
+            let aside = write_merged(&dir, &delta, "2026-12-31", None).unwrap().expect("put aside");
+            assert_eq!(std::fs::read(&aside).unwrap(), bad);
+            assert_eq!(read(&dir)["2026-12-31"], day(3, 1, 10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_base_that_cannot_be_read_books_nothing_and_the_next_one_books_the_change() {
+        let dir = scratch("saved-unreadable");
+        let at = |tokens| Saved { tokens, outputs: 1 };
+        assert_eq!(book_saved_in(&dir, at(1000)), Some(at(1000)));
+        let before = std::fs::read(dir.join("saved.json")).unwrap();
+        {
+            let _held = crate::persist::Held::unreadable(&dir.join("saved.json"));
+            assert_eq!(book_saved_in(&dir, at(1500)), None);
+        }
+        assert_eq!(std::fs::read(dir.join("saved.json")).unwrap(), before);
+        assert_eq!(book_saved_in(&dir, at(1500)), Some(Saved { tokens: 500, outputs: 0 }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

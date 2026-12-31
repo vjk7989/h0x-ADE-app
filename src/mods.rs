@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
@@ -661,25 +661,57 @@ pub fn finish_shared() {
     });
 }
 
+/// Error toasts (title, text) the window has not shown yet.
+type Troubles = Arc<Mutex<Vec<(String, String)>>>;
+
+static TROUBLES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// An error to tell from where there is no window at hand.
+pub fn trouble(title: &str, text: String) {
+    TROUBLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((title.to_owned(), text));
+}
+
+/// The errors to show now, each once.
+pub fn take_troubles() -> Vec<(String, String)> {
+    let mut all = std::mem::take(&mut *TROUBLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    all.append(&mut with_shared(|s| std::mem::take(&mut *s.troubles.lock().unwrap_or_else(std::sync::PoisonError::into_inner))));
+    all
+}
+
+type SavedReply = async_channel::Sender<Result<(), String>>;
+
+enum SharedWrite {
+    Text(String),
+    /// Answered once all the texts before it are written, or the write failed.
+    Saved(SavedReply),
+}
+
 struct SharedStore {
     values: serde_json::Map<String, Value>,
     path: PathBuf,
     writable: bool,
-    writer: Option<(std::sync::mpsc::Sender<String>, std::thread::JoinHandle<()>)>,
+    writer: Option<(std::sync::mpsc::Sender<SharedWrite>, std::thread::JoinHandle<()>)>,
+    troubles: Troubles,
 }
 
 impl SharedStore {
     fn load(path: PathBuf) -> Self {
         let mut writable = true;
+        let mut troubles = Vec::new();
+        let unsaved = "Saved workspaces, session names, pins and panel choices start empty, and new ones are lost when Hyper-0x closes.";
         let values = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(values) => values,
                 Err(error) => {
                     let backup = crate::window::aside(&path, "corrupt");
                     match std::fs::rename(&path, &backup) {
-                        Ok(()) => tracing::warn!("{} is invalid ({error}); kept in {}", path.display(), backup.display()),
+                        Ok(()) => {
+                            tracing::warn!("{} is invalid ({error}); kept in {}", path.display(), backup.display());
+                            troubles.push(("shared.json was damaged".into(), format!("It was put aside as {}. Saved workspaces, session names, pins and panel choices start empty. To get them back: close Hyper-0x, correct that file ({error}) and name it shared.json again.", backup.display())));
+                        }
                         Err(e) => {
                             writable = false;
+                            troubles.push(("shared.json is damaged".into(), format!("{}: {error}. {unsaved} Close Hyper-0x, correct or move that file, then start it again.", path.display())));
                             tracing::warn!("{} is invalid ({error}); cannot keep it aside: {e}; shared persistence disabled", path.display());
                         }
                     }
@@ -690,11 +722,12 @@ impl SharedStore {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     writable = false;
                     tracing::warn!("cannot read {}: {error}; shared persistence disabled", path.display());
+                    troubles.push(("shared.json can't be read".into(), format!("{}: {error}. {unsaved} Close Hyper-0x and any program that uses that file, then start it again.", path.display())));
                 }
                 serde_json::Map::new()
             }
         };
-        Self { values, path, writable, writer: None }
+        Self { values, path, writable, writer: None, troubles: Arc::new(Mutex::new(troubles)) }
     }
 
     fn set(&mut self, key: String, value: Value) -> bool {
@@ -703,12 +736,25 @@ impl SharedStore {
         }
         self.values.insert(key, value);
         if self.writable {
-            let (writer, _) = self.writer.get_or_insert_with(|| shared_writer(self.path.clone()));
-            if let Err(error) = writer.send(serde_json::to_string(&self.values).expect("shared values encode as JSON")) {
+            let (writer, _) = self.writer.get_or_insert_with(|| shared_writer(self.path.clone(), self.troubles.clone()));
+            if let Err(error) = writer.send(SharedWrite::Text(serde_json::to_string(&self.values).expect("shared values encode as JSON"))) {
                 tracing::warn!("shared writer stopped: {error}");
             }
         }
         true
+    }
+
+    /// Answers when everything set so far is on the disk, or why it isn't.
+    fn saved(&self) -> async_channel::Receiver<Result<(), String>> {
+        let (tx, rx) = async_channel::bounded(1);
+        if !self.writable {
+            let _ = tx.try_send(Err(format!("{} can't be used, so it is lost when Hyper-0x closes. Correct or move that file, then start Hyper-0x again.", self.path.display())));
+        } else if let Some((writer, _)) = &self.writer {
+            let _ = writer.send(SharedWrite::Saved(tx));
+        } else {
+            let _ = tx.try_send(Ok(()));
+        }
+        rx
     }
 
     fn finish(&mut self) {
@@ -721,16 +767,51 @@ impl SharedStore {
     }
 }
 
-fn shared_writer(path: PathBuf) -> (std::sync::mpsc::Sender<String>, std::thread::JoinHandle<()>) {
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+fn shared_writer(path: PathBuf, troubles: Troubles) -> (std::sync::mpsc::Sender<SharedWrite>, std::thread::JoinHandle<()>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, rx) = std::sync::mpsc::channel::<SharedWrite>();
     let worker = std::thread::spawn(move || {
-        while let Ok(mut text) = rx.recv() {
+        // The newest text that is not on the disk yet.
+        let mut unsaved: Option<String> = None;
+        let mut failing = false;
+        loop {
+            let first = match unsaved {
+                Some(_) => rx.recv_timeout(Duration::from_secs(5)),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let closing = matches!(first, Err(RecvTimeoutError::Disconnected));
+            let mut waiting = Vec::new();
             // A burst needs only its newest snapshot. Never let an older write land last.
-            for newer in rx.try_iter() {
-                text = newer;
+            for next in first.into_iter().chain(rx.try_iter()) {
+                match next {
+                    SharedWrite::Text(text) => unsaved = Some(text),
+                    SharedWrite::Saved(reply) => waiting.push(reply),
+                }
             }
-            if let Err(error) = crate::persist::write_atomic(&path, text) {
-                tracing::warn!("cannot write {}: {error}", path.display());
+            let mut result = Ok(());
+            if let Some(text) = &unsaved {
+                // A scanner may hold the file for a moment.
+                let written = crate::persist::write_atomic(&path, text).or_else(|_| {
+                    std::thread::sleep(Duration::from_millis(200));
+                    crate::persist::write_atomic(&path, text)
+                });
+                match written {
+                    Ok(()) => (unsaved, failing) = (None, false),
+                    Err(error) => {
+                        tracing::warn!("cannot write {}: {error}", path.display());
+                        let why = format!("{}: {error}. It stays while Hyper-0x is open and is saved as soon as that works. Free some disk space or check that folder.", path.display());
+                        if !std::mem::replace(&mut failing, true) {
+                            troubles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(("Your changes can't be saved".into(), why.clone()));
+                        }
+                        result = Err(why);
+                    }
+                }
+            }
+            for reply in waiting {
+                let _ = reply.try_send(result.clone());
+            }
+            if closing {
+                break;
             }
         }
     });
@@ -1719,6 +1800,13 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             set_shared(a.string(0)?.to_owned(), from_host(a.value(1)?));
             Ok(HostValue::Null)
         })
+        .async_function("sharedSaved", |_| {
+            let saved = with_shared(|s| s.saved());
+            Ok(async move {
+                let result = saved.recv().await.unwrap_or_else(|_| Err("shared.json is not being saved any more".into()));
+                result.map(|()| HostValue::Null).map_err(HostError::new)
+            })
+        })
         .async_function("watchFolder", |a| {
             let path = a.string(0)?.to_owned();
             crate::mod_files::check(Path::new(&path), &crate::mod_files::allowed_roots()).map_err(HostError::new)?;
@@ -1774,7 +1862,7 @@ fn capabilities() -> Capabilities {
 
 /// Checks exercise shared state in memory, without reading or writing the person's file.
 pub fn install_check_policy() {
-    SHARED.with_borrow_mut(|slot| *slot = Some(SharedStore { values: Default::default(), path: app_dir().join("shared.json"), writable: false, writer: None }));
+    SHARED.with_borrow_mut(|slot| *slot = Some(SharedStore { values: Default::default(), path: app_dir().join("shared.json"), writable: false, writer: None, troubles: Default::default() }));
     install_policy();
 }
 
@@ -4304,6 +4392,184 @@ mod tests {
         assert_eq!(read("d/notes.md"), "my notes", "a dropped default with an added file stays");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn shared_scratch(tag: &str) -> PathBuf {
+        let root = if cfg!(target_os = "linux") { PathBuf::from("/var/tmp") } else { std::env::temp_dir() };
+        let dir = root.join(format!("h0x-shared-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn told(store: &SharedStore) -> Vec<(String, String)> {
+        store.troubles.lock().unwrap().clone()
+    }
+
+    fn saved_json(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_failed_shared_write_keeps_the_newest_value_is_told_once_and_is_saved_by_itself_later() {
+        let dir = shared_scratch("fails");
+        let path = dir.join("shared.json");
+        let mut store = SharedStore::load(path.clone());
+        assert_eq!(store.saved().recv_blocking().unwrap(), Ok(()), "nothing was set");
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        for n in 1..=3 {
+            assert!(store.set("n".into(), json!(n)));
+            let why = store.saved().recv_blocking().unwrap().unwrap_err();
+            assert!(why.contains(&path.display().to_string()), "{why}");
+        }
+        assert!(store.saved().recv_blocking().unwrap().is_err(), "nothing new was set, but it is still not saved");
+        assert_eq!(store.values["n"], 3);
+        assert_eq!(told(&store).len(), 1, "{:?}", told(&store));
+        std::fs::remove_dir_all(&path).unwrap();
+        let since = std::time::Instant::now();
+        while !path.is_file() {
+            assert!(since.elapsed() < Duration::from_secs(30), "never tried again");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(store.saved().recv_blocking().unwrap(), Ok(()));
+        assert_eq!(saved_json(&path), json!({"n": 3}));
+        assert_eq!(told(&store).len(), 1);
+        // It fails again later: that is news. Closing meanwhile ends, and what works by then is saved.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        store.set("n".into(), json!(4));
+        assert!(store.saved().recv_blocking().unwrap().is_err());
+        assert_eq!(told(&store).len(), 2);
+        std::fs::remove_dir_all(&path).unwrap();
+        store.finish();
+        assert_eq!(saved_json(&path), json!({"n": 4}));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        store.set("n".into(), json!(5));
+        store.finish();
+        assert!(path.join("inside").is_dir());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_answers_only_when_everything_set_before_it_is_in_the_file() {
+        let dir = shared_scratch("order");
+        let path = dir.join("shared.json");
+        let mut store = SharedStore::load(path.clone());
+        for round in 0..20 {
+            for n in 0..50 {
+                store.set("n".into(), json!([round, n, "x".repeat(2000)]));
+            }
+            store.set(format!("k{round}"), json!(true));
+            assert_eq!(store.saved().recv_blocking().unwrap(), Ok(()));
+            let file = saved_json(&path);
+            assert_eq!((&file["n"][0], &file["n"][1], &file[format!("k{round}")]), (&json!(round), &json!(49), &json!(true)));
+        }
+        // Asked twice, and by someone who no longer waits.
+        store.set("last".into(), json!(1));
+        let (first, _) = (store.saved(), store.saved());
+        assert_eq!(first.recv_blocking().unwrap(), Ok(()));
+        store.finish();
+        assert!(told(&store).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_shared_file_that_cannot_be_read_is_told_and_never_written_over() {
+        let dir = shared_scratch("unreadable");
+        let path = dir.join("shared.json");
+        let unusable = |store: &mut SharedStore| {
+            assert!(store.values.is_empty());
+            assert!(store.set("n".into(), json!(1)));
+            assert_eq!(store.values["n"], 1, "it counts until the app closes");
+            let why = store.saved().recv_blocking().unwrap().unwrap_err();
+            assert!(why.contains(&path.display().to_string()), "{why}");
+            let told = told(store);
+            assert!(told.len() == 1 && told[0].1.contains(&path.display().to_string()), "{told:?}");
+        };
+        std::fs::write(&path, r#"{"kept":true}"#).unwrap();
+        let mut store = {
+            let _held = crate::persist::Held::unreadable(&path);
+            SharedStore::load(path.clone())
+        };
+        // Readable again meanwhile, and still not written over: what it holds was never read.
+        unusable(&mut store);
+        store.finish();
+        assert_eq!(saved_json(&path), json!({"kept": true}));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        unusable(&mut SharedStore::load(path.clone()));
+        assert!(path.join("inside").is_dir());
+        // Damaged, and it can't be put aside.
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, "{ cut").unwrap();
+        let mut store = {
+            let _held = crate::persist::Held::irreplaceable(&path);
+            SharedStore::load(path.clone())
+        };
+        unusable(&mut store);
+        store.finish();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ cut");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_shared_file_is_put_aside_whole_and_the_person_is_told_where() {
+        let dir = shared_scratch("damaged");
+        let path = dir.join("shared.json");
+        for bad in [&b""[..], b"{\"kept\":tr", b"\xff\xfe{}", b"\xef\xbb\xbf{\"kept\":true}", b"[]", b"null", &[0; 40]] {
+            std::fs::write(&path, bad).unwrap();
+            let mut store = SharedStore::load(path.clone());
+            let aside = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+            assert_eq!(std::fs::read(&aside).unwrap(), bad);
+            let said = told(&store);
+            assert!(said.len() == 1 && said[0].1.contains(&aside.display().to_string()), "{said:?}");
+            store.set("n".into(), json!(1));
+            assert_eq!(store.saved().recv_blocking().unwrap(), Ok(()));
+            store.finish();
+            assert_eq!(saved_json(&path), json!({"n": 1}));
+            assert_eq!(std::fs::read(&aside).unwrap(), bad);
+            std::fs::remove_file(aside).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_mod_that_awaits_shared_saved_gets_the_answer_or_the_reason() {
+        let dir = shared_scratch("mod-asks");
+        let path = dir.join("shared.json");
+        std::thread::spawn({
+            let path = path.clone();
+            move || {
+                use gpui_shell::HostArguments;
+                SHARED.with_borrow_mut(|s| *s = Some(SharedStore::load(path.clone())));
+                let host = module(Instance { name: "workspaces".into(), props: Value::Null }, 1);
+                let ask = || {
+                    let mut answer = host.begin("sharedSaved", &HostArguments::default()).unwrap_or_else(|e| panic!("{}", e.message()));
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    for _ in 0..2000 {
+                        if let std::task::Poll::Ready(done) = answer.as_mut().poll(&mut cx) {
+                            return done;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    panic!("no answer");
+                };
+                set_shared("n".into(), json!(1));
+                assert_eq!(ask().map_err(|e| e.message().to_string()), Ok(HostValue::Null));
+                assert_eq!(saved_json(&path), json!({"n": 1}));
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir_all(path.join("inside")).unwrap();
+                set_shared("n".into(), json!(2));
+                let why = ask().map_err(|e| e.message().to_string()).unwrap_err();
+                assert!(why.contains(&path.display().to_string()), "{why}");
+                finish_shared();
+            }
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

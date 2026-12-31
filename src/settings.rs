@@ -1032,7 +1032,7 @@ pub fn color_or_literal(v: &str) -> Hsla {
 /// Reads settings.json (writing the defaults if it's missing), or says why it can't be used.
 pub fn load_person() -> Result<Person, String> {
     let p = path();
-    if !p.exists() {
+    if matches!(p.try_exists(), Ok(false)) {
         let _ = crate::persist::write_atomic(&p, serde_json::to_string_pretty(&Person::default()).unwrap() + "\n");
     }
     parse_person(&std::fs::read_to_string(&p).map_err(|e| e.to_string())?)
@@ -1098,25 +1098,60 @@ fn checked(person: Person) -> Result<Person, String> {
     Ok(person)
 }
 
+/// Makes settings.json say what `person` says, as [`write_changes`] does.
 pub fn write_person(person: &Person) -> std::io::Result<()> {
-    let mut text = serde_json::to_string_pretty(person).unwrap_or_default();
-    // A value in the file that can't be used stays there while its setting is still the default.
-    let old = std::fs::read_to_string(path()).unwrap_or_default();
-    if let Ok(serde_json::Value::Object(mut wrong)) = serde_json::from_str(old.trim_start_matches('\u{feff}')) {
-        wrong.retain(|key, value| !usable(key, value));
-        if !wrong.is_empty() {
-            // Read back from the text, so numbers keep the digits they have above.
-            let mut new: serde_json::Value = serde_json::from_str(&text)?;
-            let default: serde_json::Value = serde_json::from_str(&serde_json::to_string(&Person::default())?)?;
-            for (key, value) in wrong {
-                if new.get(&key) == default.get(&key) {
-                    new[key.as_str()] = value;
-                }
+    let from = std::fs::read_to_string(path()).ok().and_then(|text| parse_person(&text).ok()).unwrap_or_default();
+    write_changes(&from, person)
+}
+
+/// Writes what differs between `from` and `to` into settings.json and leaves the rest of the file: changes made to
+/// it meanwhile, values that can't be used, and keys of a newer version. A file that can't be used is not written over.
+pub fn write_changes(from: &Person, to: &Person) -> std::io::Result<()> {
+    let text = match std::fs::read_to_string(path()) {
+        Ok(text) if text.trim_start_matches('\u{feff}').trim().is_empty() => serde_json::to_string_pretty(to)?,
+        Ok(text) => {
+            parse_person(&text).map_err(|e| std::io::Error::other(format!("settings.json has a mistake: {e}")))?;
+            let mut all = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+            carry(&mut all, &keys_of(from), &keys_of(to));
+            serde_json::to_string_pretty(&all)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::to_string_pretty(to)?,
+        Err(e) => return Err(std::io::Error::new(e.kind(), format!("settings.json can't be read: {e}"))),
+    };
+    crate::persist::write_atomic(&path(), text + "\n")
+}
+
+/// `theirs` with what differs between `from` and `to`.
+pub fn with_changes(theirs: &Person, from: &Person, to: &Person) -> Person {
+    let mut all = keys_of(theirs);
+    carry(&mut all, &keys_of(from), &keys_of(to));
+    serde_json::from_value(all.into()).unwrap_or_else(|_| theirs.clone())
+}
+
+type Keys = serde_json::Map<String, serde_json::Value>;
+
+/// Through the text, so numbers keep the digits they have in the file.
+fn keys_of(person: &Person) -> Keys {
+    serde_json::to_string(person).and_then(|text| serde_json::from_str(&text)).unwrap_or_default()
+}
+
+fn carry(all: &mut Keys, from: &Keys, to: &Keys) {
+    use serde_json::Value::Object;
+    for key in from.keys().chain(to.keys()) {
+        let (old, new) = (from.get(key), to.get(key));
+        if old == new {
+            continue;
+        }
+        match (new, all.get_mut(key), old) {
+            (None, ..) => {
+                all.remove(key);
             }
-            text = serde_json::to_string_pretty(&new)?;
+            (Some(Object(new)), Some(Object(here)), Some(Object(old))) => carry(here, old, new),
+            (Some(new), ..) => {
+                all.insert(key.clone(), new.clone());
+            }
         }
     }
-    crate::persist::write_atomic(&path(), text + "\n")
 }
 
 /// Installs new settings; returns whether anything changed.
@@ -2739,5 +2774,104 @@ mod tests {
         assert!(waved >= 4 && waved % 4 == 0, "some theme has a wave: {waved}");
         assert_eq!(previous, 4 * PREVIOUS_THEMES.len());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_change_writes_only_its_own_keys_and_keeps_everything_else_in_the_file() {
+        if !in_own_theme_home("a_change_writes_only_its_own_keys_and_keeps_everything_else_in_the_file") {
+            return;
+        }
+        let saved = || std::fs::read_to_string(path()).unwrap();
+        std::fs::write(path(), r#"{"zoom":1.1,"sounds":{"enabled":true},"mods":{"a":{"hash":"1","allow":true}}}"#).unwrap();
+        let from = load_person().unwrap();
+        // Meanwhile someone edits the file: other settings, one that can't be used, and keys of a newer version.
+        let edited = r#"{"zoom":1.1,"font_size":17.5,"scrollback_lines":"many","sounds":{"enabled":true,"done":"C:\\sounds\\ü ding.wav","volume":0.30},"voice":{"enabled":false,"shortcut":7,"later":[1,1.0]},"mods":{"a":{"hash":"1","allow":true},"b":{"hash":"2","allow":false,"by":"hand"}},"future":{"big":18446744073709551615,"whole":1.0,"deep":{"x":null}}}"#;
+        std::fs::write(path(), format!("\u{feff}{edited}")).unwrap();
+        let mut to = from.clone();
+        to.sounds.enabled = false;
+        to.voice.enabled = true;
+        to.theme = Some(serde_json::from_str(r#""sodium""#).unwrap());
+        to.mods.insert("c".into(), ModChoice { hash: "3".into(), allow: true });
+        write_changes(&from, &to).unwrap();
+        let mut want: serde_json::Value = serde_json::from_str(edited).unwrap();
+        want["sounds"]["enabled"] = false.into();
+        want["voice"]["enabled"] = true.into();
+        want["theme"] = "sodium".into();
+        want["mods"]["c"] = serde_json::json!({"hash": "3", "allow": true});
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), want);
+        for number in ["17.5", "18446744073709551615", "\"whole\": 1.0"] {
+            assert!(saved().contains(number), "{number}: {}", saved());
+        }
+        assert!(saved().contains("\"zoom\": 1.1") && !saved().contains("1.10"), "{}", saved());
+        // Back to what the file never says: the key goes, the hand-made ones stay.
+        write_changes(&to, &from).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), serde_json::from_str::<serde_json::Value>(edited).unwrap());
+        // Nothing changed here: nothing changes there.
+        write_changes(&to, &to).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap(), serde_json::from_str::<serde_json::Value>(edited).unwrap());
+        // The one that can't be used gives way only to its own change.
+        let mut lines = from.clone();
+        lines.scrollback_lines = SCROLLBACK_MAX;
+        write_changes(&from, &lines).unwrap();
+        assert_eq!(load_person().unwrap().scrollback_lines, SCROLLBACK_MAX);
+    }
+
+    #[test]
+    fn a_settings_file_with_a_mistake_or_that_cannot_be_read_is_never_written_over() {
+        if !in_own_theme_home("a_settings_file_with_a_mistake_or_that_cannot_be_read_is_never_written_over") {
+            return;
+        }
+        let (from, to) = (Person::default(), Person { zoom: 1.5, ..Default::default() });
+        for bad in [&b"{\"zoom\":1.2,"[..], b"{\"zoom\":1.2} x", b"{\"zoom\":1.2,\"zoom\":1.3}", b"[]", b"null", b"7", b"{\"font\":\"\xff\"}", &[0; 40]] {
+            std::fs::write(path(), bad).unwrap();
+            let why = write_changes(&from, &to).unwrap_err().to_string();
+            assert!(why.contains("settings.json"), "{why}");
+            assert!(write_person(&to).is_err());
+            assert_eq!(std::fs::read(path()).unwrap(), bad);
+        }
+        std::fs::write(path(), r#"{"zoom":1.2}"#).unwrap();
+        {
+            let _held = crate::persist::Held::unreadable(&path());
+            assert!(load_person().is_err());
+            assert!(write_changes(&from, &to).is_err() && write_person(&to).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(path()).unwrap(), r#"{"zoom":1.2}"#);
+        std::fs::remove_file(path()).unwrap();
+        std::fs::create_dir_all(path().join("inside")).unwrap();
+        assert!(load_person().is_err() && write_changes(&from, &to).is_err());
+        assert!(path().join("inside").is_dir());
+    }
+
+    #[test]
+    fn a_blank_or_missing_settings_file_gets_all_the_settings() {
+        if !in_own_theme_home("a_blank_or_missing_settings_file_gets_all_the_settings") {
+            return;
+        }
+        // What was last known is not in the file any more, so all of it is written, not only the change.
+        let from = Person { zoom: 1.25, font_size: Some(15.0), ..Default::default() };
+        let to = Person { font: Some("Mono".into()), ..from.clone() };
+        for blank in ["", " \r\n\t\r\n"] {
+            std::fs::write(path(), blank).unwrap();
+            write_changes(&from, &to).unwrap();
+            assert_eq!(load_person().unwrap(), to, "{blank:?}");
+        }
+        std::fs::remove_file(path()).unwrap();
+        write_changes(&from, &to).unwrap();
+        assert_eq!(load_person().unwrap(), to);
+    }
+
+    #[test]
+    fn a_change_by_hand_and_one_in_the_app_both_count_and_the_app_s_wins_on_the_same_key() {
+        let person = |text: &str| parse_person(text).unwrap();
+        let from = person(r#"{"zoom":1.0,"font_size":14,"sounds":{"enabled":true,"done":"a.wav"}}"#);
+        let theirs = person(r#"{"zoom":1.4,"font_size":18,"sounds":{"enabled":true,"done":"b.wav"},"theme":"sodium"}"#);
+        let to = person(r#"{"zoom":1.2,"font_size":14,"sounds":{"enabled":false,"done":"a.wav"}}"#);
+        let both = person(r#"{"zoom":1.2,"font_size":18,"sounds":{"enabled":false,"done":"b.wav"},"theme":"sodium"}"#);
+        assert_eq!(with_changes(&theirs, &from, &to), both);
+        assert_eq!(with_changes(&theirs, &from, &from), theirs, "no change in the app");
+        assert_eq!(with_changes(&from, &from, &to), to, "no change by hand");
+        // Taken away here, changed there on another key.
+        let without = Person { font_size: None, ..from.clone() };
+        assert_eq!(with_changes(&theirs, &from, &without), Person { font_size: None, ..theirs.clone() });
     }
 }

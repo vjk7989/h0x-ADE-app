@@ -237,22 +237,38 @@ fn secret_name(uid: &str) -> String {
 }
 
 /// The saved accounts. One bad entry (no uid or provider, or a uid unsafe for paths) is dropped
-/// on its own; a file that is not JSON at all is empty. `current` must name a kept account.
-fn load(dir: &Path) -> Store {
-    let json: Option<serde_json::Value> =
-        std::fs::read(dir.join("accounts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let Some(json) = json else { return Store::default() };
-    let accounts: Vec<Entry> = json["accounts"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(|e| serde_json::from_value::<Entry>(e.clone()).ok())
-                .filter(|e| valid_uid(&e.uid))
-                .collect()
-        })
-        .unwrap_or_default();
+/// on its own. `current` must name a kept account. None for a file that holds no list of accounts.
+fn read(dir: &Path) -> std::io::Result<Option<Store>> {
+    let bytes = match std::fs::read(dir.join("accounts.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Store::default())),
+        Err(e) => return Err(e),
+    };
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let Some(list) = json["accounts"].as_array() else { return Ok(None) };
+    let accounts: Vec<Entry> =
+        list.iter().filter_map(|e| serde_json::from_value::<Entry>(e.clone()).ok()).filter(|e| valid_uid(&e.uid)).collect();
     let current = json["current"].as_str().filter(|uid| accounts.iter().any(|e| e.uid == *uid)).map(str::to_string);
-    Store { current, accounts }
+    Ok(Some(Store { current, accounts }))
+}
+
+/// The accounts to show: none while the file can't be used.
+fn load(dir: &Path) -> Store {
+    read(dir).ok().flatten().unwrap_or_default()
+}
+
+/// The accounts to change. An unreadable file stops the change; a damaged one is put aside first.
+fn load_to_change(dir: &Path) -> Result<Store, String> {
+    let path = dir.join("accounts.json");
+    let read = read(dir).map_err(|e| format!("accounts: {} can't be read, so nothing was changed: {e}. Close the program that uses it, then try again.", path.display()))?;
+    if let Some(store) = read {
+        return Ok(store);
+    }
+    let kept = crate::window::aside(&path, "damaged");
+    std::fs::rename(&path, &kept).map_err(|e| format!("accounts: {} is damaged and can't be put aside: {e}", path.display()))?;
+    tracing::warn!("accounts.json is damaged; kept in {}", kept.display());
+    crate::mods::trouble("Your sign-ins could not be read", format!("accounts.json was damaged and was put aside as {}. Sign in again to go on; your settings and sessions are unchanged.", kept.display()));
+    Ok(Store::default())
 }
 
 /// A last check in the future (the clock was wrong) counts as now, so grace runs out 30 days
@@ -306,7 +322,7 @@ fn heal_marker_in(dir: &Path) {
 
 fn switch_in(dir: &Path, uid: &str) -> Result<(), String> {
     locked(|| {
-        let mut store = load(dir);
+        let mut store = load_to_change(dir)?;
         if !store.accounts.iter().any(|e| e.uid == uid) {
             return Err("unknown account".into());
         }
@@ -320,7 +336,7 @@ fn sign_out_in(dir: &Path, uid: &str) -> Result<(), String> {
         return Err("invalid account id".into());
     }
     locked(|| {
-        let mut store = load(dir);
+        let mut store = load_to_change(dir)?;
         let before = store.accounts.len();
         store.accounts.retain(|e| e.uid != uid);
         if store.current.as_deref() == Some(uid) {
@@ -344,8 +360,8 @@ fn remove_in(dir: &Path, uid: &str) -> Result<(), String> {
 /// Keeps a verified session and makes it current.
 fn store_session(dir: &Path, claims: &Claims, refresh_token: &str, now: u64) -> Result<Account, String> {
     locked(|| {
+        let mut store = load_to_change(dir)?;
         crate::secret::put(dir, &secret_name(&claims.uid), refresh_token).map_err(|e| format!("secret: {e}"))?;
-        let mut store = load(dir);
         let entry = Entry {
             uid: claims.uid.clone(),
             provider: claims.provider.clone(),
@@ -540,7 +556,14 @@ fn verify(refresh_token: &str, exchange: Exchange) -> Result<(Claims, String), S
 }
 
 fn refresh_all_in(dir: &Path, exchange: Exchange, now: u64) {
-    let uids: Vec<String> = locked(|| load(dir).accounts.into_iter().map(|e| e.uid).collect());
+    let store = match locked(|| load_to_change(dir)) {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::warn!("accounts not re-checked: {e}");
+            return crate::mods::trouble("Your sign-ins can't be read now", format!("{}. You are shown as signed out until it can be read.", e.trim_start_matches("accounts: ").trim_end_matches('.')));
+        }
+    };
+    let uids: Vec<String> = store.accounts.into_iter().map(|e| e.uid).collect();
     for uid in uids {
         let token = match crate::secret::get(dir, &secret_name(&uid)) {
             Ok(Some(token)) => token,
@@ -568,7 +591,7 @@ fn refresh_all_in(dir: &Path, exchange: Exchange, now: u64) {
                     continue;
                 };
                 locked(|| {
-                    let mut store = load(dir);
+                    let Ok(mut store) = load_to_change(dir) else { return };
                     if let Some(slot) = store.accounts.iter_mut().find(|e| e.uid == uid) {
                         let sealed = crate::secret::put(dir, &secret_name(&uid), &got.refresh_token);
                         if let Err(e) = sealed {
@@ -1918,6 +1941,139 @@ pub(crate) mod tests {
         assert_eq!(current_in(&dir, now()), None);
         assert!(!dir.join("secrets").exists());
         assert!(!screen_needed_in(&dir), "the skip still holds");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs the test `name` again in a process of its own: what is told to the person is process-wide. True in that process.
+    fn in_own_process(name: &str) -> bool {
+        const CHILD: &str = "H0X_TEST_AUTH_OWN_HOME";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let home = scratch(&format!("home-{name}"));
+        std::fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("auth::tests::{name}"), "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("H0X_ADE_HOME", &home)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed"), "{log}");
+        false
+    }
+
+    fn signed_in_with(dir: &Path, uid: &str) -> Result<Account, String> {
+        store_session(dir, &decode_claims(&jwt(&good_payload(uid))).unwrap(), &format!("token-{uid}"), 100)
+    }
+
+    #[test]
+    fn an_accounts_file_that_cannot_be_read_stops_every_change_and_stays_as_it_is() {
+        if !in_own_process("an_accounts_file_that_cannot_be_read_stops_every_change_and_stays_as_it_is") {
+            return;
+        }
+        let dir = scratch("unreadable");
+        for uid in ["u1", "u2"] {
+            signed_in_with(&dir, uid).unwrap();
+            std::fs::create_dir_all(dir.join("profiles").join(uid)).unwrap();
+        }
+        let file = dir.join("accounts.json");
+        let before = std::fs::read(&file).unwrap();
+        {
+            let _held = crate::persist::Held::unreadable(&file);
+            for (what, done) in [
+                ("sign in", signed_in_with(&dir, "u3").map(|_| ())),
+                ("switch", switch_in(&dir, "u1")),
+                ("sign out", sign_out_in(&dir, "u1")),
+                ("remove", remove_in(&dir, "u2")),
+            ] {
+                let why = done.expect_err(what);
+                assert!(why.contains(&file.display().to_string()) && why.contains("nothing was changed"), "{what}: {why}");
+            }
+            assert!(crate::mods::take_troubles().is_empty(), "each of these answers with the reason itself");
+            refresh_all_in(&dir, &|_| panic!("no session is re-checked"), 5000);
+            let told = crate::mods::take_troubles();
+            assert!(told.len() == 1 && told[0].1.contains(&file.display().to_string()), "{told:?}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(crate::secret::get(&dir, "account.u3").unwrap(), None, "no token of a sign-in that failed");
+        for uid in ["u1", "u2"] {
+            assert_eq!(crate::secret::get(&dir, &secret_name(uid)).unwrap(), Some(format!("token-{uid}")));
+            assert!(dir.join("profiles").join(uid).is_dir());
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("damaged")), "it is not damaged");
+        sign_out_in(&dir, "u1").unwrap();
+        assert_eq!(load(&dir).accounts.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_in_place_of_the_accounts_file_stops_a_change_too() {
+        let dir = scratch("accounts-folder");
+        std::fs::create_dir_all(dir.join("accounts.json/inside")).unwrap();
+        assert!(signed_in_with(&dir, "u1").is_err());
+        assert!(sign_out_in(&dir, "u1").is_err());
+        assert!(dir.join("accounts.json/inside").is_dir());
+        assert_eq!(crate::secret::get(&dir, "account.u1").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_accounts_file_is_put_aside_whole_and_told_whatever_the_change_is() {
+        if !in_own_process("a_damaged_accounts_file_is_put_aside_whole_and_told_whatever_the_change_is") {
+            return;
+        }
+        let dir = scratch("damaged");
+        signed_in_with(&dir, "u1").unwrap();
+        let file = dir.join("accounts.json");
+        let good = std::fs::read(&file).unwrap();
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend(&good);
+        let bad = [Vec::new(), good[..good.len() / 2].to_vec(), vec![0; 40], b"\xff\xfe{}".to_vec(), bom, b"null".to_vec(), b"[]".to_vec(), br#"{"accounts":{}}"#.to_vec()];
+        for (i, bad) in bad.iter().enumerate() {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(current_in(&dir, 100), None);
+            assert_eq!(&std::fs::read(&file).unwrap(), bad, "only showing the accounts changes nothing");
+            match i % 4 {
+                0 => drop(signed_in_with(&dir, "u2").unwrap()),
+                1 => sign_out_in(&dir, "u9").unwrap(),
+                2 => remove_in(&dir, "u9").unwrap(),
+                _ => refresh_all_in(&dir, &|_| panic!("there is none to re-check"), 5000),
+            }
+            let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("accounts.json.damaged-")).collect();
+            assert_eq!(aside.len(), 1, "case {i}: {aside:?}");
+            assert_eq!(&std::fs::read(&aside[0]).unwrap(), bad, "case {i}");
+            let told = crate::mods::take_troubles();
+            assert!(told.len() == 1 && told[0].1.contains(&aside[0].display().to_string()), "case {i}: {told:?}");
+            assert_eq!(load(&dir).accounts.len(), usize::from(i % 4 == 0), "case {i}");
+            std::fs::remove_file(&aside[0]).unwrap();
+        }
+        // Two in the same second: neither replaces the other.
+        for bad in ["first", "second"] {
+            std::fs::write(&file, bad).unwrap();
+            sign_out_in(&dir, "u9").unwrap();
+        }
+        let mut kept: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().contains("damaged-")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        kept.sort();
+        assert_eq!(kept, ["first", "second"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_accounts_file_is_simply_empty() {
+        if !in_own_process("a_missing_accounts_file_is_simply_empty") {
+            return;
+        }
+        let dir = scratch("missing");
+        refresh_all_in(&dir, &|_| panic!("there is none to re-check"), 5000);
+        sign_out_in(&dir, "u1").unwrap();
+        remove_in(&dir, "u1").unwrap();
+        assert_eq!(switch_in(&dir, "u1").unwrap_err(), "unknown account");
+        assert!(!dir.join("accounts.json").exists());
+        assert!(crate::mods::take_troubles().is_empty());
+        signed_in_with(&dir, "u1").unwrap();
+        assert_eq!(load(&dir).current.as_deref(), Some("u1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

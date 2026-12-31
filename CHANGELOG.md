@@ -26,6 +26,13 @@ One window, even after a fast double start.
 - Win98 theme: text in panels and fields can be read again (it was black on black). Terminals stay black. A theme can set `terminal_background`.
 - The find field can be read in the Neo Brutalism and Soft Pop themes.
 - A damaged message from h0x-core can no longer make the app reserve gigabytes of memory; the app connects again.
+- A change to your spaces, tabs or splits that can't be saved, on a full disk for example, stays on screen and is saved later. Before, it jumped back.
+- Workspaces says "Saved" only once the workspace is on the disk. A setting that can't be saved stays in use, says so, and is saved as soon as that works.
+- Changing the zoom keeps what you changed in settings.json by hand, and the settings of a newer version.
+- A damaged accounts, activity or shared data file is put aside, and the app says where. A mistake in settings.json, keys.json, programs.json or a layout is shown once.
+- If h0x-core can't save your terminals, the app says why, and again when it works.
+- Tokens and cost are not counted twice when the disk is full.
+- Turning off start at login says so if Windows does not allow it.
 
 ## [0.1.56] - 2026-12-31
 
