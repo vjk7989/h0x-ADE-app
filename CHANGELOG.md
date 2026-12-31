@@ -12,6 +12,9 @@ One window, even after a fast double start.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- Failure reports blank folder paths more completely: paths with spaces, inside quotes or brackets, or after `@`, `:` or `file://`, and folders whose name only starts like your home folder's.
+- Sign-in: connections that send nothing no longer keep the browser's answer out, and a browser tab left over from an earlier attempt is told that the attempt has ended.
+- Sign-in on macOS: the sign-in link is given to the browser without appearing in the list of running programs.
 
 ## [0.1.56] - 2026-12-31
 

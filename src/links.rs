@@ -521,6 +521,29 @@ pub fn open(target: &Target) {
     }
 }
 
+/// [`open`] for a link that holds a sign-in value. macOS shows a program's arguments to other users,
+/// so there the link reaches the default browser through `osascript`'s input.
+pub fn open_private(url: &str) {
+    if !cfg!(target_os = "macos") || !web_or_mail(url) {
+        return open(&Target::Url(url.to_owned()));
+    }
+    let spawned = std::process::Command::new("osascript")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        Ok(mut child) => {
+            // `web_or_mail` lets no quote or backslash through.
+            if let Some(mut input) = child.stdin.take() {
+                let _ = std::io::Write::write_all(&mut input, format!("open location \"{url}\"\n").as_bytes());
+            }
+            drop(std::thread::spawn(move || child.wait()));
+        }
+        Err(e) => tracing::warn!("cannot run osascript: {e}"),
+    }
+}
+
 /// Opens a file in the system's default app. Only for known documents and text.
 pub fn open_default(path: &Path) {
     if network(path) {

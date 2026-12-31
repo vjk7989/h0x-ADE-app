@@ -8,12 +8,13 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The desktop API key of Firebase project pavii-ai3 ("HyperOx desktop"): public like any
@@ -749,13 +750,31 @@ fn respond(mut stream: TcpStream, status: &str, message: &str) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
+/// The connections being read, oldest first, each on its own thread so a slow one holds up nothing.
+#[derive(Default)]
+struct Conns(VecDeque<(TcpStream, std::thread::JoinHandle<()>)>);
+
+impl Conns {
+    /// Runs `job` on `stream`. With [`MAX_CONNS`] already open the oldest is closed, so a new one is always read.
+    fn run(&mut self, stream: TcpStream, job: impl FnOnce(TcpStream) + Send + 'static) {
+        self.0.retain(|(_, thread)| !thread.is_finished());
+        if self.0.len() >= MAX_CONNS
+            && let Some((oldest, _)) = self.0.pop_front()
+        {
+            let _ = oldest.shutdown(std::net::Shutdown::Both);
+        }
+        let Ok(handle) = stream.try_clone() else { return };
+        self.0.push_back((handle, std::thread::spawn(move || job(stream))));
+    }
+}
+
 /// Waits for the one valid callback. The browser's connection is returned open so the page can
 /// say how the sign-in ended.
 fn wait_for_callback(listener: &TcpListener, state: &str, wait: Duration, cancels: u64) -> Result<(TcpStream, Form), String> {
     listener.set_nonblocking(true).map_err(|e| format!("listener: {e}"))?;
     let deadline = Instant::now() + wait;
     let (tx, rx) = mpsc::channel();
-    let active = Arc::new(AtomicUsize::new(0));
+    let mut conns = Conns::default();
     loop {
         if CANCELS.load(Ordering::SeqCst) != cancels {
             return Err("cancelled".into());
@@ -767,17 +786,8 @@ fn wait_for_callback(listener: &TcpListener, state: &str, wait: Duration, cancel
         match listener.accept() {
             Ok((stream, _)) => {
                 idle = Duration::ZERO;
-                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                } else {
-                    // Each client is read on its own thread, so a slow one never holds up the
-                    // real callback, a cancel or the timeout.
-                    let (tx, active, state) = (tx.clone(), active.clone(), state.to_string());
-                    std::thread::spawn(move || {
-                        serve(stream, &state, cancels, &tx);
-                        active.fetch_sub(1, Ordering::SeqCst);
-                    });
-                }
+                let (tx, state) = (tx.clone(), state.to_string());
+                conns.run(stream, move |stream| serve(stream, &state, cancels, &tx));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(format!("listener: {e}")),
@@ -793,13 +803,37 @@ fn wait_for_callback(listener: &TcpListener, state: &str, wait: Duration, cancel
     }
 }
 
-/// Reads one client (at most [`CONN_DEADLINE`]); answers anything that is not the callback and
-/// hands a valid one to the waiting sign-in with its connection still open.
-fn serve(mut stream: TcpStream, state: &str, cancels: u64, tx: &mpsc::Sender<(TcpStream, Form)>) {
+/// Readies an accepted connection for [`read_request`]; returns when to give it up.
+fn limit(stream: &TcpStream) -> Instant {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let give_up = Instant::now() + CONN_DEADLINE;
+    Instant::now() + CONN_DEADLINE
+}
+
+/// Holds the port of an ended sign-in until the app exits, so that no other program can take it while a
+/// browser tab still has it, and tells whoever calls that the attempt is over.
+fn retire(listener: TcpListener) {
+    std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(false);
+        let mut conns = Conns::default();
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => conns.run(stream, |mut stream| {
+                    let give_up = limit(&stream);
+                    read_request(&mut stream, &|| Instant::now() >= give_up);
+                    respond(stream, "410 Gone", "This sign-in has ended. Start it again in Hyper-0x ADE.");
+                }),
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            }
+        }
+    });
+}
+
+/// Reads one client (at most [`CONN_DEADLINE`]); answers anything that is not the callback and
+/// hands a valid one to the waiting sign-in with its connection still open.
+fn serve(mut stream: TcpStream, state: &str, cancels: u64, tx: &mpsc::Sender<(TcpStream, Form)>) {
+    let give_up = limit(&stream);
     let stop = || CANCELS.load(Ordering::SeqCst) != cancels || Instant::now() >= give_up;
     match read_request(&mut stream, &stop) {
         Req::TooBig => respond(stream, "413 Payload Too Large", "Too large."),
@@ -835,7 +869,9 @@ fn sign_in_in(dir: &Path, open: impl FnOnce(&str), exchange: Exchange, wait: Dur
         return Err("cancelled".into());
     }
     open(&url);
-    let done = wait_for_callback(&listener, &state, wait, cancels).and_then(|(stream, form)| {
+    let answered = wait_for_callback(&listener, &state, wait, cancels);
+    retire(listener);
+    let done = answered.and_then(|(stream, form)| {
         let Form::Session { refresh_token } = form else { return Err("cancelled".into()) };
         let done = verify(&refresh_token, exchange).and_then(|(claims, refresh)| {
             if CANCELS.load(Ordering::SeqCst) != cancels {

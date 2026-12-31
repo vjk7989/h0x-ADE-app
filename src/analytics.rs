@@ -270,56 +270,156 @@ pub(crate) fn iso8601(ms: u64) -> String {
     )
 }
 
-/// True if `word` holds something that looks like an absolute path (a drive path, a UNC or
-/// `\?\` path, or a Unix path with two or more segments).
+/// True if `word` holds something that looks like an absolute path: a drive path, a network or
+/// `\?\` path, a rooted path with two or more segments, or a `file:` link.
 fn path_like(word: &str) -> bool {
-    word.split(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | '='))
-        .any(|t| {
-            let b = t.as_bytes();
-            let drive = b.len() >= 3
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && matches!(b[2], b'\\' | b'/');
-            let unix = t.starts_with('/') && t[1..].contains('/');
-            drive || unix || t.starts_with("\\\\")
-        })
+    let wrapper = |c: char| "\"'`()[]{}<>|,;=“”‘’".contains(c);
+    word.split(wrapper).any(|t| {
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("file://") {
+            return true;
+        }
+        // Only what comes before a link's `://`: the rest of it is not a path of this machine.
+        let link = t.find("://").unwrap_or(t.len());
+        std::iter::once(0).chain(t[..link].match_indices(['@', ':']).map(|(i, _)| i + 1)).any(|i| rooted(&t[i..]))
+    })
 }
 
-/// `s` with every `pat` replaced by `~` (ASCII case-insensitive on Windows).
-fn replace_home(s: &str, pat: &str) -> String {
-    if !cfg!(windows) {
-        return s.replace(pat, "~");
-    }
-    let (lower, lpat) = (s.to_ascii_lowercase(), pat.to_ascii_lowercase());
+fn rooted(t: &str) -> bool {
+    let b = t.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let unix = t.starts_with('/') && t[1..].contains('/');
+    let backslash = t.starts_with('\\') && t[1..].contains('\\');
+    drive || unix || backslash
+}
+
+/// The length of the home folder written at the start of `text` (ASCII case-insensitive on Windows).
+fn home_at(text: &[u8], homes: &[String]) -> Option<usize> {
+    homes.iter().map(String::len).zip(homes).find_map(|(n, home)| {
+        let start = text.get(..n)?;
+        let same = if cfg!(windows) { start.eq_ignore_ascii_case(home.as_bytes()) } else { start == home.as_bytes() };
+        same.then_some(n)
+    })
+}
+
+/// `s` with the home folder replaced by `~` where the folder's name ends there: not before more of
+/// a name, so a neighbour whose name only starts the same stays a path.
+fn replace_home(s: &str, homes: &[String]) -> String {
+    let name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
     let mut out = String::with_capacity(s.len());
-    let mut last = 0;
-    for (i, _) in lower.match_indices(&lpat) {
-        out.push_str(&s[last..i]);
-        out.push('~');
-        last = i + pat.len();
+    let mut skip = 0;
+    for (i, c) in s.char_indices() {
+        if i < skip {
+            continue;
+        }
+        let ends = |n: &usize| {
+            let mut rest = s[i + n..].chars();
+            match rest.next() {
+                Some('.') => !rest.next().is_some_and(name),
+                Some(c) => !name(c) && c != ' ',
+                None => true,
+            }
+        };
+        match home_at(&s.as_bytes()[i..], homes).filter(ends) {
+            Some(n) => {
+                out.push('~');
+                skip = i + n;
+            }
+            None => out.push(c),
+        }
     }
-    out.push_str(&s[last..]);
     out
 }
 
-/// One line of `s` with the traces of this machine removed: the home folder (either separator
-/// form) becomes `~`, every path-like word becomes `[path]`, and the result is cut to `max` characters.
-fn scrub_text_max(s: &str, home: &str, max: usize) -> String {
-    let mut text = s.to_string();
-    if !home.is_empty() && home != "/" {
-        let backslashed = home.replace('/', "\\");
-        let slashed = home.replace('\\', "/");
-        text = replace_home(&text, &backslashed);
-        if slashed != backslashed {
-            text = replace_home(&text, &slashed);
+/// The word after the closing mark of a quote or bracket that opens the path in `words[0]`.
+fn closing(words: &[&str]) -> Option<usize> {
+    let first = words.first()?;
+    let before = &first[..first.find(['/', '\\']).unwrap_or(first.len())];
+    let (at, open) = before.char_indices().rfind(|(_, c)| "\"'`([{<“‘".contains(*c))?;
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '“' => '”',
+        '‘' => '’',
+        c => c,
+    };
+    words.iter().take(16).enumerate().find_map(|(n, word)| {
+        let word = if n == 0 { &word[at + open.len_utf8()..] } else { word };
+        word.match_indices(close)
+            .any(|(i, _)| !word[i + close.len_utf8()..].starts_with(char::is_alphanumeric))
+            .then_some(n + 1)
+    })
+}
+
+/// Where the path that reaches `words[end - 1]` stops, spaces in its names included: it goes on to a
+/// later word with a separator or a file name, to the `:` that ends it, and over words that read as names.
+fn path_end(words: &[&str], mut end: usize) -> usize {
+    let clause = |w: &str| w.ends_with([':', ';']);
+    let other = |w: &str| path_like(w) || w.contains("://") || w.starts_with('~');
+    let file_name = |w: &str| {
+        let w = w.trim_end_matches(|c: char| !c.is_alphanumeric());
+        w.rsplit_once('.').is_some_and(|(stem, ext)| stem.ends_with(char::is_alphanumeric) && ext.contains(char::is_alphabetic))
+    };
+    while end < words.len() && !clause(words[end - 1]) {
+        let mut next = None;
+        for (j, word) in words.iter().enumerate().skip(end).take(4) {
+            if word.starts_with("(os") {
+                next = (j > end).then_some(j);
+                break;
+            }
+            if other(word) {
+                break;
+            }
+            if word.contains(['/', '\\']) || file_name(word) || clause(word) {
+                next = Some(j + 1);
+                break;
+            }
+        }
+        let named = words[end].starts_with(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || (!c.is_ascii() && c.is_alphanumeric()));
+        match next {
+            Some(next) => end = next,
+            None if named && !other(words[end]) => end += 1,
+            None => break,
         }
     }
-    let line = text
-        .split_whitespace()
-        .map(|w| if path_like(w) { "[path]" } else { w })
-        .collect::<Vec<_>>()
-        .join(" ");
-    line.chars().take(max).collect()
+    end
+}
+
+/// One line of `s` with the traces of this machine removed: the home folder (either separator
+/// form) becomes `~`, every other absolute path becomes `[path]`, and the result is cut to `max` characters.
+fn scrub_text_max(s: &str, home: &str, max: usize) -> String {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let line = words.join(" ");
+    let mut homes = Vec::new();
+    if !home.is_empty() && home != "/" {
+        let home = home.split_whitespace().collect::<Vec<_>>().join(" ");
+        homes = vec![home.replace('/', "\\"), home.replace('\\', "/")];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let (mut i, mut at) = (0, 0);
+    while i < words.len() {
+        let word = words[i];
+        // Where a home folder that starts in this word ends.
+        let home_end = (0..word.len()).find_map(|p| home_at(&line.as_bytes()[at + p..], &homes).map(|n| at + p + n));
+        let mut end = i + 1;
+        if home_end.is_some() || path_like(word) {
+            let mut reached = at + word.len();
+            while end < words.len() && home_end.is_some_and(|h| reached < h) {
+                reached += 1 + words[end].len();
+                end += 1;
+            }
+            end = end.max(i + closing(&words[i..]).unwrap_or(0));
+            end = path_end(&words, end);
+        }
+        let span = words[i..end].join(" ");
+        let shown = replace_home(&span, &homes);
+        out.push(if path_like(&shown) { "[path]".into() } else { shown });
+        at += span.len() + 1;
+        i = end;
+    }
+    out.join(" ").chars().take(max).collect()
 }
 
 /// `word`, cut at the `?` when it holds a link.
@@ -1334,8 +1434,8 @@ mod tests {
         );
         assert_eq!(v["a"], "saved in ~\\notes");
         assert_eq!(v["b"], "~/x");
-        // Only the word with the drive letter is a path word; no part of the home stays.
-        assert_eq!(v["c"], "[path] Files\\HyperOx\\h0x-ade.exe");
+        // A space does not end a path: all of it goes.
+        assert_eq!(v["c"], "[path]");
         assert_eq!(v["d"], "[path]");
         assert!(!v.to_string().contains("Müller"));
         assert_eq!(v["e"], "é".repeat(500));
