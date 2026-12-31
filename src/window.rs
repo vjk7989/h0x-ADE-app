@@ -468,6 +468,8 @@ pub struct AppWindow {
     problems: BTreeMap<String, (String, String, bool)>,
     /// The core said that it can't save, and the person was told.
     core_unsaved: bool,
+    /// The core said that damaged spaces were put aside.
+    core_set_aside: bool,
     /// What the last command made or why it didn't (for callers that wait for it).
     reply: Option<Value>,
     /// The `where` label last written per terminal address.
@@ -622,6 +624,7 @@ impl AppWindow {
             saved_person: settings::Person::default(),
             problems: BTreeMap::new(),
             core_unsaved: false,
+            core_set_aside: false,
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
@@ -2371,6 +2374,11 @@ impl AppWindow {
             }
         }
         if let Some(machines) = machines {
+            if let Some(aside) = machines["set_aside"].as_str()
+                && !std::mem::replace(&mut self.core_set_aside, true)
+            {
+                self.error_toast("Your spaces could not be loaded", aside, window, cx);
+            }
             let error = machines["save_error"].as_str();
             if error.is_some() != self.core_unsaved {
                 self.core_unsaved = error.is_some();
@@ -11306,6 +11314,12 @@ export default class Probe extends View { render() { return div().child("probe")
             (told(&view, "Hyper-0x can't save", cx), told(&view, "Saving works again", cx))
         };
         assert_eq!(polls(None, cx), (0, 0), "an older core, or nothing wrong");
+        assert_eq!(told(&view, "Your spaces could not be loaded", cx), 0);
+        let aside = "Saved spaces and tabs were damaged, so they start empty. The old file is kept at /h/docs.json.bad";
+        for _ in 0..3 {
+            cx.update(|window, cx| view.update(cx, |this, cx| this.documents_updated(Some(json!({ "machines": [], "set_aside": aside })), vec![], window, cx)));
+        }
+        assert_eq!(told(&view, "Your spaces could not be loaded", cx), 1, "once, though it stays in the list");
         assert_eq!(polls(Some(Value::Null), cx), (0, 0));
         assert_eq!(polls(Some(json!("No space left on device.")), cx), (1, 0));
         assert_eq!(polls(None, cx), (1, 1));

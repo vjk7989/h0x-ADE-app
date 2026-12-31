@@ -42,6 +42,7 @@ One window, even after a fast double start. Closing can free your memory, and op
 - A change to your spaces, tabs or splits that can't be saved, on a full disk for example, stays on screen and is saved later. Before, it jumped back.
 - Workspaces says "Saved" only once the workspace is on the disk. A setting that can't be saved stays in use, says so, and is saved as soon as that works.
 - Changing the zoom keeps what you changed in settings.json by hand, and the settings of a newer version.
+- If your saved spaces and tabs are damaged, the app says so and where the old file is kept. Before, it opened empty without a word.
 - A damaged accounts, activity or shared data file is put aside, and the app says where. A mistake in settings.json, keys.json, programs.json or a layout is shown once.
 - If h0x-core can't save your terminals, the app says why, and again when it works.
 - Tokens and cost are not counted twice when the disk is full.
