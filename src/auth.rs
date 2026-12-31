@@ -14,7 +14,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The desktop API key of Firebase project pavii-ai3 ("HyperOx desktop"): public like any
@@ -775,19 +775,25 @@ fn respond(mut stream: TcpStream, status: &str, message: &str) {
 
 /// The connections being read, oldest first, each on its own thread so a slow one holds up nothing.
 #[derive(Default)]
-struct Conns(VecDeque<(TcpStream, std::thread::JoinHandle<()>)>);
+struct Conns(VecDeque<Weak<TcpStream>>);
 
 impl Conns {
     /// Runs `job` on `stream`. With [`MAX_CONNS`] already open the oldest is closed, so a new one is always read.
     fn run(&mut self, stream: TcpStream, job: impl FnOnce(TcpStream) + Send + 'static) {
-        self.0.retain(|(_, thread)| !thread.is_finished());
+        self.0.retain(|open| open.strong_count() > 0);
         if self.0.len() >= MAX_CONNS
-            && let Some((oldest, _)) = self.0.pop_front()
+            && let Some(oldest) = self.0.pop_front().and_then(|open| open.upgrade())
         {
             let _ = oldest.shutdown(std::net::Shutdown::Both);
         }
         let Ok(handle) = stream.try_clone() else { return };
-        self.0.push_back((handle, std::thread::spawn(move || job(stream))));
+        // Owned by its thread: a finished connection holds no file open.
+        let handle = Arc::new(handle);
+        self.0.push_back(Arc::downgrade(&handle));
+        std::thread::spawn(move || {
+            let _handle = handle;
+            job(stream);
+        });
     }
 }
 
@@ -1939,6 +1945,18 @@ pub(crate) mod tests {
 
     #[test]
     fn many_attempts_in_a_row_each_get_a_port_and_the_last_one_signs_in() {
+        // Every ended attempt keeps its port: in a process of its own, away from the other tests' open files.
+        const ALONE: &str = "H0X_ADE_TEST_MANY_SIGN_INS";
+        if std::env::var_os(ALONE).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "auth::tests::many_attempts_in_a_row_each_get_a_port_and_the_last_one_signs_in", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
         let _g = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("many");
         let mut ports = std::collections::HashSet::new();
