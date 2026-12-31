@@ -2566,7 +2566,7 @@ impl AppWindow {
             }
             self.tell_term(&t.view, &t.address, cx);
         }
-        self.listed_once = true;
+        self.listed_once |= listed;
         if changed {
             self.sync(window, cx);
         } else if listed {

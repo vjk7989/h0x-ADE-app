@@ -19627,9 +19627,11 @@ fn sessions_resume_all_leaves_sleeping_agents_and_their_conversations_alone(cx: 
     let mut stale = asleep_with("t1", "claude:old");
     stale["asleep"] = json!(false);
     values.insert("terminals".into(), json!([stale, asleep_with("t2", "claude:a2")]));
+    let tree = describe_sessions(cx, &staged, "mods/sessions", values.clone(), &host("x"), "");
+    assert!(tree.contains("Resume all agents"), "{tree}");
     let both = host("x");
     let tree = describe_sessions(cx, &staged, "mods/sessions", values, &both, "this.resumeAll(cx);");
-    assert!(tree.contains("Resume all agents"), "{tree}");
+    assert!(!tree.contains("Resume all agents"), "{tree}");
     assert!(!resumed(&both).contains(&"a2".to_owned()), "a2 belongs to t2");
     assert_eq!(run_names(&both), ["pane.split", "pane.close"], "t1 alone is replaced");
     assert!(runs(&both).iter().all(|r| r[1]["pane"] == "p1"), "{:?}", runs(&both));
@@ -19707,6 +19709,8 @@ fn agents_tabs_and_spaces_say_asleep_only_for_what_sleeps(cx: &mut TestAppContex
     for (entry, list) in [("mods/agents", "agents"), ("mods/tabs", "tabs"), ("mods/spaces", "spaces")] {
         for (asleep, times) in [(Value::Null, 0), (json!(false), 0), (json!(true), 1)] {
             let mut values = fixture(true, props(), updates("current", "current"));
+            // The row of a machine that is not connected says "asleep" too.
+            values.get_mut("spaces").unwrap().as_array_mut().unwrap().retain(|s| s["machine"].is_null());
             let first = match list {
                 "tabs" => &mut values.get_mut("spaces").unwrap()[0]["tabs"][0],
                 _ => &mut values.get_mut(list).unwrap()[0],
