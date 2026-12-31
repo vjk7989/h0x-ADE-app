@@ -166,12 +166,15 @@ export function capture() {
   return out.length ? { active, spaces: out } : null;
 }
 
+// The conversations sleeping terminals hold: nothing else picks or starts one.
+const sleepingHeld = () => new Set(terminals().filter((t) => t.asleep).map((t) => String(t.labels?.["h0x.session"]).replace(":", "\n")));
+
 // Gives each agent pane the newest session of its agent in its folder (`base`
 // when it has none) that no earlier pane took, else null. Known limit: two
 // panes of one agent in one folder may get each other's sessions.
 async function assign(on, folder, items) {
   const lists = new Map();
-  const taken = new Set();
+  const taken = sleepingHeld();
   for (const item of items) {
     if (item.session) {
       taken.add(used(item.agent, item.session));
@@ -644,7 +647,7 @@ export async function restore(cx, stored) {
   if (!item) return { state: "already", spaces: 0, tabs: 0, skipped: {} };
   const known = await knownAgents().catch(() => []);
   // A sleeping terminal keeps its conversation: no second one is started on it.
-  const started = new Set(terminals().filter((t) => t.asleep).map((t) => String(t.labels?.["h0x.session"]).replace(":", "\n")));
+  const started = sleepingHeld();
   const made = { spaces: 0, reused: 0, tabs: 0, restarted: 0 };
   const skipped = {};
   const got = [];
@@ -659,7 +662,11 @@ export async function restore(cx, stored) {
     }
     const start = async (leaf) => {
       const folder = leaf.cwd || sp.folder;
-      const fresh = leaf.argv?.length ? inside(leaf.argv) : known.find((p) => p.key === leaf.agent)?.run;
+      const own = known.find((p) => p.key === leaf.agent)?.run;
+      // A saved command naming a conversation already held would start a second copy of it.
+      const copy = (w) => [...started].some((k) => k.startsWith(`${leaf.agent}\n`) && w.includes(k.slice(k.indexOf("\n") + 1)));
+      const saved = leaf.argv?.length ? inside(leaf.argv) : own;
+      const fresh = leaf.agent && saved?.some(copy) ? own : saved;
       // An agent resumes or restarts; a program that is not a shell starts from its argv; a plain shell is the default one.
       const argv = leaf.agent ? await launch(on, leaf, fresh, started) : leaf.shell === false && leaf.argv?.length ? command(leaf.argv) : undefined;
       return { ...(folder ? { folder } : {}), ...(argv ? { argv } : {}) };

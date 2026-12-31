@@ -158,11 +158,13 @@ impl AppWindow {
 
     fn sleep_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sleep.leaving = Leaving::Sleeping;
-        // The layout is saved while its terminals still run.
-        self.drain_documents(window, cx);
         cx.notify();
         let core = self.core.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            // Saving can block: "Closing your terminals…" is drawn first.
+            cx.background_executor().spawn(async { std::thread::sleep(Duration::from_millis(100)) }).await;
+            // The layout is saved while its terminals still run.
+            let _ = this.update_in(cx, |this, window, cx| this.drain_documents(window, cx));
             let slept = cx.background_executor().spawn(async move { core.call_timeout("terminal.sleep", json!({}), SLEEP_WAIT) }).await;
             if let Err(e) = slept {
                 tracing::warn!("terminals not put to sleep: {e:#}");

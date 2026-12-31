@@ -2949,7 +2949,7 @@ impl AppWindow {
 
     fn terminal_ended(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
         // A terminal put to sleep keeps its pane.
-        if self.draining || self.terms.get(block).and_then(|t| self.live.get(&t.address)).is_some_and(sleep::is_asleep) {
+        if self.closing() || self.draining || self.terms.get(block).and_then(|t| self.live.get(&t.address)).is_some_and(sleep::is_asleep) {
             return;
         }
         if let Some(pane) = block.strip_suffix(SWAP) {
@@ -4378,11 +4378,11 @@ impl AppWindow {
                 Err(e) => return self.fail(e),
             },
             "app.quit" => {
-                let choice = match Self::arg(a, "terminals") {
-                    Some("close") => Some(settings::OnClose::Close),
-                    Some("keep") => Some(settings::OnClose::Keep),
+                let choice = match a.get("terminals").filter(|v| !v.is_null()) {
                     None => None,
-                    Some(other) => return self.fail(format!("app.quit terminals is close or keep, not {other:?}")),
+                    Some(v) if v == "close" => Some(settings::OnClose::Close),
+                    Some(v) if v == "keep" => Some(settings::OnClose::Keep),
+                    Some(other) => return self.fail(format!("app.quit terminals is close or keep, not {other}")),
                 };
                 if let Some(choice) = choice
                     && a.get("remember").and_then(Value::as_bool) == Some(true)
