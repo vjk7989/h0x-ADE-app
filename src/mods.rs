@@ -317,10 +317,11 @@ fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
 
 /// Exactly as installed: every file unchanged and none added.
 fn as_shipped(dir: &Path, files: &Files) -> bool {
-    let mut found = mod_files(dir, false);
+    let (mut found, cut) = walk_mod(dir, true);
+    found.retain(|f| f.rsplit('/').next() != Some(".DS_Store"));
     // gpui-shell writes these editor helpers when it loads a mod.
     found.retain(|f| !matches!(f.as_str(), "gpui-kit.d.ts" | "jsconfig.json") || files.contains_key(f));
-    found.len() == files.len() && found.iter().all(|f| files.contains_key(f)) && untouched(dir, files)
+    !cut && found.len() == files.len() && found.iter().all(|f| files.contains_key(f)) && untouched(dir, files)
 }
 
 /// File path (inside the mod) to content fingerprint.
@@ -454,7 +455,9 @@ fn walk_mod(root: &Path, dots: bool) -> (Vec<String>, bool) {
             let path = e.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if let Some(rel) = path.strip_prefix(root).ok().and_then(|r| r.to_str()) {
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                // A name that is not text still counts: it was added.
+                let rel = rel.to_string_lossy();
                 bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 if out.len() >= MAX_FILES || bytes > MAX_BYTES {
                     out.sort();
@@ -3410,10 +3413,106 @@ mod tests {
         std::fs::write(dir.join(".DS_Store"), "finder").unwrap();
         std::fs::create_dir(dir.join(".vscode")).unwrap();
         std::fs::write(dir.join(".vscode/settings.json"), "{}").unwrap();
-        assert!(as_shipped(&dir, &files));
+        assert!(!as_shipped(&dir, &files));
         std::fs::write(dir.join("mine.js"), "c").unwrap();
         assert!(!as_shipped(&dir, &files));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_finder_files_and_the_two_editor_helpers_are_not_an_edit() {
+        let dir = std::env::temp_dir().join(format!("h0x-ade-dots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("icons")).unwrap();
+        std::fs::write(dir.join("main.js"), "a").unwrap();
+        std::fs::write(dir.join("icons/x.svg"), "b").unwrap();
+        let files: Files = [("main.js".to_owned(), fingerprint(b"a")), ("icons/x.svg".to_owned(), fingerprint(b"b"))].into();
+        for (added, shipped) in [
+            (".DS_Store", true),
+            ("icons/.DS_Store", true),
+            ("gpui-kit.d.ts", true),
+            ("jsconfig.json", true),
+            (".env", false),
+            (".git/HEAD", false),
+            (".cache/a/b.txt", false),
+            ("icons/.hidden.svg", false),
+            ("icons/jsconfig.json", false),
+            (".DS_Store/mine.txt", false),
+            (".DS_Store.txt", false),
+            ("my notes/é.md", false),
+        ] {
+            let path = dir.join(added);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            assert_eq!(as_shipped(&dir, &files), shipped, "{added}");
+            std::fs::remove_file(&path).unwrap();
+            if added == ".DS_Store/mine.txt" { std::fs::remove_dir(path.parent().unwrap()).unwrap(); }
+            assert!(as_shipped(&dir, &files), "without {added}");
+        }
+        std::fs::remove_file(dir.join("icons/x.svg")).unwrap();
+        assert!(!as_shipped(&dir, &files), "one deleted");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_update_keeps_a_mod_folder_with_a_persons_dot_files() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-sync-dots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mods, record) = (root.join("mods"), root.join("installed.json"));
+        let read = |p: &str| std::fs::read_to_string(mods.join(p)).unwrap_or_default();
+        let v1: &[(&str, &[u8])] = &[("a/main.js", b"a1"), ("b/main.js", b"b1"), ("gone/main.js", b"g1"), ("left/main.js", b"l1")];
+        sync_defaults(&mods, &record, v1).unwrap();
+        for (path, text) in [("a/.env", "mine"), ("b/.DS_Store", "finder"), ("gone/.git/config", "mine too"), ("left/.DS_Store", "finder")] {
+            std::fs::create_dir_all(mods.join(path).parent().unwrap()).unwrap();
+            std::fs::write(mods.join(path), text).unwrap();
+        }
+        let v2: &[(&str, &[u8])] = &[("a/main.js", b"a2"), ("b/main.js", b"b2")];
+        sync_defaults(&mods, &record, v2).unwrap();
+        assert_eq!((read("a/main.js"), read("b/main.js")), ("a2".into(), "b2".into()));
+        assert_eq!((read("a-edited/main.js"), read("a-edited/.env")), ("a1".into(), "mine".into()));
+        assert!(!mods.join("b-edited").exists());
+        assert_eq!((read("gone/main.js"), read("gone/.git/config")), ("g1".into(), "mine too".into()));
+        assert!(!mods.join("left").exists());
+        // The same version again: a dot file is kept too.
+        std::fs::write(mods.join("b/.note"), "later").unwrap();
+        sync_defaults(&mods, &record, v2).unwrap();
+        assert_eq!(read("b-edited/.note"), "later");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_mod_folder_over_the_walk_limit_is_kept_by_an_update() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-sync-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mods, record) = (root.join("mods"), root.join("installed.json"));
+        sync_defaults(&mods, &record, &[("a/main.js", b"a1")]).unwrap();
+        // Only its length counts: nothing is written. The walk stops before it, with `main.js` alone found.
+        let big = "zz.bin";
+        std::fs::File::create(mods.join("a").join(big)).unwrap().set_len(MAX_BYTES + 1).unwrap();
+        assert!(walk_mod(&mods.join("a"), true).1);
+        sync_defaults(&mods, &record, &[("a/main.js", b"a2")]).unwrap();
+        assert_eq!(std::fs::metadata(mods.join("a-edited").join(big)).unwrap().len(), MAX_BYTES + 1);
+        assert_eq!(std::fs::read_to_string(mods.join("a/main.js")).unwrap(), "a2");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// macOS refuses such a name.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn an_added_file_whose_name_is_not_text_is_an_edit() {
+        #[cfg(windows)]
+        let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x6d, 0xd800, 0x65]);
+        #[cfg(target_os = "linux")]
+        let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0x6d, 0xff, 0x65]);
+        let dir = std::env::temp_dir().join(format!("h0x-ade-odd-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.js"), "a").unwrap();
+        let files: Files = [("main.js".to_owned(), fingerprint(b"a"))].into();
+        std::fs::write(dir.join(&name), "mine").unwrap();
+        let shipped = as_shipped(&dir, &files);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!shipped);
     }
 
     /// Built-in (ADR-048) is the shipped bytes, not the name or the folder.

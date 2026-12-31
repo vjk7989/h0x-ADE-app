@@ -451,6 +451,18 @@ function replaced(leaf, address, folder) {
   return !folder || leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
 }
 
+// Options that start a plain shell; any other word may carry a command.
+const PLAIN = ["-l", "-i", "-il", "-li", "--login", "--interactive", "-nologo", "-noprofile"];
+
+// Whether we know only a shell waits in a terminal. `foreground` null: the core could not
+// read it. No `foreground` key: an older core, which only says what the terminal started with.
+function idle(record) {
+  const fg = record?.foreground;
+  if (fg === null) return false;
+  const now = fg ? fg.argv ?? [] : inside(record?.argv ?? []);
+  return now.length > 0 && SHELLS.includes(stem(now[0]).replace(/^-/, "")) && now.slice(1).every((w) => PLAIN.includes(w.toLowerCase()));
+}
+
 // `pane` holds the node's first pane: its later children split off one after
 // another, then each child grows its own splits.
 async function grow(cx, node, pane, start) {
@@ -581,7 +593,7 @@ async function fill(cx, target, sp, start, made) {
     }
     todo.push(i);
   });
-  // Each such agent starts again in the pane's place (a new pane beside it, then the shell's pane closes).
+  // Each such agent starts again in the pane's place (a new pane beside it, then the shell's pane closes if idle).
   for (const { leaf, terminal } of revive) {
     const pane = panes().find((p) => p.terminal === terminal);
     const at = pane && (await start(leaf));
@@ -589,9 +601,11 @@ async function fill(cx, target, sp, start, made) {
     const seen = new Set(panes().map((p) => p.pane));
     run("pane.split", { direction: "right", pane: pane.pane, argv: rewrap(leaf.argv, at.argv) });
     if (!(await until(cx, () => panes().find((p) => p.tab === pane.tab && !seen.has(p.pane))))) return null;
-    run("pane.close", { pane: pane.pane });
-    // Gone before the next step, so what is learned afterwards is the tab as it is.
-    if (!(await until(cx, () => !panes().some((p) => p.pane === pane.pane)))) return null;
+    if (idle(terminals().find((x) => x.address === terminal))) {
+      run("pane.close", { pane: pane.pane });
+      // Gone before the next step, so what is learned afterwards is the tab as it is.
+      if (!(await until(cx, () => !panes().some((p) => p.pane === pane.pane)))) return null;
+    }
     made.restarted += 1;
   }
   for (const i of todo) {
@@ -608,12 +622,23 @@ async function fill(cx, target, sp, start, made) {
 async function create(cx, sp, start, made) {
   const [head, ...rest] = sp.tabs;
   const at = await start(first(head.root));
+  // With a program, space.new reads machine "" as the shown computer: a local space then starts as a shell.
+  const away = !sp.machine && (spaces().find((s) => s.active) ?? spaces()[0])?.machine;
   const before = new Set(spaces().map((s) => s.id));
-  run("space.new", { name: sp.name || base(sp.folder || "") || "Space", ...(sp.folder ? { folder: sp.folder } : {}), ...(sp.machine ? { machine: sp.machine } : {}), ...(head.name ? { tab: head.name } : {}), ...(at.argv ? { argv: at.argv } : {}) });
+  run("space.new", { name: sp.name || base(sp.folder || "") || "Space", ...(sp.folder ? { folder: sp.folder } : {}), ...(sp.machine ? { machine: sp.machine } : away ? { machine: "" } : {}), ...(head.name ? { tab: head.name } : {}), ...(at.argv && !away ? { argv: at.argv } : {}) });
   const space = await until(cx, () => spaces().find((s) => !before.has(s.id)));
   if (!space) return null;
-  const pane = await until(cx, () => panes().find((p) => p.tab === space.tabs?.[0]?.id)?.pane);
-  if (!pane || !(await grow(cx, head.root, pane, start))) return null;
+  let pane = await until(cx, () => panes().find((p) => p.tab === space.tabs?.[0]?.id)?.pane);
+  if (!pane) return null;
+  if (away && at.argv) {
+    const shell = pane;
+    run("pane.split", { ...at, direction: "right", pane: shell });
+    pane = await until(cx, () => panes().find((p) => p.tab === space.tabs[0].id && p.pane !== shell)?.pane);
+    if (!pane) return null;
+    run("pane.close", { pane: shell });
+    if (!(await until(cx, () => !panes().some((p) => p.pane === shell)))) return null;
+  }
+  if (!(await grow(cx, head.root, pane, start))) return null;
   const ids = [space.tabs[0].id];
   for (const tab of rest) {
     const id = await addTab(cx, space.id, tab, start);

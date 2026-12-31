@@ -513,6 +513,10 @@ pub struct AppWindow {
     /// The mod block holding the keyboard for directional navigation.
     focused_block: Option<String>,
     synced_model_pane: Option<String>,
+    /// The space in view vanished for one on another computer: no terminal takes the keyboard unasked.
+    keys_held: bool,
+    /// The space last in view and its computer.
+    synced_space: Option<(String, Option<String>)>,
     /// A terminal block in a window (an overlay's layout) holding the keyboard.
     /// `focused()` reports it like a layout terminal block; the focused pane stays.
     window_terminal: Option<String>,
@@ -641,6 +645,8 @@ impl AppWindow {
             focused_pane: None,
             focused_block: None,
             synced_model_pane: None,
+            keys_held: false,
+            synced_space: None,
             window_terminal: None,
             tab_shown: true,
             pane_history: Vec::new(),
@@ -1547,6 +1553,21 @@ impl AppWindow {
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model.order_spaces();
+        if let Some(space) = self.model.active_space() {
+            let now = (space.id.clone(), space.machine.clone());
+            if let Some((id, machine)) = &self.synced_space
+                && *machine != now.1
+                && self.model.space(id).is_none()
+            {
+                self.keys_held = true;
+                if terminal_block(&self.chrome, self.focused_pane.as_deref()).is_none()
+                    && self.focused_pane.as_deref().and_then(|p| self.pane_focus(p, cx)).is_some_and(|f| f.is_focused(window))
+                {
+                    self.focus.focus(window, cx);
+                }
+            }
+            self.synced_space = Some(now);
+        }
         let (model, live) = (&self.model, &self.live);
         self.swapped.retain(|p, a| model.address_of(p).is_some() && live.contains_key(a));
         let (mut terms, mods_visible) = self.visible();
@@ -1637,7 +1658,7 @@ impl AppWindow {
         // Keyboard to the focused pane when it changes (never steal it from an open dialog).
         let model_pane = self.model.focused_pane();
         let block = terminal_block(&self.chrome, self.focused_pane.as_deref());
-        let focused = if block.is_some() && model_pane == self.synced_model_pane {
+        let focused = if block.is_some() && (self.keys_held || model_pane == self.synced_model_pane) {
             self.focused_pane.clone()
         } else {
             model_pane.clone()
@@ -1656,21 +1677,21 @@ impl AppWindow {
         }
         self.synced_model_pane = model_pane;
         self.focused_pane = focused.clone();
-        let no_dialog = !self.overlays.iter().any(|o| o.kind.modal_keys());
+        let may_focus = !self.keys_held && !self.overlays.iter().any(|o| o.kind.modal_keys());
         // The tab shown again (`layout.select` back from another stack child): its
         // focused pane gets the keyboard, which went to the window while it was hidden.
         let tab_shown = self.shows_tab();
         let revealed = tab_shown && !self.tab_shown;
         self.tab_shown = tab_shown;
         if terminal_block(&self.chrome, focused.as_deref()).is_some() {
-            if pane_changed && no_dialog && let Some(f) = focused.as_deref().and_then(|p| self.pane_focus(p, cx)) {
+            if pane_changed && may_focus && let Some(f) = focused.as_deref().and_then(|p| self.pane_focus(p, cx)) {
                 f.focus(window, cx);
             }
         } else if let Some(block) = self.agent_block() {
             let shown = self.shown_agent();
             if shown != self.agent_focused || pane_changed {
                 self.agent_focused = shown.clone();
-                if no_dialog && let Some(t) = shown.and_then(|a| self.agent_view(&block, &a)) {
+                if may_focus && let Some(t) = shown.and_then(|a| self.agent_view(&block, &a)) {
                     t.focus.focus(window, cx);
                 }
             }
@@ -1679,7 +1700,7 @@ impl AppWindow {
             self.agent = None;
             // A mod pane takes the keyboard on a click; until then the window holds
             // it, so another tab's terminal can't keep it (and pull its tab back).
-            if no_dialog {
+            if may_focus {
                 focused.and_then(|p| self.pane_focus(&p, cx)).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
             }
         } else if revealed {
@@ -1751,6 +1772,8 @@ impl AppWindow {
         }
         let shown = if terminal_block(&self.chrome, self.focused_pane.as_deref()).is_some() {
             self.focused_pane.as_deref().and_then(|p| self.pane_focus(p, cx))
+        } else if self.keys_held {
+            None
         } else if let Some(block) = self.agent_block() {
             self.shown_agent().and_then(|a| self.agent_view(&block, &a)).map(|t| t.focus.clone())
         } else if self.shows_tab() {
@@ -1817,7 +1840,7 @@ impl AppWindow {
     fn refocus_pane(&self, window: &mut Window, cx: &mut App) {
         let dialog = self.overlays.iter().any(|o| o.kind.modal_keys());
         let window_holds_keys = window.focused(cx).is_none() || self.focus.is_focused(window);
-        if dialog || self.focused_block.is_some() || !window_holds_keys {
+        if dialog || self.keys_held || self.focused_block.is_some() || !window_holds_keys {
             return;
         }
         if let Some(f) = self.focused_pane.as_ref().and_then(|p| self.pane_focus(p, cx)) {
@@ -3646,7 +3669,17 @@ impl AppWindow {
             && let Err(error) = self.require_document(space.machine.as_deref())
         { return json!({"error":error}); }
         self.reply = None;
+        let before = self.model.focused_pane();
         self.dispatch(name, &args, person, window, cx);
+        // The person going elsewhere (not losing what they had) ends the hold on the keyboard.
+        if person
+            && self.keys_held
+            && before != self.model.focused_pane()
+            && before.is_none_or(|p| self.model.tab_of(&p).is_some())
+        {
+            (self.keys_held, self.focused_pane) = (false, None);
+            self.sync(window, cx);
+        }
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }
@@ -6510,7 +6543,10 @@ impl Render for AppWindow {
                 }
             }))
             .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| this.voice_let_go(Some(&ev.keystroke.key), ev.keystroke.modifiers, cx)))
-            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.pointer = ev.position))
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                this.pointer = ev.position;
+                this.keys_held = false;
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 this.drag_window(ev, window);
                 if this.drag.is_none() {
@@ -9410,6 +9446,7 @@ export default class Files extends View {
     include!("window/voice_tests.rs");
     include!("window/voice_talk_tests.rs");
     include!("window/team_tests.rs");
+    include!("window/keys_tests.rs");
 
     #[test]
     fn pane_split_opens_in_the_given_folder_beside_the_named_pane() {
