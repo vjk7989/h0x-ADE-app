@@ -856,7 +856,8 @@ impl AppWindow {
                     let machines = if ask_machines || terminals { core.call("machine.list", json!({})).ok() } else { None };
                     let machines_changed = machines.as_ref().is_some_and(|m| m != &known_machines);
                     if let Some(m) = &machines { known_machines = m.clone(); }
-                    let listed = (terminals || machines_changed).then(|| event_lines.live_for(&core.hello, &known_machines));
+                    // Without a snapshot the list is unknown, not empty.
+                    let listed = (sub.is_some() && (terminals || machines_changed)).then(|| event_lines.live_for(&core.hello, &known_machines));
                     (sub, machines, refresh, listed, event_lines, known_machines)
                 }).await;
                 let watching = sub.is_some();
