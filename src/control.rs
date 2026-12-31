@@ -2,6 +2,7 @@
 //! and `h0x-ade status`: drive a running window from a shell (agents, tests)
 //! over `$H0X_ADE_HOME/h0x-ade.sock`, one JSON line each way.
 
+use crate::model::Model;
 use crate::mods::{self, Request};
 use serde_json::{Value, json};
 use std::fs::{File, TryLockError};
@@ -257,7 +258,7 @@ pub fn client(args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
         return 0;
     }
-    let cmd = match args {
+    let mut cmd = match args {
         [verb, rest @ ..] if verb == "shot" && rest.len() <= 1 => {
             let path = PathBuf::from(rest.first().map(String::as_str).unwrap_or("h0x-shot.png"));
             let path = match std::path::absolute(path) {
@@ -278,6 +279,13 @@ pub fn client(args: &[String]) -> i32 {
         },
         _ => return fail("usage: h0x-ade ls | h0x-ade commands | h0x-ade status | h0x-ade shot [file.png] | h0x-ade do <command> [--arg value ... | json]"),
     };
+    // Without a target, a command from inside a terminal is about that terminal's own pane.
+    if cmd.get("do").is_some()
+        && let Ok(terminal) = std::env::var("H0X_TERMINAL_ID")
+        && !terminal.is_empty()
+    {
+        cmd["caller"] = json!(terminal);
+    }
     let mut stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
         Err(_) if args.first().is_some_and(|v| v == "feedback") => {
@@ -308,7 +316,47 @@ pub fn client(args: &[String]) -> i32 {
     if reply.get("error").is_some() { 1 } else { 0 }
 }
 
-/// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
+/// Fills the target a command from the terminal `caller` left out with that terminal's own pane,
+/// tab or space; an error when it has none here, so what the person looks at is never taken.
+pub fn aim_at_caller(model: &Model, name: &str, args: &mut Value, caller: &str) -> Result<(), String> {
+    let beside = matches!(args["place"].as_str(), Some("right" | "down"));
+    let key = match name {
+        "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "team.only" | "terminal.show" => "pane",
+        "terminal.open" | "terminal.keep" if beside => "pane",
+        "terminal.open" | "terminal.keep" | "tab.new" | "agent.new" => "space",
+        "tab.close" | "tab.rename" | "tab.settle" | "tab.unsettle" | "space.close" | "space.rename" => "id",
+        "terminal.right_click" | "terminal.paste" | "terminal.paste_image" => "terminal",
+        _ => return Ok(()),
+    };
+    if args.get(key).is_some_and(|v| !v.is_null()) {
+        return Ok(());
+    }
+    let own = if key == "terminal" {
+        Some(caller.to_owned())
+    } else {
+        model.pane_of(caller).and_then(|pane| match key {
+            "pane" => Some(pane),
+            "id" if name.starts_with("tab.") => model.tab_of(&pane).map(|t| t.id.clone()),
+            _ => model.space_of(&pane).map(|s| s.id.clone()),
+        })
+    };
+    match own {
+        Some(own) => args[key] = json!(own),
+        // A new tab takes nothing from anyone: it goes to the shown space.
+        None if key == "space" => {}
+        None => {
+            let hint = if name.starts_with("terminal.") && beside { "use place tab".to_owned() } else { format!("pass {key}") };
+            return Err(format!("{name}: your terminal {caller:?} has no pane in this window, so nothing was done; {hint}"));
+        }
+    }
+    Ok(())
+}
+
+/// The parameters that are not text; any other value is taken as typed (`--name 1234`).
+const NOT_TEXT: &[&str] = &["argv", "props", "layout", "confirmed", "pinned", "on", "choose", "index", "px", "weight", "lines", "pages"];
+
+/// `--name api --argv '["pi"]'` (numbers, booleans, lists and objects only where the
+/// parameter is not text), or one JSON object.
 fn parse_args(rest: &[String]) -> Result<Value, String> {
     match rest {
         [] => Ok(Value::Null),
@@ -319,7 +367,8 @@ fn parse_args(rest: &[String]) -> Result<Value, String> {
             while let Some(flag) = it.next() {
                 let key = flag.strip_prefix("--").ok_or_else(|| format!("expected --<arg>, got {flag:?}"))?;
                 let value = it.next().ok_or_else(|| format!("--{key} needs a value"))?;
-                let v = serde_json::from_str::<Value>(value).ok().filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(value.clone()));
+                let json = NOT_TEXT.contains(&key).then(|| serde_json::from_str::<Value>(value).ok()).flatten();
+                let v = json.filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(value.clone()));
                 out.insert(key.to_owned(), v);
             }
             Ok(Value::Object(out))

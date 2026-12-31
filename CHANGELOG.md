@@ -12,6 +12,10 @@ One window, even after a fast double start.
 - Opening the app by hand in the moment an update restarts it no longer looks like a failed update, which could bring the old version back.
 - Restoring a workspace opens every pane beside the one it was saved with, on the same computer.
 - Pointing at a link in a terminal of another computer no longer looks for that computer's folder here.
+- With no space open, a new terminal or agent from the + menu, the command palette or a key starts a space. Before, it failed with "no space yet".
+- `h0x-ade do` run inside a terminal, without a target, acts on that terminal's own pane, tab or space. Before, `pane.close` could close the pane you were looking at.
+- Ctrl/Cmd+W in What's new, Feedback or another of the app's windows closes that window, not the terminal behind it.
+- `h0x-ade do` keeps text such as `--name 1234` or `--name true` as text.
 
 ## [0.1.56] - 2026-12-31
 
