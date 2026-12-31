@@ -3,7 +3,8 @@ use gpui::*;
 actions!(h0x_ade, [Quit, Hide, HideOthers, ShowAll, Settings]);
 
 pub fn init(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Deferred: the window that sent the action can be updated again.
+    cx.on_action(|_: &Quit, cx| cx.defer(quit));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -19,6 +20,16 @@ pub fn init(cx: &mut App) {
         MenuItem::separator(),
         MenuItem::action("Quit Hyper-0x", Quit),
     ])]);
+}
+
+/// The menu's Quit goes the way `app.quit` does.
+fn quit(cx: &mut App) {
+    if let Some(window) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::window::AppWindow>())
+        && window.update(cx, |this, window, cx| this.may_leave(None, true, window, cx)).is_ok_and(|go| !go)
+    {
+        return;
+    }
+    cx.quit();
 }
 
 pub fn action(name: &str) -> Option<Box<dyn Action>> {

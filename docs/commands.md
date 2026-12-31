@@ -606,9 +606,12 @@ No arguments.
 
 ## `app.quit`
 
-Quit the app.
+Quit the app. With terminals running on this computer it asks what to do with them; terminals "close" or "keep" answers, and remember true keeps that answer. A script is never asked.
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `terminals` | no |
+| `remember` | no |
 
 ## `app.hide`
 

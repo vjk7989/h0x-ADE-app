@@ -189,6 +189,13 @@ impl EventLines {
             "labels" => set(&["labels"]),
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
+            "asleep" => {
+                set(&["asleep"]);
+                if data["asleep"] == true {
+                    t["pid"] = Value::Null;
+                    t.as_object_mut().map(|r| r.remove("foreground"));
+                }
+            }
             "foreground" => t["foreground"] = data.clone(),
             _ => return false,
         }
@@ -462,6 +469,10 @@ impl Core {
     }
 
     /// Resolves once the connection to the core is gone.
+    pub fn is_lost(&self) -> bool {
+        self.routes.lock().unwrap().closed
+    }
+
     pub async fn closed(&self) {
         let _ = self.lost.recv().await;
     }
@@ -958,6 +969,25 @@ mod tests {
                 live["terminals"][at]["last_report"] = report.clone();
                 assert_eq!(live, want, "{data}");
             }
+        }
+    }
+
+    #[test]
+    fn a_terminal_put_to_sleep_stays_listed_without_its_program_until_it_wakes() {
+        let event = |seq: u64, t: &str, data: Value| format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "asleep", "terminal": t, "data": data}}));
+        let rec = |a: &str| json!({"address": a, "state": "live", "pid": 7, "foreground": {"argv": ["vim"], "cwd": "/src"}, "labels": {"h0x.session": "claude:a1"}});
+        let mut lines = EventLines::new(&json!({"seq": 1, "terminals": [rec("t1"), rec("t2")]}));
+        assert!(!lines.push(event(2, "t9", json!({"asleep": true})).as_bytes()).terminals, "an unknown terminal");
+        assert!(lines.push(event(3, "t1", json!({"asleep": true})).as_bytes()).terminals);
+        let live = lines.live();
+        assert_eq!(live["terminals"][0], json!({"address": "t1", "state": "live", "pid": null, "labels": {"h0x.session": "claude:a1"}, "asleep": true}));
+        assert_eq!(live["terminals"][1], rec("t2"));
+        lines.push(event(4, "t1", json!({"asleep": false})).as_bytes());
+        assert_eq!(lines.live()["terminals"][0]["asleep"], false);
+        // Waking one that runs takes nothing from it, nor does data without an answer.
+        for (seq, data) in [(5, json!({"asleep": false})), (6, json!({})), (7, Value::Null)] {
+            lines.push(event(seq, "t2", data).as_bytes());
+            assert_eq!((&lines.live()["terminals"][1]["pid"], &lines.live()["terminals"][1]["foreground"]["argv"]), (&json!(7), &json!(["vim"])));
         }
     }
 

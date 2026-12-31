@@ -72,6 +72,8 @@ pub enum TerminalEvent {
     TitleChanged,
     /// The program ended.
     Ended,
+    /// The person asks for the sleeping terminal.
+    Wake,
     /// Right-click where the program doesn't take the mouse: the pane menu.
     ContextMenu(Point<Pixels>),
     /// Something the person asked for failed: an error toast.
@@ -122,7 +124,18 @@ struct Grid {
     painted_with: (u32, Size<Pixels>, String, u64, bool),
 }
 
+/// What a sleeping terminal shows in place of its screen.
+#[derive(Clone, PartialEq)]
+pub struct Asleep {
+    pub name: String,
+    pub folder: String,
+    pub comes_back: String,
+    pub error: Option<String>,
+    pub waking: bool,
+}
+
 pub struct TerminalView {
+    asleep: Option<Asleep>,
     pub address: String,
     pub title: String,
     pub ended: Option<String>,
@@ -298,6 +311,7 @@ impl TerminalView {
     pub fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
         let attach_deadline = cx.background_executor().now() + Duration::from_millis(100);
         let mut view = TerminalView {
+            asleep: None,
             address: address.clone(),
             title: address.clone(),
             ended: None,
@@ -374,6 +388,20 @@ impl TerminalView {
         self.ended = None;
         self.lost = false;
         self.connect(core, cx);
+        cx.notify();
+    }
+
+    /// Waking attaches it again.
+    pub fn set_asleep(&mut self, asleep: Option<Asleep>, core: Arc<Core>, cx: &mut Context<Self>) {
+        if self.asleep == asleep {
+            return;
+        }
+        let woke = asleep.is_none();
+        self.asleep = asleep;
+        self.ended = None;
+        if woke {
+            self.reattach(core, cx);
+        }
         cx.notify();
     }
 
@@ -492,6 +520,8 @@ impl TerminalView {
                 self.lost = true;
                 None
             }
+            // Its card shows instead of a screen.
+            Err(e) if crate::core_link::error_kind(&e) == Some("asleep") => None,
             // It ended between being listed and being attached: its pane goes,
             // like one whose program exits while shown.
             Err(e) if crate::core_link::error_kind(&e) == Some("finished") => {
@@ -1046,6 +1076,13 @@ impl TerminalView {
         if self.find_field_focused(window, cx) {
             // The input entity owns text editing and Enter navigation; never
             // leak its keystrokes into the shell running in this terminal.
+            return;
+        }
+        if self.asleep.is_some() {
+            if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.modified() {
+                cx.emit(TerminalEvent::Wake);
+                cx.stop_propagation();
+            }
             return;
         }
         self.hide_hint(cx);
@@ -2855,6 +2892,43 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
+fn asleep_card(a: Asleep, cx: &mut Context<TerminalView>) -> Div {
+    let color = crate::settings::color;
+    let line = |text: String| div().max_w_full().truncate().text_color(color("muted")).child(text);
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_4()
+        .bg(hsla(vt::theme().bg))
+        .text_sm()
+        .child(div().max_w_full().truncate().text_color(hsla(vt::theme().fg)).child(a.name))
+        .child(line(a.folder))
+        .child(line(a.comes_back))
+        .when_some(a.error, |d, error| d.child(div().max_w_full().text_color(color("blocked")).child(error)))
+        .child(
+            div()
+                .id("continue")
+                .role(Role::Button)
+                .aria_label("Continue")
+                .px_4()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(color("accent"))
+                .text_color(color("accent_foreground"))
+                .hover(|s| s.opacity(0.9))
+                .child(if a.waking { "Starting…" } else { "Continue" })
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Wake))),
+        )
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::bench::count(&crate::bench::TERMINAL);
@@ -3237,7 +3311,8 @@ impl Render for TerminalView {
                         .child("Copied ✓"),
                 )
             })
-            .when_some(ended, |d, why| {
+            .when_some(self.asleep.clone(), |d, a| d.child(asleep_card(a, cx)))
+            .when_some(ended.filter(|_| self.asleep.is_none()), |d, why| {
                 d.child(
                     div()
                         .absolute()
@@ -3619,6 +3694,35 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(ends.read_with(cx, |count, _| *count), 1);
+    }
+
+    #[gpui::test]
+    fn attaching_a_sleeping_terminal_shows_no_end_and_waking_attaches_again(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let core = crate::core_link::offline();
+        let view = cx.new(|cx| super::TerminalView::attach(core.clone(), "t1".into(), (40, 5), cx));
+        let ends = cx.new(|cx| {
+            cx.subscribe(&view, |count: &mut usize, _, event: &super::TerminalEvent, _| {
+                *count += matches!(event, super::TerminalEvent::Ended) as usize;
+            }).detach();
+            0usize
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let error = crate::core_link::RpcError(json!({ "message": "t1 is asleep", "data": { "kind": "asleep" } }));
+            view.attached(Err(error.into()), (40, 5), cx);
+            assert!(view.ended.is_none(), "{:?}", view.ended);
+            // Its stream closed with a reason of its own.
+            view.ended = Some("asleep".into());
+            let card = super::Asleep { name: "docs".into(), folder: "/src".into(), comes_back: String::new(), error: None, waking: false };
+            view.set_asleep(Some(card), core.clone(), cx);
+            assert!(view.ended.is_none() && view.asleep.is_some());
+            view.lost = true;
+            view.set_asleep(None, core, cx);
+            assert!(view.asleep.is_none() && !view.lost, "attached anew");
+        });
+        cx.run_until_parked();
+        assert_eq!(ends.read_with(cx, |count, _| *count), 0);
     }
 
     #[gpui::test]

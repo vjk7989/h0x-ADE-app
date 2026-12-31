@@ -695,7 +695,7 @@ The main ones:
   explicitly forget the old identity and pair again with the same name and target.
   Other unreachable machines don't offer this.
 - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
-- macOS: `app.quit`, `app.hide`, `app.hide_others`, `app.show_all`.
+- macOS: `app.quit {terminals?, remember?}` (terminals `close` or `keep`), `app.hide`, `app.hide_others`, `app.show_all`.
 
 When the user runs a command without a required name (a key, a click), Hyper-0x
 asks them. **You never get a dialog**: pass every required argument, or the

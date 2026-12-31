@@ -493,6 +493,29 @@ fn settings_look_keep_awake_switch_writes_keep_awake_to_the_core_config(cx: &mut
 }
 
 #[gpui::test]
+fn settings_look_when_i_close_the_app_saves_the_choice_and_goes_back_to_asking(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (before, pick, want) in [
+        (None, "close", json!({"on_close": "close"})),
+        (Some(r#"{"on_close":"close","zoom":1.1}"#), "keep", json!({"on_close": "keep", "zoom": 1.1})),
+        (Some(r#"{"on_close":"keep","zoom":1.1}"#), "ask", json!({"zoom": 1.1})),
+        (Some(r#"{"on_close":"sometimes","zoom":1.1}"#), "ask", json!({"zoom": 1.1})),
+    ] {
+        let (_, calls) = Page::settings("look").settings_file(before).press(cx, &staged, &[&format!("st-on-close-{pick}")]);
+        assert_eq!(last_written(&calls), want, "{pick} from {before:?}");
+    }
+    // The choice in force is the framed one; an odd value shows as asking.
+    for (saved, on) in [("null", "ask"), ("\"close\"", "close"), ("\"keep\"", "keep"), ("\"Keep\"", "ask"), ("7", "ask"), ("{}", "ask")] {
+        let (trees, _) = Page::settings("look").settings_file(Some(&format!(r#"{{"on_close":{saved}}}"#))).press(cx, &staged, &[]);
+        let tree = trees.last().unwrap();
+        assert!(tree.contains("text \"When I close the app\""), "{tree}");
+        let framed: Vec<&str> = ["ask", "close", "keep"].into_iter().filter(|v| tree.lines().any(|l| l.contains(&format!(":id[Str(\"st-on-close-{v}\")]")) && l.contains(".border_1"))).collect();
+        assert_eq!(framed, [on], "{saved}: {tree}");
+    }
+}
+
+#[gpui::test]
 fn settings_look_start_at_login_switch_asks_the_app_to_turn_it_on_or_off(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();

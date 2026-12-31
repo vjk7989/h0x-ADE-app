@@ -102,9 +102,11 @@ function atShell(r) {
 }
 
 // The conversation a terminal has (its label h0x.session, `<agent>:<id>`), else null.
-const conversation = (r) => (r?.state === "live" && r.labels?.["h0x.session"]?.replace(":", "\n")) || null;
+const conversation = (r) => ((r?.asleep || r?.state === "live") && r.labels?.["h0x.session"]?.replace(":", "\n")) || null;
+// Whether its conversation is taken: an agent runs there, or sleeps and comes back with it.
+const holds = (r) => Boolean(conversation(r)) && (r.asleep || !atShell(r));
 // The conversations that are open now: no second agent may write to one.
-const held = () => terminals().filter((r) => !atShell(r)).map(conversation).filter(Boolean);
+const held = () => terminals().filter(holds).map(conversation);
 
 // Gives each agent pane without a session of its own the newest one of its agent
 // in its folder (`base` when it has none) that no terminal has, else null.
@@ -274,11 +276,13 @@ export default class Sessions extends View {
   // In this tab: beside the focused pane. Either way in the folder it ran in.
   resume(x, newTab, cx) {
     const { id, folder, on } = this.space ?? {};
-    // Open already: a second agent on one conversation would write over the first.
-    const kept = terminals().find((r) => conversation(r) === used(x.agent, x.id) && !atShell(r) && (r.address.includes("/") ? r.address.split("/")[0] : null) === (on ?? null));
+    // Open already, or asleep: a second agent on one conversation would write over the first.
+    const kept = terminals().find((r) => conversation(r) === used(x.agent, x.id) && holds(r) && (r.address.includes("/") ? r.address.split("/")[0] : null) === (on ?? null));
     if (kept) {
       const pane = panes().find((p) => p.terminal === kept.address);
-      return pane ? run("pane.focus", { pane: pane.pane }) : run("agent.focus", { terminal: kept.address });
+      if (pane) return run("pane.focus", { pane: pane.pane });
+      // A sleeping one gets a pane, as a parked terminal does; shown, it wakes.
+      return kept.asleep ? run("terminal.keep", { terminal: kept.address, place: newTab ? "tab" : "right" }) : run("agent.focus", { terminal: kept.address });
     }
     this.withArgv(x, cx, (argv) => {
       const at = folder ? { folder } : {};
@@ -355,7 +359,7 @@ export default class Sessions extends View {
     return panes().flatMap((p) => {
       const t = tabs.has(p.tab) && p.terminal ? ts.find((x) => x.address === p.terminal) : null;
       const agent = t?.labels?.["h0x.agent"];
-      if (!agent || (t.state === "live" && (t.program?.agent || !atShell(t)))) return [];
+      if (!agent || t.asleep || (t.state === "live" && (t.program?.agent || !atShell(t)))) return [];
       const own = t.labels["h0x.session"];
       return [{ pane: p.pane, tab: p.tab, terminal: p.terminal, agent, session: own?.startsWith(`${agent}:`) ? own.slice(agent.length + 1) : null, cwd: p.cwd, argv: this.program({ agent })?.run ?? t.argv }];
     });

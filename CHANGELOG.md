@@ -4,7 +4,12 @@
 
 ## [0.1.61] - 2026-12-31
 
-One window, even after a fast double start.
+One window, even after a fast double start. Closing can free your memory, and opening brings your terminals back.
+
+### Added
+
+- Closing the app with terminals running on this computer asks: close all terminals, or keep them running. Your choice can be remembered, and is changed in Settings, Look, General.
+- When you open the app again, the three terminals you used last start by themselves. The others start when you open their tab or press Continue. Agent conversations continue and shells open in their folder.
 
 ### Fixed
 

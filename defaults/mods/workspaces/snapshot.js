@@ -173,6 +173,11 @@ async function assign(on, folder, items) {
   let missed = 0;
   for (const item of items) {
     if (item.session) continue;
+
+    if (item.session) {
+      taken.add(used(item.agent, item.session));
+      continue;
+    }
     const where = item.cwd || folder;
     if (!lists.has(where)) {
       const r = await ask(on, "list", where ? [where] : []);
@@ -223,9 +228,11 @@ function atShell(r) {
 }
 
 // The conversation a terminal has (its label h0x.session, `<agent>:<id>`), else null.
-const conversation = (r) => (r?.state === "live" && r.labels?.["h0x.session"]?.replace(":", "\n")) || null;
+const conversation = (r) => ((r?.asleep || r?.state === "live") && r.labels?.["h0x.session"]?.replace(":", "\n")) || null;
+// Whether its conversation is taken: an agent runs there, or sleeps and comes back with it.
+const holds = (r) => Boolean(conversation(r)) && (r.asleep || !atShell(r));
 // The conversations that are open now: no second agent may write to one.
-const held = () => terminals().filter((r) => !atShell(r)).map(conversation).filter(Boolean);
+const held = () => terminals().filter(holds).map(conversation);
 
 // The quoted word `s` starts with, and what follows it: [word, rest] or null.
 function psWord(s) {
@@ -434,7 +441,7 @@ function open(leaf, space) {
   if (!panes().some((p) => p.terminal === leaf.terminal && tabs.has(p.tab))) return false;
   const r = terminals().find((x) => x.address === leaf.terminal);
   if (r?.state !== "live") return false;
-  return leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && runsAgent(r, leaf) : sameArgv(r.argv, leaf.argv);
+  return leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && (r.asleep || runsAgent(r, leaf)) : sameArgv(r.argv, leaf.argv);
 }
 
 // What a program is called: its file's name without the folder or an extension that runs it (opencode.CMD -> opencode).
@@ -474,7 +481,7 @@ function rewrap(saved, cmd) {
 function replaced(leaf, address, folder) {
   if (!leaf.agent) return false;
   const r = terminals().find((x) => x.address === address);
-  if (r?.state !== "live" || r.labels?.["h0x.agent"] !== leaf.agent || runsAgent(r, leaf)) return false;
+  if (r?.state !== "live" || r.asleep || r.labels?.["h0x.agent"] !== leaf.agent || runsAgent(r, leaf)) return false;
   return !folder || leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
 }
 
@@ -510,7 +517,7 @@ async function addTab(cx, space, tab, start) {
 function alike(leaf, address) {
   const r = terminals().find((x) => x.address === address);
   if (r?.state !== "live") return false;
-  if (!(leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && r.program?.shell !== true : sameArgv(r.argv, leaf.argv))) return false;
+  if (!(leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && (r.asleep || r.program?.shell !== true) : sameArgv(r.argv, leaf.argv))) return false;
   return leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
 }
 
@@ -692,7 +699,11 @@ export async function restore(cx, stored) {
     }
     const start = async (leaf) => {
       const folder = leaf.cwd || sp.folder;
-      const fresh = leaf.argv?.length ? inside(leaf.argv) : known.find((p) => p.key === leaf.agent)?.run;
+      const own = known.find((p) => p.key === leaf.agent)?.run;
+      // A saved command naming a conversation already held would start a second copy of it.
+      const copy = (w) => [...started].some((k) => k.startsWith(`${leaf.agent}\n`) && w.includes(k.slice(k.indexOf("\n") + 1)));
+      const saved = leaf.argv?.length ? inside(leaf.argv) : own;
+      const fresh = leaf.agent && saved?.some(copy) ? own : saved;
       // An agent resumes or restarts; a program that is not a shell starts from its argv; a plain shell is the default one.
       const argv = leaf.agent ? await launch(on, leaf, fresh, started, made.lost) : leaf.shell === false && leaf.argv?.length ? command(leaf.argv) : undefined;
       return { ...(folder ? { folder } : {}), ...(argv ? { argv } : {}) };

@@ -523,6 +523,7 @@ export default class Spaces extends View {
           .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?")))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .when(Boolean(w.asleep), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child("asleep")))
           .when(sessions > 0, el => el.child(div().id(`space-sessions-${w.id}`).flex_none().text_size(11).text_color(t.dim).child(String(sessions)))),
       );
   }

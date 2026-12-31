@@ -1042,6 +1042,35 @@ fn confirm_custom_buttons_each_run_their_own_command_and_keep_long_labels_whole(
 }
 
 #[gpui::test]
+fn confirm_remember_goes_with_the_chosen_button_only(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let quit = |terminals: &str| json!({"name":"app.quit", "args":{"terminals":terminals}});
+    let question = |remember: Value| {
+        with_props(json!({"title":"Close?", "detail":"1 terminal is open.", "remember":remember, "buttons":[
+            {"id":"close-all", "label":"Close all terminals", "primary":true, "command":quit("close")},
+            {"id":"keep-running", "label":"Keep them running", "command":quit("keep")}
+        ]}))
+    };
+    let cases: [(&[&str], Option<Value>); 5] = [
+        (&["remember", "close-all"], Some(json!({"terminals":"close", "remember":true}))),
+        (&["remember", "keep-running"], Some(json!({"terminals":"keep", "remember":true}))),
+        (&["keep-running"], Some(json!({"terminals":"keep"}))),
+        (&["remember", "remember", "close-all"], Some(json!({"terminals":"close"}))),
+        (&["remember", "no"], None),
+    ];
+    for (ids, want) in cases {
+        let p = Click::new("mods/confirm", ids).run(cx, &staged, question(json!(true)));
+        assert_eq!(p.runs(), want.map(|args| ("app.quit".to_owned(), args)).into_iter().collect::<Vec<_>>(), "{ids:?}");
+        assert_eq!(p.closes(), 1, "{ids:?}");
+        assert!(p.trees[0].contains("text \"Remember my choice\""), "{}", p.trees[0]);
+    }
+    // Every other question has no checkbox.
+    let p = Click::new("mods/confirm", &["close-all"]).run(cx, &staged, question(Value::Null));
+    assert!(!p.trees[0].contains("Remember my choice"), "{}", p.trees[0]);
+}
+
+#[gpui::test]
 fn prompt_cancel_only_closes_and_save_runs_the_command_with_the_text_as_its_name(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
