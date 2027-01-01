@@ -5755,6 +5755,78 @@ export default class Code extends View {
     });
 }
 
+// HyperOx: Tab takes the grey suggestion as its own edit, and indents without one.
+#[gpui::test]
+fn tab_takes_a_suggested_word_and_otherwise_indents(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::init(cx));
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let source = r#"
+import { View, div } from "gpui-kit";
+import { Editor, EditorState } from "gpui-base";
+export default class Code extends View {
+  init() {
+    this.changes = 0;
+    this.code = EditorState.new({language: "rust"});
+    this.code.on("change", () => { this.changes += 1; });
+    this.code.set_value("alphabet = 1;");
+  }
+  render(cx) {
+    return div().child(Editor.new(this.code).h(240)).child("changes=" + this.changes);
+  }
+}
+"#;
+    let view_type = runtime.load_source("suggest-code", source).expect("load");
+    let runtime_for_view = runtime.clone();
+    let mut object = None;
+    let (_root, context) = cx.add_window_view(|window, cx| {
+        let instance = runtime_for_view
+            .instantiate(&view_type, window, cx)
+            .expect("instantiate");
+        object = Some(instance.clone());
+        let view = cx.new(|_| ScriptView::new(runtime_for_view.clone(), instance));
+        crate::root::ShellRoot::new(view.into(), window, cx)
+    });
+    let object = object.expect("object");
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    let editor = runtime.entities().first_editor().expect("editor");
+    context.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            let end = state.value().len();
+            state.set_selected_range(end..end, cx);
+        })
+    });
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    context.simulate_input(" al");
+    context
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    context.run_until_parked();
+
+    context.simulate_keystrokes("tab");
+    context.update(|_, cx| {
+        assert_eq!(editor.read(cx).value().as_ref(), "alphabet = 1; alphabet");
+    });
+    let tree = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("editor change event");
+    // Three typed characters and the suggestion.
+    assert!(tree.contains("changes=4"), "{tree}");
+
+    context.simulate_keystrokes("secondary-z");
+    context.update(|_, cx| {
+        assert_eq!(editor.read(cx).value().as_ref(), "alphabet = 1; al");
+    });
+
+    context.simulate_keystrokes("tab");
+    context.update(|_, cx| {
+        let value = editor.read(cx).value();
+        assert_eq!(value.trim_end(), "alphabet = 1; al");
+        assert!(value.len() > "alphabet = 1; al".len(), "{value:?}");
+    });
+}
+
 #[gpui::test]
 fn an_unknown_input_event_names_the_valid_ones(cx: &mut TestAppContext) {
     cx.update(|cx| crate::init(cx));

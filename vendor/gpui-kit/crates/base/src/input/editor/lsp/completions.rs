@@ -381,7 +381,12 @@ impl InputBaseState<EditorMode> {
                 }
 
                 // Don't fetch if completion menu is open
-                if editor.is_context_menu_open(cx) {
+                // HyperOx: typing at several cursors ends up here too.
+                if editor.is_context_menu_open(cx)
+                    || !editor.selections.is_single()
+                    || !editor.active_selection().is_empty()
+                    || editor.ime_marked_range.is_some()
+                {
                     return None;
                 }
 
