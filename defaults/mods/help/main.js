@@ -1,5 +1,5 @@
 // The keybind list (HyperOx's prefix+?), grouped, filterable by typing.
-// Reads keys.json through keys(); edit keys.json to change any of them.
+// Reads the bindings through keys(); Settings > Keyboard or keys.json changes any of them.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";

@@ -232,6 +232,10 @@ pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Call
     });
     module = module.function("busyVerb", busy_verb_call);
     module = module.function("voiceShortcutProblem", |_| Ok(HostValue::Null));
+    module = module.function("keysPage", |_| Ok(to_host(&json!({"rows": [], "skipped": [], "changed": false, "problem": null}))));
+    for name in ["keysCheck", "keysChange"] {
+        module = module.function(name, |_| Ok(HostValue::Null));
+    }
     let shared = calls.clone();
     module = module.function("shared", move |a| {
         Ok(shared.borrow().shared.get(a.string(0)?).map(to_host).unwrap_or(HostValue::Null))
@@ -2085,7 +2089,8 @@ fn option_key_settings_are_only_shown_on_macos(cx: &mut TestAppContext) {
         for value in ["auto", "on", "off", "left", "right"] {
             assert_eq!(tree.contains(&format!("st-option-{value}")), platform == "macos", "{platform}: {tree}");
         }
-        assert_eq!(tree.contains("st-s-keyboard"), platform == "macos", "{platform}: {tree}");
+        // The shortcuts page is there on every system; only the Option key choice is the Mac's.
+        assert!(tree.contains("st-s-keyboard"), "{platform}: {tree}");
     }
 }
 
@@ -14126,6 +14131,10 @@ pub(super) fn todo_host(files: &[(&str, &str)], shared: &[(&str, Value)]) -> Rc<
 
 pub(super) fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<TodoHost>>) -> HostModule {
     let mut module = HostModule::new("h0x").function("voiceShortcutProblem", |_| Ok(HostValue::Null));
+    module = module.function("keysPage", |_| Ok(to_host(&json!({"rows": [], "skipped": [], "changed": false, "problem": null}))));
+    for name in ["keysCheck", "keysChange"] {
+        module = module.function(name, |_| Ok(HostValue::Null));
+    }
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
     }

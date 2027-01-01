@@ -1448,6 +1448,7 @@ const OPEN_FILE_REFUSED: &str = "opening files is for the files panel";
 const INSTALL_REFUSED: &str = "installing OpenCode is for the welcome frame";
 const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames";
 const MEMORY_REFUSED: &str = "memory is for the settings frame";
+const KEYS_REFUSED: &str = "changing shortcuts is for the settings frame";
 
 /// Pairing a phone or Telegram, and starting the web panel, need a signed-in account: the core's
 /// `bridge pair`, `bridge web` and `bridge login set|off`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
@@ -1761,6 +1762,19 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("keys", |_| {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))
+        })
+        .function("keysPage", move |_| {
+            if !settings_frame { return Err(HostError::new(KEYS_REFUSED)); }
+            Ok(to_host(&crate::keys::page()))
+        })
+        .function("keysCheck", move |a| {
+            if !settings_frame { return Err(HostError::new(KEYS_REFUSED)); }
+            Ok(to_host(&crate::keys::check(a.string(0)?, a.string(1)?, a.string(2)?)))
+        })
+        .function("keysChange", move |a| {
+            if !settings_frame { return Err(HostError::new(KEYS_REFUSED)); }
+            let keys = a.get(0).map_or(Value::Null, from_host);
+            Ok(to_host(&crate::keys::change(keys, &from_host(a.value(1)?)).map_err(HostError::new)?))
         })
         .function("voice", |_| {
             let keys = crate::settings::get().voice.shortcut.clone();
@@ -3062,6 +3076,18 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn the_shortcut_functions_are_refused_to_every_mod_but_the_settings_frame() {
+        use gpui_shell::HostArguments;
+        for name in ["", "test", "frame-welcome", "frame-settings-x", "Frame-Settings", "frame-settings ", "my-mod/frame-settings"] {
+            let host = module(Instance { name: name.into(), props: Value::Null }, 1);
+            for function in ["keysPage", "keysCheck", "keysChange"] {
+                let err = host.call(function, &HostArguments::default()).expect_err(name);
+                assert_eq!(err.message(), KEYS_REFUSED, "{name:?} {function}");
+            }
+        }
     }
 
     #[test]

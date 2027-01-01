@@ -1126,7 +1126,7 @@ impl AppWindow {
         if !problems.is_empty() {
             self.report_layout(&problems.join("; "));
         }
-        let voice = settings::get().voice.clone();
+        let before = settings::get();
         if settings::set(s) {
             for term in self.terms.values() {
                 term.view.read(cx).refresh_theme();
@@ -1135,11 +1135,11 @@ impl AppWindow {
             self.refresh_mods(cx);
             window.refresh();
         }
-        let now = &settings::get().voice;
-        if !now.enabled {
+        let now = settings::get();
+        if !now.voice.enabled {
             crate::voice::cancel();
         }
-        if (voice.enabled, &voice.shortcut) != (now.enabled, &now.shortcut) {
+        if (before.voice.enabled, &before.voice.shortcut, &before.keys) != (now.voice.enabled, &now.voice.shortcut, &now.keys) {
             crate::keys::rebind(cx);
         }
     }
@@ -5198,6 +5198,9 @@ impl AppWindow {
         }
         let _ = std::fs::remove_file(state_path(&self.layout_name));
         tracing::warn!("escape hatch: {layout} and keys.json set aside as *.reset-<time>");
+        if !self.person.keys.is_empty() {
+            self.write_person(|p| p.keys.clear(), window, cx);
+        }
         self.watched.keys = None;
         install_layouts();
         self.drop_layout_copies(window, cx);
@@ -9962,6 +9965,7 @@ export default class Files extends View {
 
     include!("window/drag_tests.rs");
     include!("window/voice_tests.rs");
+    include!("window/shortcut_page_tests.rs");
     include!("window/voice_talk_tests.rs");
     include!("window/team_tests.rs");
     include!("window/keys_tests.rs");

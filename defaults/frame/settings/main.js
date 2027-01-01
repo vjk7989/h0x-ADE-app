@@ -6,6 +6,7 @@ import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
 import { VoicePage, voiceModes } from "./voice.js";
+import { keysInit, keysLeave, keysList } from "./keys.js";
 import { memoryInit, memoryLeave, memoryTick, memoryModes } from "./memory.js";
 import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSignInLink, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
@@ -14,7 +15,7 @@ const I = (name) => `frame/settings/${name}.svg`;
 const SECTIONS = [
   { id: "profile", title: "Profile", icon: "user-round" },
   { id: "look", title: "Look", icon: "palette" },
-  ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
+  { id: "keyboard", title: "Keyboard", icon: "keyboard" },
   { id: "agents", title: "Agents", icon: "terminal" },
   { id: "machines", title: "Machines", icon: "server" },
   { id: "remote", title: "Remote", icon: "smartphone" },
@@ -123,6 +124,7 @@ export default class Settings extends View {
     this.picking = null; // "font" | "ui_font" | "voice" while its list is open
     this.voiceWanted = null; // voice.js: the model picked on 0x Modes that was not downloaded
     this.filter = "";
+    keysInit(this);
     this.fontInput = InputState.new({ placeholder: "Type to search fonts" });
     this.fontInput.on("change", (_e, cx) => { this.filter = this.fontInput.value(); cx.notify(); });
     this.renameInput = InputState.new();
@@ -286,6 +288,7 @@ export default class Settings extends View {
     if (id !== this.section) { this.loginShown = null; this.loginAsk = null; this.justPaired = null; this.pairingAnother = false; this.oldCore = false; }
     this.section = id;
     this.picking = null;
+    keysLeave(this);
     this.machineEdit = null;
     this.acctMenu = null;
     this.acctConfirm = null;
@@ -355,7 +358,7 @@ export default class Settings extends View {
 
   // Changes settings.json the way an agent would: read, change, write back
   // only if nobody changed it meanwhile (else read again and redo).
-  change(edit, cx) {
+  change(edit, cx, done) {
     cx.spawn(async (cx) => {
       let last = null;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -366,11 +369,12 @@ export default class Settings extends View {
         }
         this.error = null;
         const next = JSON.parse(JSON.stringify(this.person));
-        edit(next);
         try {
+          edit(next);
           await writeTextFile(this.file(), JSON.stringify(next, null, 2) + "\n", this.raw);
           this.person = next;
           last = null;
+          done?.();
           break;
         } catch (e) {
           last = e;
@@ -1019,6 +1023,10 @@ export default class Settings extends View {
   }
 
   keyboard(t) {
+    return v_flex().w_full().when(window()?.platform === "macos", (el) => el.child(this.optionKey(t))).child(keysList(this, t));
+  }
+
+  optionKey(t) {
     const choices = [
       ["auto", "Automatic (Alt on US keyboards)"],
       ["on", "Alt"],

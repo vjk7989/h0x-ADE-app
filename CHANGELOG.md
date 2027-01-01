@@ -4,6 +4,7 @@
 
 ### Added
 
+- Change your shortcuts in Settings > Keyboard: press a shortcut and then the new keys, turn one off so the program in the terminal gets it, or reset it. A key that is already used is said before it moves. Your changes are kept in settings.json; keys.json is left as it is.
 - Ctrl+Shift+G (Cmd+Shift+G on a Mac) goes to the agent that has waited for you longest; Ctrl+Shift+I / Cmd+Shift+I opens the inbox; Ctrl+Shift+H / Cmd+Shift+H labels what is on screen so you can copy it.
 - Several agents that need you, or finish, within two seconds make one notice after the first.
 - Pavii Memory: Claude Code remembers past decisions and fixes in new Claude tabs on this computer. One switch in Settings > 0x Modes, off by default. It needs Node.js 20 or newer and a model: your own API key or a local model. Setup downloads about 0.9 GB once and takes about 1.6 GB of disk. Notes are stored on this computer, and each project has its own. The text of your sessions, with known secret formats hidden, goes to the model you choose. Hindsight is the engine under it. Closing all terminals stops the engine too; keeping them running keeps it.

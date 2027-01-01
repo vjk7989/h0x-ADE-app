@@ -475,6 +475,9 @@ pub struct Person {
     pub sounds: Sounds,
     pub notifications: Notifications,
     pub voice: Voice,
+    /// Settings > Keyboard's changes.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: KeyChanges,
     /// The h0x-core to use, when it isn't where HyperOx looks (core_bin.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core: Option<String>,
@@ -752,6 +755,7 @@ impl Default for Person {
             sounds: Sounds::default(),
             notifications: Notifications::default(),
             voice: Voice::default(),
+            keys: BTreeMap::new(),
             core: None,
             font: None,
             font_size: None,
@@ -826,7 +830,12 @@ pub struct Settings {
     pub sounds: Sounds,
     pub notifications: Notifications,
     pub voice: Voice,
+    pub keys: KeyChanges,
 }
+
+/// The person's own shortcuts, laid over keys.json: `{section: {keys: action or "off"}}`.
+/// An entry's value is checked where it is used (keys.rs), so a bad one costs only itself.
+pub type KeyChanges = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
 /// Attention sounds: when an agent needs you, and when one finished while you
 /// weren't looking. `done` / `blocked`: an MP3 file instead of the bundled one
@@ -928,6 +937,7 @@ impl Default for Settings {
             sounds: Sounds::default(),
             notifications: Notifications::default(),
             voice: Voice::default(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -965,6 +975,7 @@ impl Settings {
             sounds: person.sounds.clone(),
             notifications: person.notifications.clone(),
             voice: person.voice.clone(),
+            keys: person.keys.clone(),
             clipboard_write: person.clipboard_write,
             check_updates: person.check_updates,
             share_analytics: person.share_analytics,

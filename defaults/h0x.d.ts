@@ -407,8 +407,22 @@ export function copyText(text: string): string | null;
  *  padding and opacity) with the person's zoom and sounds. */
 export function settings(): Record<string, unknown>;
 
-/** Every key binding: { section, keys, action }. */
+/** Every key binding as it counts (keys.json with settings.json's `keys` over it): { section, keys, action }. */
 export function keys(): { section: string; keys: string; action: string }[];
+
+/** Settings > Keyboard's rows, the person's entries that can't be used, and why nothing can be changed now
+ *  (`problem`, or null). Settings frame only, as `keysCheck` and `keysChange`. */
+export function keysPage(): {
+  rows: { section: string; action: string; words: string; group: string; where: string; keys: string[]; changed: boolean; fixed?: boolean }[];
+  skipped: { section: string; keys: string; why: string }[];
+  changed: boolean;
+  problem: string | null;
+};
+/** What pressing `keys` for a row means: refused (`problem`), a warning (`note`), or who has it (`taken`). */
+export function keysCheck(section: string, action: string, keys: string): { problem: string | null; note: string | null; taken: string[] };
+/** settings.json's `keys` after `op`: `{ op: "set", section, action, to, from? }`, `{ op: "off", section, from }`
+ *  or `{ op: "reset", section, action }`. Writes nothing; `lost` names who lost a key. */
+export function keysChange(keys: unknown, op: Record<string, unknown>): { keys: Record<string, unknown>; lost: string[] };
 
 /** Voice typing for Settings. `settings().voice` is what is set: `{ enabled, shortcut, mode, model? }`;
  *  `mode`: "toggle" (press to start and again to stop), "hold" (while held) or "auto" (hold, or tap twice).
