@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux: the connection to the desktop can no longer stop answering because of a deadlock in the zbus library (now 5.19.3).
+
 ## [0.1.61] - 2027-01-01
 
 One window, even after a fast double start. Closing can free your memory, and opening brings your terminals back. Bundles h0x-core 0.1.36.
