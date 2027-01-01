@@ -499,3 +499,31 @@ fn only_a_live_awake_agent_that_is_blocked_or_has_an_error_waits() {
     let live = [("t1", waits(json!("5"))), ("t10", waits(json!(0))), ("m/t1", waits(json!(null))), ("t2", waits(json!(0)))].map(|(a, r)| (a.to_owned(), r));
     assert_eq!(super::waiting_order(&live.into()), ["t10", "t2", "m/t1", "t1"], "0 is a time, a text is none");
 }
+
+#[test]
+fn several_agents_without_a_name_of_their_own_are_told_by_their_space_and_tab() {
+    in_own_process("notices_places");
+}
+
+#[gpui::test]
+fn notices_places(cx: &mut gpui::TestAppContext) {
+    if !running_alone("notices_places") { return; }
+    let (view, cx, team) = notices_open(cx);
+    view.update(cx, |this, _| {
+        for (space, tab) in [("sp2", "login"), ("sp3", "docs")] { this.model.space_mut(space).unwrap().tabs[0].name = tab.into(); }
+    });
+    let nameless = |addr: &str| {
+        let mut rec = team_with_status(addr, None, "blocked");
+        rec.as_object_mut().unwrap().remove("name");
+        rec
+    };
+    notices_say(&view, &team, &[("t4", "blocked")], &[nameless("t2"), nameless("t3")], cx);
+    notices_pass(2000, cx);
+    let said = notices_said(&view, cx);
+    assert_eq!(said.len(), 1, "{said:?}");
+    let mut who: Vec<_> = said[0].strip_prefix("3 agents need you: ").unwrap_or_else(|| panic!("{said:?}")).split(", ").collect();
+    who.sort_unstable();
+    let mut want = vec!["tmp / login", "tmp / docs", "agent t4"];
+    want.sort_unstable();
+    assert_eq!(who, want, "by place, the named one by its name");
+}

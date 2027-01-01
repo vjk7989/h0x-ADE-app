@@ -10708,6 +10708,127 @@ fn workspaces_of_a_newer_app_are_opened_but_never_written(cx: &mut TestAppContex
     }
 }
 
+// Space s1 on /a with the tabs tb1 "alpha", tb2 "beta" and tb3 "gamma" that all run `argv`, without the `closed` ones;
+// with `agent`, tab n is Claude with the conversation a<n>.
+fn equal_tabs(argv: &Value, agent: bool, closed: &[usize]) -> BTreeMap<String, Value> {
+    let each = |f: &dyn Fn(usize) -> Value| -> Value { (1..=3).filter(|n| !closed.contains(n)).map(f).collect() };
+    let mut values = open_tab_values(argv.clone(), "/a");
+    values.get_mut("spaces").unwrap()[0]["tabs"] = each(&|n| json!({"id":format!("tb{n}")}));
+    values.insert("trees".into(), json!([{"id":"s1", "tabs":each(&|n| json!({"id":format!("tb{n}"), "name":EQUAL[n - 1], "root":block(&format!("p{n}"), &format!("t{n}"))}))}]));
+    values.insert("panes".into(), each(&|n| json!({"pane":format!("p{n}"), "terminal":format!("t{n}"), "tab":format!("tb{n}"), "cwd":"/a"})));
+    values.insert("terminals".into(), each(&|n| {
+        let labels = if agent { json!({"h0x.agent":"claude", "h0x.session":format!("claude:a{n}")}) } else { json!({}) };
+        json!({"address":format!("t{n}"), "argv":argv, "labels":labels, "state":"live", "program":{"key":"x", "shell":false, "agent":agent}})
+    }));
+    values
+}
+
+const EQUAL: [&str; 3] = ["alpha", "beta", "gamma"];
+
+// Those three tabs as saved, tab n under the address `at(n)`.
+fn equal_saved(argv: &Value, agent: bool, at: &dyn Fn(usize) -> String) -> Value {
+    let tabs: Value = (1..=3).map(|n| {
+        let mut root = json!({"cwd":"/a", "argv":argv, "terminal":at(n)});
+        if agent {
+            root["agent"] = json!("claude");
+            root["session"] = json!(format!("a{n}"));
+        } else {
+            root["shell"] = json!(false);
+        }
+        json!({"name":EQUAL[n - 1], "root":root})
+    }).collect();
+    ws_item("w1", "Work", "/a", tabs)
+}
+
+#[gpui::test]
+fn workspaces_of_three_equal_tabs_only_the_closed_one_starts_under_its_own_name(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (agent, argv) in [(false, json!(["npm", "run", "dev"])), (true, json!(["claude"]))] {
+        for closed in 1..=3 {
+            let label = format!("{argv} {}", EQUAL[closed - 1]);
+            let resume = json!(["claude", "--resume", format!("a{closed}")]);
+            let item = equal_saved(&argv, agent, &|n| format!("t{n}"));
+            let host = sessions_host(&[("resume", core_ok(json!({"argv":resume})))], &[("workspaces", ws_store(&[item.clone()]))]);
+            let (list, _) = list_then_open(cx, &staged, equal_tabs(&argv, agent, &[closed]), &host, &item, |_| {});
+            let (starts, shown) = if agent {
+                (&resume, ["This computer · /a · claude".to_owned(), format!("claude --resume a{closed}")])
+            } else {
+                (&argv, ["This computer · /a".to_owned(), "npm run dev".to_owned()])
+            };
+            assert_eq!(list, shown, "{label}");
+            assert_eq!(runs(&host), vec![
+                json!(["tab.new", {"space":"s1", "name":EQUAL[closed - 1], "folder":"/a", "argv":starts}]),
+                json!(["tab.select", {"id":if closed == 1 { "rt1" } else { "tb1" }}]),
+                json!(["space.select", {"id":"s1"}]),
+            ], "{label}");
+            assert_eq!(resumed(&host), if agent { vec![format!("a{closed}")] } else { vec![] }, "{label}: only the closed one is asked for");
+            let learned = equal_saved(&argv, agent, &|n| if n == closed { "ra1".into() } else { format!("t{n}") });
+            assert_eq!(host.borrow().shared["workspaces"], ws_store(&[learned]), "{label}: each tab keeps its own address");
+        }
+    }
+}
+
+#[gpui::test]
+fn workspaces_of_three_equal_tabs_with_stale_addresses_start_nothing_twice(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (agent, argv) in [(false, json!(["npm", "run", "dev"])), (true, json!(["claude"]))] {
+        // All of them, or all but the last: its address is still right.
+        for fresh in [0, 3] {
+            let item = equal_saved(&argv, agent, &|n| if n == fresh { format!("t{n}") } else { format!("old{n}") });
+            let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+            let (list, _) = list_then_open(cx, &staged, equal_tabs(&argv, agent, &[]), &host, &item, |_| {});
+            assert!(list.is_empty(), "{argv} {fresh}: {list:?}");
+            assert_eq!(runs(&host), vec![json!(["tab.select", {"id":"tb1"}]), json!(["space.select", {"id":"s1"}])], "{argv} {fresh}");
+            assert_eq!(toasts(&host), vec![json!("Already open")], "{argv} {fresh}");
+            assert!(resumed(&host).is_empty(), "{argv} {fresh}");
+            assert_eq!(host.borrow().shared["workspaces"], ws_store(&[equal_saved(&argv, agent, &|n| format!("t{n}"))]), "{argv} {fresh}: learned in their order");
+        }
+    }
+}
+
+#[gpui::test]
+fn workspaces_a_closed_agent_does_not_take_the_tab_of_an_equal_one_that_is_only_a_shell_now(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let argv = json!(["claude"]);
+    let resume = json!(["claude", "--resume", "x"]);
+    // The core kept the label on beta's shell; what it says of the program is either.
+    for shell in [true, false] {
+        let item = equal_saved(&argv, true, &|n| format!("t{n}"));
+        let mut values = equal_tabs(&argv, true, &[1]);
+        let beta = &mut values.get_mut("terminals").unwrap()[0];
+        beta["argv"] = json!(["bash"]);
+        beta["program"]["shell"] = json!(shell);
+        let host = sessions_host(&[("resume", core_ok(json!({"argv":resume})))], &[("workspaces", ws_store(&[item.clone()]))]);
+        list_then_open(cx, &staged, values, &host, &item, |_| {});
+        assert_eq!(resumed(&host), ["a2", "a1"], "{shell}: beta in its place, then alpha");
+        assert_eq!(runs(&host)[..3], [
+            json!(["pane.split", {"direction":"right", "pane":"p2", "argv":resume}]),
+            json!(["pane.close", {"pane":"p2"}]),
+            json!(["tab.new", {"space":"s1", "name":"alpha", "folder":"/a", "argv":resume}]),
+        ], "{shell}");
+        let learned = equal_saved(&argv, true, &|n| ["ra2", "ra1", "t3"][n - 1].into());
+        assert_eq!(host.borrow().shared["workspaces"], ws_store(&[learned]), "{shell}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_equal_agents_with_stale_addresses_are_told_apart_by_their_conversation(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let argv = json!(["claude"]);
+    let item = equal_saved(&argv, true, &|n| format!("old{n}"));
+    let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[("workspaces", ws_store(&[item.clone()]))]);
+    list_then_open(cx, &staged, equal_tabs(&argv, true, &[1]), &host, &item, |_| {});
+    assert_eq!(resumed(&host), ["a1"], "a2 and a3 run");
+    assert_eq!(runs(&host)[0], json!(["tab.new", {"space":"s1", "name":"alpha", "folder":"/a", "argv":["claude", "--resume", "a1"]}]));
+    assert_eq!(started(&host).len(), 1);
+    let learned = equal_saved(&argv, true, &|n| ["ra1", "t2", "t3"][n - 1].into());
+    assert_eq!(host.borrow().shared["workspaces"], ws_store(&[learned]));
+}
+
 // `layout_values` with a second space ("Other", not shown) and s1 showing its tab `shown`; its tab tb3 has only a mod pane.
 pub(super) fn shown_tab_values(machine: Value, shown: &str) -> BTreeMap<String, Value> {
     let mut values = layout_values(machine.clone(), "/fixture/project", "linux", "/fixture/project");

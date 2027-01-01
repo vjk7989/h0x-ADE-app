@@ -146,7 +146,7 @@ export default class Inbox extends View {
         .child(div().id("inbox-esc").px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => this.close()).child("Esc")))
       .when(list.length === 0, (el) => el.child(div().px(14).py(10).text_color(t.muted).child("Nobody is waiting for you")))
       .when(list.length > 0, (el) => el.child(
-        v_flex().id("inbox-list").max_h(360).min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
+        v_flex().id("inbox-list").max_h(360).min_h(0).overflow_y_scroll().track_scroll(this.scroll)
           .children(list.map((r) => this.row(t, r, now)))))
       .children(offline.map((m) => div().px(14).text_size(11.5).text_color(t.dim).child(`${visible(m.name ?? "This computer")}: ${m.layout === "loading" ? "connecting…" : "not available now, some agents may be missing"}`)));
   }

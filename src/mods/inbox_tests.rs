@@ -1,8 +1,7 @@
 //! The inbox: which agents wait for you, in what order, what a row says and never says, and going to one.
 //! Also the status bar's "need you", which opens it.
-use super::lifecycle_tests::Mounted;
 use super::render_tests::{Calls, MINUTE, Staged, describe_pressing, describe_with_values, files_keys, fixture, module, now_ms, props, updates};
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, TestAppContext, VisualTestContext, anchored, div, point, px, size};
 use gpui_shell::{Capabilities, ShellRoot, ShellRuntime, policy::Policy};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -285,7 +284,19 @@ fn inbox_click_goes_to_that_row_and_esc_only_closes(cx: &mut TestAppContext) {
 const TIMED: &str = "import Real from './mods/inbox/main.js'; import { shared, setShared } from 'h0x'; Date.now = () => shared('clock'); \
     export default class extends Real { render() { setShared('drawn', Date.now()); return super.render(); } }";
 
-/// The inbox open in a window, taking real keys.
+/// The inbox as `render_overlays` shows it: a popup 560 wide, 40 below the top, as high as what is in it.
+struct Popup(gpui::Entity<ShellRoot>);
+impl gpui::Render for Popup {
+    fn render(&mut self, window: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let slot = div().size_full().h_auto().min_h_0().flex().flex_col().child(self.0.clone());
+        let body = div().id("ov-inbox").w(px(560.)).max_h(viewport.height * 0.85).border_1().overflow_hidden().flex().occlude().child(slot);
+        let at = point((viewport.width - px(560.)) / 2., px(40.));
+        div().size_full().child(anchored().position(at).snap_to_window_with_margin(px(8.)).child(body))
+    }
+}
+
+/// The inbox open in a window, taking real keys and clicks.
 struct Open {
     visual: VisualTestContext,
     runtime: Rc<ShellRuntime>,
@@ -306,17 +317,26 @@ impl Open {
                 .unwrap(),
         );
         let runtime = ShellRuntime::new_isolated().unwrap();
-        let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&staged.0, window, cx).unwrap()));
-        let root = window.update(cx, |mounted, _, _| mounted.0.clone()).unwrap();
+        let window = cx.add_window(|window, cx| {
+            let root = runtime.try_load(&staged.0, window, cx).unwrap();
+            root.update(cx, |root, cx| root.set_fit_content(true, cx));
+            Popup(root)
+        });
+        let root = window.update(cx, |popup, _, _| popup.0.clone()).unwrap();
         let mut visual = VisualTestContext::from_window(*window, cx);
         visual.update(|window, _| window.activate_window());
+        visual.simulate_resize(size(px(1000.), px(700.)));
         let mut open = Self { visual, runtime, root, calls, now };
         open.draw();
         open
     }
 
+    /// One frame; a scroll asked for in the one before happens now.
     fn draw(&mut self) {
-        self.visual.update(|window, cx| window.draw(cx).clear(cx));
+        self.visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx)
+        });
         self.visual.run_until_parked();
     }
 
@@ -355,6 +375,36 @@ impl Open {
 
     fn drawn(&self) -> Value {
         self.calls.borrow().shared["drawn"].clone()
+    }
+
+    /// The marked row's top and bottom, then those of the part of the window its list may paint in.
+    #[track_caller]
+    fn marked(&mut self) -> [f32; 4] {
+        self.draw();
+        self.draw();
+        let rows: Vec<[f32; 4]> = self.visual.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads().into_iter().filter(|q| (q.corner_radii.top_left.0 / scale - 7.).abs() < 0.1);
+            let ends = |b: gpui::Bounds<gpui::ScaledPixels>| [b.origin.y.0 / scale, (b.origin.y.0 + b.size.height.0) / scale];
+            quads.map(|q| (ends(q.bounds), ends(q.content_mask.bounds))).map(|([a, b], [c, d])| [a, b, c, d]).collect()
+        });
+        assert_eq!(rows.len(), 1, "one row is marked and on screen: {rows:?}");
+        rows[0]
+    }
+
+    /// `marked`, once it is seen whole: its top, and the list's top and bottom.
+    #[track_caller]
+    fn seen(&mut self) -> [f32; 3] {
+        let [top, bottom, from, to] = self.marked();
+        assert!((bottom - top - 44.).abs() < 0.6 && top > from - 0.6 && bottom < to + 0.6, "row {top}..{bottom} in a list {from}..{to}");
+        [top, from, to]
+    }
+
+    #[track_caller]
+    fn click(&mut self, y: f32, address: &str) {
+        self.visual.simulate_click(point(px(500.), px(y)), gpui::Modifiers::none());
+        self.visual.run_until_parked();
+        assert_eq!(take(&self.calls), goes_to(address), "a click at {y}");
     }
 }
 
@@ -443,6 +493,53 @@ fn inbox_mark_moves_to_the_row_that_took_its_place_and_enter_waits_a_moment(cx: 
     open.now -= HOUR;
     open.after(0);
     open.press("enter", &goes_to("t3"));
+}
+
+#[gpui::test]
+fn inbox_popup_is_high_enough_for_every_row_and_a_click_goes_to_the_last(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for n in [1, 3] {
+        let mut open = Open::new(cx, &staged, now_ms(), (0..n).map(|i| waiting(&format!("t{i}"), json!({}))).collect());
+        let mut last = open.seen()[0];
+        for _ in 1..n {
+            open.press("down", &[]);
+            let top = open.seen()[0];
+            assert!((top - last - 44.).abs() < 0.6, "{n} rows: {last}, then {top}");
+            last = top;
+        }
+        open.click(last + 22., &format!("t{}", n - 1));
+    }
+}
+
+#[gpui::test]
+fn inbox_popup_scrolls_many_rows_and_keeps_the_marked_one_in_view(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // In a low window the list gets less than its most.
+    for (height, most) in [(700., 360.), (300., 255.)] {
+        let mut open = Open::new(cx, &staged, now_ms(), (0..40).map(|i| waiting(&format!("t{i:02}"), json!({}))).collect());
+        open.visual.simulate_resize(size(px(1000.), px(height)));
+        let [_, from, to] = open.seen();
+        assert!(to - from < most + 0.6, "{height}: {from}..{to}");
+        // Down to the last, around to the first, and back up to the last.
+        for keys in ["down"; 40].into_iter().chain(["up"]) {
+            open.press(keys, &[]);
+            open.seen();
+        }
+        open.press("enter", &goes_to("t39"));
+        // The wheel reaches both ends.
+        for (wheel, y, address) in [(100_000., from + 22., "t00"), (-100_000., to - 22., "t39")] {
+            open.visual.simulate_event(gpui::ScrollWheelEvent {
+                position: point(px(500.), px((from + to) / 2.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(wheel))),
+                ..Default::default()
+            });
+            open.draw();
+            open.draw();
+            open.click(y, address);
+        }
+    }
 }
 
 #[gpui::test]

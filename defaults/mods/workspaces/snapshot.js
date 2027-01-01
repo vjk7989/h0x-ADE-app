@@ -497,13 +497,21 @@ function rewrap(saved, cmd, record) {
   return FLAGS.includes(saved[1]) && WRAPS.includes(saved[2]) ? [...saved.slice(0, 4), ...cmd] : cmd;
 }
 
+// Whether a terminal has another conversation than the saved pane (false when one of them is not known).
+function otherSession(record, leaf) {
+  const label = record.labels?.["h0x.session"];
+  return Boolean(leaf.session && label) && label !== `${leaf.agent}:${leaf.session}`;
+}
+
 // An agent pane whose terminal lives but is only a shell now (the core replaces a lost program by a shell that keeps
 // its labels): it needs the agent started again. `folder`: also in the saved folder (a pane found by shape, not address).
 function replaced(leaf, address, folder) {
   if (!leaf.agent) return false;
   const r = terminals().find((x) => x.address === address);
   if (r?.state !== "live" || r.asleep || r.labels?.["h0x.agent"] !== leaf.agent || runsAgent(r, leaf)) return false;
-  return !folder || leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
+  if (!folder) return true;
+  if (otherSession(r, leaf)) return false;
+  return leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
 }
 
 // `pane` holds the node's first pane: its later children split off one after
@@ -538,7 +546,7 @@ async function addTab(cx, space, tab, start) {
 function alike(leaf, address) {
   const r = terminals().find((x) => x.address === address);
   if (r?.state !== "live") return false;
-  if (!(leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && (r.asleep || r.program?.shell !== true) : sameArgv(r.argv, leaf.argv))) return false;
+  if (!(leaf.agent ? r.labels?.["h0x.agent"] === leaf.agent && !otherSession(r, leaf) && (r.asleep || r.program?.shell !== true) : sameArgv(r.argv, leaf.argv))) return false;
   return leaf.cwd == null || norm(panes().find((p) => p.terminal === address)?.cwd) === norm(leaf.cwd);
 }
 
@@ -550,13 +558,18 @@ function fits(saved, live, leaf) {
   return !leaf || alike(saved, live.terminal);
 }
 
-// The open tab of `space` that shows a saved tab, else null. First by the address the save kept; then, for addresses
-// that are stale (terminals started again since), by the same pane shape with a live terminal of the same program
-// and folder in each. A tab already given to another saved tab (`taken`) is not given twice.
-function findOpen(tab, space, taken) {
-  const by = leaves(tab.root).find((l) => open(l, space));
+// The open tab of `space` that shows a saved tab, by an address the save kept: what was saved runs there, or its agent
+// is only a shell now.
+function ownTab(tab, space) {
+  const all = leaves(tab.root);
+  const by = all.find((l) => open(l, space)) ?? all.find((l) => replaced(l, l.terminal, false));
   const id = by && panes().find((p) => p.terminal === by.terminal)?.tab;
-  if (id && !taken.has(id)) return id;
+  return (space.tabs ?? []).some((t) => t.id === id) ? id : undefined;
+}
+
+// Else, for addresses that are stale (terminals started again since), one of the same pane shape with a live terminal
+// of the same program and folder in each. A tab already given to another saved tab (`taken`) is not given twice.
+function lookAlike(tab, space, taken) {
   for (const live of trees()?.find((x) => x.id === space.id)?.tabs ?? []) {
     if (taken.has(live.id)) continue;
     const root = shape(live.root, (terminal) => ({ terminal }));
@@ -615,8 +628,13 @@ function sortTabs(target, sp) {
   const todo = [];
   const taken = new Set();
   const revive = [];
+  // First all by address: a look-alike must not take the tab of another saved one.
   sp.tabs.forEach((t, i) => {
-    const there = findOpen(t, target, taken);
+    const own = ownTab(t, target);
+    if (own && !taken.has(own)) taken.add((ids[i] = own));
+  });
+  sp.tabs.forEach((t, i) => {
+    const there = ids[i] ?? lookAlike(t, target, taken);
     if (there) {
       ids[i] = there;
       taken.add(there);

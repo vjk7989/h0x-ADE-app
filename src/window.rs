@@ -2693,23 +2693,28 @@ impl AppWindow {
         }
     }
 
+    fn own_name(&self, addr: &str) -> Option<String> {
+        self.live.get(addr)?.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+    }
+
     fn notice_name(&self, addr: &str) -> String {
         let app = self.model.agents.get(addr).and_then(|a| a.app.clone());
-        self.live.get(addr)
-            .and_then(|r| r.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+        self.own_name(addr)
             .or_else(|| app.as_deref().map(crate::programs::name))
             .unwrap_or_else(|| "An agent".into())
+    }
+
+    /// Its space and tab; a sub-agent lives where its top agent does.
+    fn notice_place(&self, addr: &str) -> Option<String> {
+        let pane = self.model.pane_of(&self.root_agent(addr))?;
+        let (p, c) = (self.model.space_of(&pane)?, self.model.tab_of(&pane)?);
+        Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
     }
 
     /// The toast and desktop notice about one agent; returns the toast's id.
     fn notice(&mut self, addr: &str, alert: model::Alert, window: &mut Window, cx: &mut Context<Self>) -> String {
         let name = self.notice_name(addr);
-        // A sub-agent lives where its top agent does.
-        let home = self.root_agent(addr);
-        let place = self.model.pane_of(&home).and_then(|pane| {
-            let (p, c) = (self.model.space_of(&pane)?, self.model.tab_of(&pane)?);
-            Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
-        });
+        let place = self.notice_place(addr);
         let (title, level) = match alert {
             model::Alert::Blocked => (format!("{name} needs you"), "error"),
             model::Alert::Done => (format!("{name} finished"), "info"),
@@ -2800,7 +2805,9 @@ impl AppWindow {
         } else {
             (format!("{n} agents need you"), "error", MANY_BLOCKED, json!({ "name": MANY_BLOCKED }))
         };
-        let mut body = addrs.iter().take(3).map(|a| self.notice_name(a)).collect::<Vec<_>>().join(", ");
+        // "Claude, Claude" would not tell them apart.
+        let who = |a: &String| self.own_name(a).or_else(|| self.notice_place(a)).unwrap_or_else(|| self.notice_name(a));
+        let mut body = addrs.iter().take(3).map(who).collect::<Vec<_>>().join(", ");
         if n > 3 {
             body = format!("{body} +{}", n - 3);
         }
