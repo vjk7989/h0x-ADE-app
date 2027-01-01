@@ -712,8 +712,10 @@ test("get and send follow the counts: ahead, behind, both, gone, and a remote of
   await mate.git("push", "-q");
   await h.press("send");
   expect(h.view.note).toContain("Press Get first");
+  expect(h.text()).toContain("Change link");
   expect(await bare.git("rev-parse", "main")).toBe(theirs);
   await h.press("get");
+  expect(h.text(), "the link worked").not.toContain("Change link");
   expect(h.view.note).toContain("Merge them");
   expect(h.text()).toContain("1 to get, 2 to send");
   await h.press("merge-them", "send");

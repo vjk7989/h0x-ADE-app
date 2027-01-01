@@ -531,10 +531,12 @@ export default class Changes extends View {
   }
 
   get(cx) {
-    const root = this.root, on = this.on, { remote } = this.remote;
+    const root = this.root, on = this.on, { remote } = this.remote, context = this.context;
     if (this.refused(remote, cx)) return;
     this.run(async () => {
       await network(root, on, ["fetch", remote], "Could not get");
+      // The link works: the way out of a failed send is not needed any more.
+      if (this.current(context)) this.sendFailed = false;
       const counts = await write(root, on, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], "Could not get");
       const [ahead, behind] = counts.stdout.trim().split(/\s+/).map(Number);
       if (ahead && behind) return 'Both sides have new commits, so nothing was changed. Press "Merge them" to bring them together.';
