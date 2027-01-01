@@ -178,9 +178,10 @@ export default class Changes extends View {
           const stat = stats[path] ?? { add: 0, del: 0 };
           files.push({ path, status: s, fresh, staged: !fresh && xy[1] === " ", ...stat });
         }
-        const at = await readHead(git);
+        // No branch name is no reason to lose the file list.
+        const at = await readHead(git).catch(() => null);
         const merge = await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"]).catch(() => null);
-        const remote = await readRemote(git, at.branch).catch(() => null);
+        const remote = await readRemote(git, at?.branch).catch(() => null);
         if (!latest()) return;
         this.root = root; this.on = on; this.head = at; this.problem = null; this.hasHead = head.code === 0; this.files = files; this.limited = entries.length > 1000; this.error = null;
         this.remote = remote; this.merging = merge?.code === 0 && Boolean(merge.stdout.trim());

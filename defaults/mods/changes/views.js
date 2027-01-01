@@ -33,7 +33,7 @@ export function header(p, t, add, del) {
 // The row about the other copy of the project, for example on GitHub.
 export function remoteRow(p, t) {
   const r = p.remote;
-  if (!r) return null;
+  if (!r || !p.head) return null;
   const { upstream, gone, ahead, behind } = r, busy = !p.busy, branch = p.head?.branch;
   const text = !r.name ? "Only on this computer" : !branch ? "Not on a branch, so there is nothing to send" : !p.hasHead ? "Commit first, then press Send"
     : !upstream ? "Not sent yet" : gone ? "The branch on the other side is gone" : ahead && behind ? `Both sides have new commits: ${behind} to get, ${ahead} to send`
