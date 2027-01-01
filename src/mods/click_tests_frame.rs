@@ -756,12 +756,127 @@ fn report_a_bug_sends_the_previewed_text_without_an_unticked_log_and_shows_the_n
             },
         );
         assert!(p.trees[0].contains("Report a bug") && holder(&p.trees[0], "Send report").contains("\"feedback-send\""), "{}", p.trees[0]);
-        assert!(p.trees[0].contains("first log line") && p.trees[0].contains("they are sent as they are"), "{}", p.trees[0]);
+        assert!(p.trees[0].contains("first log line") && p.trees[0].contains("They may be made smaller"), "{}", p.trees[0]);
         assert!(!p.trees[1].contains("first log line"), "{}", p.trees[1]);
         assert_eq!(p.effects("sendFeedback"), [json!([{"message": "A prefilled message"}, []])]);
         assert!(p.trees[2].contains(said) && p.trees[2].contains("HX-7K2M"), "{}", p.trees[2]);
         assert_eq!(p.effects("copyText"), [json!(["HX-7K2M"])]);
     }
+}
+
+// The window of a build that sends reports itself; the log is in the body only while it is ticked.
+fn direct_host(sends: Vec<Value>, picks: Vec<Value>) -> impl FnOnce(HostModule, &Rc<RefCell<Calls>>) -> HostModule {
+    move |m, calls| {
+        feedback_host(sends, picks)(m, calls).function("feedbackPreview", |a| {
+            let mut body = json!({"message": a.string(0)?, "email": null, "images": a.get(2).map(from_host), "system": {"cpu": "fixture cpu"}});
+            if a.get(3).map(from_host) == Some(Value::Bool(true)) {
+                body["log"] = "first log line\nC:\\Temp\\core log".into();
+            }
+            Ok(to_host(&json!({"body": body, "direct": true, "hasLog": true, "note": "A note to read."})))
+        })
+    }
+}
+
+#[gpui::test]
+fn a_draft_from_an_agent_is_marked_and_never_sent_by_itself(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Presses that are not Send: the window is open for several frames and is then closed.
+    let p = Click::new("frame/feedback", &["feedback-body", "feedback-log", "feedback-log", "feedback-cancel"]).run_with(
+        cx,
+        &staged,
+        with_props(json!({"message": "From the agent", "from": "agent"})),
+        Calls::default(),
+        direct_host(vec![], vec![]),
+    );
+    assert!(p.trees.iter().all(|t| t.contains("Drafted by an agent: read it before sending")), "{}", p.last());
+    assert!(p.last().contains("From the agent"), "{}", p.last());
+    assert!(p.effects("sendFeedback").is_empty());
+    assert_eq!(p.closes(), 1);
+}
+
+#[gpui::test]
+fn everything_in_the_report_is_on_the_screen_before_it_is_sent(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let p = Click::new("frame/feedback", &["feedback-add", "feedback-send"]).run_with(
+        cx,
+        &staged,
+        with_props(json!({"message": "Two\nlines"})),
+        Calls::default(),
+        direct_host(vec![json!({"number": "HX-7K2M", "sent": true})], vec![json!([{"path": "/fixture/one.png"}])]),
+    );
+    let shown = &p.trees[1];
+    for line in ["Two", "lines", "first log line", "C:\\Temp\\core log", "  \"images\": 1,", "    \"cpu\": \"fixture cpu\"", "A note to read."] {
+        assert!(shown.contains(&format!("text {line:?}")), "{line}: {shown}");
+    }
+    let log = "first log line\nC:\\Temp\\core log";
+    let body = json!({"message": "Two\nlines", "email": null, "images": 1, "system": {"cpu": "fixture cpu"}, "log": log});
+    assert_eq!(p.effects("sendFeedback"), [json!([body, ["/fixture/one.png"]])]);
+}
+
+// The upload takes as long as it takes: a second press sends nothing more, and the window can be closed.
+#[gpui::test]
+fn a_report_on_its_way_is_not_sent_twice_and_does_not_hold_the_window(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let p = Click::new("frame/feedback", &["feedback-send", "feedback-send", "feedback-cancel"]).run_with(
+        cx,
+        &staged,
+        values_with(props()),
+        Calls::default(),
+        |m, calls| {
+            let sent = calls.clone();
+            direct_host(vec![], vec![])(m, calls).async_function("sendFeedback", move |_| {
+                sent.borrow_mut().effects.push(("sendFeedback".into(), Vec::new()));
+                Ok(std::future::pending::<Result<HostValue, HostError>>())
+            })
+        },
+    );
+    assert_eq!(p.effects("sendFeedback").len(), 1);
+    for tree in &p.trees[1..] {
+        assert!(holder(tree, "Sending\u{2026}").contains("\"feedback-send\"") && !tree.contains("Sent. Thank you."), "{tree}");
+    }
+    assert_eq!(p.closes(), 1);
+}
+
+#[gpui::test]
+fn a_report_that_could_not_be_saved_or_was_refused_keeps_the_text_and_goes_at_the_next_press(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for why in ["Couldn't save the report: no space left. Your text is still here.", "The server did not take the report. Your text is still here."] {
+        let sends = vec![json!(why), json!({"number": "HX-7K2M", "sent": true})];
+        let p = Click::new("frame/feedback", &["feedback-add", "feedback-send", "feedback-send"]).run_with(
+            cx,
+            &staged,
+            values_with(props()),
+            Calls::default(),
+            direct_host(sends, vec![json!([{"path": "/fixture/one.png"}])]),
+        );
+        let failed = &p.trees[2];
+        assert!(failed.contains(&format!("text {why:?}")) && !failed.contains("Sent. Thank you."), "{failed}");
+        assert!(failed.contains("A prefilled message") && failed.contains("/fixture/one.png"), "{failed}");
+        assert!(holder(failed, "Send report").contains("\"feedback-send\""), "{failed}");
+        let sent = p.effects("sendFeedback");
+        assert!(sent.len() == 2 && sent[0] == sent[1], "{sent:?}");
+        assert!(p.last().contains("Sent. Thank you.") && !p.last().contains(why), "{}", p.last());
+    }
+}
+
+#[gpui::test]
+fn a_fourth_picture_from_one_pick_is_left_out_and_said(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let three = json!([{"path": "/fixture/b.png"}, {"path": "/fixture/c.png"}, {"path": "/fixture/d.png"}]);
+    let p = Click::new("frame/feedback", &["feedback-add", "feedback-add"]).run_with(
+        cx,
+        &staged,
+        values_with(props()),
+        Calls::default(),
+        direct_host(vec![], vec![json!([{"path": "/fixture/a.png"}]), three]),
+    );
+    assert!(p.last().contains("/fixture/c.png") && !p.last().contains("/fixture/d.png"), "{}", p.last());
+    assert!(p.last().contains("text \"Up to 3 screenshots.\""), "{}", p.last());
 }
 
 #[gpui::test]

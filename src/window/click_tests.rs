@@ -970,3 +970,26 @@ fn confirm_low_window(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[test]
+fn report_bug_pressed_again_keeps_the_report_being_written() {
+    in_own_process("report_bug_twice");
+}
+
+/// "Report bug" stays in reach beside its own window (window.rs dispatch `app.feedback`): one window,
+/// and a second press must not put an empty one in the place of the text and pictures already there.
+#[gpui::test]
+fn report_bug_twice(cx: &mut TestAppContext) {
+    if !running_alone("report_bug_twice") {
+        return;
+    }
+    let (view, cx) = open(cx, plain());
+    let press = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |this, window, cx| this.dispatch("app.feedback", &json!({}), true, window, cx));
+        frame(cx);
+        overlay_ids(&view, cx)
+    };
+    let first = press(cx);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(press(cx), first, "the window with the text was replaced by an empty one");
+}

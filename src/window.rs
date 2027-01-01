@@ -4702,6 +4702,17 @@ impl AppWindow {
                 if !matches!(from.as_str(), "person" | "agent") {
                     return self.fail("from must be person or agent");
                 }
+                // Already open: it comes forward as it is. A new one would lose what is written in it.
+                if let Some(at) = self.overlays.iter().position(|o| o.frame && o.key.as_deref() == Some("feedback")) {
+                    let open = self.overlays.remove(at);
+                    open.focus.focus(window, cx);
+                    self.overlays.push(open);
+                    cx.notify();
+                    if from == "agent" {
+                        return self.fail("a report is already being written; nothing was changed");
+                    }
+                    return;
+                }
                 // A window, not a dialog: the app stays usable behind it (copy an error, paste it in).
                 let spec = json!({ "mod": "frame-feedback", "kind": "window", "key": "feedback", "width": 680, "height": 650,
                     "props": { "message": Self::owned(a, "message").unwrap_or_default(), "from": from, "layout": self.layout_name } });

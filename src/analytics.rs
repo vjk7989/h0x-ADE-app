@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 mod bug;
 mod crash;
-pub use bug::{bug_report, reporting, send_bug_reports, take_unsent};
+pub use bug::{bug_report, keep_unsent, reporting, send_bug_reports, sent_id, take_unsent};
 pub use crash::{device_details, install_crash_hook, report};
 
 use std::io::Write;

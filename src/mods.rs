@@ -1506,6 +1506,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
     let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
     let form = RefCell::new(crate::feedback::Form::default());
+    // Dropped with this copy's calls: a sender that outlives the window sees it.
+    let open = Arc::new(());
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
     COMMANDS.with_borrow_mut(|commands| {
         commands.retain(|(_, _, tx)| !tx.is_closed());
@@ -1563,7 +1565,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             };
             let with_log = matches!(a.get(3), Some(HostValue::Bool(true)));
             let home = home().to_string_lossy().into_owned();
-            Ok(to_host(&form.borrow_mut().preview(body, with_log, crate::feedback::log_tail, &redact, &home, crate::analytics::take_unsent)))
+            let mut shown = form.borrow_mut().preview(body, with_log, crate::feedback::log_tail, &redact, &home, crate::analytics::take_unsent);
+            shown["id"] = crate::analytics::sent_id().into();
+            Ok(to_host(&shown))
         })
         .function("feedbackPasteImage", move |_| {
             if !feedback_frame { return Err(HostError::new("feedback screenshots are frame-only")); }
@@ -1634,9 +1638,17 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             // when the window closes.
             let (direct, github) = if crate::analytics::reporting() {
                 let (tx, rx) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let _ = tx.send_blocking(crate::feedback::report(body, shots));
-                });
+                let open = Arc::downgrade(&open);
+                match crate::feedback::checked(&body, &shots) {
+                    Ok(pictures) => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send_blocking(crate::feedback::report(body, pictures, open));
+                        });
+                    }
+                    Err(why) => {
+                        let _ = tx.send_blocking(Err(why));
+                    }
+                }
                 (Some(rx), None)
             } else {
                 (None, Some((body, shots)))

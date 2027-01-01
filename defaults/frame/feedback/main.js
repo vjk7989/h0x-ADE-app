@@ -93,7 +93,7 @@ export default class Feedback extends View {
     let lines = [];
     if (direct) {
       const { message, log, ...rest } = body;
-      lines = ["message:", ...(message ?? "").split("\n"), ...JSON.stringify(rest, null, 2).split("\n"), ...(log ? ["log:", ...log.split("\n")] : [])];
+      lines = [...(preview.id ? [`id (your account or install ID): ${preview.id}`] : []), "message:", ...(message ?? "").split("\n"), ...JSON.stringify(rest, null, 2).split("\n"), ...(log ? ["log:", ...log.split("\n")] : [])];
     } else lines = JSON.stringify(body, null, 2).split("\n");
     const tick = () => h_flex().id("feedback-log").role("check_box").aria_selected(this.log).flex_none().gap(8).items_center().cursor_pointer().text_size(13).text_color(t.foreground)
       .on_click((_e, cx) => { this.log = !this.log; cx.notify(); })
@@ -109,7 +109,7 @@ export default class Feedback extends View {
       .on_drop((e, cx) => {
         if (this.sending || this.sent) return;
         if (this.shots.length >= MAX_SHOTS) this.error = "Up to 3 screenshots.";
-        else this.add(feedbackAttachImages(e.paths.slice(0, MAX_SHOTS - this.shots.length)));
+        else this.add(feedbackAttachImages(e.paths));
         cx.notify();
       })
       .on_key_down((e, cx) => { if (e.key === "escape") { this.close(); cx.stop_propagation(); } })
@@ -122,7 +122,7 @@ export default class Feedback extends View {
           .child(label("Your message (up to 4000 characters). Paste or drop screenshots, up to 3."))
           .child(field(Textarea.new(this.message)).h(130))
           .child(this.shots_row(t))
-          .when(direct, (el) => el.child(label("Look at your screenshots first: they are sent as they are.")))
+          .when(direct, (el) => el.child(label("Look at your screenshots first. They may be made smaller.")))
           .child(label(direct ? "Email" : "Email (optional; it will be public in the issue)"))
           .child(field(Input.new(this.email)).h(40))
           .when(direct, (el) => el.child(label("Optional. Only we see it.")))
