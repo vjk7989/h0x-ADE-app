@@ -47,16 +47,20 @@ struct Setting<'a> {
 /// Runs `git <args>` as a background read. `git` runs git with the arguments it is given.
 pub fn run(args: &[String], mut git: impl FnMut(&[String]) -> Result<Output, String>) -> Result<Output, String> {
     let sub = args.first().map(String::as_str).unwrap_or_default();
-    if !matches!(sub, "status" | "diff" | "log" | "for-each-ref" | "rev-list" | "rev-parse" | "symbolic-ref") {
-        return Err(format!("readOnly runs git status, diff, log, for-each-ref, rev-list, rev-parse and symbolic-ref only, not {sub:?}"));
+    if !matches!(sub, "status" | "diff" | "log" | "for-each-ref" | "rev-list" | "rev-parse" | "symbolic-ref" | "remote") {
+        return Err(format!("readOnly runs git status, diff, log, for-each-ref, rev-list, rev-parse, symbolic-ref and remote only, not {sub:?}"));
+    }
+    // Every other form of `remote` writes or fetches.
+    if sub == "remote" && args.len() > 1 {
+        return Err("readOnly runs git remote only to list the names".into());
     }
     let rest = &args[1..];
     if checks_signatures(sub, rest) {
         return Err(format!("readOnly git {sub} takes no signature and no named format: git would start a program for it"));
     }
     let mut full = BASE.map(String::from).to_vec();
-    // The other two read refs only: no setting makes them start a program.
-    if !matches!(sub, "rev-parse" | "symbolic-ref") {
+    // The other three read refs and names only: no setting makes them start a program.
+    if !matches!(sub, "rev-parse" | "symbolic-ref" | "remote") {
         full.extend(overrides(&mut git)?);
     }
     if sub == "log" {
@@ -86,11 +90,11 @@ pub fn run(args: &[String], mut git: impl FnMut(&[String]) -> Result<Output, Str
     git(&full)
 }
 
-/// Whether the arguments of a `log` or `for-each-ref` would have git run gpg.
+/// Whether the arguments of a `log`, `rev-list` or `for-each-ref` would have git run gpg.
 fn checks_signatures(sub: &str, rest: &[String]) -> bool {
     let mut options = rest.iter().take_while(|a| *a != "--");
     match sub {
-        "log" => options.any(|a| {
+        "log" | "rev-list" => options.any(|a| {
             // `%G?`, also with the `+`, `-` or space that git allows after the `%`.
             let signature = a.split('%').skip(1).any(|p| p.strip_prefix(['+', '-', ' ']).unwrap_or(p).starts_with('G'));
             // A format without `%` is a name, which the project's `pretty.<name>` may define.
@@ -456,6 +460,10 @@ mod tests {
             &["log", "--format=%G?"][..],
             &["log", "--pretty=format:%h %+GS"],
             &["log", "--format=mine"],
+            &["rev-list", "--format=%G?", "HEAD"],
+            &["rev-list", "--pretty=mine", "HEAD"],
+            &["remote", "update"],
+            &["remote", "add", "x", "y"],
             &["for-each-ref", "--format=%(signature)"],
             &["for-each-ref", "--format", "%(*signature:grade)"],
             &["for-each-ref", "--sort=-signature"],

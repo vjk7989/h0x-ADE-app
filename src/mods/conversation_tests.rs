@@ -290,6 +290,8 @@ fn changes_reads_its_list_again_when_a_file_changed_while_it_was_reading(cx: &mu
                     if read.get() == 1 { " M a.txt\0".into() } else { " M a.txt\0 M late.txt\0".to_owned() }
                 } else if is("HEAD") && is("rev-parse") {
                     "abc\n".into()
+                } else if is("remote") || is("MERGE_HEAD") {
+                    String::new()
                 } else if is("symbolic-ref") {
                     "main\n".into()
                 } else if is("--numstat") {

@@ -2682,6 +2682,8 @@ fn changes_rows_open_and_close_their_diff_and_the_message_box_keeps_its_press(
         ("git status", git_ok(&status)),
         ("git rev-parse --verify HEAD", git_ok("abc\n")),
         ("git symbolic-ref", git_ok("main\n")),
+        ("git rev-parse -q --verify MERGE_HEAD", git_ok("")),
+        ("git remote", git_ok("")),
         ("git diff", git_ok("1\t2\ta.txt\0")),
         (
             "git diff HEAD --no-ext-diff --no-textconv --no-color -- src/b.txt",
@@ -2766,6 +2768,8 @@ fn changes_commit_runs_plain_git_and_only_the_reads_around_it_are_read_only(
         ("git rev-parse --verify HEAD", git_ok("abc\n")),
         ("git status", git_ok(" M a.txt\0")),
         ("git symbolic-ref", git_ok("main\n")),
+        ("git rev-parse -q --verify MERGE_HEAD", git_ok("")),
+        ("git remote", git_ok("")),
         ("git diff", git_ok("1\t2\ta.txt\0")),
         ("git add", git_ok("")),
         ("git commit", git_ok("")),
@@ -2886,6 +2890,8 @@ fn git_replies(more: &[(&'static str, Value)]) -> Vec<(&'static str, Value)> {
         ("git rev-parse --verify HEAD", git_ok("abc\n")),
         ("git status", git_ok("")),
         ("git symbolic-ref", git_ok("main\n")),
+        ("git rev-parse -q --verify MERGE_HEAD", git_ok("")),
+        ("git remote", git_ok("")),
         ("git diff", git_ok("")),
         ("git for-each-ref", git_ok("refs/heads/main\0\0\0/fixture/project\02\0\nrefs/heads/topic\0\0\0\01\0\n")),
     ];
@@ -2895,7 +2901,6 @@ fn git_replies(more: &[(&'static str, Value)]) -> Vec<(&'static str, Value)> {
 
 // The panel pressed through `steps`: the last tree, and every git call with whether it was a background read.
 fn press_changes(cx: &mut TestAppContext, replies: &[(&str, Value)], steps: &[(&str, &str)]) -> (String, Vec<(String, bool)>) {
-    cx.update(gpui_shell::init);
     let staged = Staged::new();
     let (trees, calls) = press(cx, &staged, "mods/changes", fixture(true, props(), updates("current", "current")), replies, &[], steps);
     let tree = trees.last().unwrap().clone();
@@ -2907,6 +2912,7 @@ fn press_changes(cx: &mut TestAppContext, replies: &[(&str, Value)], steps: &[(&
 
 #[gpui::test]
 fn changes_branch_list_switches_with_plain_git(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
     let replies = git_replies(&[("git checkout", git_ok(""))]);
     let (_, execs) = press_changes(cx, &replies, &[("branch-button", "click"), ("branch-topic", "click")]);
     let writes: Vec<&str> = execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect();
@@ -2915,6 +2921,7 @@ fn changes_branch_list_switches_with_plain_git(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn changes_unmerged_delete_asks_twice_and_says_why_git_refused(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
     let replies = git_replies(&[("git branch -d", json!({"code":1, "stdout":"", "stderr":"error: the branch 'topic' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D topic'\n"}))]);
     let steps = [("branch-button", "click"), ("branch-more-topic", "click"), ("branch-delete", "click"), ("branch-delete", "click")];
     let (tree, execs) = press_changes(cx, &replies, &steps);
@@ -2925,6 +2932,7 @@ fn changes_unmerged_delete_asks_twice_and_says_why_git_refused(cx: &mut TestAppC
 
 #[gpui::test]
 fn changes_folder_without_git_offers_to_start_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
     let none = json!({"code":128, "stdout":"", "stderr":"fatal: not a git repository (or any of the parent directories): .git\n"});
     let replies = [("git rev-parse --show-toplevel", none), ("git init", git_ok(""))];
     let (tree, execs) = press_changes(cx, &replies, &[("start-version-control", "click")]);
@@ -2935,14 +2943,75 @@ fn changes_folder_without_git_offers_to_start_it(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn changes_history_row_shows_its_commit_and_loads_its_diff(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
     let replies = git_replies(&[
-        ("git log -n51", git_ok("abc123\0Ann\01700000000\0HEAD -> main, tag: v1\0Fix the thing\0\n")),
+        ("git log -n51", git_ok("abc123\0Ann\01700000000\0HEAD -> main, tag: v1\0p1\0Fix the thing\0\n")),
+        ("git for-each-ref --count=1 --contains", git_ok("")),
         ("git log -1", git_ok("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n")),
     ]);
     let (tree, execs) = press_changes(cx, &replies, &[("tab-history", "click"), ("commit-abc123", "click")]);
     assert!(tree.contains("Fix the thing") && tree.contains("v1") && !tree.contains("Select a commit"), "{tree}");
     assert!(execs.contains(&("git log -1 -p -m --first-parent --format= --no-color abc123 --".to_owned(), true)), "{execs:?}");
     assert!(execs.iter().all(|(_, read)| *read), "{execs:?}");
+}
+
+fn writes(execs: &[(String, bool)]) -> Vec<&str> {
+    execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect()
+}
+
+#[gpui::test]
+fn changes_commit_of_ticked_files_names_only_those(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    write_probe(
+        &staged,
+        "mods/changes",
+        "export default class Probe extends Real { commit(cx) { this.message = 'fix it'; super.commit(cx); } }",
+    );
+    let replies = git_replies(&[("git status", git_ok(" M a.txt\0 M b.txt\0")), ("git --literal-pathspecs", git_ok(""))]);
+    let steps = [("tick-b.txt", "click"), ("commit", "click")];
+    let (trees, calls) = press(cx, &staged, "probe", fixture(true, props(), updates("current", "current")), &replies, &[], &steps);
+    pressed(trees.last().unwrap(), &steps);
+    let c = calls.borrow();
+    let sent: Vec<String> = c.execs.iter().zip(&c.exec_options).filter(|(_, o)| o["readOnly"] != json!(true)).map(|(a, _)| a.join(" ")).collect();
+    assert_eq!(sent, ["git --literal-pathspecs add -A -- a.txt", "git --literal-pathspecs commit -m fix it --only -- a.txt"]);
+    assert!(trees.iter().any(|t| t.contains("Commit 1")), "the count is on the button");
+}
+
+#[gpui::test]
+fn changes_discard_asks_first_and_names_the_file(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[("git status", git_ok(" M a.txt\0?? new.txt\0")), ("git --literal-pathspecs", git_ok(""))]);
+    let (tree, execs) = press_changes(cx, &replies, &[("discard-a.txt", "click")]);
+    assert!(tree.contains("Throw away your changes in a.txt?") && !tree.contains("discard-new.txt"), "{tree}");
+    assert!(writes(&execs).is_empty(), "{execs:?}");
+    let (_, execs) = press_changes(cx, &replies, &[("discard-a.txt", "click"), ("ask-yes", "click")]);
+    assert_eq!(writes(&execs), ["git --literal-pathspecs checkout HEAD -- a.txt"]);
+}
+
+#[gpui::test]
+fn changes_send_is_a_plain_push_that_cannot_wait_in_a_terminal(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[
+        ("git remote", git_ok("origin\n")),
+        ("git for-each-ref --format=%(upstream:short)", git_ok("origin/main\0origin\0[ahead 2]\n")),
+        ("git -c alias.h0x-quiet=", git_ok("")),
+    ]);
+    let (tree, execs) = press_changes(cx, &replies, &[("send", "click")]);
+    assert!(tree.contains("2 to send"), "{tree}");
+    let sent = writes(&execs);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("GIT_TERMINAL_PROMPT=0") && sent[0].ends_with(" h0x-quiet push") && !sent[0].contains("--force"), "{sent:?}");
+}
+
+#[gpui::test]
+fn changes_unfinished_merge_is_cancelled_only_after_asking(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[("git rev-parse -q --verify MERGE_HEAD", git_ok("abc\n")), ("git merge", git_ok(""))]);
+    let (tree, execs) = press_changes(cx, &replies, &[("cancel-merge", "click")]);
+    assert!(tree.contains("A merge is not finished") && writes(&execs).is_empty(), "{tree} {execs:?}");
+    let (_, execs) = press_changes(cx, &replies, &[("cancel-merge", "click"), ("ask-yes", "click")]);
+    assert_eq!(writes(&execs), ["git merge --abort"]);
 }
 
 // ---- todo ----

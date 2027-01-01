@@ -8,7 +8,8 @@ export const BRANCH_LIMIT = 300;
 export const reader = (cwd, on) => (args) => exec("git", args, { cwd, on, readOnly: true });
 
 // What git printed, without its advice lines (one of them suggests `branch -D`).
-const said = (r) => `${r.stderr}\n${r.stdout}`.split("\n").filter((l) => l.trim() && !/^hint:|^If you are sure/.test(l)).join("\n").slice(0, 600);
+// A password inside a link is not repeated.
+const said = (r) => `${r.stderr}\n${r.stdout}`.split("\n").filter((l) => l.trim() && !/^hint:|^If you are sure/.test(l)).join("\n").replace(/\/\/[^/@\s]*:[^/@\s]*@/g, "//").slice(0, 600);
 
 const nextStep = (text) => {
   if (/would be overwritten/i.test(text)) return "Commit your changes first, then try again.";
@@ -82,17 +83,23 @@ const chips = (refs) => refs.split(", ").map((s) => s.replace(/^HEAD -> /, "").r
 
 export function parseLog(stdout) {
   const fields = stdout.split("\0"), commits = [];
-  for (let i = 0; i + 5 <= fields.length; i += 5) {
-    commits.push({ id: fields[i].replace(/^\n/, ""), author: fields[i + 1], time: Number(fields[i + 2]), refs: chips(fields[i + 3]), subject: fields[i + 4] || "(no message)" });
+  for (let i = 0; i + 6 <= fields.length; i += 6) {
+    commits.push({ id: fields[i].replace(/^\n/, ""), author: fields[i + 1], time: Number(fields[i + 2]), refs: chips(fields[i + 3]), parents: fields[i + 4].split(" ").filter(Boolean).length, subject: fields[i + 5] || "(no message)" });
   }
   return commits;
 }
 
 export async function readLog(git, count) {
-  const r = await git(["log", `-n${count + 1}`, "--format=%H%x00%an%x00%ct%x00%D%x00%s%x00", "--"]);
+  const r = await git(["log", `-n${count + 1}`, "--format=%H%x00%an%x00%ct%x00%D%x00%P%x00%s%x00", "--"]);
   if (r.code !== 0) throw new Error(said(r));
   const commits = parseLog(r.stdout);
-  return { commits: commits.slice(0, count), more: commits.length > count };
+  // The newest can be undone when it has one parent and no remote branch holds it.
+  let undoable = commits[0]?.parents === 1;
+  if (undoable) {
+    const on = await git(["for-each-ref", "--count=1", "--contains", commits[0].id, "refs/remotes"]);
+    undoable = on.code === 0 && !on.stdout.trim();
+  }
+  return { commits: commits.slice(0, count), more: commits.length > count, undoable };
 }
 
 // A commit's diff as the diff view's lines: a header row for each file, then its hunks.
@@ -157,4 +164,74 @@ export async function whyNoStart(cwd, on) {
     mine = r.stdout.trim();
   }
   return here === plain(mine) ? "This is your home folder, so version control is not started here: it would take in all your files. Open a project folder." : null;
+}
+
+// Fetch and push run with no window to answer in, so nothing may ask in a terminal: a one-off
+// alias sets that for git and ssh. The sign-in window of a credential manager still opens here.
+const quiet = (on) => `!f() { export GIT_TERMINAL_PROMPT=0 SSH_ASKPASS="\${SSH_ASKPASS:-false}" SSH_ASKPASS_REQUIRE=force${on ? " GCM_INTERACTIVE=never" : ""}; git "$@"; }; f`;
+
+const networkStep = (text) => {
+  if (/Host key verification failed/i.test(text)) return "This computer does not know that server yet. Connect to it once with ssh in a terminal, then try again.";
+  if (/Authentication failed|could not read (Username|Password)|terminal prompts disabled|Permission denied|error: 403/i.test(text)) return "Sign-in was refused. Check your access, or sign in once with git in a terminal, then try again.";
+  if (/Repository not found|repository '.*' not found|does not appear to be a git repository/i.test(text)) return "There is no repository at that link, or you have no access to it. Check the link.";
+  if (/\[rejected\]|non-fast-forward|fetch first/i.test(text)) return "The other side has newer commits. Press Get first, then Send.";
+  if (/Could not resolve|unable to access|Connection (timed out|refused)|Could not read from remote/i.test(text)) return "The server could not be reached. Check your internet connection and the link.";
+  return nextStep(text);
+};
+
+export async function network(cwd, on, args, failed) {
+  const r = await exec("git", ["-c", `alias.h0x-quiet=${quiet(on)}`, "h0x-quiet", ...args], { cwd, on, timeout: 600000 });
+  if (r.code === 0) return r;
+  const text = said(r), next = networkStep(text);
+  throw new Error(`${failed}: ${text}${next ? `\n${next}` : ""}`);
+}
+
+// The remote this panel uses ("origin", else the first), and how the branch stands against its upstream.
+export async function readRemote(git, branch) {
+  const r = await git(["remote"]);
+  if (r.code !== 0) return null;
+  const names = r.stdout.split("\n").filter(Boolean);
+  const name = names.includes("origin") ? "origin" : names[0] ?? null;
+  if (!name || !branch) return { name, upstream: null, ahead: 0, behind: 0 };
+  const u = await git(["for-each-ref", "--format=%(upstream:short)%00%(upstream:remotename)%00%(upstream:track)", `refs/heads/${branch}`]);
+  const [upstream = "", remote = "", track = ""] = u.stdout.replace(/\n$/, "").split("\0");
+  return { name, upstream: upstream || null, remote, gone: track.includes("gone"), ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0), behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0) };
+}
+
+// Why a repository link is not used, or null. https, ssh and git@host: only.
+export function linkProblem(link) {
+  const url = /^(https|ssh):\/\/([^/\s?#]+)\/\S+$/.exec(link);
+  if (url) {
+    const at = url[2].lastIndexOf("@"), user = url[2].slice(0, Math.max(0, at));
+    if (user.includes(":") || (url[1] === "https" && /^(gh[a-z]_|github_pat_|glpat-)/.test(user))) return "This link holds a password or token. Paste the link without it; Git asks you to sign in when you send.";
+    if (/^[A-Za-z0-9[]/.test(url[2].slice(at + 1))) return null;
+  }
+  if (/^git@[A-Za-z0-9][\w.-]*:(?!\/\/)[^\s-]\S*$/.test(link)) return null;
+  return "Paste a link that starts with https://, ssh:// or git@host:";
+}
+
+// The first of the conflicted files that still holds conflict marks, or null.
+export async function markedFile(cwd, on, paths) {
+  const r = await exec("git", ["--literal-pathspecs", "grep", "-z", "-l", "-I", "-e", "^<<<<<<< ", "--", ...paths], { cwd, on });
+  if (r.code === 1) return null;
+  if (r.code !== 0) throw new Error(`Could not look for conflict marks: ${said(r)}`);
+  return r.stdout.split("\0")[0];
+}
+
+// The git commands of a commit. `paths` null: everything, as `add -A` sees it.
+export function commitSteps(message, files, unticked) {
+  const ticked = files.filter((f) => !unticked.has(f.path));
+  if (ticked.length === files.length) return [["add", "-A"], ["commit", "-m", message]];
+  // A deletion that is already staged has nothing left to add, and `add` would not find it.
+  const add = ticked.filter((f) => !f.staged).map((f) => f.path);
+  return [...(add.length ? [["--literal-pathspecs", "add", "-A", "--", ...add]] : []), ["--literal-pathspecs", "commit", "-m", message, "--only", "--", ...ticked.map((f) => f.path)]];
+}
+
+// Windows takes about 32,000 characters on a command line, and exec has no input for a list file.
+export const tooLong = (paths) => paths.reduce((n, p) => n + p.length + 3, 0) > 30000;
+
+// The warning git gives when a switch leaves commits behind that no branch holds, or null.
+export function leftBehind(stderr) {
+  const count = /leaving (\d+) commit/.exec(stderr)?.[1], keep = /git branch <new-branch-name> [0-9a-f]+/.exec(stderr)?.[0];
+  return count && keep ? `You left ${count} commit${count === "1" ? "" : "s"} behind that no branch has. To keep them, run: ${keep}` : null;
 }

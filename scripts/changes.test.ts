@@ -3,8 +3,9 @@ import { readFile } from "node:fs/promises";
 
 const read = (name: string) => readFile(new URL(`../defaults/mods/changes/${name}`, import.meta.url), "utf8");
 const source = await read("main.js");
-// The module beside it, as plain declarations in the same scope.
-const gitSource = (await read("git.js")).replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
+// The modules beside it, as plain declarations in the same scope.
+const plain = async (name: string) => (await read(name)).replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
+const gitSource = `${await plain("git.js")}\n${await plain("views.js")}`;
 const panelSource = `${gitSource}\n${source.replace(/^import .*;\r?\n/gm, "").replace("export default class Changes", "class Changes")}; return Changes;`;
 const rowsSource = source.slice(source.indexOf("const untab ="), source.indexOf("\nexport default class"));
 const diffRows = new Function(`${gitSource}\n${rowsSource}; return diffRows;`)();
