@@ -43,10 +43,9 @@ gpui_macros = { package = "gpui-pre-macros", version = "=0.3.8" }
 reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.8" }
 sum-tree = { package = "gpui-pre-sum-tree", version = "=0.3.8" }
 reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false, features = [
-    "charset",
+    # HyperOx: no "charset" and "multipart", nothing here calls them.
     "http2",
     "macos-system-configuration",
-    "multipart",
     "rustls-tls-native-roots",
     "socks",
     "stream",
