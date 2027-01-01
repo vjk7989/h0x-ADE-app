@@ -420,9 +420,10 @@ export function keysPage(): {
 };
 /** What pressing `keys` for a row means: refused (`problem`), a warning (`note`), or who has it (`taken`). */
 export function keysCheck(section: string, action: string, keys: string): { problem: string | null; note: string | null; taken: string[] };
-/** settings.json's `keys` after `op`: `{ op: "set", section, action, to, from? }`, `{ op: "off", section, from }`
- *  or `{ op: "reset", section, action }`. Writes nothing; `lost` names who lost a key. */
-export function keysChange(keys: unknown, op: Record<string, unknown>): { keys: Record<string, unknown>; lost: string[] };
+/** settings.json's `keys` after `op`: `{ op: "set", section, action, to, from? }`, `{ op: "off", section, from }`,
+ *  `{ op: "reset", section, action }` or `{ op: "reset_all" }`. Writes nothing; `lost` names who lost a key; `has`
+ *  (for "off") who has that key now. */
+export function keysChange(keys: unknown, op: Record<string, unknown>): { keys: Record<string, unknown>; lost: string[]; has?: string[] };
 
 /** Voice typing for Settings. `settings().voice` is what is set: `{ enabled, shortcut, mode, model? }`;
  *  `mode`: "toggle" (press to start and again to stop), "hold" (while held) or "auto" (hold, or tap twice).

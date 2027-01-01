@@ -181,6 +181,13 @@ fn overlay_bindings(mut bindings: Vec<KeyBinding>, changes: &KeyChanges) -> Vec<
             }
         }
     }
+    // In keys.json's order of sections: where two apply at the same depth (global, layout), the later one wins.
+    bindings.sort_by_key(|b| match b.predicate().as_deref() {
+        Some(KeyBindingContextPredicate::Identifier(name)) if &**name == "Terminal" => 3,
+        Some(KeyBindingContextPredicate::Equal(key, _)) if &**key == "mod" => 2,
+        Some(KeyBindingContextPredicate::Equal(..)) => 1,
+        _ => 0,
+    });
     bindings
 }
 
@@ -1250,5 +1257,307 @@ mod tests {
         crate::settings::write_changes(&next, &cleared).unwrap();
         assert!(!std::fs::read_to_string(crate::settings::path()).unwrap().contains("\"keys\""));
         assert!(!serde_json::to_string(&crate::settings::Person::default()).unwrap().contains("\"keys\""));
+    }
+
+    fn own_key(section: &str, action: &str) -> String {
+        keys_of(section, action).into_iter().next().unwrap_or_else(|| panic!("no shipped key for {action}"))
+    }
+
+    /// Where the keymap, with the keyboard in `contexts`, runs something else than the listing says.
+    /// `sections` are those in force there, the strongest first.
+    fn disagreements(sections: &[&str], contexts: &[&str], cx: &gpui::App) -> Vec<String> {
+        let listing = super::listing();
+        let contexts: Vec<_> = contexts.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
+        let keymap = cx.key_bindings();
+        let mut wrong = Vec::new();
+        for (_, keys, _) in listing.iter().filter(|(_, k, _)| k != super::ESCAPE_HATCH && super::strokes(k).is_some_and(|s| s.len() == 1)) {
+            let says = sections.iter().find_map(|at| listing.iter().find(|(s, k, _)| s == at && super::same(k, keys)));
+            let Some((section, _, action)) = says else { continue };
+            let value = serde_json::from_str(action).ok().filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!(action));
+            let said = super::parse(&serde_json::json!({ section.as_str(): { keys.as_str(): value } }).to_string()).unwrap();
+            let said = said.first().filter(|_| action != "terminal");
+            let (found, _) = keymap.borrow().bindings_for_input(&[gpui::Keystroke::parse(keys).unwrap()], &contexts);
+            let agree = match (said, found.first()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.action().partial_eq(b.action()),
+                _ => false,
+            };
+            if !agree {
+                wrong.push(format!("{keys}: listed as {action} ({section}), runs {:?}", found.first().map(|b| format!("{:?}", b.action()))));
+            }
+        }
+        wrong
+    }
+
+    fn all_agree(after: &str, cx: &gpui::App) {
+        let places: [(&[&str], &[&str]); 3] = [
+            (&["layout:main", "global"], &["HyperOx layout=main"]),
+            (&["terminal", "layout:main", "global"], &["HyperOx layout=main", "Terminal"]),
+            (&["mod:todo", "layout:main", "global"], &["HyperOx layout=main", "Mod mod=todo"]),
+        ];
+        for (sections, contexts) in places {
+            let wrong = disagreements(sections, contexts, cx);
+            assert!(wrong.is_empty(), "after {after}, in {contexts:?}: {wrong:#?}");
+        }
+        // The page's rows are the same list.
+        let page = super::page();
+        let mut rows: Vec<(String, String, String)> = page["rows"].as_array().unwrap().iter().flat_map(|r| {
+            let of = |name: &str| r[name].as_str().unwrap().to_owned();
+            r["keys"].as_array().unwrap().iter().map(move |k| (of("section"), k.as_str().unwrap().to_owned(), of("action")))
+        }).collect();
+        let mut listed: Vec<_> = super::listing().into_iter().filter(|(.., a)| a != "terminal").collect();
+        rows.sort();
+        listed.sort();
+        assert_eq!(rows, listed, "after {after}");
+    }
+
+    #[gpui::test]
+    fn keymap_listing_and_page_agree_after_every_change_in_every_section(cx: &mut gpui::TestAppContext) {
+        if !in_own_home("keymap_listing_and_page_agree_after_every_change_in_every_section") {
+            return;
+        }
+        use serde_json::json;
+        cx.update(|cx| super::install(super::parse(super::DEFAULTS).unwrap(), cx));
+        cx.update(|cx| all_agree("nothing", cx));
+        let (tab, space, find) = (own_key("global", "tab.new"), own_key("global", "space.new"), own_key("terminal", "terminal.search"));
+        let set = |section: &str, action: &str, from: Option<&str>, to: &str| json!({"op": "set", "section": section, "action": action, "from": from, "to": to});
+        let reset = |section: &str, action: &str| json!({"op": "reset", "section": section, "action": action});
+        let mut keys = json!({});
+        // The change, who loses a key, and whether voice may then have New tab's shipped key.
+        for (op, lost, free) in [
+            (set("global", "tab.new", Some(&tab), &tab), vec![], false),
+            (set("global", "tab.new", Some(&tab), "ctrl-alt-m"), vec![], true),
+            (set("global", "tab.new", Some("ctrl-alt-m"), "alt-ctrl-m"), vec![], true),
+            (reset("global", "tab.new"), vec![], false),
+            (set("global", "tab.new", Some(&tab), &find), vec!["Search terminal"], true),
+            (set("terminal", "terminal.search", None, &find), vec!["New tab"], true),
+            (reset("global", "tab.new"), vec![], false),
+            (set("mod:todo", "pane.zoom", None, &space), vec!["New space"], false),
+            (set("layout:main", "app.palette", None, &space), vec!["Zoom pane"], false),
+            (reset("global", "space.new"), vec!["Command palette"], false),
+            (set("terminal", "terminal.search", Some(&find), &tab), vec!["New tab"], false),
+            (json!({"op": "off", "section": "terminal", "from": tab}), vec![], true),
+            (reset("terminal", "terminal.search"), vec![], true),
+            (reset("global", "tab.new"), vec![], false),
+        ] {
+            let (next, said) = changed(&keys, op.clone());
+            keys = next;
+            assert_eq!(said, lost, "{op}");
+            cx.update(|cx| {
+                super::rebind(cx);
+                all_agree(&op.to_string(), cx);
+            });
+            assert_eq!(super::clash(&tab, &super::listing(), &[]).is_ok(), free, "{op}");
+        }
+        assert_eq!(keys, json!({}), "everything was reset");
+    }
+
+    #[gpui::test]
+    fn a_layouts_own_key_stays_stronger_than_a_changed_one_for_the_window(cx: &mut gpui::TestAppContext) {
+        if !in_own_home("a_layouts_own_key_stays_stronger_than_a_changed_one_for_the_window") {
+            return;
+        }
+        std::fs::write(super::path(), r#"{"global":{"f6":"space.new"},"layout:main":{"f5":"terminal","f6":"pane.zoom"}}"#).unwrap();
+        // f5 is what the page saves: it does not ask, as the layout gives that key to the program.
+        set_keys(&serde_json::json!({"global": {"f5": "tab.new", "f6": "app.palette"}}));
+        cx.update(|cx| {
+            super::install(super::load().unwrap(), cx);
+            all_agree("a changed key a layout has too", cx);
+        });
+    }
+
+    #[gpui::test]
+    fn a_key_moves_between_voice_typing_and_a_command_as_it_is_said(cx: &mut gpui::TestAppContext) {
+        if !in_own_home("a_key_moves_between_voice_typing_and_a_command_as_it_is_said") {
+            return;
+        }
+        use serde_json::json;
+        let places: [&[&str]; 2] = [&["HyperOx"], &["HyperOx", "Terminal"]];
+        let voice_on = |shortcut: &str, keys: &serde_json::Value, cx: &mut gpui::App| {
+            let voice = crate::settings::Voice { enabled: true, shortcut: shortcut.into(), mode: Default::default(), model: None };
+            crate::settings::set(crate::settings::Settings { voice, keys: changes(keys.clone()), ..Default::default() });
+            super::rebind(cx);
+        };
+        let run = |keys: &str, cx: &gpui::App| places.map(|at| runs(keys, at, cx).unwrap_or_default());
+        let key = crate::voice::DEFAULT_SHORTCUT;
+        cx.update(|cx| {
+            super::install(super::parse(super::DEFAULTS).unwrap(), cx);
+            voice_on(key, &json!({}), cx);
+            assert_eq!(run(key, cx), ["voice.toggle", "voice.toggle"]);
+            assert_eq!(super::check("global", "tab.new", key)["taken"], json!(["Voice typing"]));
+
+            for (section, action, now) in [("global", "tab.new", ["tab.new", "tab.new"]), ("terminal", "terminal.search", ["", "terminal.search"])] {
+                let taken = super::change(json!({}), &json!({"op": "set", "section": section, "action": action, "to": key})).unwrap();
+                voice_on(key, &taken["keys"], cx);
+                assert_eq!(run(key, cx), now, "voice has it nowhere");
+                assert!(super::shortcut_problem(key, cx).unwrap_err().contains("already used by"));
+                let back = super::change(taken["keys"].clone(), &json!({"op": "reset", "section": section, "action": action})).unwrap();
+                assert_eq!(back, json!({"keys": {}, "lost": []}));
+                voice_on(key, &back["keys"], cx);
+                assert_eq!(run(key, cx), ["voice.toggle", "voice.toggle"]);
+                assert!(super::shortcut_problem(key, cx).is_ok());
+            }
+
+            // Voice on a key New tab gave up: a reset takes it back and says so.
+            let shipped = own_key("global", "tab.new");
+            let given = json!({"global": {shipped.as_str(): "off"}});
+            voice_on(&shipped, &given, cx);
+            assert_eq!(run(&shipped, cx), ["voice.toggle", "voice.toggle"]);
+            let back = super::change(given, &json!({"op": "reset", "section": "global", "action": "tab.new"})).unwrap();
+            assert_eq!(back, json!({"keys": {}, "lost": ["Voice typing"]}));
+            voice_on(&shipped, &back["keys"], cx);
+            assert_eq!(run(&shipped, cx), ["tab.new", "tab.new"]);
+            assert!(super::shortcut_problem(&shipped, cx).unwrap_err().contains("New tab"));
+        });
+    }
+
+    #[test]
+    fn voice_typing_is_not_said_to_lose_a_key_it_does_not_have() {
+        if !in_own_home("voice_typing_is_not_said_to_lose_a_key_it_does_not_have") {
+            return;
+        }
+        use serde_json::json;
+        // Chosen by hand in settings.json: New tab has it, so voice is not bound.
+        let shipped = own_key("global", "tab.new");
+        let keys = json!({"global": {"ctrl-alt-m": "tab.new"}});
+        let voice = crate::settings::Voice { enabled: true, shortcut: shipped.clone(), mode: Default::default(), model: None };
+        crate::settings::set(crate::settings::Settings { voice, keys: changes(keys.clone()), ..Default::default() });
+        let asked = super::check("global", "space.new", &shipped)["taken"].clone();
+        let reset = super::change(keys, &json!({"op": "reset", "section": "global", "action": "tab.new"})).unwrap()["lost"].clone();
+        assert_eq!((asked, reset), (json!(["New tab"]), json!([])));
+    }
+
+    #[test]
+    fn a_reset_names_the_command_of_the_same_section_that_loses_its_key() {
+        if !in_own_home("a_reset_names_the_command_of_the_same_section_that_loses_its_key") {
+            return;
+        }
+        use serde_json::json;
+        let (tab, palette) = (own_key("global", "tab.new"), own_key("global", "app.palette"));
+        let (keys, lost) = changed(&json!({}), json!({"op": "set", "section": "global", "action": "tab.new", "from": tab, "to": palette}));
+        assert_eq!(lost, ["Command palette"]);
+        let (_, lost) = changed(&keys, json!({"op": "reset", "section": "global", "action": "app.palette"}));
+        assert_eq!((keys_of("global", "app.palette"), keys_of("global", "tab.new")), (vec![palette], vec![]));
+        assert_eq!(lost, ["New tab"], "New tab has no key left and nobody is told");
+    }
+
+    #[gpui::test]
+    fn entries_written_by_hand_are_used_or_kept_and_never_take_the_reset_key(cx: &mut gpui::TestAppContext) {
+        if !in_own_home("entries_written_by_hand_are_used_or_kept_and_never_take_the_reset_key") {
+            return;
+        }
+        use serde_json::json;
+        let respelled = "shift-alt-ctrl-escape";
+        let chord = format!("{} a", super::ESCAPE_HATCH);
+        let mine = json!({
+            "global": {
+                "alt-ctrl-m": "tab.new", "ctrl-alt-m": "space.new", "ctrl-alt-k ctrl-alt-s": "pane.zoom",
+                "f7": null, "f8": ["tab.new"], "f9": "", respelled: "tab.new", chord.as_str(): "tab.new",
+            },
+            "terminal": {},
+            "mod:": {"f5": "tab.new"},
+        });
+        let hatch = |cx: &gpui::App| {
+            let keymap = cx.key_bindings();
+            let at = [gpui::KeyContext::parse("HyperOx").unwrap()];
+            let (found, waits) = keymap.borrow().bindings_for_input(&[gpui::Keystroke::parse(super::ESCAPE_HATCH).unwrap()], &at);
+            (found.first().map(|b| b.action().as_any().downcast_ref::<gpui_shell::action::ShellAction>().unwrap().id().to_owned()), waits)
+        };
+        set_keys(&mine);
+        cx.update(|cx| {
+            super::install(super::parse(super::DEFAULTS).unwrap(), cx);
+            all_agree("entries by hand", cx);
+            assert_eq!(runs("ctrl-alt-m", &["HyperOx"], cx).as_deref(), Some("space.new"), "one of two spellings counts");
+            assert_eq!(hatch(cx), (Some("app.reset".into()), false));
+        });
+        let page = super::page();
+        let mut skipped: Vec<&str> = page["skipped"].as_array().unwrap().iter().map(|s| s["keys"].as_str().unwrap()).collect();
+        skipped.sort_unstable();
+        assert_eq!(skipped, ["f5", "f7", "f8", "f9", respelled]);
+
+        // The first stroke of a longer shortcut: asked, then the longer one goes.
+        assert_eq!(super::check("global", "app.palette", "ctrl-alt-k")["taken"], json!(["Zoom pane"]));
+        let (keys, lost) = changed(&mine, json!({"op": "set", "section": "global", "action": "app.palette", "to": "ctrl-alt-k"}));
+        assert_eq!(lost, ["Zoom pane"]);
+        cx.update(|cx| {
+            super::rebind(cx);
+            assert_eq!(runs("ctrl-alt-k", &["HyperOx"], cx).as_deref(), Some("app.palette"));
+        });
+        // What can't be used is theirs to correct: a change next to it keeps it.
+        for entry in ["f7", "f8", "f9", respelled] {
+            assert_eq!(keys["global"].get(entry), mine["global"].get(entry), "{entry}");
+        }
+        assert_eq!(keys["mod:"], mine["mod:"]);
+    }
+
+    #[test]
+    fn changes_lie_over_a_keys_json_edited_by_hand_or_missing() {
+        if !in_own_home("changes_lie_over_a_keys_json_edited_by_hand_or_missing") {
+            return;
+        }
+        use serde_json::json;
+        assert!(!super::path().exists());
+        let shipped = own_key("global", "tab.new");
+        assert_eq!(changed(&json!({}), json!({"op": "off", "section": "global", "from": shipped})).0, json!({"global": {shipped.as_str(): "off"}}));
+
+        // The same saved change over the person's own file: it names a key that is not there, which harms nothing.
+        std::fs::write(super::path(), "\u{feff}{\"global\":{\"f5\":\"tab.new\"}}").unwrap();
+        assert_eq!(keys_of("global", "tab.new"), ["f5"]);
+        let (keys, _) = changed(&json!({}), json!({"op": "set", "section": "global", "action": "tab.new", "from": "f5", "to": "f6"}));
+        assert_eq!((&keys, keys_of("global", "tab.new")), (&json!({"global": {"f5": "off", "f6": "tab.new"}}), vec!["f6".to_owned()]));
+        assert_eq!(changed(&keys, json!({"op": "reset", "section": "global", "action": "tab.new"})).0, json!({}));
+        assert_eq!(keys_of("global", "tab.new"), ["f5"]);
+
+        // There, but not to be read: said, and nothing is made of it.
+        std::fs::remove_file(super::path()).unwrap();
+        std::fs::create_dir(super::path()).unwrap();
+        assert!(super::page()["problem"].as_str().unwrap().contains("keys.json"));
+        assert!(super::change(json!({}), &json!({"op": "off", "section": "global", "from": "f5"})).is_err());
+    }
+
+    #[test]
+    fn the_page_says_when_one_bad_entry_keeps_keys_json_from_being_used() {
+        if !in_own_home("the_page_says_when_one_bad_entry_keeps_keys_json_from_being_used") {
+            return;
+        }
+        let mut quiet = Vec::new();
+        for bad in [r#"{"global":{"f5":"tab.new","f6":"frobnicate"}}"#, r#"{"global":{"f5":"tab.new"},"nowhere":{}}"#] {
+            std::fs::write(super::path(), bad).unwrap();
+            assert!(super::load().is_err(), "none of it is bound: {bad}");
+            if super::page()["problem"].is_null() {
+                quiet.push(bad);
+            }
+        }
+        assert!(quiet.is_empty(), "the page lists f5 as New tab's although nothing is bound, without a word: {quiet:#?}");
+    }
+
+    #[gpui::test]
+    fn every_shortcut_can_be_turned_off_and_reset_and_the_reset_key_stays(cx: &mut gpui::TestAppContext) {
+        if !in_own_home("every_shortcut_can_be_turned_off_and_reset_and_the_reset_key_stays") {
+            return;
+        }
+        use serde_json::json;
+        cx.update(|cx| super::install(super::parse(super::DEFAULTS).unwrap(), cx));
+        let before = super::listing();
+        let mut keys = json!({});
+        for (section, k, _) in before.iter().filter(|(.., a)| a != "app.reset" && a != "terminal") {
+            keys = changed(&keys, json!({"op": "off", "section": section, "from": k})).0;
+        }
+        assert!(super::listing().iter().all(|(.., a)| a == "terminal" || a == "app.reset"), "{:?}", super::listing());
+        cx.update(|cx| {
+            super::rebind(cx);
+            for (_, k, _) in before.iter().filter(|(.., a)| a != "app.reset") {
+                assert_eq!(runs(k, &["HyperOx", "Terminal"], cx), None, "{k}");
+            }
+            assert_eq!(runs(super::ESCAPE_HATCH, &["HyperOx", "Terminal"], cx).as_deref(), Some("app.reset"));
+        });
+        let page = super::page();
+        for row in page["rows"].as_array().unwrap().iter().filter(|r| r["fixed"] != true) {
+            assert_eq!((&row["keys"], &row["changed"]), (&json!([]), &json!(true)), "{row}");
+            let (next, lost) = changed(&keys, json!({"op": "reset", "section": row["section"], "action": row["action"]}));
+            assert!(lost.is_empty(), "{row} {lost:?}");
+            keys = next;
+        }
+        assert_eq!((keys, super::listing()), (json!({}), before));
     }
 }

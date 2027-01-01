@@ -1,7 +1,9 @@
 //! Settings > Keyboard: what its rows show, and what a change makes of settings.json's `keys`.
 //! Nothing here writes: the page writes what `change` returns.
 
-use super::{ESCAPE_HATCH, Flat, KeyChanges, base, change_of, command_of, current, defaults, flat, overlay, same, strokes, title};
+use super::{
+    ESCAPE_HATCH, Flat, KeyChanges, base, change_of, clash, command_of, current, defaults, flat, overlay, parse, path, same, strokes, title,
+};
 use gpui::{Keystroke, Modifiers};
 use serde_json::{Value, json};
 
@@ -79,7 +81,12 @@ fn unreadable() -> Option<String> {
     if crate::settings::wrong_values().iter().any(|key| key == "keys") {
         return Some("settings.json's \"keys\" can't be used, so none of your changes count. Fix or remove it, then change shortcuts here.".into());
     }
-    base().err().map(|e| format!("keys.json can't be read ({e}), so the shipped keys are listed. Fix the file, then change shortcuts here."))
+    // As `load` reads it: one entry it refuses keeps the whole file from being used.
+    let broken = match std::fs::read_to_string(path()) {
+        Ok(text) => parse(&text).err(),
+        Err(e) => (e.kind() != std::io::ErrorKind::NotFound).then(|| e.to_string()),
+    };
+    broken.map(|e| format!("keys.json can't be read ({e}), so the keys below may not be the ones in use. Fix the file, then change shortcuts here."))
 }
 
 /// The keys `action` has in `section`.
@@ -146,19 +153,31 @@ fn holders(now: &Flat, section: &str, keys: &str, action: &str) -> Vec<(String, 
         .collect()
 }
 
+/// Whether voice typing's shortcut is `keys` and it is really bound: on, and nothing in `now` uses it.
+fn voice_has(now: &Flat, keys: &str) -> bool {
+    let voice = crate::settings::get().voice.clone();
+    let listed: Vec<_> = now.iter().flat_map(|(s, bound)| bound.iter().map(move |(k, a)| (s.clone(), k.clone(), a.clone()))).collect();
+    voice.enabled && same(&voice.shortcut, keys) && clash(&voice.shortcut, &listed, &[]).is_ok()
+}
+
+/// Who has `keys` where `section`'s keys count, other than `action` there.
+fn users(now: &Flat, section: &str, keys: &str, action: &str) -> Vec<String> {
+    let mut users: Vec<String> = holders(now, section, keys, action).iter().map(|(.., a)| words(a)).collect();
+    if action != "voice.toggle" && voice_has(now, keys) {
+        users.push("Voice typing".into());
+    }
+    users.dedup();
+    users
+}
+
 /// What a press means before it is saved: refused, a warning, or who has it.
 pub fn check(section: &str, action: &str, keys: &str) -> Value {
     let refused = refusal(keys);
-    let settings = crate::settings::get();
     let mut taken = Vec::new();
     if refused.is_none() {
         let mut now = base().unwrap_or_else(|_| flat(defaults()));
-        overlay(&mut now, &settings.keys);
-        taken = holders(&now, section, keys, action).iter().map(|(.., a)| words(a)).collect();
-        if settings.voice.enabled && same(&settings.voice.shortcut, keys) && action != "voice.toggle" {
-            taken.push("Voice typing".into());
-        }
-        taken.dedup();
+        overlay(&mut now, &crate::settings::get().keys);
+        taken = users(&now, section, keys, action);
     }
     let ctrl_letter = Keystroke::parse(keys)
         .is_ok_and(|k| k.modifiers == Modifiers::control() && k.key.len() == 1 && k.key.chars().all(|c| c.is_ascii_alphabetic()));
@@ -185,7 +204,8 @@ fn given(value: &Value) -> Option<String> {
 }
 
 /// settings.json's `keys` after `op`: `{op: "set", section, action, to, from?}` (whoever else has `to` loses it),
-/// `{op: "off", section, from}` or `{op: "reset", section, action}`. Returns `{keys, lost}`.
+/// `{op: "off", section, from}`, `{op: "reset", section, action}` or `{op: "reset_all"}`. Returns `{keys, lost}`,
+/// who lost a key by it; for "off", also `has`, who has that key now.
 pub fn change(keys: Value, op: &Value) -> Result<Value, String> {
     let mut changes: KeyChanges = match keys {
         Value::Null => KeyChanges::new(),
@@ -193,19 +213,32 @@ pub fn change(keys: Value, op: &Value) -> Result<Value, String> {
     };
     let base = base()?;
     let text = |name: &str| op[name].as_str().ok_or_else(|| format!("{name} is missing"));
-    let section = text("section")?;
+    let op_name = text("op")?;
     let mut now = base.clone();
     overlay(&mut now, &changes);
-    let mut lost = Vec::new();
-    match text("op")? {
+    if op_name == "reset_all" {
+        let voice = crate::settings::get().voice.shortcut.clone();
+        let lost: &[&str] = if voice_has(&now, &voice) && !voice_has(&base, &voice) { &["Voice typing"] } else { &[] };
+        return Ok(json!({ "keys": {}, "lost": lost }));
+    }
+    let section = text("section")?;
+    // The action the change is for, and the keys whose users it may change.
+    let (action, touched): (&str, Vec<&str>) = match op_name {
+        "set" => (text("action")?, vec![text("to")?]),
+        "off" => ("", vec![text("from")?]),
+        "reset" => (text("action")?, keys_of(&base, section, text("action")?)),
+        op => return Err(format!("unknown change {op:?}")),
+    };
+    let of = |now: &Flat| -> Vec<String> { touched.iter().flat_map(|k| users(now, section, k, action)).collect() };
+    let had = of(&now);
+    match op_name {
         "set" => {
-            let (action, to) = (text("action")?, text("to")?);
+            let to = text("to")?;
             if let Some(why) = refusal(to) {
                 return Err(why);
             }
             for (s, k, a) in holders(&now, section, to, action) {
                 release(&mut changes, &base, &s, &k);
-                lost.push(words(&a));
             }
             if let Some(from) = op["from"].as_str() {
                 release(&mut changes, &base, section, from);
@@ -219,28 +252,31 @@ pub fn change(keys: Value, op: &Value) -> Result<Value, String> {
             }
         }
         "off" => release(&mut changes, &base, section, text("from")?),
-        "reset" => {
-            let action = text("action")?;
-            let shipped = keys_of(&base, section, action);
+        _ => {
+            let shipped = &touched;
             if let Some(entries) = changes.get_mut(section) {
                 entries.retain(|k, v| given(v).as_deref() != Some(action) && !shipped.iter().any(|s| same(s, k)));
             }
             // A key that comes back may have been given away in another section.
-            let voice = crate::settings::get().voice.clone();
-            for key in &shipped {
-                if voice.enabled && same(&voice.shortcut, key) {
-                    lost.push("Voice typing".into());
-                }
-                for (s, k, a) in holders(&now, section, key, action) {
-                    if s != section && changes.get_mut(&s).is_some_and(|e| e.remove(&k).is_some()) {
-                        lost.push(words(&a));
+            for key in shipped {
+                for (s, k, _) in holders(&now, section, key, action) {
+                    if s != section
+                        && let Some(entries) = changes.get_mut(&s)
+                    {
+                        entries.remove(&k);
                     }
                 }
             }
         }
-        op => return Err(format!("unknown change {op:?}")),
     }
     changes.retain(|_, entries| !entries.is_empty());
+    let mut after = base.clone();
+    overlay(&mut after, &changes);
+    let has = of(&after);
+    if op_name == "off" {
+        return Ok(json!({ "keys": changes, "lost": [], "has": has }));
+    }
+    let mut lost: Vec<String> = had.into_iter().filter(|user| !has.contains(user)).collect();
     lost.dedup();
     Ok(json!({ "keys": changes, "lost": lost }))
 }

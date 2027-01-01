@@ -1193,6 +1193,8 @@ impl AppWindow {
                 }
             }
             self.watched.keys = mtime(&crate::keys::path());
+            // The keyboard page, the help and the palette list them.
+            self.refresh_mods(cx);
         }
         let p_time = mtime(&crate::programs::path());
         if p_time != self.watched.programs {
@@ -5190,6 +5192,8 @@ impl AppWindow {
 
     /// The escape hatch: set the files aside and go back to the default screen.
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Settings may have written shortcuts this window has not read yet.
+        self.reload_config(window, cx);
         let layout = format!("layouts/{}.json", self.layout_name);
         for name in [layout.as_str(), "keys.json"] {
             if file(name).exists() {

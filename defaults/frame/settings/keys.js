@@ -23,23 +23,25 @@ export function keysLeave(page) {
 
 const listed = (names) => names.join(" and ");
 
-// Writes `op` through settings.json; `note` (from who lost a key) shows only once it is written.
+// Writes `op` through settings.json; `note` shows only once it is written, and is made of what the
+// written change did: the file may have moved on since the person was asked.
 function save(page, cx, op, note) {
-  let lost = [];
+  let done;
   keysLeave(page);
   page.change((p) => {
-    const done = keysChange(p.keys ?? null, op);
-    lost = done.lost;
+    done = keysChange(p.keys ?? null, op);
     if (Object.keys(done.keys).length) p.keys = done.keys;
     else delete p.keys;
-  }, cx, () => { page.keyNote = note(lost) || null; });
+  }, cx, () => { page.keyNote = note(done) || null; });
   cx.notify();
 }
 
 const lostNote = (names, keys, extra) => [names.length ? `${listed(names)} no longer has ${keys}.` : "", extra ?? ""].filter(Boolean).join(" ");
 
-function set(page, cx, at, taken, extra) {
-  save(page, cx, { op: "set", section: at.section, action: at.action, from: at.from, to: at.to }, () => lostNote(taken, at.to, extra));
+const resetNote = ({ lost }) => (lost.length ? `${listed(lost)} lost its key to this reset.` : "");
+
+function set(page, cx, at, extra) {
+  save(page, cx, { op: "set", section: at.section, action: at.action, from: at.from, to: at.to }, ({ lost }) => lostNote(lost, at.to, extra));
 }
 
 function record(page, e, cx) {
@@ -52,7 +54,7 @@ function record(page, e, cx) {
   const found = keysCheck(at.section, at.action, at.to);
   page.keyRefusal = found.problem;
   if (found.problem) return cx.notify();
-  if (!found.taken.length) return set(page, cx, at, [], found.note);
+  if (!found.taken.length) return set(page, cx, at, found.note);
   page.recording = null;
   page.pending = { ...at, taken: found.taken, note: found.note };
   cx.notify();
@@ -105,7 +107,7 @@ function rowView(page, t, row, locked) {
       .child(div().text_color(t.blocked).child(`${pending.to} is already used by ${listed(pending.taken)}.`))
       .when(Boolean(pending.note), (el) => el.child(div().child(pending.note)))
       .child(h_flex().gap(8).pt(4)
-        .child(page.button(t, "st-keys-use", "Use it here instead", (_e, cx) => set(page, cx, pending, pending.taken, pending.note)))
+        .child(page.button(t, "st-keys-use", "Use it here instead", (_e, cx) => set(page, cx, pending, pending.note)))
         .child(page.button(t, "st-keys-cancel", "Cancel", (_e, cx) => { keysLeave(page); cx.notify(); })));
   }
   const keys = h_flex().gap(6).flex_wrap().justify_end().items_center().max_w(360);
@@ -118,11 +120,12 @@ function rowView(page, t, row, locked) {
       keys.child(h_flex().gap(2).items_center()
         .child(field(page, t, row, key, at, locked))
         .when(!locked, (el) => el.child(page.button(t, `st-keyoff-${id}-${i}`, "Turn off", (_e, cx) =>
-          save(page, cx, { op: "off", section: row.section, from: key }, () => `Programs in the terminal now get ${key}.`)))));
+          save(page, cx, { op: "off", section: row.section, from: key }, ({ has }) =>
+            (has.length ? `${key} now belongs to ${listed(has)}.` : `Programs in the terminal now get ${key}.`))))));
     });
     if (row.changed && !locked) {
       keys.child(page.button(t, `st-keyreset-${id}`, "Reset", (_e, cx) =>
-        save(page, cx, { op: "reset", section: row.section, action: row.action }, (lost) => (lost.length ? `${listed(lost)} lost its key to this reset.` : ""))));
+        save(page, cx, { op: "reset", section: row.section, action: row.action }, resetNote)));
     }
   }
   return page.row(t, row.words, about, keys);
@@ -148,8 +151,7 @@ export function keysList(page, t) {
       .when(page.resetAsked, (el) => el
         .child(div().text_size(12.5).text_color(t.foreground).child("Undo every change made here?"))
         .child(ask("st-keys-reset-yes", "Reset all", (_e, cx) => {
-          keysLeave(page);
-          page.change((p) => { delete p.keys; }, cx);
+          save(page, cx, { op: "reset_all" }, resetNote);
         }))
         .child(ask("st-keys-reset-no", "Cancel", (_e, cx) => { keysLeave(page); cx.notify(); })))
       .when(!page.resetAsked, (el) => el.child(ask("st-keys-reset-all", "Reset all", (_e, cx) => {
