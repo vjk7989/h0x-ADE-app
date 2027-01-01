@@ -1409,14 +1409,22 @@ pub fn set_core(core: std::sync::Arc<crate::core_link::Core>) {
 
 /// The read-only core methods a mod may call over the app's own link.
 const RPC_ALLOWED: [&str; 3] = ["machine.list", "gate.stats", "telemetry.stats"];
+/// The person's decisions about held items: for the settings frame only, no other mod may make them.
+const RPC_SETTINGS: [&str; 5] = ["extensions.report", "extensions.clean", "extensions.clean_keep", "extensions.allow", "extensions.tools"];
 
 fn rpc_result(ok: bool, key: &str, value: HostValue) -> HostValue {
     HostObject::new().field("ok", ok).field(key, value).into()
 }
 
+#[cfg(test)]
 fn rpc_future(method: String, params: Value, core: Option<std::sync::Arc<crate::core_link::Core>>) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+    rpc_from(method, params, core, false)
+}
+
+fn rpc_from(method: String, params: Value, core: Option<std::sync::Arc<crate::core_link::Core>>, settings_frame: bool) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
     let (tx, rx) = async_channel::bounded(1);
-    let early = if !RPC_ALLOWED.contains(&method.as_str()) {
+    let decides = settings_frame && RPC_SETTINGS.contains(&method.as_str());
+    let early = if !decides && !RPC_ALLOWED.contains(&method.as_str()) {
         Some("method not allowed")
     } else if core.is_none() {
         Some("core not connected")
@@ -1425,7 +1433,7 @@ fn rpc_future(method: String, params: Value, core: Option<std::sync::Arc<crate::
     };
     if let (None, Some(core)) = (early, core) {
         let run = move || {
-            let _ = tx.send_blocking(core.call_timeout(&method, params, Duration::from_secs(10)));
+            let _ = tx.send_blocking(core.call_timeout(&method, params, Duration::from_secs(if decides { 60 } else { 10 })));
         };
         #[cfg(not(test))]
         std::thread::spawn(run);
@@ -1536,9 +1544,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             pairing_gate(&args, crate::auth::signed_in())?;
             Ok(fed_future("h0x-core".into(), args, None, None, opt_str(a.get(1), "stdin"), EXEC_LIMIT, false))
         })
-        .async_function("rpc", |a| {
+        .async_function("rpc", move |a| {
             let params = a.get(1).map_or(Value::Null, from_host);
-            Ok(rpc_future(a.string(0)?.to_owned(), params, CORE.get().cloned()))
+            Ok(rpc_from(a.string(0)?.to_owned(), params, CORE.get().cloned(), settings_frame))
         })
         .function("busyVerb", busy_verb_call)
         .function("home", |_| Ok(home().to_string_lossy().into_owned().into()))
@@ -2460,6 +2468,90 @@ mod tests {
                 assert!(r.get("result").is_none(), "{method} {params}");
             }
         }
+    }
+
+    // The person's decisions about held items are made on the settings page only.
+    #[gpui::test]
+    async fn rpc_takes_the_extension_decisions_from_the_settings_frame_only_and_before_the_core_is_asked(_cx: &mut gpui::TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let core = crate::core_link::answering(move |method, params| {
+            seen.lock().unwrap().push((method.to_owned(), params.clone()));
+            Some(Ok(json!({"path": "C:\\Work Files\\blocked.html"})))
+        });
+        let methods = ["extensions.report", "extensions.clean", "extensions.clean_keep", "extensions.allow", "extensions.tools"];
+        let params = json!({"folder": "C:\\Work Files", "tools": null});
+        for method in methods {
+            let r = rpc_from(method.into(), params.clone(), Some(core.clone()), false).await.unwrap();
+            assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "method not allowed"), "{method}");
+            assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))) && r.get("result").is_none(), "{method}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+        for method in methods {
+            let r = rpc_from(method.into(), params.clone(), Some(core.clone()), true).await.unwrap();
+            assert!(matches!(r.get("ok"), Some(HostValue::Bool(true))), "{method}");
+            assert_eq!(r.get("result").map(from_host), Some(json!({"path": "C:\\Work Files\\blocked.html"})), "{method}");
+            let r = rpc_from(method.into(), Value::Null, None, true).await.unwrap();
+            assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "core not connected"), "{method}");
+        }
+        assert_eq!(*asked.lock().unwrap(), methods.map(|m| (m.to_owned(), params.clone())));
+        // The three reading calls are open to both.
+        for method in RPC_ALLOWED {
+            for settings_frame in [false, true] {
+                let r = rpc_from(method.into(), json!({}), Some(core.clone()), settings_frame).await.unwrap();
+                assert!(matches!(r.get("ok"), Some(HostValue::Bool(true))), "{method} {settings_frame}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn rpc_gives_the_settings_frame_no_other_method_or_spelling(_cx: &mut gpui::TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let core = crate::core_link::answering(move |method, _| {
+            seen.lock().unwrap().push(method.to_owned());
+            Some(Ok(Value::Null))
+        });
+        for method in [
+            "", "extensions", "extensions.", "extensions.list", "extensions.start", "extensions.block", "extensions.undo", "extensions.stop",
+            "Extensions.Allow", "EXTENSIONS.ALLOW", "extensions.Clean", " extensions.allow", "extensions.allow ", "extensions.allow\n", "\textensions.report",
+            "extensions.allow\0", "extensions.clean.keep", "extensions.clean-keep", "extensions.cleankeep", "extensions.tool", "extensions.toolsx", "extensions.reports", "extensions_allow",
+            "skills.report", "skills.scan", "safe.status", "server.stop", "terminal.list", "machine.remove", "Machine.List", "gate.stats ",
+        ] {
+            let r = rpc_from(method.into(), json!({}), Some(core.clone()), true).await.unwrap();
+            assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "method not allowed"), "{method:?}");
+            assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))) && r.get("result").is_none(), "{method:?}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+    }
+
+    // Through the module each mod really gets. No core is connected here, so a method that is let through says so.
+    #[test]
+    fn rpc_knows_the_settings_frame_by_its_own_name_only() {
+        std::thread::spawn(|| {
+            use gpui_shell::HostArguments;
+            let error = |name: &str, props: Value, method: &str| {
+                let host = module(Instance { name: name.into(), props }, 1);
+                let mut answer = host.begin("rpc", &HostArguments::new([method.into(), to_host(&json!({}))])).unwrap_or_else(|e| panic!("{}", e.message()));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let std::task::Poll::Ready(Ok(said)) = answer.as_mut().poll(&mut cx) else { panic!("{name:?} {method}: no answer") };
+                from_host(&said)["error"].as_str().unwrap().to_owned()
+            };
+            for method in RPC_SETTINGS {
+                assert_eq!(error("frame-settings", Value::Null, method), "core not connected", "{method}");
+                for name in ["", "test", "settings", "frame-account", "frame-welcome", "workspace-chrome", "frame-settings-x", "frame-settings ", "Frame-Settings", "my-mod/frame-settings", "my-mod\\frame-settings"] {
+                    assert_eq!(error(name, Value::Null, method), "method not allowed", "{name:?} {method}");
+                }
+                assert_eq!(error("my-mod", json!({"name": "frame-settings", "alert": true}), method), "method not allowed", "{method}");
+            }
+            for method in RPC_ALLOWED {
+                for name in ["my-mod", "frame-settings"] {
+                    assert_eq!(error(name, Value::Null, method), "core not connected", "{name} {method}");
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[cfg(unix)]

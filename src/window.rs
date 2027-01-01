@@ -455,6 +455,7 @@ pub struct AppWindow {
     terms: HashMap<String, Term>,
     /// Mod copies by slot (block id, `<stack>#header`, or `overlay:<id>`).
     copies: HashMap<String, Copy>,
+    alerts: Option<Copy>,
     overlays: Vec<Overlay>,
     /// A text file clicked in a terminal, waiting for the files panel to show.
     pending_open: Option<(PathBuf, Option<u32>)>,
@@ -629,6 +630,7 @@ impl AppWindow {
             model: Model::default(),
             terms: HashMap::new(),
             copies: HashMap::new(),
+            alerts: None,
             overlays: Vec::new(),
             pending_open: None,
             toast_scroll: ScrollHandle::new(),
@@ -5398,6 +5400,24 @@ impl AppWindow {
         // With file events the disk is only checked now and then, in case one
         // was missed.
         self.polls += 1;
+        // The blocker's notice asks the core only when this changes.
+        if self.polls.is_multiple_of(5) {
+            let stamp = extensions_stamp();
+            // The notice is a hidden copy of Settings that draws only its card, loaded once the blocker was used.
+            if self.alerts.is_none()
+                && self.folders.contains_key("frame-settings")
+                && (stamp.is_some() || std::fs::read_to_string(mods::core_config()).is_ok_and(|text| text.contains("extension_hold")))
+            {
+                let copy = self.load(Instance { name: "frame-settings".into(), props: json!({ "alert": true }) }, window, cx);
+                if let Some(root) = &copy.root {
+                    root.update(cx, |r, cx| r.set_fit_content(true, cx));
+                }
+                self.alerts = Some(copy);
+            }
+            if stamp.is_some() || mods::shared(EXTENSIONS_STAMP).is_some() {
+                mods::set_shared(EXTENSIONS_STAMP.into(), json!(stamp.unwrap_or_default()));
+            }
+        }
         if self.file_events.is_none() || self.polls.is_multiple_of(25) {
             self.reload_config(window, cx);
             self.check_layout_file(window, cx);
@@ -5565,6 +5585,7 @@ impl AppWindow {
             self.remove_copy(&slot, window, cx);
         }
         self.runtime = Some(fresh);
+        self.alerts = None; // the next poll loads it again
         // A failure in the fresh VM gets reported, not retried forever.
         self.restarting_mods = true;
         // The frame takes the keyboard first, as when it opened.
@@ -6134,8 +6155,22 @@ impl AppWindow {
         windows.extend(overlays);
         windows.extend(update_error);
         windows.extend(update_pill);
+        // Top right, away from the input line; no focus handle, so the terminal keeps the keyboard.
+        if let Some(root) = self.alerts.as_ref().and_then(|copy| copy.root.clone()) {
+            windows.push(alert_slot(root).into_any_element());
+        }
         windows
     }
+}
+
+/// Where the notice of held items goes. A press on it would otherwise clear the keyboard focus: the
+/// shell does that for every press that nothing takes.
+pub(crate) fn alert_slot(root: Entity<ShellRoot>) -> gpui::Div {
+    div().absolute().top(settings::z(48.0)).right(settings::z(16.0)).w(settings::z(360.0))
+        .occlude()
+        .capture_any_mouse_down(|_, window, _| window.prevent_default())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(root)
 }
 
 const TOAST_STACK_ID: &str = "toast-stack";
@@ -6462,6 +6497,24 @@ fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool) -> b
 /// Set once the app starts quitting, the OS ending the session included: the
 /// saved layout stays as it was.
 pub static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const EXTENSIONS_STAMP: &str = "extensions.alert.stamp";
+
+/// Time and size of this PC's `extensions.json`, found the way h0x-core finds its state; None without one.
+fn extensions_stamp() -> Option<String> {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let state = env("XDG_STATE_HOME").unwrap_or_else(|| {
+        if cfg!(windows) {
+            env("LOCALAPPDATA").unwrap_or_else(|| mods::home().join("AppData").join("Local"))
+        } else {
+            mods::home().join(".local").join("state")
+        }
+    });
+    let session = std::env::var("H0X_CORE_SESSION").ok();
+    let session = session.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("default");
+    let file = std::fs::metadata(state.join("h0x-core").join(session).join("extensions.json")).ok()?;
+    Some(format!("{:?} {}", file.modified().ok()?, file.len()))
+}
 
 /// How often the core is asked whether it still answers, and how long it has for that.
 const CORE_ASK: Duration = Duration::from_secs(15);
@@ -8786,6 +8839,9 @@ mod tests {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("window::tests::{name}"), "--nocapture", "--test-threads=1"])
             .env("H0X_ADE_HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env_remove("H0X_CORE_SESSION")
             .env("H0X_ADE_TEST_WINDOW", name)
             .output()
             .unwrap();
@@ -8807,6 +8863,9 @@ mod tests {
     pub(super) fn open_window<'a>(cx: &'a mut gpui::TestAppContext, mod_name: &str, main_js: &str, layout: serde_json::Value) -> (gpui::Entity<super::AppWindow>, &'a mut gpui::VisualTestContext) {
         use serde_json::json;
         let home = crate::mods::app_dir();
+        // The poll reads the core's config and state: never this computer's own.
+        let state = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from);
+        assert!(crate::mods::core_config().starts_with(&home) && state.is_some_and(|dir| dir.starts_with(&home)), "start it through `in_own_process`");
         crate::mods::write_workspace().unwrap();
         let folder = home.join("mods").join(mod_name);
         std::fs::create_dir_all(&folder).unwrap();
@@ -9811,6 +9870,56 @@ export default class Probe extends View {
         advance(cx, 300);
         assert!(active(cx));
         period_is(cx, 400, "a blur shorter than a poll changes nothing");
+    }
+
+    #[test]
+    fn the_stamp_of_the_blocker_s_file_changes_with_the_file_of_this_session_only() {
+        in_own_process("extensions_stamp_file");
+    }
+
+    /// Alone in its process: it changes environment variables.
+    #[test]
+    fn extensions_stamp_file() {
+        if !running_alone("extensions_stamp_file") {
+            return;
+        }
+        let root = crate::mods::app_dir().join("stamp");
+        let set = |key: &str, value: &std::ffi::OsStr| unsafe { std::env::set_var(key, value) };
+        let write = |state: &std::path::Path, session: &str, text: &str| {
+            let dir = state.join("h0x-core").join(session);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("extensions.json"), text).unwrap();
+        };
+        unsafe { std::env::remove_var("H0X_CORE_SESSION") };
+        let state = root.join("state with space");
+        set("XDG_STATE_HOME", state.as_os_str());
+        assert_eq!(super::extensions_stamp(), None, "no file");
+        write(&state, "other", "{}");
+        assert_eq!(super::extensions_stamp(), None, "another session's file");
+        write(&state, "default", "");
+        let empty = super::extensions_stamp().expect("an empty file has a stamp too");
+        assert_eq!(super::extensions_stamp().as_ref(), Some(&empty), "the same while nothing changes");
+        write(&state, "default", "{\"a\":1}");
+        let longer = super::extensions_stamp().unwrap();
+        assert_ne!(longer, empty);
+        // No name or only spaces: the default session, as in the core.
+        for blank in ["", "  "] {
+            set("H0X_CORE_SESSION", blank.as_ref());
+            assert_eq!(super::extensions_stamp().as_ref(), Some(&longer), "{blank:?}");
+        }
+        set("H0X_CORE_SESSION", " other ".as_ref());
+        assert!(super::extensions_stamp().is_some_and(|s| s != longer), "the named session's own file");
+        set("H0X_CORE_SESSION", "missing".as_ref());
+        assert_eq!(super::extensions_stamp(), None);
+        // Without XDG_STATE_HOME, or with an empty one: the folder of the system.
+        unsafe { std::env::remove_var("H0X_CORE_SESSION") };
+        let home = root.join("home");
+        set("XDG_STATE_HOME", "".as_ref());
+        set("HOME", home.as_os_str());
+        set("LOCALAPPDATA", home.join("Local").as_os_str());
+        assert_eq!(super::extensions_stamp(), None);
+        write(&if cfg!(windows) { home.join("Local") } else { home.join(".local").join("state") }, "default", "{}");
+        assert!(super::extensions_stamp().is_some());
     }
 
     /// IDLE-VIS: the core subscription loop sleeps 500 ms while the window is active and

@@ -561,8 +561,14 @@ fn a_shell_launch_opens_hyperox_in_its_folder() {
     config_becomes("Block on", &|t| t.contains("safe_agents = \"block\""));
     press("st-sec-safe");
     config_becomes("Safe agents off", &|t| !t.contains("safe_agents") && t.contains("k = 1"));
-    press("st-sec-skillscan");
+    let section = |name: &str| {
+        let _ = env.command(EXE).args(["do", "app.settings", "--section", name]).stdin(Stdio::null()).output();
+        std::thread::sleep(Duration::from_secs(5));
+    };
+    section("modes");
+    press("st-ext-warn");
     config_becomes("Skills check on", &|t| t.contains("skill_scan = true"));
+    section("security");
     eprintln!("SECURITY-E2E toggles ok");
 
     // A skill that pipes curl into sh, in the opened folders' own .claude/skills (the scan looks at the shown folder).

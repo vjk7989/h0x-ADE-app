@@ -390,6 +390,9 @@ mod tests {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("window::sleep::tests::{name}"), "--nocapture", "--test-threads=1"])
             .env("H0X_ADE_HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env_remove("H0X_CORE_SESSION")
             .env("H0X_ADE_TEST_WINDOW", name)
             .output()
             .unwrap();

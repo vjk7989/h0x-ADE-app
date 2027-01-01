@@ -5,6 +5,7 @@ import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
+import { alertInit, alertView, extensionsInit, extensionsLeave, extensionsRefresh, extensionModes } from "./extensions.js";
 import { VoicePage, voiceModes } from "./voice.js";
 import { memoryInit, memoryLeave, memoryTick, memoryModes } from "./memory.js";
 import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSignInLink, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
@@ -118,6 +119,11 @@ const FEATURES = [
 
 export default class Settings extends View {
   init(_props, cx) {
+    // The hidden copy that only draws the blocker's notice (window.rs).
+    if (props()?.alert) {
+      this.handlers = {};
+      return alertInit(this, cx);
+    }
     const asked = props()?.section;
     this.section = SECTIONS.some((s) => s.id === asked) ? asked : "look";
     this.picking = null; // "font" | "ui_font" | "voice" while its list is open
@@ -224,6 +230,7 @@ export default class Settings extends View {
     agentsInit(this);
     memoryInit(this);
     securityInit(this);
+    extensionsInit(this);
     // The agent activity graph is a nested view of its own (see activity.js), kept for as long as this page is open.
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
     this.voiceView = cx.new(VoicePage, { shown: this.section === "voice", page: () => this }); // voice.js
@@ -259,7 +266,7 @@ export default class Settings extends View {
       } else cx.notify(); // the pairing countdown
     });
     // Tokens saved: live while 0x Modes is the page shown.
-    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") { this.refreshSaved(cx); memoryTick(this, cx); } if (this.section === "security") securityRefresh(this, cx); });
+    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") { this.refreshSaved(cx); extensionsRefresh(this, cx); memoryTick(this, cx); } if (this.section === "security") securityRefresh(this, cx); });
     cx.timer.every(200, (cx) => {
       if (this.section !== "remote" || !this.tokenAt || Date.now() - this.tokenAt < 400 || this.checkAt > 0) return;
       const token = this.tokenInput.value().trim();
@@ -283,6 +290,7 @@ export default class Settings extends View {
 
   // Shows a section, as the nav does.
   openSection(id, cx) {
+    const from = this.section;
     if (id !== this.section) { this.loginShown = null; this.loginAsk = null; this.justPaired = null; this.pairingAnother = false; this.oldCore = false; }
     this.section = id;
     this.picking = null;
@@ -290,13 +298,17 @@ export default class Settings extends View {
     this.acctMenu = null;
     this.acctConfirm = null;
     memoryLeave(this);
+    extensionsLeave(this, from);
     this.handle.focus();
     if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
     if (id === "remote") cx.spawn(async (cx) => { await this.loadRemote(); cx.notify(); });
-    if (id === "modes") this.refreshSaved(cx);
+    if (id === "modes") {
+      this.refreshSaved(cx);
+      extensionsRefresh(this, cx);
+    }
     if (id === "agents") loadAgents(this, cx);
     if (id === "security") securityRefresh(this, cx, true);
-    if (id === "profile") profileSecurityLoad(this, cx, this.sec.prof.open);
+    if (id === "profile") profileSecurityLoad(this, cx);
     this.graph.set_props({ shown: id === "profile" });
     this.voiceView.set_props({ shown: id === "voice" });
     cx.notify();
@@ -479,8 +491,8 @@ export default class Settings extends View {
     cx.notify();
   }
 
-  button(t, id, label, onClick, icon, kind, external) {
-    this.handlers[id] = onClick;
+  button(t, id, label, press, icon, kind, external) {
+    const onClick = this.handlers[id] = this.disarming(id, press);
     if (kind === "row") {
       return h_flex().id(id).h(32).w_full().gap(10).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click(onClick)
@@ -559,8 +571,19 @@ export default class Settings extends View {
   }
 
   // `asTag`: the [on] / [off] tag instead of the switch; the whole tag is the target.
-  toggle(t, id, on, onClick, asTag) {
-    this.handlers[id] = onClick;
+  // Any other button or switch takes back "Click again to allow all tools".
+  disarming(id, press) {
+    return press && ((e, cx) => {
+      if (this.ext?.confirmAll && !id.startsWith("st-ext-tool-all-")) {
+        this.ext.confirmAll = null;
+        cx.notify();
+      }
+      return press(e, cx);
+    });
+  }
+
+  toggle(t, id, on, press, asTag) {
+    const onClick = this.handlers[id] = this.disarming(id, press);
     if (asTag) {
       return h_flex().id(id).px(4).rounded(4).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick)
         .child(this.tag(t, on ? "on" : "off", on ? t.accent : t.muted, true));
@@ -2245,6 +2268,7 @@ export default class Settings extends View {
       .when(on && this.saved !== null && typeof this.saved === "object" && !(Number(this.saved.tokens_saved) > 0), (el) =>
         el.child(div().id("st-modes-zero-hint").pb(4).text_size(12.5).line_height("18px").text_color(t.dim)
           .child("Counts Claude Code started in a Hyper-0x ADE tab, when a Bash, Read or Grep output is big enough to shrink.")))
+      .child(extensionModes(this, t))
       .child(voiceModes(this, t))
       .child(memoryModes(this, t))
       .child(soon("ZK Proofs"))
@@ -2602,6 +2626,7 @@ export default class Settings extends View {
 
   render(cx) {
     const t = theme();
+    if (this.alert) return alertView(this, t);
     const u = updates();
     const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
     const nav = v_flex()
