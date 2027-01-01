@@ -422,7 +422,7 @@ export async function readExtensions() {
   }
 }
 
-const KIND = { skill: "Skill", plugin: "Plugin", mcp: "MCP server", agent: "Agent" };
+const KIND = { skill: "Skill", plugin: "Plugin", mcp: "MCP server", agent: "Agent", project: "Project settings" };
 export const kindOf = (x) => (Object.hasOwn(KIND, x.kind) ? KIND[x.kind] : clip(x.kind, 20));
 export const REASON = { new: "New", changed: "Changed", flagged: "Looks risky", unchecked: "Couldn't be checked", tool: "Asked for a tool that is not on your list" };
 const ACTION = { held: "On hold", stopped: "Use stopped" };

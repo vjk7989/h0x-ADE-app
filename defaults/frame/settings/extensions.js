@@ -11,11 +11,12 @@ const ABOUT_ANY = "Keeps new or changed skills and MCP servers off until you all
 const ABOUT = `${ABOUT_ANY} Codex isn't covered.`;
 const COVER = "Claude Code only. Codex isn't covered.";
 const CODEX_WHEN = "Codex is checked when it starts: a change during a session counts from its next start.";
-const ABOUT_CODEX = `Keeps new or changed skills, agents and MCP servers off until you allow them. Works for Claude Code and Codex started in a Hyper-0x ADE terminal. ${CODEX_WHEN} Codex plugins and hooks, Gemini and other agents, and an agent started by its full path or outside the app aren't covered.`;
-const COVER_CODEX = "Claude Code and Codex. Codex plugins and hooks, Gemini and other agents aren't covered.";
+const ABOUT_CODEX = `Keeps new or changed skills, agents and MCP servers, and project settings that start something, off until you allow them. Works for Claude Code and Codex started in a Hyper-0x ADE terminal. ${CODEX_WHEN} Codex plugins, your own Codex hooks, Gemini and other agents, and an agent started by its full path or outside the app aren't covered.`;
+const COVER_CODEX = "Claude Code and Codex. Codex plugins, your own Codex hooks, Gemini and other agents aren't covered.";
 const TOOLS_NOTE = "Each tool is stopped the first time it is used and then shows up here.";
 const CLAUDE_ONLY = "The list counts in Claude Code only.";
-const ASK = "Keep the skills, agents, plugins and MCP servers you already have on, or hold all of them until you have looked? Risky ones are held either way.";
+const WHOLE = "While they are on hold, Claude also leaves out this project's skills, agents, commands and MCP servers.";
+const ASK = "Keep the skills, agents, plugins, MCP servers and project settings you already have on, or hold all of them until you have looked? Risky ones are held either way.";
 const LOST = "The list was lost, so everything stays on hold until you allow it.";
 // A first check started here, or in a Settings closed since; the time ends the wait if it never reports back.
 const CHECKING = "extensions.checking";
@@ -111,7 +112,8 @@ function summary(stdout, holdAll) {
   const kept = ` ${on} ${on === 1 ? "stays on as it is" : "stay on as they are"}.`;
   const why = holdAll ? `${held === 1 ? "is" : "are"} on hold until you allow ${held === 1 ? "it" : "them"}.`
     : `${held === 1 ? "is on hold because it looks" : "are on hold because they look"} risky or changed.`;
-  return `${plural(n("skills"), "skill")}, ${agents}${plural(n("plugins"), "plugin")} and ${plural(n("servers"), "MCP server")} found.`
+  const projects = n("projects") ? `${plural(n("projects"), "project")} with settings that start something, ` : "";
+  return `${projects}${plural(n("skills"), "skill")}, ${agents}${plural(n("plugins"), "plugin")} and ${plural(n("servers"), "MCP server")} found.`
     + (holdAll && !on ? "" : kept)
     + (held ? ` ${held} ${why}` : "")
     + (Array.isArray(found?.notes) && found.notes.length ? ` ${clip(found.notes.slice(0, 3).join(" "), 400)}` : "")
@@ -167,6 +169,18 @@ const entries = (v) => (Array.isArray(v) ? v.filter((x) => x !== null && typeof 
 const withCodex = (list) => strings(list?.agents).includes("Codex");
 const allowable = (x) => ["new", "changed", "flagged", "unchecked"].includes(x.reason) && typeof x.digest === "string" && x.digest !== "";
 
+const detailLines = (x) => String(x.detail ?? "").split("\n").filter((s) => s.trim());
+
+// What a project's settings would start, each with its file; the reason itself comes first for some.
+function starts(x) {
+  if (x.kind !== "project") return [];
+  const all = detailLines(x);
+  return (x.reason === "flagged" || x.reason === "unchecked" ? all.slice(1) : all).map((s) => clip(s, 200));
+}
+
+// Every line, and each in full.
+const allShown = (x) => x.kind !== "project" || (starts(x).length > 0 && starts(x).length <= 3 && !starts(x).some((s) => s.endsWith("\u2026")));
+
 function reason(x) {
   if (x.reason === "new") return REASON.new;
   if (x.reason === "changed") {
@@ -174,15 +188,15 @@ function reason(x) {
     if (!files.length) return REASON.changed;
     return `${REASON.changed}: ${files.slice(0, 3).map((f) => clip(f, 60)).join(", ")}${files.length > 3 ? ` and ${files.length - 3} more` : ""}`;
   }
-  if (x.reason === "flagged" || x.reason === "unchecked") return `${REASON[x.reason]}: ${clip(x.detail, 200)}`;
-  return x.detail ? `On hold for another reason: ${clip(x.detail, 200)}` : "On hold for another reason";
+  if (x.reason === "flagged" || x.reason === "unchecked") return `${REASON[x.reason]}: ${clip(x.kind === "project" ? detailLines(x)[0] ?? "" : x.detail, 200)}`;
+  return x.detail && x.kind !== "project" ? `On hold for another reason: ${clip(x.detail, 200)}` : "On hold for another reason";
 }
 
 // The held items of a project folder, for the folders with two or more to allow at once; flagged and unchecked ones go one by one.
 function projects(held) {
   const found = new Map();
   for (const x of held) {
-    if (x.project !== true || x.reason === "flagged" || x.reason === "unchecked" || !allowable(x)) continue;
+    if (x.project !== true || x.kind === "project" || x.reason === "flagged" || x.reason === "unchecked" || !allowable(x)) continue;
     const place = slashed(x.place);
     // `<file> from <folder>` belongs to the file's project. The innermost match wins.
     const file = place.replace(/(\.json|\.toml) from .*$/, "$1");
@@ -324,7 +338,7 @@ function logPart(view, t, part) {
   return e.log.open ? part.child(blockLog(t, view, lines, e.log, "st-ext-log")) : part;
 }
 
-// One item: what it is, up to two lines about it, and its buttons.
+// One item: what it is, the lines about it, and its buttons.
 function item(view, t, id, x, about, buttons) {
   const who = agentsOf([x]);
   const words = v_flex().flex_1().min_w(0).gap(2)
@@ -358,7 +372,8 @@ function listed(view, t, part) {
   });
   held.slice(0, e.shown).forEach((x, i) => {
     const stops = Math.trunc(Number(x.stops)) || 0;
-    const about = [short(x.place), reason(x)];
+    const about = [short(x.place), reason(x), ...starts(x)];
+    if (x.kind === "project" && (!agentOf(x) || agentOf(x).includes("Claude"))) about.push(WHOLE);
     if (stops > 0) about.push(`Stopped ${stops === 1 ? "1 time" : `${stops} times`}`);
     // A plugin's servers come and go with the plugin.
     const tools = newer && x.kind === "mcp" && allowable(x) && ["Claude Code", "Claude Code and Codex"].includes(agentOf(x)) && !/^plugin[_:]/.test(String(x.name));
@@ -522,13 +537,18 @@ export function alertView(view, t) {
   const off = shown.filter((y) => !y.tool), asks = shown.filter((y) => y.tool), x = off[0];
   const head = (id, s) => card.child(text(id, s, t.foreground).font_semibold());
   if (off.length === 1) {
-    head("st-alert-title", `${kindOf(x)} ${clip(x.name, 60)} is off until you allow it`);
+    head("st-alert-title", x.kind === "project" ? `The settings of ${clip(x.name, 60)} are off until you allow them` : `${kindOf(x)} ${clip(x.name, 60)} is off until you allow it`);
     const stopped = Math.trunc(Number(x.stops)) > 0 ? " \u00b7 A use of it was stopped" : "";
-    card.child(text("st-alert-why", `${reason(x)}${stopped}`, t.muted))
+    card.child(text("st-alert-why", `${reason(x)}${stopped}`, t.muted));
+    const all = starts(x);
+    all.slice(0, 3).forEach((s, i) => card.child(text(`st-alert-start-${i}`, s, t.muted)));
+    const rest = Number(/^and (\d+) more$/.exec(all.at(-1))?.[1]) || 1; // the core's own last line
+    if (all.length > 3) card.child(text("st-alert-start-more", `${all.length - 4 + rest} more in the details`, t.muted));
+    card
       .child(text("st-alert-from", `${x.project === true ? "From a project" : "Personal"}: ${short(x.place)}${agentsOf([x]) && ` \u00b7 ${agentsOf([x])}`}`, t.dim));
   } else if (off.length > 1) {
     const fresh = off.every((y) => y.reason === "new") ? "new " : "";
-    const what = off.some((y) => y.kind === "agent") ? "skills, agents and MCP servers" : "skills and MCP servers";
+    const what = off.some((y) => y.kind === "project") ? "items" : off.some((y) => y.kind === "agent") ? "skills, agents and MCP servers" : "skills and MCP servers";
     head("st-alert-title", `${off.length} ${fresh}${what} are off until you allow them`);
     if (agentsOf(off)) card.child(text("st-alert-from", agentsOf(off), t.dim));
   }
@@ -547,6 +567,7 @@ export function alertView(view, t) {
       command("app.settings", { section: "modes" });
     }));
   }
-  if (n === 1 && x && allowable(x)) buttons.child(view.button(t, "st-alert-allow", a.busy ? "Allowing\u2026" : "Allow", (_e, cx) => alertAllow(a, cx, x), null, "primary"));
+  // Allow only where everything that would start is on the card.
+  if (n === 1 && x && allowable(x) && allShown(x)) buttons.child(view.button(t, "st-alert-allow", a.busy ? "Allowing\u2026" : "Allow", (_e, cx) => alertAllow(a, cx, x), null, "primary"));
   return card.child(buttons);
 }

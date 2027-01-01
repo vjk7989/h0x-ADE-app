@@ -24428,7 +24428,7 @@ fn extensions_page_says_codex_is_covered_only_when_the_core_lists_it(cx: &mut Te
                 assert!(about.contains("Works for Claude Code and Codex") && about.contains("a change during a session counts from its next start"), "{case}: {about}");
                 for said in [&about, &cover] {
                     assert!(said.contains("Claude Code and Codex"), "{case}: {said}");
-                    assert!(said.contains("Codex plugins and hooks, Gemini and other agents") && said.contains("aren't covered"), "{case}: {said}");
+                    assert!(said.contains("Codex plugins, your own Codex hooks, Gemini and other agents") && said.contains("aren't covered"), "{case}: {said}");
                 }
                 assert!(!tree.contains("Codex isn't covered") && !tree.contains("Claude Code only."), "{case}: {tree}");
             } else {
@@ -24451,7 +24451,7 @@ fn extensions_alert_says_codex_is_covered_only_when_the_core_lists_it_and_from_w
         let cover = notice_text(&notice.tree(cx), "st-alert-cover");
         if codex {
             assert!(cover.contains("Claude Code and Codex") && !cover.contains("Codex isn't covered"), "{agents:?}: {cover}");
-            assert!(cover.contains("Codex plugins and hooks, Gemini and other agents") && cover.contains("aren't covered"), "{agents:?}: {cover}");
+            assert!(cover.contains("Codex plugins, your own Codex hooks, Gemini and other agents") && cover.contains("aren't covered"), "{agents:?}: {cover}");
             covers.push(cover);
         } else {
             assert_eq!(cover, skills_text("Claude Code only. Codex isn't covered."), "{agents:?}");
@@ -24936,5 +24936,257 @@ fn extensions_allow_all_in_a_project_takes_agent_files_and_codex_places_but_neve
         let want: Vec<String> = std::iter::once("allow".to_owned()).chain(names.iter().flat_map(|n| [format!("k-{n}"), format!("d-{n}")])).collect();
         assert_eq!(ext_actions(&page.calls), [want], "{button}");
         page.close(cx);
+    }
+}
+
+// A project's own settings that start something (SMB-8d) -------------------------------------------------------------
+
+// The settings of the project in /w/app on hold, with `more` in place of its own fields.
+fn desk_project(more: Value) -> Value {
+    let mut item = ext_held("app", json!({"kind":"project", "key":"project|/w/app|app", "place":"/w/app", "agent":"Claude Code", "detail":desk_starts(1)}));
+    for (k, v) in more.as_object().unwrap() {
+        item[k] = v.clone();
+    }
+    item
+}
+
+fn desk_start(i: usize) -> String {
+    format!(".claude/settings.json: hook {i} runs ./check{i}.sh")
+}
+
+fn desk_starts(n: usize) -> String {
+    (0..n).map(desk_start).collect::<Vec<String>>().join("\n")
+}
+
+const DAMAGED: &str = ".claude/settings.json is damaged or can't be read.";
+
+#[gpui::test]
+fn extensions_held_project_settings_show_the_folder_the_reason_and_every_line_on_its_own(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let whole = skills_text("While they are on hold, Claude also leaves out this project's skills, agents, commands and MCP servers.");
+    let full = format!("{}\nand 7 more", desk_starts(19));
+    let risky = "Starts by downloading a script and running it.";
+    // What the row says, line by line, whether it can be allowed, and whether Claude leaves out the rest.
+    for (more, lines, allow, claude) in [
+        (json!({}), vec!["/w/app".to_string(), "New".into(), desk_start(0)], true, true),
+        (json!({"detail":full}), full.lines().map(str::to_owned).collect(), true, true),
+        (json!({"place":"C:\\Work Files\\app", "agent":"Claude Code and Codex"}), vec!["C:/Work Files/app".into(), desk_start(0)], true, true),
+        (json!({"agent":null}), vec![desk_start(0)], true, true),
+        (json!({"agent":"Codex", "detail":".codex/hooks.json: a hook runs C:\\w\\go.cmd"}), vec![".codex/hooks.json: a hook runs C:\\w\\go.cmd".into()], true, false),
+        (json!({"agent":"Gemini"}), vec!["Gemini".into(), desk_start(0)], true, false),
+        (json!({"reason":"later", "detail":desk_starts(2)}), vec!["On hold for another reason".into(), desk_start(0), desk_start(1)], false, true),
+        (json!({"reason":"changed", "changed":[".claude/settings.json"]}), vec!["Changed: .claude/settings.json".into(), desk_start(0)], true, true),
+        (json!({"reason":"flagged", "detail":format!("{risky}\n{}", desk_starts(2))}), vec![format!("Looks risky: {risky}"), desk_start(0), desk_start(1)], true, true),
+        (json!({"reason":"unchecked", "digest":null, "detail":DAMAGED}), vec![format!("Couldn't be checked: {DAMAGED}")], false, true),
+        (json!({"reason":"unchecked", "detail":format!("{DAMAGED}\n{}", desk_start(0))}), vec![format!("Couldn't be checked: {DAMAGED}"), desk_start(0)], true, true),
+        (json!({"detail":format!("a\u{7}b \u{1b}[31m\u{202e}runs\u{0}\r\n\n  \n<b>x</b>\n{}", "n".repeat(10_000))}),
+            vec!["ab [31mruns ".into(), "<b>x</b>".into(), format!("{}\u{2026}", "n".repeat(199))], true, true),
+    ] {
+        let (trees, _) = ext_page(cx, &staged, Some(EXT_ON), desk_agents(desk_list(&[desk_project(more.clone())], &[], &[]), desk_both()), &[], &[]);
+        let row = ext_row(&trees[0], "st-ext-held-0");
+        let row = &row[..row.find("Voice typing").unwrap_or(row.len())];
+        for text in lines.iter().map(String::as_str).chain(["app", "Project settings"]) {
+            assert_eq!(row.matches(&skills_text(text)).count(), 1, "{more}: {text}: {row}");
+        }
+        // The reason is not a line of its own again.
+        for reason in [risky, DAMAGED] {
+            assert!(!row.contains(&skills_text(reason)), "{more}: {row}");
+        }
+        assert_eq!(row.contains(&whole), claude, "{more}: {row}");
+        assert_eq!(row.contains("\"st-ext-allow-0\""), allow, "{more}: {row}");
+        assert!(row.contains("\"st-ext-block-0\"") && !row.contains("st-ext-clean") && !row.contains("st-ext-allow-tools") && !row.contains("st-ext-tools-note"), "{more}: {row}");
+    }
+}
+
+#[gpui::test]
+fn extensions_project_settings_without_lines_still_draw_in_the_list_and_on_the_card(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for reason in ["new", "changed", "flagged", "unchecked", "later"] {
+        for detail in [None, Some(Value::Null), Some(json!("")), Some(json!("\n \r\n"))] {
+            let mut item = desk_project(json!({"reason":reason}));
+            item.as_object_mut().unwrap().remove("detail");
+            if let Some(detail) = &detail {
+                item["detail"] = detail.clone();
+            }
+            let list = desk_list(&[item], &[], &[]);
+            let (trees, _) = ext_page(cx, &staged, Some(EXT_ON), list.clone(), &[], &[]);
+            let row = ext_row(&trees[0], "st-ext-held-0");
+            assert!(row.contains(&skills_text("Project settings")) && row.contains("\"st-ext-block-0\""), "{reason} {detail:?}: {row}");
+            let calls = notice_calls(list);
+            let mut notice = Notice::open(cx, &staged, &calls);
+            let card = notice.tree(cx);
+            assert_eq!(notice_text(&card, "st-alert-title"), skills_text("The settings of app are off until you allow them"), "{reason} {detail:?}");
+            assert!(!card.contains("st-alert-start") && card.contains("\"st-alert-keep\""), "{reason} {detail:?}: {card}");
+            assert!(!card.contains("st-alert-allow"), "{reason} {detail:?}: nothing named, nothing to allow here: {card}");
+            for bad in ["undefined", "text \"null", "NaN"] {
+                assert!(!row.contains(bad) && !card.contains(bad), "{reason} {detail:?}: {bad}: {row} {card}");
+            }
+            notice.close(cx);
+        }
+    }
+}
+
+#[gpui::test]
+fn extensions_allow_all_in_a_project_never_takes_its_settings(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // A project opened inside another one's folders looks like an item of that one by its place alone.
+    let settings = |key: &str, place: &str| desk_project(json!({"key":key, "place":place, "digest":format!("d-{key}")}));
+    let held = [
+        ext_held("a", json!({"key":"k-a"})),
+        settings("k-app", "/w/app"),
+        settings("k-inner", "/w/app/.claude/skills/tool"),
+        ext_held("b", json!({"key":"k-b"})),
+        settings("k-win", "C:\\w\\app\\.claude\\agents\\tool"),
+    ];
+    for (press, sent) in [("st-ext-allow-all-0", vec!["allow", "k-a", "d-a", "k-b", "d-b"]), ("st-ext-allow-1", vec!["allow", "k-app", "d-k-app"]), ("st-ext-block-1", vec!["block", "k-app"])] {
+        let mut page = Notice::page(cx, &staged, desk_list(&held, &[], &[]), "modes");
+        page.calls.borrow_mut().replies.insert("extensions block".into(), core_ok(json!({})));
+        let tree = page.press(cx, press);
+        assert!(tree.contains("Allow all in this project (2)") && !tree.contains("\"st-ext-allow-all-1\""), "{tree}");
+        assert_eq!(ext_actions(&page.calls), [sent], "{press}");
+        page.close(cx);
+    }
+    // Settings alone are no group.
+    let (trees, _) = ext_page(cx, &staged, Some(EXT_ON), desk_list(&held[1..3], &[], &[]), &[], &[]);
+    assert!(trees[0].contains("\"st-ext-allow-1\"") && !trees[0].contains("st-ext-allow-all"), "{}", trees[0]);
+}
+
+#[gpui::test]
+fn extensions_alert_for_project_settings_allows_only_what_it_shows_in_full(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let risky = "Starts by downloading a script and running it.";
+    for (reason, lines, digest, why, allow) in [
+        ("new", 1, true, "New".to_string(), true),
+        ("new", 3, true, "New".into(), true),
+        ("new", 4, true, "New".into(), false),
+        ("new", 20, true, "New".into(), false),
+        ("changed", 3, true, "Changed".into(), true),
+        // Its first line is the reason, and counts as that.
+        ("flagged", 3, true, format!("Looks risky: {risky}"), true),
+        ("flagged", 4, true, format!("Looks risky: {risky}"), false),
+        ("unchecked", 1, false, format!("Couldn't be checked: {DAMAGED}"), false),
+    ] {
+        let first = match reason {
+            "flagged" => format!("{risky}\n"),
+            "unchecked" => format!("{DAMAGED}\n"),
+            _ => String::new(),
+        };
+        let item = desk_project(json!({"reason":reason, "digest":digest.then_some("ab12"), "detail":format!("{first}{}", desk_starts(lines))}));
+        let calls = notice_calls(notice_held(&[item]));
+        let mut notice = Notice::open(cx, &staged, &calls);
+        let tree = notice.tree(cx);
+        let case = format!("{reason} {lines}: {tree}");
+        assert_eq!(notice_text(&tree, "st-alert-title"), skills_text("The settings of app are off until you allow them"), "{case}");
+        assert_eq!(notice_text(&tree, "st-alert-why"), skills_text(&why), "{case}");
+        assert_eq!(notice_text(&tree, "st-alert-from"), skills_text("From a project: /w/app"), "{case}");
+        for i in 0..lines.min(3) {
+            assert_eq!(notice_text(&tree, &format!("st-alert-start-{i}")), skills_text(&desk_start(i)), "{case}");
+        }
+        assert!(!tree.contains(&format!("\"st-alert-start-{}\"", lines.min(3))), "{case}");
+        assert_eq!(tree.contains("st-alert-start-more"), lines > 3, "{case}");
+        if lines > 3 {
+            assert_eq!(notice_text(&tree, "st-alert-start-more"), skills_text(&format!("{} more in the details", lines - 3)), "{case}");
+        }
+        assert!(tree.contains("\"st-alert-keep\"") && tree.contains("\"st-alert-details\""), "{case}");
+        assert_eq!(tree.contains("\"st-alert-allow\""), allow, "{case}");
+        if allow {
+            assert!(!notice.press(cx, "st-alert-allow").contains("st-alert"), "{case}");
+            assert_eq!(ext_actions(&calls), [["allow", "project|/w/app|app", "ab12"]], "{case}");
+            assert_eq!(notice_told(&calls).len(), 1, "{case}");
+        }
+        notice.close(cx);
+    }
+    let agent = ext_held("reviewer", json!({"kind":"agent"}));
+    for (held, title) in [
+        (vec![desk_project(json!({})), ext_held("notes", json!({}))], "2 new items are off until you allow them"),
+        (vec![desk_project(json!({})), desk_project(json!({"key":"k2", "place":"/w/two"}))], "2 new items are off until you allow them"),
+        (vec![agent, desk_project(json!({"reason":"changed"}))], "2 items are off until you allow them"),
+    ] {
+        let calls = notice_calls(notice_held(&held));
+        let mut notice = Notice::open(cx, &staged, &calls);
+        let tree = notice.tree(cx);
+        assert_eq!(notice_text(&tree, "st-alert-title"), skills_text(title), "{tree}");
+        assert!(!tree.contains("st-alert-allow") && !tree.contains("st-alert-start"), "{title}: {tree}");
+        notice.close(cx);
+    }
+}
+
+// What is cut off could start something else, so the card doesn't offer to allow it unseen.
+#[gpui::test]
+fn extensions_alert_for_project_settings_with_a_cut_line_or_lines_left_out_has_no_allow(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = |n: usize| "n".repeat(n);
+    let cut = format!("{}\u{2026}", long(199));
+    for (reason, detail, more, allow) in [
+        // Cut by the core, as the only line, as the last, and after a reason.
+        ("new", cut.clone(), None, false),
+        ("new", format!("{}\n{cut}", desk_starts(2)), None, false),
+        ("flagged", format!("It looks risky.\n{cut}"), None, false),
+        // Cut by the card itself, or just short enough.
+        ("new", long(201), None, false),
+        ("new", long(200), None, true),
+        ("new", "\u{1f600}".repeat(200), None, true),
+        ("new", "a hook runs echo \u{2026} done".to_string(), None, true),
+        ("new", format!("{}\nand 7 more", desk_starts(19)), Some("23 more in the details"), false),
+        ("flagged", format!("It looks risky.\n{}\nand 7 more", desk_starts(19)), Some("23 more in the details"), false),
+    ] {
+        let calls = notice_calls(notice_held(&[desk_project(json!({"reason":reason, "detail":detail}))]));
+        let mut notice = Notice::open(cx, &staged, &calls);
+        let tree = notice.tree(cx);
+        assert_eq!(tree.contains("\"st-alert-allow\""), allow, "{reason} {detail}: {tree}");
+        assert!(tree.contains("\"st-alert-start-0\"") && tree.contains("\"st-alert-details\"") && tree.contains("\"st-alert-keep\""), "{reason} {detail}: {tree}");
+        match more {
+            Some(more) => assert_eq!(notice_text(&tree, "st-alert-start-more"), skills_text(more), "{reason} {detail}"),
+            None => assert!(!tree.contains("st-alert-start-more"), "{reason} {detail}: {tree}"),
+        }
+        notice.close(cx);
+    }
+}
+
+#[gpui::test]
+fn extensions_the_first_check_counts_projects_only_when_there_are_some_and_asks_about_them(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (projects, first) in [
+        (None, ""),
+        (Some(Value::Null), ""),
+        (Some(json!(0)), ""),
+        (Some(json!("x")), ""),
+        (Some(json!(-1)), ""),
+        (Some(json!(1)), "1 project with settings that start something, "),
+        (Some(json!(3)), "3 projects with settings that start something, "),
+    ] {
+        let mut found = json!({"skills":31, "plugins":1, "servers":0, "on":32, "held":0});
+        if let Some(projects) = &projects {
+            found["projects"] = projects.clone();
+        }
+        let mut page = desk_open(cx, &staged, "k = 1\n", desk_state(false, "missing"));
+        page.calls.borrow_mut().replies.insert("extensions start".into(), core_ok(found));
+        let tree = page.press(cx, "st-ext");
+        assert!(notice_text(&tree, "st-ext-ask").contains("project settings"), "{tree}");
+        let tree = page.press(cx, "st-ext-ask-keep");
+        assert_eq!(notice_text(&tree, "st-ext-note"), skills_text(&format!("{first}31 skills, 1 plugin and 0 MCP servers found. 32 stay on as they are.")), "{projects:?}");
+        page.close(cx);
+    }
+}
+
+#[gpui::test]
+fn extensions_project_settings_are_called_that_in_every_list(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut logged = desk_project(json!({"reason":"changed"}));
+    logged["action"] = json!("stopped");
+    let list = core_ok(json!({"on":true, "state":"ok", "blocks":1, "agents":["Claude Code", "Codex"], "held":[], "blocked":[desk_project(json!({}))], "recent":[desk_project(json!({}))],
+        "limited":[], "log":[logged]}));
+    let (page, _) = ext_page(cx, &staged, Some(EXT_ON), list.clone(), &[], &["this.pressId('st-ext-log', cx);"]);
+    let (profile, _) = ext_profile(cx, &staged, EXT_ON, list, &[], &after_draws("this.pressId('st-prof-blocked-open', cx);"), 3);
+    for (tree, id) in [(&page[2], "st-ext-blocked-0"), (&page[2], "st-ext-recent-0"), (&page[2], "st-ext-log-0"), (&profile[3], "st-prof-ext-log-0")] {
+        let row = ext_row(tree, id);
+        assert!(row.contains(&skills_text("Project settings")) && row.contains(&skills_text("app")) && row.contains("/w/app"), "{id}: {row}");
     }
 }
