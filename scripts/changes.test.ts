@@ -1,9 +1,13 @@
 import { test, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
 
-const source = await readFile(new URL("../defaults/mods/changes/main.js", import.meta.url), "utf8");
+const read = (name: string) => readFile(new URL(`../defaults/mods/changes/${name}`, import.meta.url), "utf8");
+const source = await read("main.js");
+// The module beside it, as plain declarations in the same scope.
+const gitSource = (await read("git.js")).replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
+const panelSource = `${gitSource}\n${source.replace(/^import .*;\r?\n/gm, "").replace("export default class Changes", "class Changes")}; return Changes;`;
 const rowsSource = source.slice(source.indexOf("const untab ="), source.indexOf("\nexport default class"));
-const diffRows = new Function(`${rowsSource}; return diffRows;`)();
+const diffRows = new Function(`${gitSource}\n${rowsSource}; return diffRows;`)();
 
 test("Changes keeps tab indentation, to the next 4-column stop", () => {
   const rows = diffRows(["@@ -1,2 +1,2 @@", "-\tif x {", "+\t\tif x {", " a\tb", "+    spaces"]);
@@ -22,8 +26,8 @@ type Answer<T> = T & { wait?: Promise<void> };
 async function panel(statuses: Record<string, Answer<{ files: string[] }>[]> = {}, reads: Record<string, Answer<{ text: string }>[]> = {}) {
   const at = { cwd: "/repo-a" };
   const asked: string[] = [];
-  const Changes = new Function("View", "InputState", "spaces", "panes", "focused", "exec", "readTextFile", "watchFolder",
-    `${source.replace(/^import .*;\n/gm, "").replace("export default class Changes", "class Changes")}; return Changes;`)(
+  const Changes = new Function("View", "InputState", "spaces", "panes", "focused", "exec", "readTextFile", "watchFolder", "home",
+    panelSource)(
     class {},
     { new: () => ({ on() {}, value: () => "", set_value() {} }) },
     () => [{ active: true, folder: at.cwd, machine: null }], () => [], () => null,
@@ -46,6 +50,7 @@ async function panel(statuses: Record<string, Answer<{ files: string[] }>[]> = {
       return answer.text;
     },
     () => new Promise(() => {}),
+    () => "/home/me",
   );
   const view = new Changes();
   const cx = { focus_handle: () => ({}), timer: { every() {} }, notify() {}, spawn(task: (cx: unknown) => Promise<unknown>) { task(cx); } };
@@ -146,7 +151,7 @@ function diffPanel(font: Record<string, unknown>) {
     exec: async () => ({ code: 128, stdout: "", stderr: "" }), readTextFile: async () => "", watchFolder: () => new Promise(() => {}),
     theme: () => new Proxy({}, { get: () => "#000000" }), settings: () => font, windowVisible: () => true, layout: () => null,
   };
-  const Changes = new Function(...Object.keys(globals), `${source.replace(/^import .*;\n/gm, "").replace("export default class Changes", "class Changes")}; return Changes;`)(...Object.values(globals));
+  const Changes = new Function(...Object.keys(globals), panelSource)(...Object.values(globals));
   const view = new Changes();
   // Already showing this folder: the render draws, it doesn't start a load.
   Object.assign(view, { files: [], message: "", handle: {}, input: {}, context: { key: JSON.stringify({ cwd: "/repo", on: null }) } });

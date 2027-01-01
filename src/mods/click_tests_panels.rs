@@ -2681,6 +2681,7 @@ fn changes_rows_open_and_close_their_diff_and_the_message_box_keeps_its_press(
         ),
         ("git status", git_ok(&status)),
         ("git rev-parse --verify HEAD", git_ok("abc\n")),
+        ("git symbolic-ref", git_ok("main\n")),
         ("git diff", git_ok("1\t2\ta.txt\0")),
         (
             "git diff HEAD --no-ext-diff --no-textconv --no-color -- src/b.txt",
@@ -2764,6 +2765,7 @@ fn changes_commit_runs_plain_git_and_only_the_reads_around_it_are_read_only(
         ("git rev-parse --show-toplevel", git_ok("/r\n")),
         ("git rev-parse --verify HEAD", git_ok("abc\n")),
         ("git status", git_ok(" M a.txt\0")),
+        ("git symbolic-ref", git_ok("main\n")),
         ("git diff", git_ok("1\t2\ta.txt\0")),
         ("git add", git_ok("")),
         ("git commit", git_ok("")),
@@ -2875,6 +2877,72 @@ fn files_and_spaces_panels_ask_git_only_with_read_only(cx: &mut TestAppContext) 
             assert_eq!(call.2["readOnly"], json!(true), "{call:?}");
         }
     }
+}
+
+// A repository on `main` with nothing changed, then `more`.
+fn git_replies(more: &[(&'static str, Value)]) -> Vec<(&'static str, Value)> {
+    let mut replies = vec![
+        ("git rev-parse --show-toplevel", git_ok("/fixture/project\n")),
+        ("git rev-parse --verify HEAD", git_ok("abc\n")),
+        ("git status", git_ok("")),
+        ("git symbolic-ref", git_ok("main\n")),
+        ("git diff", git_ok("")),
+        ("git for-each-ref", git_ok("refs/heads/main\0\0\0/fixture/project\02\0\nrefs/heads/topic\0\0\0\01\0\n")),
+    ];
+    replies.extend_from_slice(more);
+    replies
+}
+
+// The panel pressed through `steps`: the last tree, and every git call with whether it was a background read.
+fn press_changes(cx: &mut TestAppContext, replies: &[(&str, Value)], steps: &[(&str, &str)]) -> (String, Vec<(String, bool)>) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (trees, calls) = press(cx, &staged, "mods/changes", fixture(true, props(), updates("current", "current")), replies, &[], steps);
+    let tree = trees.last().unwrap().clone();
+    pressed(&tree, steps);
+    let c = calls.borrow();
+    let execs = c.execs.iter().zip(&c.exec_options).map(|(a, o)| (a.join(" "), o["readOnly"] == json!(true))).collect();
+    (tree, execs)
+}
+
+#[gpui::test]
+fn changes_branch_list_switches_with_plain_git(cx: &mut TestAppContext) {
+    let replies = git_replies(&[("git checkout", git_ok(""))]);
+    let (_, execs) = press_changes(cx, &replies, &[("branch-button", "click"), ("branch-topic", "click")]);
+    let writes: Vec<&str> = execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect();
+    assert_eq!(writes, ["git checkout topic --"]);
+}
+
+#[gpui::test]
+fn changes_unmerged_delete_asks_twice_and_says_why_git_refused(cx: &mut TestAppContext) {
+    let replies = git_replies(&[("git branch -d", json!({"code":1, "stdout":"", "stderr":"error: the branch 'topic' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D topic'\n"}))]);
+    let steps = [("branch-button", "click"), ("branch-more-topic", "click"), ("branch-delete", "click"), ("branch-delete", "click")];
+    let (tree, execs) = press_changes(cx, &replies, &steps);
+    let writes: Vec<&str> = execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect();
+    assert_eq!(writes, ["git branch -d -- topic"]);
+    assert!(tree.contains("was not deleted") && !tree.contains("branch -D"), "{tree}");
+}
+
+#[gpui::test]
+fn changes_folder_without_git_offers_to_start_it(cx: &mut TestAppContext) {
+    let none = json!({"code":128, "stdout":"", "stderr":"fatal: not a git repository (or any of the parent directories): .git\n"});
+    let replies = [("git rev-parse --show-toplevel", none), ("git init", git_ok(""))];
+    let (tree, execs) = press_changes(cx, &replies, &[("start-version-control", "click")]);
+    assert!(tree.contains("This folder has no version history yet."), "{tree}");
+    let writes: Vec<&str> = execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect();
+    assert_eq!(writes, ["git init"]);
+}
+
+#[gpui::test]
+fn changes_history_row_shows_its_commit_and_loads_its_diff(cx: &mut TestAppContext) {
+    let replies = git_replies(&[
+        ("git log -n51", git_ok("abc123\0Ann\01700000000\0HEAD -> main, tag: v1\0Fix the thing\0\n")),
+        ("git log -1", git_ok("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n")),
+    ]);
+    let (tree, execs) = press_changes(cx, &replies, &[("tab-history", "click"), ("commit-abc123", "click")]);
+    assert!(tree.contains("Fix the thing") && tree.contains("v1") && !tree.contains("Select a commit"), "{tree}");
+    assert!(execs.contains(&("git log -1 -p -m --first-parent --format= --no-color abc123 --".to_owned(), true)), "{execs:?}");
+    assert!(execs.iter().all(|(_, read)| *read), "{execs:?}");
 }
 
 // ---- todo ----

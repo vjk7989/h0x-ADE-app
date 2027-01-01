@@ -47,29 +47,61 @@ struct Setting<'a> {
 /// Runs `git <args>` as a background read. `git` runs git with the arguments it is given.
 pub fn run(args: &[String], mut git: impl FnMut(&[String]) -> Result<Output, String>) -> Result<Output, String> {
     let sub = args.first().map(String::as_str).unwrap_or_default();
-    if !matches!(sub, "status" | "diff" | "rev-list" | "rev-parse" | "symbolic-ref") {
-        return Err(format!("readOnly runs git status, diff, rev-list, rev-parse and symbolic-ref only, not {sub:?}"));
+    if !matches!(sub, "status" | "diff" | "log" | "for-each-ref" | "rev-list" | "rev-parse" | "symbolic-ref") {
+        return Err(format!("readOnly runs git status, diff, log, for-each-ref, rev-list, rev-parse and symbolic-ref only, not {sub:?}"));
     }
     let rest = &args[1..];
+    if checks_signatures(sub, rest) {
+        return Err(format!("readOnly git {sub} takes no signature and no named format: git would start a program for it"));
+    }
     let mut full = BASE.map(String::from).to_vec();
     // The other two read refs only: no setting makes them start a program.
     if !matches!(sub, "rev-parse" | "symbolic-ref") {
         full.extend(overrides(&mut git)?);
     }
+    if sub == "log" {
+        // `-m` must not redo a merge, which starts the project's merge drivers; paths stay readable.
+        full.extend(["-c", "log.diffMerges=separate", "-c", "core.quotePath=false"].map(String::from));
+    }
     full.push(sub.to_owned());
     // A dirty submodule would be read with its own settings, which `-c` does not reach.
-    if matches!(sub, "status" | "diff") {
+    if matches!(sub, "status" | "diff" | "log") {
         full.push("--ignore-submodules=dirty".into());
     }
-    if sub == "diff" {
-        for flag in ["--no-ext-diff", "--no-textconv"] {
-            if !rest.iter().take_while(|a| *a != "--").any(|a| a == flag) {
-                full.push(flag.into());
-            }
+    let off: &[&str] = match sub {
+        "diff" => &["--no-ext-diff", "--no-textconv"],
+        "log" => &["--no-show-signature", "--no-ext-diff", "--no-textconv"],
+        _ => &[],
+    };
+    for &flag in off {
+        if !rest.iter().take_while(|a| *a != "--").any(|a| a == flag) {
+            full.push(flag.into());
         }
+    }
+    // The project's `format.pretty` could ask for a signature; the caller's own format comes later and wins.
+    if sub == "log" {
+        full.push("--pretty=medium".into());
     }
     full.extend_from_slice(rest);
     git(&full)
+}
+
+/// Whether the arguments of a `log` or `for-each-ref` would have git run gpg.
+fn checks_signatures(sub: &str, rest: &[String]) -> bool {
+    let mut options = rest.iter().take_while(|a| *a != "--");
+    match sub {
+        "log" => options.any(|a| {
+            // `%G?`, also with the `+`, `-` or space that git allows after the `%`.
+            let signature = a.split('%').skip(1).any(|p| p.strip_prefix(['+', '-', ' ']).unwrap_or(p).starts_with('G'));
+            // A format without `%` is a name, which the project's `pretty.<name>` may define.
+            let named = a.strip_prefix("--format=").or_else(|| a.strip_prefix("--pretty="))
+                .is_some_and(|f| !(f.is_empty() || f.starts_with("format:") || f.starts_with("tformat:") || f.contains('%')));
+            signature || named
+        }),
+        // `%(signature)` in a format, or `signature` as the sort key.
+        "for-each-ref" => options.any(|a| a.contains("signature")),
+        _ => false,
+    }
 }
 
 /// The `-c` options that switch off the programs the project's settings name.
@@ -348,7 +380,7 @@ mod tests {
         for option in ["diff.submodule=short", "protocol.allow=never", "protocol.ext.allow=never", "protocol.file.allow=never"] {
             assert!(BASE.windows(2).any(|w| w == ["-c", option]), "{option}");
         }
-        for sub in ["status", "diff", "rev-list"] {
+        for sub in ["status", "diff", "log", "for-each-ref", "rev-list"] {
             let (result, calls) = fake(&[sub, "HEAD"], &[(0, "", ""), (0, "", "")]);
             assert!(result.is_ok() && calls.len() == 2, "{sub}: {result:?} {calls:?}");
             assert!(calls.iter().all(|c| c.starts_with(&words(&BASE))), "{calls:?}");
@@ -402,6 +434,32 @@ mod tests {
             &["--", "status"],
         ];
         for args in others {
+            let (result, calls) = fake(args, &[]);
+            assert!(result.as_ref().is_err_and(|e| e.contains("readOnly")), "{args:?}: {result:?}");
+            assert!(calls.is_empty(), "{args:?}: {calls:?}");
+        }
+    }
+
+    #[test]
+    fn a_log_has_every_program_switched_off_and_keeps_the_callers_format() {
+        let (result, calls) = fake(&["log", "--format=%H%x00%s", "--"], &[(0, "", ""), (0, "", "")]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            calls[1][BASE.len()..],
+            ["-c", "log.diffMerges=separate", "-c", "core.quotePath=false", "log", "--ignore-submodules=dirty", "--no-show-signature", "--no-ext-diff", "--no-textconv", "--pretty=medium", "--format=%H%x00%s", "--"]
+        );
+    }
+
+    #[test]
+    fn a_format_that_would_start_gpg_is_refused_before_git_starts() {
+        for args in [
+            &["log", "--format=%G?"][..],
+            &["log", "--pretty=format:%h %+GS"],
+            &["log", "--format=mine"],
+            &["for-each-ref", "--format=%(signature)"],
+            &["for-each-ref", "--format", "%(*signature:grade)"],
+            &["for-each-ref", "--sort=-signature"],
+        ] {
             let (result, calls) = fake(args, &[]);
             assert!(result.as_ref().is_err_and(|e| e.contains("readOnly")), "{args:?}: {result:?}");
             assert!(calls.is_empty(), "{args:?}: {calls:?}");
@@ -584,6 +642,34 @@ mod tests {
         let repo = Repo::changed("textconv", "*.txt diff=up\n");
         repo.git(&["config", "diff.up.textconv", &repo.helper("cat")]);
         repo.starts_no_helper(&DIFF, "+bbbb");
+    }
+
+    #[test]
+    fn a_log_starts_no_program_the_projects_settings_name() {
+        let repo = Repo::changed("log", "*.txt diff=up\n");
+        // A commit that claims to be signed: git runs `gpg.program` to check it.
+        let tree = repo.git(&["rev-parse", "HEAD^{tree}"]);
+        repo.write("signed", &format!("tree {}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\nsigned\n", tree.trim()));
+        let id = repo.git(&["hash-object", "-t", "commit", "-w", "signed"]);
+        repo.git(&["update-ref", "HEAD", id.trim()]);
+        std::fs::write(repo.0.join("gpg.sh"), format!("#!/bin/sh\n{}\n", repo.helper("exit 1"))).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(repo.0.join("gpg.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        repo.git(&["config", "gpg.program", &repo.beside("gpg.sh")]);
+        repo.git(&["config", "log.showSignature", "true"]);
+        repo.git(&["config", "format.pretty", "%G?"]);
+        repo.git(&["config", "diff.external", &repo.helper("true")]);
+        repo.git(&["config", "diff.up.textconv", &repo.helper("cat")]);
+        // Git checks a signature on Unix through the script; Windows cannot start a script as gpg.
+        if cfg!(unix) {
+            repo.raw(&words(&["log", "-1"]));
+            assert!(repo.ran(), "plain git starts gpg");
+        }
+        for args in [&["log", "-1"][..], &["log", "-1", "-p", "-m", "--first-parent", "--format=", "HEAD", "--"]] {
+            let (code, _, err) = repo.read(args);
+            assert_eq!(code, 0, "{args:?}: {err}");
+            assert!(!repo.ran(), "a background {args:?} starts no program");
+        }
     }
 
     #[test]

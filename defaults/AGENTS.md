@@ -1119,8 +1119,8 @@ All of it is in `h0x.d.ts`. In short:
   `openOverlay({ kind: "window", key: "t7", width: 600, height: 400, layout: { type: "column", children: [{ type: "block", size: { px: 28 }, content: { mod: "my-titlebar" } }, { type: "block", content: { terminal: "t7" } }] } })`.
 - Machine: `exec(cmd, args, { cwd, on, timeout, readOnly })` (the user's real environment; use this,
   not `process.run`; `on: space.machine` runs there, omitted means local).
-  `readOnly: true` is for git reads run without a press (`status`, `diff`, `rev-list`,
-  `rev-parse`, `symbolic-ref`): they start no helper programs named by the project's settings.
+  `readOnly: true` is for git reads run without a press (`status`, `diff`, `log`, `for-each-ref`,
+  `rev-list`, `rev-parse`, `symbolic-ref`): they start no helper programs named by the project's settings.
   `timeout` is milliseconds, defaults to 30,000 and is capped at 600,000 (10 minutes),
   locally and remotely. It rejects on timeout, if the program cannot start or the machine cannot be reached.
   `core(args)` (`h0x-core read <t>` gives a terminal's text),
