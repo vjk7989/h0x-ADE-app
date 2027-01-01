@@ -104,6 +104,14 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).ok()?.modified().ok()
 }
 
+type Stamp = (SystemTime, Option<Vec<u8>>);
+
+/// What a change of a watched file is known by: two quick writes can carry the same time, so its bytes
+/// too. Taken before the file is read, so a write during the read is seen at the next look.
+fn stamp(p: &std::path::Path) -> Option<Stamp> {
+    Some((mtime(p)?, std::fs::read(p).ok()))
+}
+
 pub fn shell() -> String {
     if cfg!(windows) {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -415,8 +423,8 @@ struct Drag {
 
 #[derive(Default)]
 struct Watched {
-    settings: Option<SystemTime>,
-    keys: Option<SystemTime>,
+    settings: Option<Stamp>,
+    keys: Option<Stamp>,
     programs: Option<SystemTime>,
 }
 
@@ -1102,8 +1110,9 @@ impl AppWindow {
                 self.saved_person = self.person.clone();
                 self.problems.remove("settings-save");
                 // Otherwise someone else changed the file too: it is read next.
-                if known {
-                    self.watched.settings = mtime(&settings::path());
+                let written = stamp(&settings::path());
+                if known && settings::load_person().is_ok_and(|p| p == self.person) {
+                    self.watched.settings = written;
                 }
             }
             Err(e) => {
@@ -1148,7 +1157,7 @@ impl AppWindow {
         if self.person != self.saved_person {
             self.save_person();
         }
-        let s_time = mtime(&settings::path());
+        let s_time = stamp(&settings::path());
         if s_time.is_none() || s_time != self.watched.settings {
             let loaded = settings::load_person();
             match loaded {
@@ -1173,11 +1182,11 @@ impl AppWindow {
                 }
                 Err(e) => self.report("settings", &e),
             }
-            self.watched.settings = mtime(&settings::path());
+            self.watched.settings = s_time;
             self.apply_look(window, cx);
             self.recheck_mods(window, cx);
         }
-        let k_time = mtime(&crate::keys::path());
+        let k_time = stamp(&crate::keys::path());
         if k_time.is_none() || k_time != self.watched.keys {
             match crate::keys::load() {
                 Ok(bindings) => {
@@ -1192,7 +1201,7 @@ impl AppWindow {
                     }
                 }
             }
-            self.watched.keys = mtime(&crate::keys::path());
+            self.watched.keys = k_time;
             // The keyboard page, the help and the palette list them.
             self.refresh_mods(cx);
         }

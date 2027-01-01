@@ -631,15 +631,15 @@ fn voice_page_keyboard(cx: &mut gpui::TestAppContext) {
     let (_view, cx) = open_voice_settings(cx, "voice", |p| {
         p.voice.enabled = true;
         p.voice.shortcut = "alt-f8".into();
-        p.voice.model = Some("used".into());
+        p.voice.model = Some("whisper-base".into());
     });
     let model = |id: &str, state: &str| json!({"id": id, "name": id, "size": 29_000_000, "languages": "English", "licence": "MIT", "attribution": null,
         "recommended": false, "state": state, "done": 1, "total": 2, "reason": "No space left."});
-    let models = [model("new", "none"), model("busy", "downloading"), model("there", "ready"), model("used", "ready"), model("broken", "failed")];
+    let models = [model("new", "none"), model("busy", "downloading"), model("there", "ready"), model("whisper-base", "ready"), model("broken", "failed")];
     crate::mods::set_shared("test.voice".into(), json!({"models": models, "shortcut": "Alt+F8", "problem": null}));
     crate::mods::set_shared("test.hold".into(), json!(true));
     voice_page_settles(cx);
-    let expected = ["st-voice-modes", "st-voice-reset", "st-voice-edit", "st-voice-mode-toggle", "st-voice-mode-hold", "st-voice-mode-auto", "st-voice-download-new", "st-voice-cancel-busy", "st-voice-use-there", "st-voice-delete-there", "st-voice-delete-used", "st-voice-retry-broken"];
+    let expected = ["st-voice-modes", "st-voice-reset", "st-voice-edit", "st-voice-mode-toggle", "st-voice-mode-hold", "st-voice-mode-auto", "st-voice-download-new", "st-voice-cancel-busy", "st-voice-use-there", "st-voice-delete-there", "st-voice-delete-whisper-base", "st-voice-retry-broken"];
     for id in expected {
         assert!(voice_page_has("ids", id), "{id}: {}", voice_page());
     }

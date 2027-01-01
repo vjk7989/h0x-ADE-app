@@ -134,6 +134,7 @@ function rowView(page, t, row, locked) {
 export function keysList(page, t) {
   const data = keysPage();
   const locked = Boolean(data.problem);
+  if (locked) keysLeave(page);
   const f = page.keyFilter;
   const rows = data.rows.filter((r) => !f || [r.words, r.group, r.where, ...r.keys].some((text) => text.toLowerCase().includes(f)));
   const note = (text, color) => div().pb(10).text_size(12.5).text_color(color).child(text);
