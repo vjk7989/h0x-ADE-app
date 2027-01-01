@@ -34,7 +34,7 @@ pub const DEFAULTS: &str = include_str!("../defaults/keys.macos.json");
 
 // Exact originals from release tags, one per distinct file (named for the first release that
 // shipped it; v0.1.28's keys.json is what 0.1.28 to 0.1.30 shipped, v0.1.40's both what 0.1.40
-// to 0.1.53 did).
+// to 0.1.54 did, v0.1.55's what 0.1.55 to 0.1.61 did).
 // Keep these when defaults change: only untouched shipped files may migrate.
 #[cfg(any(not(target_os = "macos"), test))]
 const SHIPPED_KEYS: &[&str] = &[
@@ -44,6 +44,7 @@ const SHIPPED_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.19-keys.json"),
     include_str!("keys/shipped/v0.1.28-keys.json"),
     include_str!("keys/shipped/v0.1.40-keys.json"),
+    include_str!("keys/shipped/v0.1.55-keys.json"),
 ];
 #[cfg(any(target_os = "macos", test))]
 const SHIPPED_MACOS_KEYS: &[&str] = &[
@@ -51,6 +52,7 @@ const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.5-keys.macos.json"),
     include_str!("keys/shipped/v0.1.19-keys.macos.json"),
     include_str!("keys/shipped/v0.1.40-keys.macos.json"),
+    include_str!("keys/shipped/v0.1.55-keys.macos.json"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -622,10 +624,10 @@ mod tests {
             for original in originals {
                 assert!(super::parse(original).is_ok());
             }
-            // The defaults add `team.only` to what 0.1.53 shipped: that file migrates, the newer one is not its own original.
+            // The defaults add `agent.waiting` to what 0.1.55 shipped: that file migrates, the newer one is not its own original.
             assert!(!originals.contains(&defaults));
             let last = originals.last().unwrap();
-            assert!(defaults.contains("team.only") && !last.contains("team.only"));
+            assert!(defaults.contains("agent.waiting") && !last.contains("agent.waiting"));
         }
     }
 
@@ -922,6 +924,7 @@ mod tests {
         for (shipped, key, added) in [
             (include_str!("keys/shipped/v0.1.28-keys.json"), "ctrl-shift-1", "agent.new"),
             (include_str!("keys/shipped/v0.1.40-keys.json"), "ctrl-shift-s", "team.only"),
+            (include_str!("keys/shipped/v0.1.55-keys.json"), "ctrl-shift-g", "agent.waiting"),
         ] {
             let edited = shipped.replacen("\"global\": {", &format!("\"global\": {{\n    \"{key}\": \"pane.zoom\","), 1);
             assert_ne!(edited, shipped);
@@ -932,6 +935,24 @@ mod tests {
             assert!(super::parse(&kept).is_ok());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn the_inbox_waiting_and_hints_keys_reach_their_commands_past_the_kits_own_keys(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_shell::init(cx);
+            let everywhere: [&[&str]; 4] = [&["HyperOx layout=main"], &["HyperOx layout=main", "Terminal"], &["HyperOx layout=main", "Mod mod=todo"], &["HyperOx layout=main", "Input"]];
+            for (main, text) in [("ctrl", include_str!("../defaults/keys.json")), ("cmd", include_str!("../defaults/keys.macos.json"))] {
+                super::install(super::parse(text).unwrap(), cx);
+                for at in everywhere {
+                    assert_eq!(runs(&format!("{main}-shift-g"), at, cx).as_deref(), Some("agent.waiting"), "{main} {at:?}");
+                    assert_eq!(runs(&format!("{main}-shift-i"), at, cx).as_deref(), Some("mod.open:inbox"), "{main} {at:?}");
+                    // Labels are for a terminal's screen; elsewhere the key is free.
+                    let hints = at.contains(&"Terminal").then_some("terminal.hints");
+                    assert_eq!(runs(&format!("{main}-shift-h"), at, cx).as_deref(), hints, "{main} {at:?}");
+                }
+            }
+        });
     }
 
     #[test]

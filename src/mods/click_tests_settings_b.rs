@@ -3,8 +3,8 @@
 //! Every control is pressed through the handler its element registered (`on_click`, or a left `on_mouse_down`),
 //! found by the element's id in the latest draw. A control that is not drawn, or has no handler, fails its test.
 use super::render_tests::{
-    CORE_CONFIG, Calls, ENTERPRISE, Empty, Staged, account_value, advance, bridge_ls, core_error, core_ok, fixture, id_line, login_set_reply,
-    login_status, module, props, remote_replies, safe_calls, safe_status, signed_in, skills_report, starts, updates,
+    CORE_CONFIG, Calls, ENTERPRISE, Empty, Staged, TG_LINK, account_value, advance, bot_terminal, bridge_ls, core_error, core_ok, fixture, id_line, login_set_reply,
+    login_status, module, props, remote_replies, safe_calls, safe_status, signed_in, skills_report, starts, telegram_replies, updates,
 };
 use gpui::TestAppContext;
 use gpui_shell::{Capabilities, ShellRuntime, plugin::DescriptionSession, policy::Policy};
@@ -323,6 +323,238 @@ fn machines_longest_name_keeps_every_button_and_the_whole_name(cx: &mut TestAppC
     assert_eq!(cores(&calls).iter().filter(|a| a.get(1).map(String::as_str) == Some("rm")).cloned().collect::<Vec<_>>(), [vec!["machine".to_string(), "rm".into(), long.clone()]]);
 }
 
+// The texts of a page, in order.
+fn page_texts(tree: &str) -> Vec<String> {
+    tree.lines().filter_map(|l| l.trim_start().strip_prefix("text ")).map(str::to_owned).collect()
+}
+
+// A machine's texts: its name and what follows, up to the next of `list`, or the Add button for the last.
+fn machine_texts(tree: &str, list: &Value, name: &str) -> Vec<String> {
+    let texts = page_texts(tree);
+    let quoted = |s: &str| format!("{s:?}");
+    let ends: Vec<String> = list.as_array().unwrap().iter().map(|m| quoted(m["name"].as_str().unwrap())).chain([quoted("Add a machine")]).collect();
+    let at = texts.iter().position(|t| *t == quoted(name)).unwrap_or_else(|| panic!("no {name}: {tree}"));
+    let len = texts[at + 1..].iter().position(|t| ends.contains(t)).unwrap_or_else(|| panic!("no end after {name}: {tree}"));
+    texts[at..=at + len].to_vec()
+}
+
+// As h0x-core words `other_key` and `encryption_missing`, message and hint joined.
+fn other_key(name: &str, add: &str) -> String {
+    format!("{name} has another key than before, so it was not connected; if h0x-core was reinstalled there: `h0x-core machine rm {name}`, then `{add}`; otherwise someone may be in between")
+}
+
+fn encryption_missing(name: &str) -> String {
+    format!("{name} runs an older h0x-core without the encryption used before; update h0x-core there: `h0x-core machine update {name}`; if it is not older, someone may be in between")
+}
+
+#[gpui::test]
+fn machines_say_how_a_connection_is_encrypted_only_while_connected(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (mlkem, sntrup, classic) = ("mlkem768x25519-sha256", "sntrup761x25519-sha512@openssh.com", "curve25519-sha256");
+    let hint = "Updating h0x-core there adds a quantum-safe key exchange.";
+    // name, state, encryption, ssh_kex, the line
+    let cases = [
+        ("a1", "connected", json!("quantum-safe"), json!(mlkem), Some(format!("Quantum-safe key exchange · ssh: {mlkem}, quantum-safe"))),
+        ("a2", "connected", json!("quantum-safe"), json!(sntrup), Some(format!("Quantum-safe key exchange · ssh: {sntrup}, quantum-safe"))),
+        ("a3", "connected", json!("quantum-safe"), json!(classic), Some(format!("Quantum-safe key exchange · ssh: {classic}, standard"))),
+        // Only the start of the name counts.
+        ("a4", "connected", json!("quantum-safe"), json!("x-mlkem768"), Some("Quantum-safe key exchange · ssh: x-mlkem768, standard".into())),
+        ("a5", "connected", json!("quantum-safe"), Value::Null, Some("Quantum-safe key exchange · ssh: not known".into())),
+        ("b1", "connected", json!("ssh"), json!(sntrup), Some(format!("SSH only · ssh: {sntrup}, quantum-safe. {hint}"))),
+        ("b2", "connected", json!("ssh"), json!(classic), Some(format!("SSH only · ssh: {classic}, standard. {hint}"))),
+        ("b3", "connected", json!("ssh"), Value::Null, Some(format!("SSH only · ssh: not known. {hint}"))),
+        // An older core, then the states without an open line.
+        ("c1", "connected", Value::Null, Value::Null, None),
+        ("c2", "connected", Value::Null, json!(mlkem), None),
+        ("d1", "connecting", json!("quantum-safe"), json!(mlkem), None),
+        ("d2", "unreachable", json!("ssh"), json!(classic), None),
+        ("d3", "needs_update", json!("quantum-safe"), json!(mlkem), None),
+        ("d4", "asleep", json!("quantum-safe"), json!(mlkem), None),
+    ];
+    // The fields are left out, not null, where a core does not know them.
+    let list = Value::Array(
+        cases
+            .iter()
+            .map(|(name, state, encryption, kex, _)| {
+                let mut m = json!({"name":name, "target":"me@box.lan", "state":state, "version":"0.1.5"});
+                for (field, value) in [("encryption", encryption), ("ssh_kex", kex)] {
+                    if !value.is_null() {
+                        m[field] = value.clone();
+                    }
+                }
+                m
+            })
+            .collect(),
+    );
+    let (trees, _) = clicking(cx, &staged, "frame/settings", section_values("machines", signed_in()), &[], &machines(list.clone(), &[]), &["js:"], 0);
+    let tree = trees.last().unwrap();
+    for (name, state, _, _, line) in &cases {
+        let status = format!("me@box.lan · {} · h0x-core 0.1.5", state.replace('_', " "));
+        let want: Vec<String> = [Some(name.to_string()), Some(status), line.clone(), Some("Rename".into()), Some("Remove".into())].into_iter().flatten().map(|s| format!("{s:?}")).collect();
+        assert_eq!(machine_texts(tree, &list, name), want, "{name} {state}");
+    }
+}
+
+#[gpui::test]
+fn machines_refused_for_their_key_or_layer_show_the_reason_and_copy_the_first_step(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (rm, update) = ("h0x-core machine rm box", "h0x-core machine update box");
+    // The neighbour whose name starts the same is refused too and has its own command.
+    let near = other_key("box2", "h0x-core machine add me@box2.lan --name box2");
+    for (why, command) in [
+        (other_key("box", "h0x-core machine add me@box.lan --name box"), rm),
+        (other_key("box", "h0x-core machine add ssh://can@rohan:2222 --name box --session dev"), rm),
+        (other_key("box", r"h0x-core machine add --via 'box.cmd '\''C:\a b'\''' --name box --session dev"), rm),
+        (other_key("box", "h0x-core machine add --via '`which ssh` box.lan' --name box"), rm),
+        (encryption_missing("box"), update),
+    ] {
+        let list = json!([
+            {"name":"box", "target":"me@box.lan", "state":"unreachable", "version":"0.1.5", "why":why},
+            {"name":"box2", "target":"me@box2.lan", "state":"unreachable", "version":"0.1.5", "why":near}
+        ]);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        let (trees, calls) = clicking(cx, &staged, "frame/settings", section_values("machines", signed_in()), &[], &machines(list.clone(), &[]), &["st-m-why-copy-box"], 0);
+        let row = |button: &str| ["box", "me@box.lan · unreachable · h0x-core 0.1.5", "Rename", "Remove", &why, command, button].map(|s| format!("{s:?}")).to_vec();
+        let beside = ["box2", "me@box2.lan · unreachable · h0x-core 0.1.5", "Rename", "Remove", &near, "h0x-core machine rm box2", "Copy"].map(|s| format!("{s:?}")).to_vec();
+        let last = trees.last().unwrap();
+        assert_eq!(machine_texts(&trees[0], &list, "box"), row("Copy"), "{why}");
+        assert_eq!(machine_texts(last, &list, "box"), row("Copied"), "{why}");
+        assert_eq!(machine_texts(last, &list, "box2"), beside, "only the pressed button says so: {why}");
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(command), "{why}");
+        assert!(cores(&calls).iter().all(|a| a.first().map(String::as_str) != Some("machine") || a.get(1).map(String::as_str) == Some("ls")), "Copy runs nothing: {:?}", cores(&calls));
+    }
+}
+
+#[gpui::test]
+fn machines_unreachable_for_any_other_reason_show_it_without_copy_and_no_empty_line(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let whys = [
+        Some(json!("connection refused")),
+        Some(json!("a different core answers there (\"new-id\")")),
+        Some(json!("me@box.lan did not set up the encryption; update h0x-core on both computers")),
+        Some(json!("run `sh other.sh` first")),
+        Some(json!("`h0x-core machine rm m4`")),
+        // A refusal for another name, one that starts the same, and one after other words.
+        Some(json!(other_key("other", "h0x-core machine add other.lan --name other"))),
+        Some(json!(encryption_missing("m62"))),
+        Some(json!(format!("cannot reach it: {}", other_key("m7", "h0x-core machine add other.lan --name m7")))),
+        Some(json!("C:\\Users\\me\\.ssh\\config line 3: bad option")),
+        Some(json!("")),
+        Some(Value::Null),
+        None,
+    ];
+    let list = Value::Array(
+        whys.iter()
+            .enumerate()
+            .map(|(i, why)| {
+                let mut m = json!({"name":format!("m{i}"), "target":"me@box.lan", "state":"unreachable", "version":"0.1.5"});
+                if let Some(why) = why {
+                    m["why"] = why.clone();
+                }
+                m
+            })
+            .collect(),
+    );
+    let (trees, _) = clicking(cx, &staged, "frame/settings", section_values("machines", signed_in()), &[], &machines(list.clone(), &[]), &["js:"], 0);
+    let tree = trees.last().unwrap();
+    for (i, why) in whys.iter().enumerate() {
+        let name = format!("m{i}");
+        let why = why.as_ref().and_then(Value::as_str).filter(|w| !w.is_empty());
+        let mut want = vec![name.as_str(), "me@box.lan · unreachable · h0x-core 0.1.5", "Rename", "Remove"];
+        want.extend(why);
+        assert_eq!(machine_texts(tree, &list, &name), want.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>(), "{name}");
+    }
+    assert!(!tree.contains("st-m-why-copy-"), "{tree}");
+}
+
+// The hello tells the other side its name here, so its own error text can start like a refusal.
+#[gpui::test]
+fn machines_reason_with_another_command_never_puts_it_on_the_clipboard(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (why, command) in [
+        ("box has another key than before; run `sh other.sh`", "h0x-core machine rm box"),
+        ("box runs an older h0x-core; run `sh other.sh`", "h0x-core machine update box"),
+    ] {
+        let list = json!([{"name":"box", "target":"me@box.lan", "state":"unreachable", "version":"0.1.5", "why":why}]);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        let (trees, _) = clicking(cx, &staged, "frame/settings", section_values("machines", signed_in()), &[], &machines(list.clone(), &[]), &["st-m-why-copy-box"], 0);
+        // The one Copy on the row is for the app's own command.
+        let row = ["box", "me@box.lan · unreachable · h0x-core 0.1.5", "Rename", "Remove", why, command, "Copy"].map(|s| format!("{s:?}"));
+        assert_eq!(machine_texts(&trees[0], &list, "box"), row, "{why}");
+        assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(command), "{why}");
+    }
+}
+
+#[gpui::test]
+fn machines_longest_name_target_and_reason_wrap_and_stay_on_the_page(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = format!("build-{}-\u{e9}\u{4e16}", "x".repeat(56));
+    let up = format!("up-{long}");
+    let away = format!("away-{long}");
+    let target = format!("me@{}.example.com", "very-long-host".repeat(16));
+    let kex = format!("mlkem768{}", "x".repeat(200));
+    let add = format!("h0x-core machine add {target} --name {long}");
+    let why = other_key(&long, &add);
+    let other = "y".repeat(500);
+    let list = json!([
+        {"name":long, "target":target, "state":"unreachable", "version":"0.1.4", "why":why},
+        {"name":up, "target":target, "state":"connected", "version":"0.1.4", "encryption":"ssh", "ssh_kex":kex},
+        {"name":away, "target":target, "state":"unreachable", "version":"0.1.4", "why":other}
+    ]);
+    let (trees, _) = clicking(cx, &staged, "frame/settings", section_values("machines", signed_in()), &[], &machines(list, &[]), &["js:"], 0);
+    let tree = trees.last().unwrap();
+    let lines: Vec<&str> = tree.lines().collect();
+    let depth = |l: &str| l.len() - l.trim_start().len();
+    // What holds a text, the nearest first, up to the scrolling page.
+    let holders = |text: &str| {
+        let want = format!("text {text:?}");
+        let at = lines.iter().position(|l| l.trim_start() == want).unwrap_or_else(|| panic!("no {want}: {tree}"));
+        let mut found: Vec<&str> = Vec::new();
+        for l in lines[..at].iter().rev() {
+            if depth(l) < depth(found.last().unwrap_or(&lines[at])) {
+                if l.contains("\"st-body\"") {
+                    return found;
+                }
+                found.push(l);
+            }
+        }
+        panic!("{want} is not on the page: {tree}")
+    };
+    let status = |state: &str| format!("{target} · {state} · h0x-core 0.1.4");
+    let layer = format!("SSH only · ssh: {kex}, quantum-safe. Updating h0x-core there adds a quantum-safe key exchange.");
+    // Whether the text shares its row with buttons, so must give way to them.
+    for (text, beside) in [
+        (long.clone(), true),
+        (status("unreachable"), true),
+        (up.clone(), true),
+        (status("connected"), true),
+        (layer, true),
+        (format!("h0x-core machine rm {long}"), true),
+        (why, false),
+        (other, false),
+    ] {
+        let held = holders(&text);
+        for l in &held {
+            for cut in [".truncate", ".text_ellipsis", ".overflow_hidden", ".overflow_x", ".line_clamp", ".whitespace_nowrap", ".h[Number("] {
+                assert!(!l.contains(cut), "{cut} cuts {text:?}: {l}");
+            }
+        }
+        if beside {
+            assert!(held.iter().take(2).any(|l| l.contains(".flex_1") && l.contains(".min_w[Number(0.0)]")), "it gives way, not the buttons: {text:?}: {held:?}");
+        } else {
+            assert!(held[0].contains(".w_full"), "it wraps at the page's width: {}", held[0]);
+        }
+    }
+    for id in [format!("st-m-why-copy-{long}"), format!("st-m-rm-{long}"), format!("st-m-rm-{up}"), format!("st-m-rm-{away}")] {
+        assert!(id_line(tree, &id).contains(":on_click(fn)"), "{id}: {tree}");
+    }
+}
+
 // Remote --------------------------------------------------------------------------------------------------------
 
 fn phone(id: &str, label: &str) -> Value {
@@ -371,37 +603,83 @@ fn remote_remove_unpairs_that_device_by_id_as_one_argument(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn remote_pair_my_telegram_shows_the_code_and_copy_copies_it(cx: &mut TestAppContext) {
+fn remote_pairing_buttons_open_the_two_telegram_links_and_new_code_makes_another(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let far = 4102444800000i64;
-    let replies = remote(json!([]), false, "set", json!([]), &[("bridge pair --transport telegram", core_ok(json!({"code":"AB12CD", "expires_ms":far})))]);
-    let (trees, calls) = clicking(cx, &staged, "frame/settings", section_values("remote", signed_in()), &[], &replies, &["st-r-pair", "st-r-pair-copy"], 0);
-    assert_eq!(count(&calls, &["bridge", "pair", "--transport", "telegram", "--json"]), 1, "{:?}", cores(&calls));
-    assert!(trees.last().unwrap().contains("text \"/pair AB12CD\""), "{}", trees.last().unwrap());
-    assert_eq!(effects(&calls, "copyText"), [vec![json!("/pair AB12CD")]]);
+    let pair = ["bridge", "pair", "--transport", "telegram", "--link", "--json"];
+    let go = |cx: &mut TestAppContext, account: Value, replies: &[(&str, Value)], steps: &[&str]| clicking(cx, &staged, "frame/settings", section_values("remote", account), &[], replies, steps, 0);
+    let on = telegram_replies(json!([]), "set", bot_terminal(false));
+    let (trees, calls) = go(cx, signed_in(), &on, &["st-r-pair", "st-r-tg-open", "st-r-pair"]);
+    assert_eq!(count(&calls, &pair), 2, "a code, then New code: {:?}", cores(&calls));
+    assert_eq!(effects(&calls, "openLink"), [vec![json!(TG_LINK)]]);
+    assert!(starts(&calls).is_empty(), "the running bot is left alone: {:?}", cores(&calls));
+    let last = trees.last().unwrap();
+    assert!(last.contains("\"st-r-tg-qr\"") && !last.contains("that link is not allowed"), "{last}");
+    // A stopped bot is started first; one that does not start gives no code.
+    let off = telegram_replies(json!([]), "set", json!([]));
+    let (_, calls) = go(cx, signed_in(), &off, &["st-r-pair"]);
+    let at = |verb: &str, n: usize| cores(&calls).iter().position(|a| a.get(n).map(String::as_str) == Some(verb));
+    assert!(at("run", 0).is_some() && at("run", 0) < at("pair", 1), "{:?}", cores(&calls));
+    let mut broken = off.clone();
+    broken.retain(|(k, _)| *k != "read h0x-bridge-telegram");
+    broken.push(("run", core_error("spawn_failed")));
+    let (trees, calls) = go(cx, signed_in(), &broken, &["st-r-pair"]);
+    assert_eq!(count(&calls, &pair), 0, "{:?}", cores(&calls));
+    assert!(trees.last().unwrap().contains("The token is saved, but the bot didn't start: fixture spawn_failed"), "{}", trees.last().unwrap());
+    // The core makes no code: the reason is on the card.
+    let mut refused = on.clone();
+    refused.push(("bridge pair --transport telegram --link", core_error("unavailable")));
+    let (trees, _) = go(cx, signed_in(), &refused, &["st-r-pair"]);
+    assert!(trees.last().unwrap().contains("fixture unavailable") && !trees.last().unwrap().contains("\"st-r-tg-qr\""), "{}", trees.last().unwrap());
     // Signed out: the button is there but does nothing.
-    let (_, calls) = clicking(cx, &staged, "frame/settings", section_values("remote", signed_out()), &[], &replies, &["none:st-r-pair"], 0);
-    assert_eq!(count(&calls, &["bridge", "pair", "--transport", "telegram", "--json"]), 0);
-    // An old core without pairing says to update.
-    let old = remote(json!([]), false, "set", json!([]), &[("bridge pair", failed("error: unrecognized subcommand 'pair'"))]);
-    let (trees, _) = clicking(cx, &staged, "frame/settings", section_values("remote", signed_in()), &[], &old, &["st-r-pair"], 0);
-    assert!(trees.last().unwrap().contains("Update h0x-core to use remote control."), "{}", trees.last().unwrap());
+    let (_, calls) = go(cx, account_value(&[], None), &on, &["none:st-r-pair"]);
+    assert_eq!(count(&calls, &pair), 0);
+    let (_, calls) = go(cx, signed_in(), &telegram_replies(json!([]), "unset", json!([])), &["st-r-botfather"]);
+    assert_eq!(effects(&calls, "openLink"), [vec![json!("https://t.me/BotFather?text=%2Fnewbot")]]);
 }
 
 #[gpui::test]
-fn remote_change_token_opens_the_token_field_and_how_to_use_toggles_the_list(cx: &mut TestAppContext) {
+fn remote_an_old_core_asks_for_an_update_and_keeps_the_typed_pair_command(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let replies = remote(json!([]), false, "set", json!([]), &[]);
-    let (trees, calls) = clicking(cx, &staged, "frame/settings", section_values("remote", signed_in()), &[], &replies, &["st-r-token-change", "st-r-help", "st-r-help"], 0);
-    assert!(trees[0].contains("Bot token \u{2713} saved") && !trees[0].contains("@BotFather"), "{}", trees[0]);
-    let opened = trees.iter().find(|t| t.contains("@BotFather")).unwrap_or_else(|| panic!("Change opens the field: {trees:?}"));
-    assert!(!opened.contains("\"st-r-token-change\""), "{opened}");
+    let update = "Update h0x-core to set up Telegram here.";
+    let mut old = telegram_replies(json!([]), "set", bot_terminal(false));
+    old.push(("bridge telegram token --check --json", failed("error: unexpected argument '--check' found")));
+    old.push(("bridge pair --transport telegram --json", core_ok(json!({"code":"AB12CD", "expires_ms":4102444800000i64}))));
+    // The core before `--link`, by its own words for it; the first press finds out, the second makes the typed code.
+    for words in ["error: unexpected argument '--link' found", "{\"error\":{\"message\":\"--link needs --transport web\"}}"] {
+        old.push(("bridge pair --transport telegram --link", failed(words)));
+        let (trees, calls) = clicking(cx, &staged, "frame/settings", section_values("remote", signed_in()), &[], &old, &["st-r-pair", "st-r-pair", "st-r-pair-copy"], 0);
+        assert_eq!(count(&calls, &["bridge", "pair", "--transport", "telegram", "--json"]), 1, "{words}: {:?}", cores(&calls));
+        let last = trees.last().unwrap();
+        assert!(last.contains(update) && last.contains("text \"/pair AB12CD\"") && !last.contains(words), "{words}: {last}");
+        assert_eq!(effects(&calls, "copyText"), [vec![json!("/pair AB12CD")]], "{words}");
+    }
+    // Without a saved token the update is all there is to do.
+    old.push(("bridge ls", bridge_ls(json!([]), false, "unset")));
+    let token = "js:this.tokenInput.set_value('1:abcdefghij_-CDEFGHIJ'); this.tokenAt = 0; this.saveToken(cx, true)";
+    let (trees, calls) = clicking(cx, &staged, "frame/settings", section_values("remote", signed_in()), &[], &old, &[token, "none:st-r-pair"], 0);
+    let last = trees.last().unwrap();
+    assert!(last.contains(update) && last.contains("Not set up") && !last.contains("unexpected argument"), "{last}");
+    assert!(starts(&calls).is_empty(), "{:?}", cores(&calls));
+}
+
+#[gpui::test]
+fn remote_change_token_opens_the_steps_keep_closes_them_and_how_to_use_toggles_the_list(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let replies = telegram_replies(json!([phone("i1", "My phone")]), "set", bot_terminal(false));
+    let steps = ["st-r-token-change", "st-r-token-keep", "st-r-help", "st-r-help"];
+    let (trees, calls) = clicking(cx, &staged, "frame/settings", section_values("remote", signed_in()), &[], &replies, &steps, 0);
+    assert!(trees[0].contains("Bot token \u{2713} saved") && trees[0].contains("text \"Pair another\"") && !trees[0].contains("1. Create your bot"), "{}", trees[0]);
+    let opened = trees.iter().find(|t| t.contains("2. Paste the token")).unwrap_or_else(|| panic!("Change opens the field: {trees:?}"));
+    assert!(!opened.contains("\"st-r-token-change\"") && opened.contains("text \"Keep the old token\""), "{opened}");
     assert!(trees.iter().any(|t| t.contains("text \"/sessions\"") && t.contains("Hide how to use")), "How to use shows the commands: {trees:?}");
     let last = trees.last().unwrap();
     assert!(!last.contains("text \"/sessions\"") && last.contains("text \"How to use\""), "pressed again it hides them: {last}");
-    assert!(calls.borrow().writes.is_empty() && cores(&calls).iter().all(|a| a.get(1).map(String::as_str) != Some("telegram")), "neither saves a token: {:?}", cores(&calls));
+    assert!(last.contains("\"st-r-token-change\"") && !last.contains("2. Paste the token"), "the old token is kept: {last}");
+    assert!(calls.borrow().writes.is_empty() && cores(&calls).iter().all(|a| a.get(1).map(String::as_str) != Some("telegram")), "no token is sent: {:?}", cores(&calls));
+    assert!(cores(&calls).iter().all(|a| !["kill", "rm", "run"].contains(&a[0].as_str())), "the bot runs on: {:?}", cores(&calls));
 }
 
 #[gpui::test]
@@ -504,6 +782,35 @@ fn remote_pairing_view_reach_choices_pick_what_start_and_show_qr_sends(cx: &mut 
         assert!(started[0].iter().any(|a| a == flag), "{choice}: {:?}", started[0]);
         assert!(!started[0].iter().any(|a| a == "--via"), "{choice}: {:?}", started[0]);
     }
+}
+
+// "Through my server" in the pairing view, too: what is missing is said, and the choice never falls back to Wi-Fi.
+#[gpui::test]
+fn remote_through_my_server_in_the_pairing_view_says_what_is_missing_and_stays_chosen(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let host = "js:this.publicHost.set_value(' vps.example.com ')";
+    let run = |cx: &mut TestAppContext, machines: Value, picks: &[&str]| {
+        let replies = remote(json!([]), false, "set", json!([]), &[("run", core_ok(json!({}))), ("machine ls", core_ok(json!({ "machines": machines })))]);
+        let steps = [&["st-r-pair-phone", "st-r-pair-reach-vps"][..], picks, &["st-r-pair-start"]].concat();
+        // Long enough for the page to read everything again.
+        let (trees, calls) = clicking(cx, &staged, "frame/settings", section_values("remote", signed_in()), &[], &replies, &steps, 24);
+        let last = trees.last().unwrap().clone();
+        let at = last.lines().position(|l| l.contains("\"st-r-pair-reach-vps\"")).unwrap_or_else(|| panic!("{last}"));
+        assert!(last.lines().skip(at).take(3).any(|l| l.contains('\u{25c9}')), "{picks:?}: still chosen: {last}");
+        (last, starts(&calls))
+    };
+    let cloud = json!([{"name":"cloud", "state":"online"}]);
+    for (machines, picks) in [(cloud.clone(), vec![]), (cloud.clone(), vec!["st-r-via-cloud"]), (cloud.clone(), vec![host]), (json!([]), vec![host])] {
+        let (last, started) = run(cx, machines.clone(), &picks);
+        assert!(last.contains("Pick a machine and type its public host."), "{picks:?}: {last}");
+        assert_eq!(last.contains("Add a machine first (Machines page)."), machines == json!([]), "{picks:?}: {last}");
+        assert!(started.is_empty(), "{picks:?}: {started:?}");
+    }
+    let (last, started) = run(cx, cloud, &["st-r-via-cloud", host]);
+    assert!(!last.contains("Pick a machine"), "{last}");
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert!(started[0].ends_with(&["web", "--json", "--via", "cloud", "--public-host", "vps.example.com"].map(String::from)), "{started:?}");
 }
 
 // Browser login: Reset and Turn off each ask first; Cancel takes the question away and changes nothing.

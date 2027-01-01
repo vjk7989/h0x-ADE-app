@@ -46,8 +46,11 @@ const NAMED = [
   ["terminal.open", {}, "Terminal", "New terminal", "shell"],
   ["terminal.copy", {}, "Terminal", "Copy", "clipboard"],
   ["terminal.paste", {}, "Terminal", "Paste", "clipboard"],
+  ["terminal.hints", {}, "Terminal", "Copy a link or path on screen", "hints labels url commit"],
   ["agent.next", {}, "Agent", "Next agent", ""],
   ["agent.prev", {}, "Agent", "Previous agent", ""],
+  ["agent.waiting", {}, "Agent", "Next agent that needs you", "waiting longest blocked"],
+  ["mod.open", { name: "inbox" }, "Agent", "Agents that need you", "inbox waiting blocked"],
   ["window.minimize", {}, "Window", "Minimize window", ""],
   ["window.maximize", {}, "Window", "Maximize window", "restore"],
   ["window.close", {}, "Window", "Close window", "quit"],
@@ -126,7 +129,9 @@ function keyOf(e, bound) {
   const v = Object.values(e.args)[0];
   const want = v === undefined ? e.name : `${e.name}:${v}`;
   // Agent slots are bound twice (ctrl-shift-1 and ctrl-!): the first form shows.
-  const all = bound.filter((b) => b.section === "global" && b.action === want);
+  const of = (section) => bound.filter((b) => b.section === section && b.action === want);
+  // Copy, paste and the hints are bound for a focused terminal only.
+  const all = of("global").length ? of("global") : of("terminal");
   const k = all.find((b) => /shift/.test(b.keys)) ?? all[0];
   return k ? k.keys : null;
 }

@@ -2,7 +2,7 @@
 //! program it starts (git, h0x-core, curl) would open a window of its own.
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -25,8 +25,22 @@ const LAST_OUTPUT: Duration = Duration::from_secs(2);
 /// Runs `cmd` without input. None: it took longer than `limit` and was stopped.
 /// At most `keep` bytes of each output are kept; the rest is read and dropped.
 pub fn output_within(cmd: &mut Command, limit: Duration, keep: usize) -> std::io::Result<Option<Output>> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    output_fed(cmd, None, limit, keep)
+}
+
+/// [`output_within`], with `input` written to the program's stdin, which is then closed.
+pub fn output_fed(cmd: &mut Command, input: Option<&str>, limit: Duration, keep: usize) -> std::io::Result<Option<Output>> {
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    let mut child = cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let start = Instant::now();
+    if let Some(input) = input {
+        let mut into = child.stdin.take().unwrap();
+        let input = input.to_owned();
+        // Its own thread: a program that never reads must not hold up the time limit. One that ends without reading is no error.
+        std::thread::spawn(move || {
+            let _ = into.write_all(input.as_bytes());
+        });
+    }
     let out = drain(child.stdout.take().unwrap(), keep);
     let err = drain(child.stderr.take().unwrap(), keep);
     let status = loop {
@@ -127,7 +141,7 @@ mod tests {
         assert!(!start_failed(Some(0xC000_0142u32 as i32)));
     }
 
-    use super::{command, output_within};
+    use super::{command, output_fed, output_within};
     use std::time::{Duration, Instant};
 
     /// `windows` in cmd, `unix` in sh.
@@ -175,5 +189,60 @@ mod tests {
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).starts_with("done"), "{:?}", String::from_utf8_lossy(&out.stdout));
         assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    }
+
+    const CHILD: &str = "H0X_ADE_TEST_STDIN";
+
+    fn digest(bytes: &[u8]) -> String {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        format!("[got {} {:x}]", bytes.len(), hasher.finish())
+    }
+
+    // The program is this test in a process of its own; `case` tells it how to treat its input.
+    #[test]
+    fn a_programs_input_arrives_whole_then_ends_and_never_holds_the_call() {
+        use std::io::{Read, Write};
+        if let Ok(case) = std::env::var(CHILD) {
+            match case.as_str() {
+                "ends without reading" => {}
+                "never reads" => std::thread::sleep(Duration::from_secs(30)),
+                _ => {
+                    if case == "prints a lot first" {
+                        std::io::stdout().write_all(&[b'.'; 1 << 20]).unwrap();
+                    }
+                    let mut got = Vec::new();
+                    std::io::stdin().read_to_end(&mut got).unwrap();
+                    println!("{}", digest(&got));
+                }
+            }
+            return;
+        }
+        let run = |case: &str, input: Option<&str>, limit: Duration| {
+            let mut child = command(std::env::current_exe().unwrap());
+            child.args(["--exact", "spawn::tests::a_programs_input_arrives_whole_then_ends_and_never_holds_the_call", "--nocapture"]).env(CHILD, case);
+            output_fed(&mut child, input, limit, 1 << 22).unwrap()
+        };
+        let large = "0123456789abcdef".repeat(1 << 16);
+        for (case, input) in [
+            ("reads", None),
+            ("reads", Some("")),
+            ("reads", Some("123456:no line end")),
+            ("reads", Some("Ana L\u{f3}pez \u{624b}\u{673a}\r\nC:\\Users\\Ana\\\0\n")),
+            ("reads", Some(large.as_str())),
+            ("prints a lot first", Some(large.as_str())),
+        ] {
+            let out = run(case, input, Duration::from_secs(60)).expect("it must end by itself");
+            let said = String::from_utf8_lossy(&out.stdout);
+            let input = input.unwrap_or_default();
+            assert!(out.status.success(), "{case}, {} bytes: {:?}", input.len(), out.status);
+            assert!(said.contains(&digest(input.as_bytes())), "{case}, {} bytes: {}", input.len(), said.trim_start_matches('.'));
+        }
+        // A pipe holds far less than 1 MB, so the text is still being written when these two end.
+        assert!(run("ends without reading", Some(large.as_str()), Duration::from_secs(60)).expect("it ends").status.success());
+        let start = Instant::now();
+        assert!(run("never reads", Some(large.as_str()), Duration::from_secs(1)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     }
 }

@@ -16,8 +16,9 @@ export interface ExecResult {
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
 export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number; readOnly?: boolean }): Promise<ExecResult>;
 
-/** Runs `h0x-core` with the given arguments. Add "--json" for machine output. */
-export function core(args: string[]): Promise<ExecResult>;
+/** Runs `h0x-core` with the given arguments. Add "--json" for machine output.
+ *  `stdin`: written to its input, which is then closed; use it for a secret, never an argument. */
+export function core(args: string[], options?: { stdin?: string }): Promise<ExecResult>;
 
 /** Calls a read-only core method ("machine.list", "gate.stats") over the app's own core link, without starting a process. */
 export function rpc(method: string, params?: object): Promise<{ ok: boolean; result?: any; error?: string }>;
@@ -425,6 +426,24 @@ export function voice(): {
 };
 /** Why voice typing can't use this key ("ctrl-shift-m", as in keys.json), or null when it can. */
 export function voiceShortcutProblem(keys: string): string | null;
+
+/** Pavii Memory for Settings. Never any part of the model key. `setUp`: setup has finished. `size`: what
+ *  setup downloads, in bytes; while "setting-up", `step` of `steps`, `reason` (what the step does) and `done`
+ *  of `total` bytes; `reason` also when "setup-failed". `projects`: null until asked for. `problem`: what
+ *  failed, in words; `canStop`: "stop" can be tried; `saveFailed`: the last notes were not saved; `installed`:
+ *  there is something to remove. Settings frame only. */
+export function memory(): {
+  state: "off" | "needs-node" | "not-set-up" | "setting-up" | "setup-failed" | "needs-model" | "starting" | "on" | "resting" | "waiting-memory" | "model-problem" | "failed";
+  setUp: boolean; size: number; reason?: string; step?: number; steps?: number; done?: number; total?: number;
+  tokensToday: number; dailyTokens: number;
+  model: { provider: string; name: string } | null;
+  projects: { bank: string; name: string; notes: number; last: string | null }[] | null;
+  problem: string | null; canStop: boolean; saveFailed: boolean; installed: boolean;
+};
+/** Does what Settings asks of Pavii Memory; rejects if it is refused or fails. "set-model" takes
+ *  `{ provider, model, key }` (an empty key keeps the saved one of that provider), "forget" takes `{ bank }`,
+ *  the others nothing. The app follows `settings().pavii_memory` by itself. Settings frame only. */
+export function memoryAction(name: "check" | "setup" | "cancel" | "start" | "projects" | "set-model" | "forget" | "delete-all" | "remove" | "stop", args?: { provider: string; model: string; key: string } | { bank: string }): Promise<void>;
 
 export interface OverlaySpec {
   /** One mod, or `layout`. */

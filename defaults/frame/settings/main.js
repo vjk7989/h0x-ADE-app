@@ -6,6 +6,7 @@ import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
 import { VoicePage, voiceModes } from "./voice.js";
+import { memoryInit, memoryLeave, memoryTick, memoryModes } from "./memory.js";
 import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSignInLink, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
 const I = (name) => `frame/settings/${name}.svg`;
@@ -63,6 +64,45 @@ const APPEARANCES = [
 
 // What the app uses when settings.json names no font (settings.rs).
 const TOKEN_SHAPE = /^\d+:[A-Za-z0-9_-]{20,}$/; // the core's rule for a bot token
+const BOT = "h0x-bridge-telegram";
+const BOTFATHER = "https://t.me/BotFather?text=%2Fnewbot";
+const BOT_NAME = "remote.telegram_bot"; // shared: `bridge ls` does not say the bot's name
+const CHECK_MS = 15000;
+const START_MS = 20000;
+
+// The newest thing the bot printed. The screen wraps long lines, so words are matched without spacing.
+function botSaid(screen) {
+  const flat = String(screen ?? "").replace(/\s+/g, "");
+  let at = -1, said = null;
+  const see = (i, what) => { if (i > at) { at = i; said = what; } };
+  see(flat.lastIndexOf("bridge:running;"), "ok");
+  see(flat.lastIndexOf("bridge:connectedagain"), "ok");
+  see(flat.lastIndexOf("Telegramrefusedthebottoken"), "refused");
+  const again = flat.lastIndexOf("tryingagainin");
+  if (again >= 0) see(again, flat.slice(flat.lastIndexOf("bridge:", again), again).includes(":Conflict:") ? "conflict" : "network");
+  return said;
+}
+
+// Shared with src/phone.rs, which starts at app start what is remembered as on. Never a secret, code or link.
+const WEB_ON = "remote.web_on"; // {way, via, host}
+const BOT_ON = "remote.bot_on";
+const WEB_FAILED = "remote.web_failed"; // why that start failed
+const BOT_FAILED = "remote.bot_failed";
+
+// The last error an ended program printed, its links left out. The screen may have wrapped it.
+function lastError(screen) {
+  const text = String(screen ?? "");
+  const flat = text.replace(/\r?\n/g, "");
+  const at = flat.lastIndexOf('{"error":');
+  let why = null;
+  if (at >= 0) { try { why = JSON.parse(flat.slice(at, flat.indexOf("}}", at) + 2)).error.message; } catch {} }
+  why ??= text.split("\n").findLast((l) => l.startsWith("error: "))?.slice(7);
+  return why ? String(why).replace(/\S+:\/\/\S+/g, "(link)") : null;
+}
+
+// A pairing again of the same account changes only its time.
+const pairKey = (i) => `${i.id}:${i.paired_at_ms}`;
+
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
 const TUNNEL_MINUTES = 1440; // the core's maximum; the ADR keeps an auto-stop timer
@@ -118,8 +158,9 @@ export default class Settings extends View {
     this.tokenInput = InputState.new({ placeholder: "Paste the bot token" });
     this.tokenInput.set_masked(true);
     this.tokenAt = 0; // when the token field last changed; 0 = nothing waiting to be saved
-    this.tokenInput.on("change", (_e, cx) => { this.tokenAt = Date.now(); cx.notify(); });
-    this.tokenInput.on("submit", (_e, cx) => { this.tokenAt = 0; this.saveToken(cx, true); }); // Enter saves any text; the core judges it
+    this.notToken = false; // the text left in the field has no token's shape
+    this.tokenInput.on("change", (_e, cx) => { this.tokenAt = Date.now(); this.notToken = false; cx.notify(); });
+    this.tokenInput.on("submit", (_e, cx) => this.saveToken(cx, true)); // Enter saves any text; the core judges it
     this.changingToken = false;
     this.showHelp = false;
     this.remote = null; // bridge ls
@@ -135,18 +176,53 @@ export default class Settings extends View {
     this.loginShown = null; // the answer of the last `bridge login set`: secrets, shown until the page is left
     this.loginAsk = null; // "reset" | "off": waiting for a yes
     this.remoteLoading = null; // the load in flight, so a second caller waits for it
-    this.pairing = null; // {code, expires_ms}
+    this.pairing = null; // {code, expires_ms}: the typed code, for a core without `bridge pair --link`
+    this.oldCore = false; // the core can't check a token or make a t.me link
+    this.fatherQr = null; // the BotFather QR; false when it couldn't be made
+    this.checkAt = 0; // when the token check in flight started
+    this.stillWaiting = false; // "Try again" was pressed while that check still runs
+    this.tokenError = null;
+    this.botEvent = null; // botSaid of the bot's screen
+    this.botStartAt = 0; // waiting for a started bot's first line since
+    this.botError = null;
+    this.botStart = null; // the start in flight
+    this.botStops = 0; // "Stop bot" presses: a start from before one does not go on
+    this.botGen = 0; // a screen read across a restart is the old bot's
+    this.tgCode = null; // {link, qr, endsAt, known}
+    this.codeError = null;
+    this.pairingAnother = false;
+    this.justPaired = null; // the id of the account that paired while the code was shown
+    this.oldTokenGone = false;
+    this.oldTokenError = null;
     this.webLink = null; // {url, pair}
     this.webQr = null; // {text, size, rows}
     this.pairView = false; // the "Pair phone" view of the web panel is open
     this.pairCode = null; // {link, qr, endsAt}: the newest code from `bridge pair --link` (endsAt in ms, or 0)
     this.pairOld = false; // the core predates `bridge pair --link`
     this.reach = "lan"; // "lan" | "tailscale" | "tunnel" | "vps"
+    this.webMode = null; // how the running panel is reached, from its ready line
+    this.webWay = null; // the way this page started it with
+    this.webWarning = null; // the ready line's
+    this.webFault = null; // why there is no link; `pair --link` is asked until there is one
+    this.webStarting = null; // the core's "still starting"
+    this.webGen = 0; // what was read across a restart is the old panel's
+    this.webStart = null; // the panel's start in flight
+    this.webStops = 0;
+    this.webStarted = false; // started here, and no link seen yet
+    this.webRead = false; // the ended panel's screen was read
+    this.webEnded = null; // and why it ended
     this.via = "";
     this.publicHost = InputState.new({ placeholder: "Public host, like vps.example.com" });
+    const kept = shared(WEB_ON);
+    if (kept?.way) {
+      this.reach = kept.way;
+      this.via = kept.via ?? "";
+      if (kept.host) this.publicHost.set_value(kept.host);
+    }
     this.tick = 0;
     this.webWaitAt = 0; // when the phone panel started waiting for its link
     agentsInit(this);
+    memoryInit(this);
     securityInit(this);
     // The agent activity graph is a nested view of its own (see activity.js), kept for as long as this page is open.
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
@@ -183,11 +259,18 @@ export default class Settings extends View {
       } else cx.notify(); // the pairing countdown
     });
     // Tokens saved: live while 0x Modes is the page shown.
-    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") this.refreshSaved(cx); if (this.section === "security") securityRefresh(this, cx); });
+    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") { this.refreshSaved(cx); memoryTick(this, cx); } if (this.section === "security") securityRefresh(this, cx); });
     cx.timer.every(200, (cx) => {
-      if (this.section !== "remote" || !this.tokenAt || Date.now() - this.tokenAt < 400) return;
-      this.tokenAt = 0;
-      if (TOKEN_SHAPE.test(this.tokenInput.value().trim())) this.saveToken(cx);
+      if (this.section !== "remote" || !this.tokenAt || Date.now() - this.tokenAt < 400 || this.checkAt > 0) return;
+      const token = this.tokenInput.value().trim();
+      if (TOKEN_SHAPE.test(token)) {
+        this.tokenAt = 0;
+        this.saveToken(cx);
+      } else if (!token || Date.now() - this.tokenAt >= 1500) { // a longer pause: they are not still typing
+        this.tokenAt = 0;
+        this.notToken = Boolean(token);
+        cx.notify();
+      }
     });
     cx.timer.every(3000, (cx) => {
       if (this.section !== "machines" || !windowVisible()) return;
@@ -200,12 +283,13 @@ export default class Settings extends View {
 
   // Shows a section, as the nav does.
   openSection(id, cx) {
-    if (id !== this.section) { this.loginShown = null; this.loginAsk = null; }
+    if (id !== this.section) { this.loginShown = null; this.loginAsk = null; this.justPaired = null; this.pairingAnother = false; this.oldCore = false; }
     this.section = id;
     this.picking = null;
     this.machineEdit = null;
     this.acctMenu = null;
     this.acctConfirm = null;
+    memoryLeave(this);
     this.handle.focus();
     if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
     if (id === "remote") cx.spawn(async (cx) => { await this.loadRemote(); cx.notify(); });
@@ -1036,12 +1120,26 @@ export default class Settings extends View {
     return false;
   }
 
+  commandLine(t, id, command) {
+    return h_flex().gap(8).items_center()
+      .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command))
+      .child(this.button(t, id, this.copiedLogin === command ? "Copied" : "Copy", (_e, cx) => {
+        cx.write_to_clipboard(command);
+        this.copiedLogin = command;
+        cx.notify();
+      }));
+  }
+
   machineRow(t, m, localVersion) {
     const busy = this.machineBusy[m.name];
     const edit = this.machineEdit?.machine === m.name ? this.machineEdit : null;
     const state = String(m.state ?? "unknown").replace(/[_-]/g, " ");
     const color = ["connected", "online"].includes(m.state) ? t.ansi2 : ["connecting", "reconnecting"].includes(m.state) ? t.working : t.blocked;
     const result = this.machineResults[m.name];
+    const kex = m.ssh_kex ? `${m.ssh_kex}, ${/^(mlkem|sntrup)/.test(m.ssh_kex) ? "quantum-safe" : "standard"}` : "not known";
+    const encryption = m.state !== "connected" || !m.encryption ? null
+      : m.encryption === "quantum-safe" ? `Quantum-safe key exchange · ssh: ${kex}`
+      : `SSH only · ssh: ${kex}. Updating h0x-core there adds a quantum-safe key exchange.`;
     const controls = h_flex().gap(6).items_center();
     if (busy) controls.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child(busy === "update" ? "Updating…" : busy === "rename" ? "Renaming…" : "Removing…"));
     else {
@@ -1064,19 +1162,21 @@ export default class Settings extends View {
         .child(div().w(7).h(7).flex_none().rounded(4).bg(color))
         .child(v_flex().flex_1().min_w(0).gap(3)
           .child(div().text_size(14).text_color(t.foreground).child(m.name))
-          .child(div().text_size(12.5).text_color(t.dim).child(`${m.target ?? ""} · ${state} · ${m.version ? `h0x-core ${m.version}` : "h0x-core version unknown"}`)))
+          .child(div().text_size(12.5).text_color(t.dim).child(`${m.target ?? ""} · ${state} · ${m.version ? `h0x-core ${m.version}` : "h0x-core version unknown"}`))
+          .when(Boolean(encryption), (el) => el.child(div().text_size(12.5).line_height("18px").text_color(t.dim).child(encryption))))
         .child(controls.flex_none()));
     if (m.state === "needs_login") {
-      const command = `h0x-core machine login ${m.name}`;
       row.child(v_flex().gap(5)
         .child(div().text_size(12.5).text_color(t.blocked).child("needs a login: run"))
-        .child(h_flex().gap(8).items_center()
-          .child(div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(command))
-          .child(this.button(t, `st-m-login-copy-${m.name}`, this.copiedLogin === command ? "Copied" : "Copy", (_e, cx) => {
-            cx.write_to_clipboard(command);
-            this.copiedLogin = command;
-            cx.notify();
-          }))));
+        .child(this.commandLine(t, `st-m-login-copy-${m.name}`, `h0x-core machine login ${m.name}`)));
+    }
+    if (m.state === "unreachable" && m.why) {
+      // Built here, never read out of the reason: that may carry words from the other side.
+      const fix = m.why.startsWith(`${m.name} has another key than before`) ? "rm"
+        : m.why.startsWith(`${m.name} runs an older h0x-core`) ? "update" : null;
+      row.child(v_flex().gap(5)
+        .child(div().w_full().text_size(12.5).line_height("18px").text_color(t.muted).child(m.why))
+        .when(Boolean(fix), (el) => el.child(this.commandLine(t, `st-m-why-copy-${m.name}`, `h0x-core machine ${fix} ${m.name}`))));
     }
     if (busy === "update") row.child(div().text_size(12.5).text_color(t.dim).child("Copying this computer's h0x-core. Its terminals keep running."));
     if (edit && !busy) {
@@ -1118,19 +1218,25 @@ export default class Settings extends View {
   // Remote ---------------------------------------------------------------
 
   // Runs a core command; JSON answers come back parsed. A core that doesn't know the command says to update.
-  async coreJson(args) {
-    const r = await core(args);
+  async coreJson(args, options) {
+    const r = await core(args, options);
     let payload = null;
     try { payload = JSON.parse(r.stdout || r.stderr); } catch {}
     if (r.code !== 0) {
       const text = payload?.error?.message || (r.stderr || r.stdout || "It didn't work.").trim();
-      throw new Error(/unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command/i.test(text) ? "Update h0x-core to use remote control." : text);
+      const error = new Error(/unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command/i.test(text) ? "Update h0x-core to use remote control." : text);
+      throw Object.assign(error, { kind: payload?.error?.kind });
     }
     return payload;
   }
 
+  // `ls` also lists connected computers' terminals, as "machine/t7": never this one's bridge.
+  ownTerminals(list) {
+    return list.filter((t) => !String(t.address ?? "").includes("/"));
+  }
+
   termRunning(name) {
-    return this.remoteTerms.some((t) => t.name === name && t.state !== "finished" && this.isBridge(t));
+    return this.remoteTerms.some((t) => t.name === name && t.state !== "finished" && !t.asleep && this.isBridge(t));
   }
 
   // A restart can leave a plain shell under the bridge's name; only `h0x-core bridge ...` counts. The core's `ls --json` sends no argv, only `agent`; neither field means an older shape.
@@ -1141,48 +1247,119 @@ export default class Settings extends View {
     return true;
   }
 
+  // The running core's version; unknown while it is being updated.
+  coreVersion() {
+    const c = updates().core;
+    return c?.updating ? null : c?.version ?? null;
+  }
+
+  // Our running bridge that another core started: it still runs the old code. `ls` sends no labels, `get` does.
+  async oldBridge(name) {
+    const version = this.coreVersion();
+    if (!version || !this.termRunning(name)) return null;
+    const t = await this.coreJson(["get", name, "--json"]).catch(() => null);
+    return t?.argv && t.labels?.["h0x-bridge-core"] !== version ? t : null;
+  }
+
   async loadRemote() {
     if (!this.remoteLoading) this.remoteLoading = this.loadRemoteOnce().finally(() => { this.remoteLoading = null; });
     return this.remoteLoading;
   }
 
   async loadRemoteOnce() {
+    // Older versions passed the token through this file; one left behind still holds it.
+    if (!this.oldTokenGone) {
+      await removeAppFile(`${appHome()}/telegram-token.tmp`).then(
+        () => { this.oldTokenGone = true; this.oldTokenError = null; },
+        (e) => { this.oldTokenError = `Couldn't delete the old token file telegram-token.tmp: ${e.message ?? e}`; });
+    }
     try {
       await this.loadLogin();
       const ls = await this.coreJson(["bridge", "ls", "--json"]);
       if (!Array.isArray(ls?.identities)) throw new Error("Couldn't read remote control.");
       this.remote = ls;
       this.remoteError = null;
+      const known = this.tgCode?.known;
+      const fresh = known && this.telegramIds().find((i) => !known.includes(pairKey(i)));
+      if (fresh) {
+        this.justPaired = fresh.id;
+        this.tgCode = null;
+        this.pairingAnother = false;
+      }
       const log = await this.coreJson(["bridge", "log", "-n", "20", "--json"]).catch(() => null);
       this.remoteLog = Array.isArray(log?.entries) ? log.entries.slice(-20).reverse() : [];
+      const gen = this.webGen;
+      // A look that overlaps a restart may still see the old bridge.
+      const gens = () => this.botStart || this.webStart ? null : `${this.botGen} ${this.webGen}`;
+      const before = gens();
       const terms = await this.coreJson(["ls", "--json"]).catch(() => null);
-      this.remoteTerms = Array.isArray(terms?.terminals) ? terms.terminals : [];
+      this.remoteTerms = Array.isArray(terms?.terminals) ? this.ownTerminals(terms.terminals) : [];
+      const old = [await this.oldBridge(BOT), await this.oldBridge("h0x-bridge-web")];
+      if (before !== null && before === gens()) [this.botOld, this.webOld] = old;
+      // Only the bot's own screen: listed as running, or, once this app has run one, ended (`ls` leaves it out).
+      const listed = this.remoteTerms.some((t) => t.name === BOT);
+      if (ls.telegram_token === "set" && (listed ? this.termRunning(BOT) : this.botStartAt || this.botName())) await this.loadBot();
+      else this.botEvent = null;
+      if (this.fatherQr === null && (ls.telegram_token !== "set" || this.changingToken || this.botEvent === "refused")) {
+        const q = await this.coreJson(["bridge", "qr", BOTFATHER, "--json"]).catch(() => null);
+        this.fatherQr = this.qrFits(q) ? q : false;
+      }
       await this.loadMachines();
-      if (!this.termRunning("h0x-bridge-web")) {
+      if (this.remoteBusy.web || gen !== this.webGen) {
+        // A restart is under way: the screen is still the old panel's.
+      } else if (!this.termRunning("h0x-bridge-web")) {
         this.webLink = null;
         this.webQr = null;
         this.pairCode = null;
+        this.webMode = null;
+        this.webWarning = null;
+        this.webFault = null;
+        this.webStarting = null;
         this.webWaitAt = 0;
         this.linkAsked = false;
+        // A panel this app started and that ended: its last screen says why.
+        if (!this.webRead && Array.isArray(terms?.terminals) && !this.remoteTerms.some((t) => t.name === "h0x-bridge-web") && (this.webStarted || shared(WEB_ON))) {
+          this.webRead = true;
+          const r = await core(["read", "h0x-bridge-web"]).catch(() => null);
+          if (gen !== this.webGen) return;
+          this.webEnded = (r?.code === 0 ? lastError(r.stdout) : null) ?? (this.webStarted ? "It ended right after starting." : null);
+          if (this.webEnded && this.webStarted) setShared(WEB_ON, null); // that start did not succeed
+          this.webStarted = false;
+        }
       } else if (!this.webLink) {
-        const r = await core(["read", "h0x-bridge-web"]);
-        for (const line of String(r.stdout ?? "").split("\n")) {
-          let found = null;
-          try { found = JSON.parse(line.trim()); } catch {}
-          if (found && (found.url || found.pair)) { this.webLink = found; this.webWaitAt = 0; break; }
+        this.webRead = false;
+        this.webEnded = null;
+        if (!this.webFault) {
+          const r = await core(["read", "h0x-bridge-web"]);
+          if (gen !== this.webGen) return;
+          for (const line of String(r.stdout ?? "").split("\n")) {
+            let found = null;
+            try { found = JSON.parse(line.trim()); } catch {}
+            if (!found || !(found.url || found.pair)) continue;
+            this.webMode = found.mode ?? null;
+            this.webWarning = found.warning;
+            const why = found.tunnel_error;
+            if (why) this.webFault = String(why);
+            else this.webLink = found;
+            this.webWaitAt = 0;
+            break;
+          }
         }
+        if (this.webFault) await this.askLink();
         // The ready line is gone from the screen: ask the running panel for a fresh link, once.
-        if (!this.webLink && !this.linkAsked) {
+        else if (!this.webLink && !this.linkAsked) {
           this.linkAsked = true;
-          const code = await this.fetchCode().catch(() => null);
-          if (code) { this.pairCode = code; this.webLink = { pair: code.link, expires_ms: code.endsAt }; this.webWaitAt = 0; }
+          await this.askLink();
         }
-        if (!this.webLink && !this.webWaitAt) this.webWaitAt = Date.now();
+        if (!this.webLink && !this.webFault && !this.webWaitAt) this.webWaitAt = Date.now();
       }
-      if (this.webLink?.pair && this.webQr?.text !== this.webLink.pair) {
-        const q = await this.coreJson(["bridge", "qr", this.webLink.pair, "--json"]).catch((e) => { this.remoteError = e.message ?? String(e); return null; });
+      if (this.webLink) this.webStarted = false;
+      const pair = this.webLink?.pair;
+      if (pair && this.webQr?.text !== pair) {
+        const q = await this.coreJson(["bridge", "qr", pair, "--json"]).catch((e) => { this.remoteError = e.message ?? String(e); return null; });
+        if (this.webLink?.pair !== pair) return; // restarted meanwhile: this QR is the old link's
         const ok = Array.isArray(q?.rows) && q.rows.every((r) => typeof r === "string") && Number.isFinite(q.size);
-        this.webQr = { text: this.webLink.pair, size: q?.size, rows: ok ? q.rows : null };
+        this.webQr = { text: pair, size: q?.size, rows: ok ? q.rows : null };
       }
     } catch (e) {
       this.remoteError = e.message ?? String(e);
@@ -1219,64 +1396,302 @@ export default class Settings extends View {
     });
   }
 
-  // The token goes through a file under the app folder (never an argument) and the file is
-  // deleted afterwards, whatever the result; a leftover from a crash is deleted first.
+  checking() {
+    return this.checkAt > 0 && Date.now() - this.checkAt < CHECK_MS;
+  }
+
+  // Why a new-core command failed, or null when the core is too old to know it.
+  flagged(e) {
+    const text = e.message ?? String(e);
+    if (!/unexpected argument|unknown argument|needs --transport web|Update h0x-core/i.test(text)) return text;
+    this.oldCore = true;
+    return null;
+  }
+
+  botName() {
+    const name = shared(BOT_NAME);
+    return typeof name === "string" ? name : null;
+  }
+
+  keepBotName(name) {
+    setShared(BOT_NAME, typeof name === "string" && /^\w+$/.test(name) ? name : null);
+  }
+
+  telegramIds() {
+    return (this.remote?.identities ?? []).filter((i) => i.transport === "telegram");
+  }
+
+  // The token goes to h0x-core on its input only; Telegram is asked before anything is stored.
   saveToken(cx, force = false) {
     const token = this.tokenInput.value().trim();
     if (!token || (!force && !TOKEN_SHAPE.test(token))) return;
-    const path = `${appHome()}/telegram-token.tmp`;
-    this.remoteAction("token", async () => {
+    // One check at a time, so an older token is never stored last.
+    if (this.checkAt > 0) {
+      this.stillWaiting = !this.checking();
+      cx.notify();
+      return;
+    }
+    const stops = this.botStops;
+    this.checkAt = Date.now();
+    this.tokenAt = 0;
+    this.stillWaiting = false;
+    this.notToken = false;
+    this.tokenError = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let answer;
       try {
-        await removeAppFile(path);
-        await writeTextFile(path, token, null);
-        await this.coreJson(["bridge", "telegram", "token", "--file", path]);
+        answer = await this.coreJson(["bridge", "telegram", "token", "--check", "--json"], { stdin: token });
+      } catch (e) {
+        this.checkAt = 0;
+        this.tokenError = this.flagged(e);
+        cx.notify();
+        return;
+      }
+      this.checkAt = 0;
+      if (this.tokenInput.value().trim() === token) {
         this.tokenInput.set_value("");
         this.tokenAt = 0; // clearing the field is not a new token
-        this.changingToken = false;
-        notify({ title: "Bot token saved", level: "success" });
-      } catch (e) {
-        notify({ title: "Couldn't save the bot token", body: e.message ?? String(e), level: "error" });
-        throw e;
-      } finally {
-        await removeAppFile(path).catch(() => {});
       }
+      this.keepBotName(answer?.bot);
+      this.changingToken = false;
+      this.tgCode = null;
+      this.justPaired = null;
+      this.codeError = null;
+      if (this.remote) this.remote = { ...this.remote, telegram_token: "set" };
+      cx.notify();
+      if (stops === this.botStops && await this.startBot(true) && account().current && (this.telegramIds().length === 0 || this.pairingAnother)) await this.makeCode();
+      await this.loadRemote();
+      cx.notify();
+    });
+  }
+
+  async loadBot() {
+    if (this.botStart) return; // the screen is still the old bot's
+    const gen = this.botGen;
+    const r = await core(["read", BOT]).catch(() => null);
+    if (gen !== this.botGen) return;
+    this.botEvent = r?.code === 0 ? botSaid(r.stdout) : null;
+    if (this.botEvent) { this.botStartAt = 0; this.botError = null; }
+    // A refused token never works by itself; network trouble does, so only this forgets.
+    if (this.botEvent === "refused" && shared(BOT_ON)) setShared(BOT_ON, null);
+  }
+
+  // One start at a time: a second caller gets the running one. `fresh` (a new token) starts again after it.
+  startBot(fresh = false) {
+    if (this.botStart && !fresh) return this.botStart;
+    const stops = this.botStops;
+    const start = (this.botStart ? this.botStart.then(() => this.startBotOnce(stops)) : this.startBotOnce(stops))
+      .finally(() => { if (this.botStart === start) this.botStart = null; });
+    return (this.botStart = start);
+  }
+
+  // Always a fresh process, so a changed token is really used. False: it didn't start, and the card says why.
+  async startBotOnce(stops) {
+    if (stops !== this.botStops) return false;
+    setShared(BOT_FAILED, null);
+    this.botGen++;
+    this.botOld = null;
+    this.botEvent = null;
+    this.botError = null;
+    this.botStartAt = Date.now();
+    try {
+      // Asked again: a bot started elsewhere since the last load must be replaced too.
+      const terms = await this.coreJson(["ls", "--json"]).catch(() => null);
+      if (Array.isArray(terms?.terminals)) this.remoteTerms = this.ownTerminals(terms.terminals);
+      await this.startBridge(BOT, this.startArgs(BOT, "h0x-bridge=telegram", ["bridge", "run"]), this.termRunning(BOT));
+      this.botStartAt = Date.now(); // the wait for its first line starts now, however long the old one took to stop
+      if (stops !== this.botStops) return false;
+      setShared(BOT_ON, true);
+      return true;
+    } catch (e) {
+      this.botStartAt = 0;
+      this.botError = `The token is saved, but the bot didn't start: ${e.message ?? e}`;
+      return false;
+    }
+  }
+
+  // Stop wins: a start under way finishes first and is then ended.
+  async stopBot() {
+    this.botStops++;
+    setShared(BOT_ON, null);
+    setShared(BOT_FAILED, null);
+    const pending = this.botStart;
+    await pending;
+    // Cleared again: a start elsewhere may have remembered it meanwhile.
+    await this.coreJson(["kill", BOT]).catch((e) => { if (!pending) throw e; }).finally(() => setShared(BOT_ON, null));
+    this.botStartAt = 0;
+    this.botError = null;
+  }
+
+  async makeCode() {
+    this.codeError = null;
+    const known = this.telegramIds().map(pairKey);
+    try {
+      // The running bot may be the old version, which can't use the code.
+      if (updates().core?.updating) throw new Error("The core is being updated. Try again in a moment.");
+      const r = await this.coreJson(["bridge", "pair", "--transport", "telegram", "--link", "--json"]);
+      if (typeof r?.link !== "string" || !this.qrFits(r.qr)) throw new Error("Couldn't make a pairing code.");
+      this.tgCode = { link: r.link, qr: r.qr, endsAt: Number(r.expires_ms) || 0, known }; // an absolute epoch time
+      this.keepBotName(r.bot);
+    } catch (e) {
+      this.codeError = this.flagged(e);
+    }
+  }
+
+  // Step 3: a code is no use without a running bot.
+  showCode(cx) {
+    this.pairingAnother = true;
+    this.justPaired = null;
+    this.remoteAction("code", async () => {
+      if ((!this.termRunning(BOT) || await this.oldBridge(BOT)) && !(await this.startBot())) return;
+      await this.makeCode();
     }, cx);
   }
 
+  openTelegram(link, cx) {
+    this.codeError = openLink(link) || null;
+    cx.notify();
+  }
+
   startArgs(name, label, command) {
-    return ["run", "--bg", "--no-parent", "--outlive-parent", "--name", name, "--label", label, "--", "h0x-core", ...command];
+    const version = this.coreVersion();
+    const by = version ? ["--label", `h0x-bridge-core=${version}`] : [];
+    return ["run", "--bg", "--no-parent", "--outlive-parent", "--name", name, "--label", label, ...by, "--", "h0x-core", ...command];
   }
 
   // Clears what is in the way of `name`: leftovers that are not a live bridge (all of them when `force`), then runs `args`.
   async startBridge(name, args, force = false) {
     const same = this.remoteTerms.filter((t) => t.name === name);
-    if (force || same.some((t) => t.state === "finished" || !this.isBridge(t))) {
+    if (force || same.some((t) => t.state === "finished" || t.asleep || !this.isBridge(t))) {
       if (force || same.some((t) => t.state !== "finished")) await this.coreJson(["kill", name]).catch(() => {});
       await this.coreJson(["rm", name]).catch(() => {});
     }
     await this.coreJson(args);
   }
 
-  startWeb(cx, retry = false) {
-    const host = this.publicHost.value().trim();
-    const options = this.reach === "tailscale" ? ["--tailscale"] : this.reach === "tunnel" ? ["--tunnel", "--for", String(TUNNEL_MINUTES), "--yes"] : this.reach === "vps" ? ["--via", this.via, "--public-host", host] : ["--lan"];
+  // The running panel's own way from its argv; the selected one when that can't be read.
+  ownWay(argv) {
+    const after = (flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
+    if (after("--via") && after("--public-host")) return ["vps", after("--via"), after("--public-host")];
+    return [["tunnel", "tailscale", "lan"].find((way) => argv.includes(`--${way}`)) ?? this.reach];
+  }
+
+  startWeb(cx, retry = false, way = this.reach, via = this.via, host = this.publicHost.value().trim()) {
+    const options = way === "tailscale" ? ["--tailscale"] : way === "tunnel" ? ["--tunnel", "--for", String(TUNNEL_MINUTES), "--yes"] : way === "vps" ? ["--via", via, "--public-host", host] : ["--lan"];
+    const stops = this.webStops;
     this.remoteAction("web", async () => {
-      if (this.reach === "vps" && (!this.via || !host)) throw new Error("Pick a machine and type its public host.");
+      if (way === "vps" && (!via || !host)) throw new Error("Pick a machine and type its public host.");
+      if (stops !== this.webStops) return;
+      setShared(WEB_FAILED, null);
+      this.webStarted = false;
+      this.webRead = false;
+      this.webEnded = null;
+      this.webGen++;
+      this.webWay = way;
+      this.webOld = null;
       this.webLink = null;
       this.webQr = null;
+      this.pairCode = null;
+      this.webMode = null;
+      this.webWarning = null;
+      this.webFault = null;
+      this.webStarting = null;
       this.webWaitAt = Date.now();
       this.linkAsked = false;
-      await this.startBridge("h0x-bridge-web", this.startArgs("h0x-bridge-web", "h0x-bridge=web", ["bridge", "web", "--json", ...options]), retry);
+      this.webStart = this.startBridge("h0x-bridge-web", this.startArgs("h0x-bridge-web", "h0x-bridge=web", ["bridge", "web", "--json", ...options]), retry);
+      try { await this.webStart; } finally { this.webStart = null; }
+      if (stops !== this.webStops) return;
+      this.webStarted = true;
+      setShared(WEB_ON, way === "vps" ? { way, via, host } : { way });
     }, cx);
   }
 
-  // Where the QR will be: a box of its size, or, after 30 s without a link, a way to try again.
+  async stopWeb() {
+    this.webStops++;
+    this.webStarted = false;
+    this.webEnded = null;
+    setShared(WEB_ON, null);
+    setShared(WEB_FAILED, null);
+    const pending = this.webStart;
+    await pending?.catch(() => {});
+    await this.coreJson(["kill", "h0x-bridge-web"]).catch((e) => { if (!pending) throw e; }).finally(() => setShared(WEB_ON, null));
+  }
+
+  startsAgain(t, key, id, stopped) {
+    return h_flex().py(4).gap(8).items_center()
+      .child(div().text_size(12.5).text_color(t.dim).child("Starts again with the app."))
+      .when(stopped, (el) => el.child(this.button(t, id, "Don't start it", (_e, cx) => {
+        setShared(key, null);
+        setShared(key === WEB_ON ? WEB_FAILED : BOT_FAILED, null);
+        cx.notify();
+      })));
+  }
+
+  oldLine(t, id, text, button) {
+    return v_flex().id(id).w_full().py(6).gap(6)
+      .child(div().text_size(12.5).line_height("18px").text_color(t.ansi3).child(text))
+      .child(h_flex().child(button));
+  }
+
+  webOldLine(t) {
+    if (!this.webOld || this.remoteBusy.web || !this.termRunning("h0x-bridge-web")) return null;
+    const argv = this.webOld.argv, id = "st-r-web-old-restart";
+    return this.oldLine(t, "st-r-web-old", argv.includes("--tunnel") ? "New version ready. Restart, then scan the new QR." : "New version ready. Restart to use it.",
+      !account().current ? this.disabledButton(t, id, "Restart") : this.button(t, id, "Restart", (_e, cx) => this.startWeb(cx, true, ...this.ownWay(argv))));
+  }
+
+  // Why the stopped panel is not running, when a start failed.
+  endedLine(t) {
+    const failed = shared(WEB_FAILED);
+    const why = this.webEnded ?? (failed ? `Phone access could not start again: ${failed}` : null);
+    if (!why) return null;
+    const way = this.webWay ?? shared(WEB_ON)?.way ?? this.reach;
+    return v_flex().id("st-r-web-error").w_full().py(6).gap(8)
+      .child(div().text_size(12.5).line_height("18px").text_color(t.blocked).child(why))
+      .child(h_flex().child(!account().current ? this.disabledButton(t, "st-r-web-retry", "Try again")
+        : this.button(t, "st-r-web-retry", this.remoteBusy.web ? "…" : "Try again", (_e, cx) => this.startWeb(cx, true, way))));
+  }
+
+  // The running panel's way, when its ready line says it. "local" is a tunnel that isn't up.
+  panelWay() {
+    return this.webMode === "local" ? "tunnel" : this.webMode;
+  }
+
+  runningWay() {
+    return this.panelWay() ?? this.webWay ?? this.reach;
+  }
+
+  // Another way is chosen than the one running: what is shown belongs to the running one.
+  waySwitch(t) {
+    const names = { lan: "Same Wi-Fi", tailscale: "Tailscale", tunnel: "Cloudflare", vps: "your server" };
+    const way = this.panelWay();
+    if (!names[way] || !names[this.reach] || way === this.reach) return null;
+    const label = `Switch to ${names[this.reach]}`;
+    return v_flex().w_full().py(6).gap(6)
+      .child(div().text_size(12.5).text_color(t.ansi3).child(`Running through ${names[way]}.`))
+      .child(h_flex().child(!account().current ? this.disabledButton(t, "st-r-web-switch", label)
+        : this.button(t, "st-r-web-switch", this.remoteBusy.web ? "…" : label, (_e, cx) => this.startWeb(cx, true))));
+  }
+
+  firewallLine(t) {
+    const text = window()?.platform === "windows" ? "Phone can't open it? Allow h0x-core in your firewall for private networks." : "Phone can't open it? Check your firewall.";
+    return div().text_size(12.5).line_height("18px").text_color(t.dim).child(text);
+  }
+
+  // Where the QR will be: why there is none, or a box of its size; a way to try again when it takes too long.
   qrWait(t) {
-    const failed = this.webWaitAt > 0 && Date.now() - this.webWaitAt > 30000;
+    const way = this.runningWay();
+    const retry = () => this.button(t, "st-r-qr-retry", this.remoteBusy.web ? "…" : "Try again", (_e, cx) => this.startWeb(cx, true, way));
+    if (this.webFault) return v_flex().id("st-r-web-error").w_full().gap(8)
+      .child(div().text_size(12.5).line_height("18px").text_color(t.blocked).child(this.webFault))
+      .child(h_flex().child(retry()));
+    const waited = this.webWaitAt > 0 ? Date.now() - this.webWaitAt : 0;
     const box = v_flex().id("st-r-qr-wait").w(205).h(205).flex_none().items_center().justify_center().gap(8).text_size(12.5).text_color(t.dim);
-    if (!failed) return box.child("Generating QR code…");
-    return box.child("Couldn't start the phone panel.")
-      .child(this.button(t, "st-r-qr-retry", this.remoteBusy.web ? "…" : "Try again", (_e, cx) => this.startWeb(cx, true)));
+    // Cloudflare: the core waits for its address, after a first download.
+    if (waited > (way === "tunnel" || this.webStarting ? 90000 : 30000)) return box.child("Couldn't start the phone panel.").child(retry());
+    if (way === "tunnel" && waited > 30000) return box.child(div().w_full().text_center().child("Still starting. The first time it downloads Cloudflare's tool (about 50 MB).")).child(retry());
+    return box.child(this.webStarting ?? "Generating QR code…");
   }
 
   openPair(cx) {
@@ -1284,7 +1699,7 @@ export default class Settings extends View {
     this.pairCode = null;
     this.pairOld = false;
     this.remoteProblem = null;
-    if (!["lan", "tailscale", "tunnel"].includes(this.reach)) this.reach = "lan";
+    if (!["lan", "tailscale", "tunnel", "vps"].includes(this.reach)) this.reach = "lan";
     this.openSection("remote", cx);
     // Read the remote state first, so a running panel always gets a fresh code.
     cx.spawn(async (cx) => {
@@ -1303,12 +1718,50 @@ export default class Settings extends View {
     return { link: r.link, qr: r.qr, endsAt: Number(r.expires_ms) || 0 }; // expires_ms is an absolute epoch time
   }
 
+  useLink(code) {
+    this.pairCode = code;
+    this.webLink = { pair: code.link, expires_ms: code.endsAt, warning: this.webWarning };
+    this.webFault = null;
+    this.webStarting = null;
+    this.webWaitAt = 0;
+  }
+
+  // Why `pair --link` has no link, kept for the card. False: the core gave no reason known here.
+  noLink(e) {
+    if (e.kind === "starting" && !this.webLink && !this.webFault) {
+      this.webStarting = e.message;
+      this.linkAsked = false;
+    } else if (["starting", "tunnel", "port", "old_panel"].includes(e.kind)) {
+      this.webFault = e.message;
+      this.webLink = null;
+      this.webQr = null;
+      this.pairCode = null;
+      this.webWaitAt = 0;
+    } else return false;
+    return true;
+  }
+
+  async askLink() {
+    const gen = this.webGen;
+    try {
+      const code = await this.fetchCode();
+      if (gen === this.webGen) this.useLink(code);
+    } catch (e) {
+      if (gen === this.webGen) this.noLink(e);
+    }
+  }
+
   newCode(cx) {
     this.remoteAction("newcode", async () => {
+      const gen = this.webGen;
       try {
-        this.pairCode = await this.fetchCode();
+        const code = await this.fetchCode();
+        if (gen !== this.webGen) return;
+        if (this.webLink) this.pairCode = code;
+        else this.useLink(code);
         this.pairOld = false;
       } catch (e) {
+        if (gen !== this.webGen || this.noLink(e)) return;
         if (!/unexpected argument|unknown argument|unrecogni[sz]ed|Update h0x-core/i.test(e.message ?? "")) throw e;
         this.pairOld = true;
       }
@@ -1316,8 +1769,8 @@ export default class Settings extends View {
   }
 
   // The pairing view: path, start if needed, a big QR, the link, a one-time countdown and "New code".
-  pairPanel(t, choice) {
-    if (!["lan", "tailscale", "tunnel"].includes(this.reach)) this.reach = "lan"; // the pairing view offers three paths only
+  pairPanel(t, choice, server) {
+    if (!["lan", "tailscale", "tunnel", "vps"].includes(this.reach)) this.reach = "lan";
     const on = this.termRunning("h0x-bridge-web");
     const code = this.pairCode;
     const link = code?.link ?? this.webLink?.pair ?? this.webLink?.url ?? "";
@@ -1330,21 +1783,30 @@ export default class Settings extends View {
       const why = copyText(text);
       notify(why ? { title: "Couldn't copy", body: why, level: "error" } : { title: "Copied", level: "success" });
     };
+    const other = on ? this.waySwitch(t) : null;
+    const ended = on ? null : this.endedLine(t);
+    const old = this.webOldLine(t);
     return v_flex().w_full()
       .child(this.heading(t, "Pair phone"))
       .child(div().pb(4).text_size(12.5).line_height("18px").text_color(t.dim).child("Pair phone: scan the code once with your phone."))
       .child(v_flex().w_full().py(8).gap(2)
         .child(choice("lan", "Same Wi-Fi", "st-r-pair-reach-"))
         .child(choice("tailscale", "Through Tailscale", "st-r-pair-reach-"))
-        .child(choice("tunnel", "From anywhere (Cloudflare)", "st-r-pair-reach-")))
+        .child(choice("tunnel", "From anywhere (Cloudflare)", "st-r-pair-reach-"))
+        .child(choice("vps", "Through my server", "st-r-pair-reach-")))
       .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
       .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
+      .when(this.reach === "vps", (el) => el.child(server))
+      .when(Boolean(old), (el) => el.child(old))
+      .when(Boolean(other), (el) => el.child(other))
+      .when(Boolean(ended), (el) => el.child(ended))
       .when(!on, (el) => el.child(h_flex().py(8).child(!account().current ? this.disabledButton(t, "st-r-pair-start", "Start and show QR")
         : this.button(t, "st-r-pair-start", this.remoteBusy.web ? "…" : "Start and show QR", (_e, cx) => this.startWeb(cx), undefined, "primary"))))
       .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
       .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
         .when(Array.isArray(rows) && rows.length > 0, (e) => e.child(div().id("st-r-pair-qr").opacity(expired ? 0.25 : 1).child(this.qrGrid({ size, rows }))))
         .when(!Array.isArray(rows) || rows.length === 0, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))
+        .when(Array.isArray(rows) && rows.length > 0 && this.runningWay() === "lan", (e) => e.child(this.firewallLine(t)))
         .child(div().text_size(12.5).text_color(expired ? t.blocked : t.muted).child(left === null ? "Scan with your phone" : expired ? "Expired" : `works once · expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`))
         .when(typeof this.webLink?.warning === "string" && this.webLink.warning !== "", (e) => e.child(div().id("st-r-warning").text_size(12.5).line_height("18px").text_color(t.ansi3).child(this.webLink.warning)))
         .child(h_flex().gap(8).items_center()
@@ -1389,21 +1851,99 @@ export default class Settings extends View {
       .when(r.identities.length === 0, (el) => el.child(div().py(10).text_size(12.5).text_color(t.dim).child("No paired devices yet.")));
   }
 
-  remoteTelegram(t) {
-    const r = this.remote;
-    const on = this.termRunning("h0x-bridge-telegram");
+  telegramLine(text, color) {
+    return div().py(6).text_size(12.5).line_height("18px").text_color(color).child(text);
+  }
+
+  telegramStep(t, title) {
+    return div().pt(10).text_size(13.5).font_semibold().text_color(t.foreground).child(title);
+  }
+
+  // Steps 1 and 2.
+  telegramToken(t, saved) {
+    const late = this.checkAt > 0 && !this.checking();
+    const why = !late ? this.tokenError : this.stillWaiting ? "Still waiting for Telegram…" : "Telegram did not answer in time. Check your connection.";
+    return v_flex().w_full()
+      .child(this.telegramStep(t, "1. Create your bot"))
+      .child(this.telegramLine("Telegram asks for a name, then gives you a token.", t.dim))
+      .when(Boolean(this.fatherQr), (el) => el.child(div().py(6).child(this.qrGrid(this.fatherQr))))
+      .child(h_flex().py(6).child(this.button(t, "st-r-botfather", "Open BotFather", (_e, cx) => this.openTelegram(BOTFATHER, cx))))
+      .when(Boolean(this.codeError), (el) => el.child(this.telegramLine(this.codeError, t.blocked)))
+      .child(this.telegramStep(t, "2. Paste the token"))
+      .child(h_flex().w_full().py(8).gap(6).items_center()
+        .child(Input.new(this.tokenInput).flex_1().min_w(0).h(32).px(10).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground))
+        .when(saved, (el) => el.child(this.button(t, "st-r-token-keep", "Keep the old token", (_e, cx) => { this.changingToken = false; this.tokenError = null; cx.notify(); }))))
+      .child(this.telegramLine(this.checking() ? "Checking with Telegram…" : "It saves by itself once you paste it.", t.dim))
+      .when(this.notToken && this.tokenInput.value().trim() !== "", (el) => el.child(this.telegramLine("That is not a bot token. It looks like 123456789:AA…", t.blocked)))
+      .when(Boolean(why), (el) => el.child(this.telegramLine(why, t.blocked))
+        .child(h_flex().child(this.button(t, "st-r-token-retry", "Try again", (_e, cx) => this.saveToken(cx, true)))));
+  }
+
+  // Step 3. A QR is drawn only while the bot can answer it.
+  telegramPair(t, paired) {
+    const code = this.tgCode;
+    const left = code?.endsAt ? Math.max(0, Math.ceil((code.endsAt - Date.now()) / 1000)) : null;
+    const expired = left === 0;
+    const signedIn = Boolean(account().current);
+    const on = this.termRunning(BOT);
+    const why = !code || !signedIn || this.botStartAt ? null
+      : !on ? "The bot is stopped, so this code can't be used."
+      : this.remote.locked ? "Remote control is locked. Unlock it to pair."
+      : this.botEvent === "conflict" ? "This code can't be used while another computer uses the bot." : null;
+    const live = Boolean(code) && signedIn && on && !this.botStartAt && !this.remote.locked && this.botEvent !== "conflict";
+    const label = code ? "New code" : "Show pairing code";
+    return v_flex().w_full()
+      .child(this.telegramStep(t, "3. Scan to pair"))
+      .when(Boolean(why), (el) => el.child(this.telegramLine(why, t.blocked)))
+      .when(live, (el) => el.child(v_flex().py(8).gap(8)
+        .child(div().id("st-r-tg-qr").opacity(expired ? 0.25 : 1).child(this.qrGrid(code.qr)))
+        .when(left !== null, (e) => e.child(this.telegramLine(expired ? "Expired" : `works once · expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`, expired ? t.blocked : t.muted)))
+        .when(!expired, (e) => e.child(h_flex().child(this.button(t, "st-r-tg-open", "Open in Telegram", (_e, cx) => this.openTelegram(code.link, cx), undefined, "primary"))))))
+      .when(Boolean(this.codeError), (el) => el.child(this.telegramLine(this.codeError, t.blocked)))
+      .child(h_flex().py(6).gap(8)
+        .child(!signedIn ? this.disabledButton(t, "st-r-pair", label)
+          : this.button(t, "st-r-pair", this.remoteBusy.code ? "…" : label, (_e, cx) => this.showCode(cx)))
+        .when(paired > 0, (el) => el.child(this.button(t, "st-r-tg-done", "Back", (_e, cx) => { this.pairingAnother = false; this.tgCode = null; cx.notify(); }))));
+  }
+
+  // For a core without `bridge pair --link`: the code is typed into the bot.
+  telegramTyped(t) {
     const left = this.pairing ? Math.max(0, Math.ceil((this.pairing.expires_ms - Date.now()) / 1000)) : 0;
-    const field = Input.new(this.tokenInput).flex_1().min_w(0).h(32).px(10).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground);
-    const paired = r.identities.filter((i) => i.transport === "telegram").length;
-    const saved = r.telegram_token === "set";
-    const status = paired > 0 ? `Paired with ${paired} account${paired === 1 ? "" : "s"}` : saved ? "Token saved. Now pair your Telegram." : "Not set up";
-    const editing = !saved || this.changingToken;
-    const pairButton = !account().current ? this.disabledButton(t, "st-r-pair", "Pair my Telegram") : this.remoteButton(t, "st-r-pair", "Pair my Telegram", async () => {
-      const p = await this.coreJson(["bridge", "pair", "--transport", "telegram", "--json"]);
-      this.pairing = { code: p.code, expires_ms: p.expires_ms };
-    });
     const live = Boolean(this.pairing) && left > 0;
     const command = this.pairing ? `/pair ${this.pairing.code}` : "";
+    return v_flex().w_full()
+      .child(h_flex().py(6).child(!account().current ? this.disabledButton(t, "st-r-pair", "Pair my Telegram") : this.remoteButton(t, "st-r-pair", "Pair my Telegram", async () => {
+        const p = await this.coreJson(["bridge", "pair", "--transport", "telegram", "--json"]);
+        this.pairing = { code: p.code, expires_ms: p.expires_ms };
+      })))
+      .when(live, (el) => el.child(v_flex().w_full().py(10).gap(6)
+        .child(div().text_size(13).text_color(t.muted).child("Send this to your bot in Telegram:"))
+        .child(h_flex().gap(12).items_center()
+          .child(div().text_size(24).font_semibold().text_color(t.accent).child(command))
+          .child(this.button(t, "st-r-pair-copy", "Copy", () => {
+            const why = copyText(command);
+            notify(why ? { title: "Couldn't copy", body: why, level: "error" } : { title: "Copied", level: "success" });
+          })))
+        .child(div().text_size(12.5).text_color(t.dim).child(`The code works for ${left} s.`))));
+  }
+
+  remoteTelegram(t) {
+    const r = this.remote;
+    const on = this.termRunning(BOT);
+    const paired = this.telegramIds().length;
+    const saved = r.telegram_token === "set";
+    const refused = saved && !on && this.botEvent === "refused";
+    const editing = !saved || this.changingToken || refused;
+    const starting = this.botStartAt > 0 && Date.now() - this.botStartAt <= START_MS;
+    const just = this.telegramIds().find((i) => i.id === this.justPaired);
+    const status = just ? `Paired with ${just.label || just.user_id || just.id}`
+      : paired > 0 ? `Paired with ${paired} account${paired === 1 ? "" : "s"}` : saved ? "Token saved. Now pair your Telegram." : "Not set up";
+    const name = saved ? this.botName() : null;
+    const problem = this.botError ?? (this.botStartAt && !starting ? "The token is saved, but the bot didn't start."
+      : refused ? "Telegram refused the token. Paste a new one."
+      : !on ? null
+      : this.botEvent === "conflict" ? "Another computer uses this bot. Make a second bot for this one."
+      : this.botEvent === "network" ? "No connection to Telegram. Trying again." : null);
     const commands = [
       ["/menu", "Show buttons for sessions, projects and help."],
       ["/sessions", "List your terminals and pick one."],
@@ -1417,28 +1957,36 @@ export default class Settings extends View {
     return v_flex().w_full()
       .child(this.heading(t, "Telegram"))
       .child(div().py(6).text_size(13).font_semibold().text_color(paired > 0 ? t.ansi2 : t.muted).child(status))
-      .child(editing
-        ? h_flex().w_full().py(10).gap(6).items_center().border_b(1).border_color(t.border)
-          .child(field)
-          .child(div().flex_none().child(pairButton))
-        : h_flex().w_full().py(10).gap(10).items_center().border_b(1).border_color(t.border)
-          .child(div().flex_1().text_size(13.5).text_color(t.foreground).child("Bot token ✓ saved"))
-          .child(this.button(t, "st-r-token-change", "Change", (_e, cx) => { this.changingToken = true; cx.notify(); }))
-          .child(div().flex_none().child(pairButton)))
-      .when(editing, (el) => el.child(div().py(6).text_size(12.5).text_color(t.dim).child("Get a token from @BotFather on Telegram. It saves by itself once you paste it.")))
-      .when(live, (el) => el.child(v_flex().w_full().py(10).gap(6)
-        .child(div().text_size(13).text_color(t.muted).child("Send this to your bot in Telegram:"))
-        .child(h_flex().gap(12).items_center()
-          .child(div().text_size(24).font_semibold().text_color(t.accent).child(command))
-          .child(this.button(t, "st-r-pair-copy", "Copy", () => {
-            const why = copyText(command);
-            notify(why ? { title: "Couldn't copy", body: why, level: "error" } : { title: "Copied", level: "success" });
-          })))
-        .child(div().text_size(12.5).text_color(t.dim).child(`The code works for ${left} s.`))))
-      .when(!live, (el) => el.child(div().py(6).text_size(12.5).text_color(t.dim).child("Press Pair my Telegram for a one-time code, then send it to your bot.")))
-      .child(this.row(t, "Bot", on ? "Running" : "Stopped", on
-        ? this.remoteButton(t, "st-r-bot-stop", "Stop bot", () => this.coreJson(["kill", "h0x-bridge-telegram"]))
-        : this.remoteButton(t, "st-r-bot-start", "Start bot", () => this.startBridge("h0x-bridge-telegram", this.startArgs("h0x-bridge-telegram", "h0x-bridge=telegram", ["bridge", "run"])))))
+      .when(Boolean(name), (el) => el.child(this.telegramLine(on && this.botEvent === "ok" ? `Connected to @${name}` : `Your bot: @${name}`, t.muted)))
+      .when(r.telegram_token_in_file === true, (el) => el.child(this.telegramLine("This computer has no keyring, so the token is kept in a file only you can read.", t.ansi3)))
+      .when(Boolean(this.oldTokenError), (el) => el.child(this.telegramLine(this.oldTokenError, t.blocked)))
+      .when(Boolean(problem), (el) => el.child(this.telegramLine(problem, t.blocked)))
+      .when(saved && Boolean(this.botError || (this.botStartAt && !starting)), (el) => el.child(h_flex().child(
+        this.remoteButton(t, "st-r-bot-retry", "Try again", () => this.startBot()))))
+      .when(this.oldCore, (el) => el.child(this.telegramLine("Update h0x-core to set up Telegram here.", t.blocked))
+        .when(saved, (e) => e.child(this.telegramTyped(t))))
+      .when(!this.oldCore && editing, (el) => el.child(this.telegramToken(t, saved && !refused)))
+      .when(saved && !editing, (el) => el.child(h_flex().w_full().py(10).gap(10).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1().text_size(13.5).text_color(t.foreground).child("Bot token ✓ saved"))
+        .child(this.button(t, "st-r-token-change", "Change", (_e, cx) => {
+          this.changingToken = true;
+          this.oldCore = false;
+          this.tgCode = null;
+          this.pairingAnother = false;
+          this.codeError = null;
+          cx.spawn(async (cx) => { await this.loadRemote(); cx.notify(); }); // the BotFather QR
+          cx.notify();
+        }))
+        .when(!this.oldCore && paired > 0 && !this.pairingAnother, (e) => e.child(!account().current ? this.disabledButton(t, "st-r-pair", "Pair another")
+          : this.button(t, "st-r-pair", "Pair another", (_e, cx) => this.showCode(cx))))))
+      .when(!this.oldCore && saved && !editing && (paired === 0 || this.pairingAnother), (el) => el.child(this.telegramPair(t, paired)))
+      .when(saved, (el) => el.child(this.row(t, "Bot", starting ? "Starting the bot…" : on ? "Running" : "Stopped", on || this.botStart
+        ? this.remoteButton(t, "st-r-bot-stop", "Stop bot", () => this.stopBot())
+        : this.remoteButton(t, "st-r-bot-start", "Start bot", () => this.startBot()))))
+      .when(on && Boolean(this.botOld) && !this.botStart, (el) => el.child(this.oldLine(t, "st-r-bot-old", "New version ready. Restart to use it.",
+        this.remoteButton(t, "st-r-bot-old-restart", "Restart", () => this.startBot()))))
+      .when(Boolean(shared(BOT_ON)), (el) => el.child(this.startsAgain(t, BOT_ON, "st-r-bot-forget", !on && !this.botStart)))
+      .when(!on && !this.botStart && Boolean(shared(BOT_FAILED)), (el) => el.child(this.telegramLine(`Phone access could not start again: ${shared(BOT_FAILED)}`, t.blocked)))
       .child(h_flex().pt(8).pb(14).child(this.button(t, "st-r-help", this.showHelp ? "Hide how to use" : "How to use", (_e, cx) => { this.showHelp = !this.showHelp; cx.notify(); })))
       .when(this.showHelp, (el) => el.child(v_flex().w_full().py(8).gap(4)
         .children(commands.map(([name, what]) => h_flex().gap(10)
@@ -1453,7 +2001,15 @@ export default class Settings extends View {
       .child(div().text_color(this.reach === value ? t.accent : t.muted).child(this.reach === value ? "◉" : "○"))
       .child(div().text_size(13.5).text_color(t.foreground).child(label));
     const machines = (this.machineList ?? []).map((m) => this.button(t, `st-r-via-${m.name}`, `${this.via === m.name ? "◉ " : "○ "}${m.name}`, (_e, cx) => { this.via = m.name; cx.notify(); }));
-    if (this.pairView) return this.pairPanel(t, choice);
+    const server = this.reach === "vps" && v_flex().pb(8).gap(6)
+      .child(h_flex().gap(6).flex_wrap().children(machines))
+      .when(machines.length === 0, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Add a machine first (Machines page)."))
+      )
+      .child(Input.new(this.publicHost).w_full().h(32).px(10).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground));
+    if (this.pairView) return this.pairPanel(t, choice, server);
+    const other = on ? this.waySwitch(t) : null;
+    const ended = on || this.webStart ? null : this.endedLine(t);
+    const old = this.webOldLine(t);
     return v_flex().w_full()
       .child(this.heading(t, "Phone / web panel"))
       .child(h_flex().pb(4).child(!account().current ? this.disabledButton(t, "st-r-pair-phone", "Pair phone") : this.button(t, "st-r-pair-phone", "Pair phone", (_e, cx) => this.openPair(cx), undefined, "primary")))
@@ -1461,23 +2017,24 @@ export default class Settings extends View {
         .child(choice("lan", "Same Wi-Fi"))
         .child(choice("tailscale", "Through Tailscale"))
         .child(choice("tunnel", "From anywhere (Cloudflare)"))
-        .child(choice("vps", "Through my VPS")))
+        .child(choice("vps", "Through my server")))
       .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
       .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
-      .when(this.reach === "vps", (el) => el.child(v_flex().pb(8).gap(6)
-        .child(h_flex().gap(6).flex_wrap().children(machines))
-        .when(machines.length === 0, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Add a machine first (Machines page)."))
-        )
-        .child(Input.new(this.publicHost).w_full().h(32).px(10).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(13).text_color(t.foreground))))
-      .child(this.row(t, "Phone / web panel", on ? "Running" : "Stopped", on
-        ? this.remoteButton(t, "st-r-web-stop", "Stop", () => this.coreJson(["kill", "h0x-bridge-web"]))
+      .when(this.reach === "vps", (el) => el.child(server))
+      .child(this.row(t, "Phone / web panel", !on ? (this.webStart ? "Starting…" : "Stopped") : this.webFault ? "Not connected" : "Running", on || this.webStart
+        ? this.remoteButton(t, "st-r-web-stop", "Stop", () => this.stopWeb())
         : !account().current ? this.disabledButton(t, "st-r-web-start", "Start")
         : this.button(t, "st-r-web-start", this.remoteBusy.web ? "…" : "Start", (_e, cx) => this.startWeb(cx))))
+      .when(Boolean(shared(WEB_ON)), (el) => el.child(this.startsAgain(t, WEB_ON, "st-r-web-forget", !on && !this.webStart)))
+      .when(Boolean(ended), (el) => el.child(ended))
+      .when(Boolean(old), (el) => el.child(old))
+      .when(Boolean(other), (el) => el.child(other))
       .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
       .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
         .when(Boolean(this.webQr?.rows), (e) => e.child(this.qrGrid(this.webQr)))
         .when(Boolean(this.webQr) && !this.webQr.rows, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))
         .child(div().text_size(12.5).text_color(t.muted).child("Scan with your phone"))
+        .when(Boolean(this.webQr?.rows) && this.runningWay() === "lan", (e) => e.child(this.firewallLine(t)))
         .when(typeof this.webLink?.warning === "string" && this.webLink.warning !== "", (e) => e.child(div().id("st-r-warning").text_size(12.5).line_height("18px").text_color(t.ansi3).child(this.webLink.warning)))
         .child(div().id("st-r-link").text_size(12).text_color(t.dim).child(this.webLink?.pair ?? this.webLink?.url ?? ""))));
   }
@@ -1689,6 +2246,7 @@ export default class Settings extends View {
         el.child(div().id("st-modes-zero-hint").pb(4).text_size(12.5).line_height("18px").text_color(t.dim)
           .child("Counts Claude Code started in a Hyper-0x ADE tab, when a Bash, Read or Grep output is big enough to shrink.")))
       .child(voiceModes(this, t))
+      .child(memoryModes(this, t))
       .child(soon("ZK Proofs"))
       .child(soon("Observability"));
   }

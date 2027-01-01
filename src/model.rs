@@ -55,7 +55,7 @@ pub struct Recent {
     pub folder: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Alert {
     /// Needs the person (blocked or error).
     Blocked,

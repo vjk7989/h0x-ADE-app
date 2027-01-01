@@ -62,7 +62,7 @@ Each agent runs in a normal terminal, so anything you can start from a shell wor
 | Themes and layouts | Themes such as darkmatter, Sodium, Voltage and Phosphor, plus switchable layouts you can clone and change. |
 | Mods | Small JavaScript programs that add panels, overlays and windows. Scriptable UI. |
 | Signed releases and in-app updates | Every file is signed and checked before it installs. A bad update rolls back by itself. |
-| Workspaces (0.1.34, coming with the next release) | Save the space you are in (tabs, panes, folders and running agents) and bring it back later. Up to 5 saved. |
+| Workspaces (0.1.34, coming with the next release) | Save the whole window (spaces, tabs, panes, folders and running agents), or just the shown tab, and bring it back later. It shows what will start first. Up to 5 saved. |
 
 ### With an account
 
@@ -228,6 +228,42 @@ Open **To-do** next to Files and Changes, or press `Ctrl+Shift+J` (`Cmd+Shift+J`
 ## Voice typing
 
 Speak instead of typing. It is off by default: turn it on in **Settings → 0x Modes** and choose a speech model there. Then press `Ctrl+Shift+M` (`Cmd+Shift+M` on macOS) to start and again to stop; in **Settings → Voice** you can choose to talk only while you hold it, or both ways. Each phrase is typed as you pause; what you type yourself meanwhile is left alone, and the rest follows when you stop. Press `Enter` while talking to send what you said too; `Esc` cancels what is not typed yet. You can change the shortcut in **Settings → Voice**. Your speech is turned into text on your computer; the audio is not sent anywhere. The words are typed like any others, so a prompt you dictate to an agent is covered by usage data (see below). On Linux it needs the `libasound2` package; building it from source also needs cmake, a C++ compiler and, on Linux, `libasound2-dev`.
+
+## Pavii Memory
+
+Claude Code remembers past decisions and fixes. Pavii Memory turns your sessions into short notes and adds the few that fit to your next prompts. It is off by default: turn on the one switch in **Settings → 0x Modes**, press **Set up** and choose the model that writes the notes. New Claude tabs then use it.
+
+It needs Node.js 20 or newer. Setup runs once, downloads about 0.9 GB and takes about 1.6 GB of disk:
+
+- [uv](https://github.com/astral-sh/uv), from GitHub;
+- Python 3.12, fetched by uv;
+- the Hindsight engine and its packages, from PyPI;
+- two search models, from Hugging Face.
+
+Hindsight is the memory engine under Pavii Memory. Each download comes under its own licence. On Windows and Linux the engine starts when 1.5 GB of memory is free.
+
+**The model** is your own API key (Anthropic, OpenAI or Google Gemini) or a local model (Ollama or LM Studio). A Claude plan is never used for it. Once saving has used 150,000 tokens in a day, the rest waits for the next day.
+
+**What goes where**
+
+- The text of your sessions (what you and Claude wrote, without tool output), with known secret formats hidden, goes to the model you chose. Hiding covers known formats only, not every secret. With a local model, this step stays on your computer.
+- Notes are stored on this computer, in `pavii-memory` in the app's folder. Each project, and each git worktree, has its own.
+- The notes added to a prompt go to Claude with that prompt.
+- Your API key is kept in your system's secret store (on macOS and Linux, in a file only you can read if there is none), never in `settings.json`.
+
+**Forget, delete, remove**
+
+- One project: **Settings → 0x Modes**, then **Projects** in the Pavii Memory row, then **Forget**. Forgotten text can stay in the database files until the space is reused.
+- All notes and logs: **Delete all memory**, below that list. The engine stays.
+- Engine, models, notes and key: switch Pavii Memory off, then press **Remove from this computer**. Do this before you uninstall the app, as uninstalling keeps your data.
+
+**Limits of the first version**
+
+- It works with Claude Code tabs that Hyper-0x starts on this computer: not with `claude` typed into a shell, other agents or other machines.
+- Sessions that an agent opens itself with `h0x-core` get no memory, and neither does Claude started with your own `--settings`.
+- While the engine runs, any program on this computer can read, add, change and delete the notes, and so make the engine call your model: it listens on `127.0.0.1:9177` without a login. Closing all terminals stops it; if you keep them running when you close the app, it keeps running too, and stops after an hour without Claude activity.
+- Switching it off drops the turns that are not saved yet.
+- Use either this or separately installed Pavii Memory hooks, not both.
 
 ## Work on another machine
 

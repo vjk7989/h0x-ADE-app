@@ -1,0 +1,4 @@
+# The engine of Pavii Memory, installed with requirements.lock (hashes for all four systems).
+# Regenerate the lock in this folder with uv 0.14.0:
+# uv pip compile requirements.in --no-config --universal --python-version 3.12 --generate-hashes --only-binary :all: --excludes excludes.txt -o requirements.lock
+hindsight-api-slim[local-onnx,embedded-db]==1.3.2

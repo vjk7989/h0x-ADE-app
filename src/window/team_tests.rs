@@ -1676,6 +1676,13 @@ export default class Probe extends View {
     assert!(typing(cx), "the keyboard goes to the main session");
     // t7 needs the person too; its pane beside u2 isn't hidden. A saved workspace is made of `trees()`.
     assert_eq!(seen(cx), json!({"button": ["t1: 5 hidden, 3"], "tabs": ["t1+t2+t3+t4", "t5 hidden true", "t6 hidden true", "u1", "t7+u2"], "kept": 5}));
+    // One that sleeps waits for nobody, whatever it last said.
+    recs[3]["asleep"] = json!(true);
+    team_list(&view, &team, &recs, cx);
+    assert_eq!(seen(cx)["button"], json!(["t1: 5 hidden, 2"]));
+    recs[3]["asleep"] = json!(false);
+    team_list(&view, &team, &recs, cx);
+    assert_eq!(seen(cx)["button"], json!(["t1: 5 hidden, 3"]));
 
     // The next and previous tab and the number keys pass over the hidden ones; the mode stays.
     for (command, args, want) in [

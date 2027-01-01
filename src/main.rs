@@ -15,6 +15,7 @@ mod core_bin;
 mod files;
 mod git_read;
 mod core_link;
+mod hints;
 mod keys;
 mod launch;
 mod layout;
@@ -28,9 +29,11 @@ mod place;
 mod persist;
 #[cfg(target_os = "macos")]
 mod macos;
+mod memory;
 mod mods;
 mod mod_files;
 mod os_notice;
+mod phone;
 mod process_cwd;
 mod programs;
 mod remote_shell;
@@ -331,6 +334,7 @@ pub fn open_gated(core: std::sync::Arc<core_link::Core>, requests: async_channel
 /// The main window, on a connected core.
 pub fn open_main(core: std::sync::Arc<core_link::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
     mods::set_core(core.clone());
+    phone::restore(core.clone(), cx);
             let (window_bounds, display_id) = place::initial(cx);
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),

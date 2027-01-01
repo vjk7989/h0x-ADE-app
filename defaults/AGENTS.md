@@ -210,12 +210,13 @@ After you save, agents in this space are told which files you edited
 (one note per file per burst of saves, once each agent is idle).
 
 A Workspaces button in the tab bar (mod `workspaces`, a dialog) saves the
-shown space under a name: its tabs, split panes, folders and running agents
-with their sessions. At most 5 are kept, newest first, in shared
-`"workspaces"` (`{ version: 1, items: [{ id, name, created, saved, machine,
-folder, space, tabs }] }`); a sixth save is refused until one is deleted or
-saved over (each asks a second click). Restoring a workspace adds its tabs
-alongside what is open and never closes anything: a tab that is already open
+whole window or one tab under a name: tabs, split panes, folders and running
+agents with their sessions. At most 5 are kept, newest first, in shared
+`"workspaces"` (`{ version: 2, items: [{ id, name, created, saved, active,
+spaces: [{ name, machine, folder, activeTab, tabs }] }] }`; a newer version's
+store is not rewritten); a sixth save is refused until one is deleted or
+saved over (each asks a second click). Restoring first lists what will start,
+then adds its tabs alongside what is open and never closes anything: a tab that is already open
 is skipped, each agent resumes in its session, and one without a session
 starts again from its command. The saved layouts the Sessions panel used to
 keep per space are imported once; shared `"sessions"` is left as it was.
@@ -566,6 +567,8 @@ shortcuts must then be added by hand.
   Existing `keys.json` files don't need to change.
 - Terminal keys honor the program's negotiated Kitty mode, including on Windows.
 - Windows terminal Escape stays separate from the following key.
+- `ctrl-shift-g` (Cmd+Shift+G) is `agent.waiting`, `ctrl-shift-i` (Cmd+Shift+I)
+  `mod.open:inbox`, `ctrl-shift-h` (Cmd+Shift+H, in a terminal) `terminal.hints`.
 - Search: `ctrl-shift-f` (Cmd-F on macOS) opens a find bar inside the focused terminal;
   Enter/Shift-Enter moves through matches and Escape closes it while the find field
   has focus. Clicking the terminal puts typing, including Escape, back in the program;
@@ -631,7 +634,8 @@ The main ones:
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;
-  find bar state stays with that terminal), `terminal.copy`, `terminal.copy_screen` (the selection, else the visible screen),
+  find bar state stays with that terminal), `terminal.hints` (labels the links,
+  paths and commit ids on screen; the person types a label to copy it), `terminal.copy`, `terminal.copy_screen` (the selection, else the visible screen),
   `terminal.paste` (copied
   files, such as Finder's or a clipboard manager's image, as if dropped; an image
   alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
@@ -662,7 +666,7 @@ The main ones:
   started, including its release outside the pane; other panes don't receive it.
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
-- Agents: `agent.next`, `agent.prev`, `agent.focus {terminal}`, `agent.new {index}` (or `agent.new:3`:
+- Agents: `agent.next`, `agent.prev`, `agent.waiting` (the one that has waited for the person longest; again: the next), `agent.focus {terminal}`, `agent.new {index}` (or `agent.new:3`:
   a new tab running the agent in number slot 1-9: Claude Code, Codex, OpenCode, Gemini, then the
   `programs.json` agents that have `run`, by their optional `order`; `knownAgents()` entries carry
   `slot` and `custom`).
@@ -829,6 +833,12 @@ What's about the user, never a look:
   big tool outputs (long logs, large files, JSON) before an agent reads them;
   Settings → 0x Modes has the switch. It applies to new Claude Code terminals;
   any value other than `false` reads as on.
+- `pavii_memory`: `true` turns Pavii Memory on (default `false`): Claude Code
+  keeps notes of past decisions and fixes, one set per project, on this
+  computer. Settings → 0x Modes has the switch, setup, the model and the delete
+  buttons. It applies to new Claude Code terminals on this computer; any other
+  value reads as off. Turning it off drops what is not saved yet, so change it
+  only when the person asks.
 - `smart_routing`: `true` lets the core pick a tool set and, for read-only work, a
   cheaper model for a Claude Code launch that has a task (default `false`); it
   needs `token_saver` on, and any failure leaves the plain Token Saver launch.
@@ -920,6 +930,7 @@ has 120 programs (agents, editors, runtimes, tools, databases, infra);
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
   `session` (New session from here, on `session.new`),
+  `inbox` (the agents that wait for you; the status bar's "need you" opens it),
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts),
   and `worktree` (Hyper-0x Worktrees, git worktrees as spaces, done by
@@ -1073,7 +1084,10 @@ All of it is in `h0x.d.ts`. In short:
   selection, working, blocked, done, idle, unknown, ansi0..15; light and
   dark themes name the same ones), `settings()` (with `dark`: the
   appearance now), `keys()`, `voice()` (the speech models with their download state,
-  the voice shortcut as shown and why it isn't bound), `voiceShortcutProblem(keys)`, `commands()` (every app
+  the voice shortcut as shown and why it isn't bound), `voiceShortcutProblem(keys)`, `memory()` and
+  `memoryAction(name, args)` (Pavii Memory's state, setup, model and deleting
+  notes; only the Settings frame may use them, and no app command does any of
+  it), `commands()` (every app
   command, its arguments and what it does), `layouts()` (the layout names).
   `focused().agent` is the agent an agent block shows. `focused().cwd_of` is the terminal
   `cwd` was read from; with a `/` in it the folder is on that machine.

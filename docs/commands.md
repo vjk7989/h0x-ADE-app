@@ -370,6 +370,12 @@ Search the focused terminal's screen and scrollback; the find bar and query stay
 
 No arguments.
 
+## `terminal.hints`
+
+Label the links, paths and commit ids on the focused terminal's screen: type a label to copy it, Esc to close. Again: close.
+
+No arguments.
+
 ## `agent.focus`
 
 Show an agent (sub-agents too).
@@ -395,6 +401,12 @@ No arguments.
 ## `agent.prev`
 
 Show the previous agent.
+
+No arguments.
+
+## `agent.waiting`
+
+Show the agent that has waited for you longest (blocked or error, sub-agents too); again: the next one. Nobody waits: a toast says so.
 
 No arguments.
 

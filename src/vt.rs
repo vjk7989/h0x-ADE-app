@@ -563,12 +563,20 @@ pub type Spans = Vec<(u16, u16, u16)>;
 
 /// A character of link text and the cell it shows in.
 #[derive(Clone)]
-struct Spot {
-    y: u32,
-    x: u16,
-    width: u16,
-    byte: usize,
-    uri: Option<String>,
+pub struct Spot {
+    /// The screen row; the viewport row in `visible_lines`.
+    pub y: u32,
+    pub x: u16,
+    pub width: u16,
+    pub byte: usize,
+    pub uri: Option<String>,
+}
+
+/// A line on screen, its wrapped rows joined. A NUL at an end of `text` says the word
+/// there goes on out of view.
+pub struct Line {
+    pub text: String,
+    pub spots: Vec<Spot>,
 }
 
 /// A screen row's text, where each character shows, and whether the
@@ -1152,6 +1160,41 @@ impl Vt {
             text.push_str(if r < last { &part } else { part.trim_end() });
         }
         Some((text, (last - top) as u16))
+    }
+
+    /// The lines in view, only their visible rows. A line with concealed text is left out.
+    pub fn visible_lines(&self) -> Vec<Line> {
+        let Some(top) = self.viewport_top() else { return Vec::new() };
+        let end = top + self.rows as u32;
+        let mut lines = Vec::new();
+        let mut rows = Vec::new();
+        let mut concealed = false;
+        for y in top..end {
+            let Some(row) = self.link_row(y) else { break };
+            concealed |= self.concealed(y);
+            let wraps = row.wraps;
+            rows.push(row);
+            if wraps && y + 1 < end {
+                continue;
+            }
+            if !concealed {
+                let (mut text, mut spots) = link_text(&rows);
+                spots.iter_mut().for_each(|s| s.y -= top);
+                let first = y + 1 - rows.len() as u32;
+                let above = first > 0 && self.wraps(first - 1) && self.link_row(first - 1).is_some_and(|r| !r.text.ends_with(' '));
+                if above && !text.starts_with(' ') {
+                    text.insert(0, '\0');
+                    spots.iter_mut().for_each(|s| s.byte += 1);
+                }
+                if wraps && !text.ends_with(' ') && self.link_row(y + 1).is_some_and(|r| !r.text.starts_with(' ')) {
+                    text.push('\0');
+                }
+                lines.push(Line { text, spots });
+            }
+            rows.clear();
+            concealed = false;
+        }
+        lines
     }
 
     fn concealed(&self, y: u32) -> bool {
@@ -3492,5 +3535,37 @@ mod tests {
         vt.scroll_to_bottom();
         assert!(rows(&vt).iter().any(|r| r.starts_with("0050")), "{:?}", rows(&vt));
         assert_eq!(rows(&vt).len(), 5);
+    }
+
+    #[test]
+    fn visible_lines_join_wrapped_rows_and_leave_out_concealed_lines() {
+        let texts = |vt: &Vt| vt.visible_lines().iter().map(|l| l.text.trim_end().to_owned()).collect::<Vec<_>>();
+        assert_eq!(texts(&Vt::new(10, 3)), ["", "", ""]);
+        let mut vt = Vt::new(10, 5);
+        vt.write("abcdefghijklm\r\n\x1b[8mno\x1b[0m pe\r\n\u{65e5}x".as_bytes());
+        assert_eq!(texts(&vt), ["abcdefghijklm", "\u{65e5}x", ""]);
+        let lines = vt.visible_lines();
+        let spot = |line: usize, i: usize| {
+            let s = &lines[line].spots[i];
+            (s.y, s.x, s.width, s.byte)
+        };
+        assert_eq!((spot(0, 9), spot(0, 10)), ((0, 9, 1, 9), (1, 0, 1, 10)));
+        assert_eq!((spot(1, 0), spot(1, 1)), ((3, 0, 2, 0), (3, 2, 1, 3)));
+        // One concealed cell on the second row takes the whole line.
+        let mut vt = Vt::new(10, 3);
+        vt.write(b"abcdefghijkl\x1b[8mm");
+        assert_eq!(texts(&vt), [""]);
+    }
+
+    #[test]
+    fn visible_lines_count_rows_from_the_top_of_a_scrolled_back_viewport() {
+        let mut vt = Vt::new(10, 3);
+        for line in 1..=20 {
+            vt.write(format!("{line:04}\r\n").as_bytes());
+        }
+        vt.scroll_to_top();
+        vt.scroll_viewport(1);
+        let lines = vt.visible_lines();
+        assert_eq!(lines.iter().map(|l| (l.text.trim_end(), l.spots[0].y)).collect::<Vec<_>>(), [("0002", 0), ("0003", 1), ("0004", 2)]);
     }
 }

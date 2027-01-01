@@ -78,6 +78,8 @@
     "ctrl-shift-s": "team.only",
     "ctrl-shift-l": "layout.switch",
     "ctrl-shift-j": "tabs.todo",
+    "ctrl-shift-i": "mod.open:inbox",
+    "ctrl-shift-g": "agent.waiting",
     "f2": "tab.rename",
     "shift-f2": "space.rename"
   },
@@ -92,6 +94,7 @@
     "ctrl-shift-c": "terminal.copy",
     "ctrl-shift-v": "terminal.paste",
     "ctrl-shift-f": "terminal.search",
+    "ctrl-shift-h": "terminal.hints",
     "ctrl-v": "terminal.paste_image",
     "ctrl-insert": "terminal.copy",
     "shift-insert": "terminal.paste"

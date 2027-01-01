@@ -29,6 +29,181 @@ static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!("{scheme_url}|{rooted_path}|{bare_path}")).expect("link pattern")
 });
 
+/// Windows drive, share and backslash paths, which `PATTERN` doesn't know.
+static WINDOWS: LazyLock<Regex> = LazyLock::new(|| {
+    let name = r#"[^\s\\/:*?"<>|`,;]"#;
+    let drive = format!(r"(?<![\w\\/?])[A-Za-z]:[\\/](?:{name}|[\\/])*");
+    let share = format!(r"(?<![\w\\/:])\\\\[\w\-.$]+\\{name}+(?:[\\/]|{name})*");
+    let relative = format!(r"(?<![\w\-.\\/:$~@])[\w.~$@][\w\-.~$@+]*\\{name}+(?:[\\/]|{name})*");
+    Regex::new(&format!(r"(?:{drive}|{share}|{relative})(?::[0-9]+){{0,2}}")).expect("windows path pattern")
+});
+
+/// Every link, path and commit id in one line of text, in order and without overlaps.
+/// Only the text is looked at, never the disk.
+pub fn all(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    // Word by word: a path then ends at its first blank, and a backtracking error costs one word.
+    let mut base = 0;
+    for word in text.split(' ') {
+        let start = base;
+        base += word.len() + 1;
+        // Device and verbatim paths are left alone, and so are addresses with a range.
+        let bare = word.trim_matches(|c| "()[]{}<>\"'`,;".contains(c)).trim_end_matches('.');
+        if device(word) || address(bare) {
+            continue;
+        }
+        for pattern in [&*PATTERN, &*WINDOWS] {
+            for m in pattern.find_iter(word).map_while(Result::ok) {
+                if let Some(len) = match_length(word, m.range()) {
+                    found.push(start + m.start()..start + m.start() + len);
+                }
+            }
+        }
+    }
+    quoted_paths(text, &mut found);
+    commit_ids(text, &mut found);
+    // The longest wins, then the earlier one.
+    found.sort_by_key(|r| (std::cmp::Reverse(r.len()), r.start));
+    let mut kept: Vec<Range<usize>> = Vec::new();
+    for range in found {
+        if kept.iter().all(|k| range.end <= k.start || k.end <= range.start) {
+            kept.push(range);
+        }
+    }
+    kept.sort_by_key(|r| r.start);
+    kept
+}
+
+/// How much of the pattern's match `word[range]` is a link or a path; None when it is neither.
+fn match_length(word: &str, range: Range<usize>) -> Option<usize> {
+    let (before, after) = (&word[..range.start], &word[range.end..]);
+    let mut found = &word[range.clone()];
+    let link = found
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.len() > 1 && scheme.bytes().all(|b| b.is_ascii_alphabetic() || b"+-.".contains(&b)));
+    if link {
+        // "tel:" in "hotel:12" is a part of a word.
+        if before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        // A link may end in "!" or "?": they go only when the sentence ends there.
+        let marks = after.chars().all(|c| ")]}>\"'`.,;:".contains(c));
+        found = without_punctuation(found, marks);
+    } else {
+        // `y.cs(12,5):` names a position, not a part of the path.
+        if let Some(open) = found.rfind('(') {
+            let position = &word[range.start + open + 1..];
+            let close = position.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',');
+            let ends = |rest: &str| rest.is_empty() || rest == "." || rest.starts_with([':', ',', ';']);
+            if position.starts_with(|c: char| c.is_ascii_digit()) && close.strip_prefix(')').is_some_and(ends) {
+                found = &found[..open];
+            }
+        }
+        found = without_punctuation(found, true);
+        let drive = found.get(1..2) == Some(":");
+        let share = found.starts_with(r"\\");
+        // "and/or": an unrooted slash path needs a dot besides the sentence's full stop.
+        let plain_words = found.contains('/') && !found.contains(['\\', '.', '$']) && !drive && !found.starts_with(['/', '~']);
+        // "localhost:3000/a.html": the rest of a host and its port.
+        let port = before.ends_with(':') && found.split_once('/').is_some_and(|(port, _)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+        // "one\ntwo", "DOMAIN\user": one backslash and no extension.
+        let escape = !drive
+            && !share
+            && !found.starts_with('.')
+            && found.matches(['\\', '/']).count() == 1
+            && found.rsplit_once('\\').is_some_and(|(_, name)| !name.contains('.'));
+        if plain_words || port || escape || address(found) {
+            return None;
+        }
+    }
+    (found.len() > 1).then_some(found.len())
+}
+
+/// Whether `text` holds a `\\?\` or `\\.\` path.
+fn device(text: &str) -> bool {
+    text.contains(r"\\?\") || text.contains(r"\\.\")
+}
+
+/// An IP address, alone or with the length of its range.
+fn address(text: &str) -> bool {
+    let (ip, length) = text.split_once('/').unwrap_or((text, "0"));
+    ip.parse::<std::net::IpAddr>().is_ok() && !length.is_empty() && length.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `text` without the punctuation of the sentence around it (`marks`: "!" and "?" too);
+/// a bracket it opens itself stays.
+fn without_punctuation(mut text: &str, marks: bool) -> &str {
+    const PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
+    // Counted once: a long run of brackets stays quick.
+    let mut unopened = PAIRS.map(|(open, close)| text.matches(close).count() as isize - text.matches(open).count() as isize);
+    while let Some(last) = text.chars().next_back() {
+        let drop = match PAIRS.iter().position(|&(_, close)| close == last) {
+            Some(pair) => {
+                unopened[pair] -= 1;
+                unopened[pair] >= 0
+            }
+            None => ".,;:\"'`".contains(last) || (marks && "!?".contains(last)),
+        };
+        if !drop {
+            break;
+        }
+        text = &text[..text.len() - last.len_utf8()];
+    }
+    text
+}
+
+/// Paths with blanks, which count only when a pair of quotes holds the whole of one.
+fn quoted_paths(text: &str, found: &mut Vec<Range<usize>>) {
+    for quote in ['"', '\'', '`'] {
+        let mut open = None;
+        for (i, _) in text.match_indices(quote) {
+            // An apostrophe inside a word opens and closes nothing.
+            let after_word = text[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+            let before_word = text[i + 1..].chars().next().is_some_and(char::is_alphanumeric);
+            match open {
+                Some(start) if !before_word => {
+                    if spaced_path(&text[start..i]) {
+                        found.push(start..i);
+                    }
+                    open = None;
+                }
+                None if !after_word => open = Some(i + 1),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Whether quoted text with blanks reads as a path and not as a sentence or a command.
+fn spaced_path(text: &str) -> bool {
+    let separator = ['/', '\\'];
+    let drive = matches!(text.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic());
+    let rooted = drive || ["/", "\\", "./", ".\\", "../", "..\\", "~/", "~\\"].iter().any(|p| text.starts_with(p));
+    text.contains(' ')
+        && text.trim() == text
+        && text.contains(separator)
+        && !["://", " / ", " \\ ", ". ", ", "].iter().any(|s| text.contains(s))
+        && !text.starts_with("//")
+        && !device(text)
+        && (rooted || text.split(' ').next().is_some_and(|w| w.contains(separator)))
+}
+
+/// Git object names: 7 to 40 or 64 hex digits standing alone (not a part of a UUID), with a digit and a letter.
+fn commit_ids(text: &str, found: &mut Vec<Range<usize>>) {
+    let mut base = 0;
+    for word in text.split_inclusive(|c: char| !(c.is_alphanumeric() || "_-".contains(c))) {
+        let id = word.trim_end_matches(|c: char| !(c.is_alphanumeric() || "_-".contains(c)));
+        if matches!(id.len(), 7..=40 | 64)
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+            && id.bytes().any(|b| b.is_ascii_digit())
+            && id.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            found.push(base..base + id.len());
+        }
+        base += word.len();
+    }
+}
+
 /// The link in `text` that covers byte `at`.
 pub fn find(text: &str, at: usize) -> Option<Range<usize>> {
     for m in PATTERN.find_iter(text) {
@@ -655,6 +830,46 @@ fn default_app_reads(path: &Path) -> bool {
     !stream(path) && TEXT.contains(&ext.as_str()) && !SCRIPTS.contains(&ext.as_str())
 }
 
+/// [`open`] (`default_app`: [`open_default`]) that says why nothing opened. It waits for the
+/// system's answer: not for the UI thread.
+pub fn try_open(target: &Target, default_app: bool) -> Result<(), String> {
+    const REFUSED: &str = "Only web and mail links, and files on this computer, are opened.";
+    let opener = match target {
+        Target::File(path) if default_app => {
+            if network(path) || linked_away(path) {
+                return Err(REFUSED.to_owned());
+            }
+            #[cfg(windows)]
+            return shell_execute(path.components().collect::<PathBuf>().as_os_str());
+            #[cfg(not(windows))]
+            {
+                let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+                command.arg(path);
+                Opener::Command(command)
+            }
+        }
+        _ => opener(target).ok_or(REFUSED)?,
+    };
+    match opener {
+        Opener::Command(mut command) => {
+            let program = command.get_program().to_owned();
+            let status = command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|e| format!("Couldn't run {program:?}: {e}"))?;
+            // Explorer answers 1 even when it worked: on Windows only its start counts.
+            if !cfg!(windows) && !status.success() {
+                return Err(format!("{program:?} could not open it ({status})."));
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Opener::Shell(url) => shell_execute(std::ffi::OsStr::new(&url)),
+    }
+}
+
 fn spawn(mut command: std::process::Command) {
     let spawned = command
         .stdin(std::process::Stdio::null())
@@ -673,6 +888,17 @@ fn spawn(mut command: std::process::Command) {
 /// command line in between. Neither has a NUL.
 #[cfg(windows)]
 fn open_shell(target: &std::ffi::OsStr) {
+    let target = target.to_owned();
+    // ShellExecuteW can pump messages; never reenter GPUI while it handles a click.
+    std::thread::spawn(move || {
+        if let Err(e) = shell_execute(&target) {
+            tracing::warn!("{e}");
+        }
+    });
+}
+
+#[cfg(windows)]
+fn shell_execute(target: &std::ffi::OsStr) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
         System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
@@ -680,19 +906,17 @@ fn open_shell(target: &std::ffi::OsStr) {
     };
 
     let wide: Vec<u16> = target.encode_wide().chain([0]).collect();
-    // ShellExecuteW can pump messages; never reenter GPUI while it handles a click.
-    std::thread::spawn(move || {
-        let initialized = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
-        let result = unsafe {
-            ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL)
-        } as isize;
-        if result <= 32 {
-            tracing::warn!("cannot open link: ShellExecuteW returned {result}");
-        }
-        if initialized >= 0 {
-            unsafe { CoUninitialize() };
-        }
-    });
+    let initialized = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL)
+    } as isize;
+    if initialized >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    if result <= 32 {
+        return Err(format!("Windows could not open it (ShellExecuteW returned {result})."));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -701,6 +925,117 @@ mod tests {
 
     fn first(text: &str) -> Option<&str> {
         PATTERN.find(text).unwrap().map(|m| m.as_str())
+    }
+
+    fn every(text: &str) -> Vec<&str> {
+        all(text).into_iter().map(|r| &text[r]).collect()
+    }
+
+    #[test]
+    fn all_finds_links_without_the_punctuation_around_them() {
+        for (text, want) in [
+            ("https://a.b/c_(d)", "https://a.b/c_(d)"),
+            ("(https://a.b/c_(d)).", "https://a.b/c_(d)"),
+            ("[docs](https://a.b/c)", "https://a.b/c"),
+            ("<https://a.b/c>, then", "https://a.b/c"),
+            ("see \"https://a.b/c?d=e&f#g\".", "https://a.b/c?d=e&f#g"),
+            ("https://a.b/c...", "https://a.b/c"),
+            ("mailto:me@a.b,", "mailto:me@a.b"),
+            ("file:///C:/x/y.rs", "file:///C:/x/y.rs"),
+            ("vscode://file/x.rs", "vscode://file/x.rs"),
+        ] {
+            assert_eq!(every(text), [want], "{text}");
+        }
+    }
+
+    #[test]
+    fn all_finds_paths_that_exist_nowhere_and_ends_them_at_the_first_blank() {
+        for (text, want) in [
+            (r"C:\x\y.rs:12", r"C:\x\y.rs:12"),
+            (r"at C:\x\y.rs:12:5: oops", r"C:\x\y.rs:12:5"),
+            ("C:/x/y.rs:12", "C:/x/y.rs:12"),
+            (r"(src\a.rs)", r"src\a.rs"),
+            (r"..\a.rs,", r"..\a.rs"),
+            (r"\\server\share\x", r"\\server\share\x"),
+            (r"open \\no-such-server\c$\x.txt:3.", r"\\no-such-server\c$\x.txt:3"),
+            ("(see src/a.rs)", "src/a.rs"),
+            ("'src/a.rs':", "src/a.rs"),
+            ("src/a.rs:12:5,", "src/a.rs:12:5"),
+            ("/no/such/dir", "/no/such/dir"),
+            ("~/x/y.rs;", "~/x/y.rs"),
+            ("../a.rs", "../a.rs"),
+        ] {
+            assert_eq!(every(text), [want], "{text}");
+        }
+        assert_eq!(every(r"C:\My Files\a.rs"), [r"C:\My", r"Files\a.rs"]);
+    }
+
+    #[test]
+    fn all_keeps_the_blanks_of_a_path_only_between_a_pair_of_quotes() {
+        assert_eq!(every(r#"open "C:\My Files\a b.rs"."#), [r"C:\My Files\a b.rs"]);
+        assert_eq!(every("'/home/a b/c.txt'"), ["/home/a b/c.txt"]);
+        assert_eq!(every("`src/a b.rs`"), ["src/a b.rs"]);
+        assert_eq!(every(r#""C:\My Files\a.rs"#), [r"C:\My", r"Files\a.rs"], "no closing quote");
+        assert_eq!(every("don't open src/a.rs, it's src/b.rs"), ["src/a.rs", "src/b.rs"], "apostrophes are no quotes");
+        assert_eq!(every("'cargo run src/a.rs'"), ["src/a.rs"], "a command is no path");
+        assert_eq!(every("\"\" '' ``"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn all_takes_commit_ids_of_7_to_40_or_64_digits_standing_alone() {
+        let id = |n: usize| "1a".repeat(32)[..n].to_owned();
+        for (n, found) in [(6, false), (7, true), (40, true), (41, false), (63, false), (64, true)] {
+            assert_eq!(all(&id(n)).len(), found as usize, "{n}");
+        }
+        assert_eq!(all(&"1a".repeat(33)), [] as [Range<usize>; 0], "66 digits");
+        assert_eq!(every("index 1a2b3c4..5D6E7F8 (9a8b7c6),"), ["1a2b3c4", "5D6E7F8", "9a8b7c6"]);
+        for no in ["1234567", "abcdefa", "x1a2b3c4", "1a2b3c4_", "1a2b3c4\u{e9}", "550e8400-e29b-41d4-a716-446655440000"] {
+            assert_eq!(all(no), [] as [Range<usize>; 0], "{no}");
+        }
+    }
+
+    #[test]
+    fn all_leaves_out_what_is_no_link_path_or_commit() {
+        for no in ["", " ", "main.rs", "main.rs:12", "plan.md", "192.168.1.1", "127.0.0.1:8080", "3.14", "12:30:45", "and/or", "C:", "/", "//", r"\", r"\\server", "~/", "./", "..."] {
+            assert_eq!(all(no), [] as [Range<usize>; 0], "{no:?}");
+        }
+    }
+
+    #[test]
+    fn all_keeps_the_longest_of_overlapping_finds() {
+        assert_eq!(every("objects/1a2b3c4d.txt"), ["objects/1a2b3c4d.txt"]);
+        assert_eq!(every("https://a.b/commit/1a2b3c4d"), ["https://a.b/commit/1a2b3c4d"]);
+        assert_eq!(every(r"C:/x\y/1a2b3c4d.rs"), [r"C:/x\y/1a2b3c4d.rs"]);
+    }
+
+    #[test]
+    fn all_is_quick_on_a_long_word_and_still_finds_its_neighbours() {
+        for part in ["/", ":", r"\", "a/", "/:"] {
+            let text = format!("src/a.rs {} src/b.rs", part.repeat(10_000 / part.len()));
+            let start = std::time::Instant::now();
+            let found = every(&text);
+            assert!(start.elapsed().as_secs() < 10, "{part}: {:?}", start.elapsed());
+            assert_eq!((found.first(), found.last()), (Some(&"src/a.rs"), Some(&"src/b.rs")), "{part}");
+        }
+    }
+
+    #[test]
+    fn all_leaves_out_names_numbers_and_words_that_only_contain_a_link_or_path() {
+        for no in ["Makefile:12: recipe failed", "profile:dev", "hotel:12", "one and/or.", "10.0.0.0/8"] {
+            assert_eq!(every(no), Vec::<&str>::new(), "{no}");
+        }
+    }
+
+    #[test]
+    fn all_ends_a_path_before_a_position_in_brackets_a_mark_or_a_quoted_sentence() {
+        for (text, want) in [
+            (r"C:\x\y.cs(12,5): error", r"C:\x\y.cs"),
+            ("in src/a.rs!", "src/a.rs"),
+            ("in src/a.rs?", "src/a.rs"),
+            (r#""open C:\x\y.rs now""#, r"C:\x\y.rs"),
+        ] {
+            assert_eq!(every(text), [want], "{text}");
+        }
     }
 
     #[test]
@@ -1380,6 +1715,24 @@ mod tests {
             assert_eq!(resolve(path, Some(&std::env::temp_dir())), None, "{path}");
         }
         assert_eq!(resolve("", None), None);
+    }
+
+    /// Only refused targets: anything else would start the system's opener.
+    #[test]
+    fn try_open_says_that_a_refused_target_was_not_opened() {
+        for url in ["", "javascript:alert(1)", "file:///a/b.txt", "h0x-test://a", r"\\server\share\a.pdf"] {
+            let target = Target::Url(url.into());
+            assert!(opener(&target).is_none(), "{url:?}");
+            for default_app in [false, true] {
+                assert!(try_open(&target, default_app).is_err_and(|why| !why.is_empty()), "{url:?} {default_app}");
+            }
+        }
+        for path in ["//server/share/a.pdf", r"\\server\share\a.pdf", r"\\?\UNC\server\share\a.pdf"] {
+            assert!(network(Path::new(path)), "{path}");
+            for default_app in [false, true] {
+                assert!(try_open(&Target::File(path.into()), default_app).is_err_and(|why| !why.is_empty()), "{path} {default_app}");
+            }
+        }
     }
 
     #[test]
