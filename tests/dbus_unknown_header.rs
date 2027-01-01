@@ -1,5 +1,5 @@
 //! A D-Bus message with an unknown header field or an unknown flag must not end the connection
-//! (RUSTSEC-2026-0724, fixed in zbus 5.19.1; the app uses 5.19.2).
+//! (RUSTSEC-2026-0724, fixed in zbus 5.19.1; the app uses 5.19.3).
 //!
 //! A small bus on a socket pair sends messages that are built by hand. The session bus is not
 //! used, and every wait has a time limit.
@@ -541,7 +541,7 @@ fn a_file_descriptor_in_an_unknown_field_can_arrive_with_the_handshake() {
 
 #[test]
 fn a_message_with_field_code_zero_is_dropped() {
-    // zbus 5.19.2 drops an invalid message from a bus instead of ending the connection.
+    // zbus 5.19.2 and later drop an invalid message from a bus instead of ending the connection.
     let session = Session::new(None);
     let invalid = tested_signal(0, unknown_string_field(Order::Little, 0));
     send(&session.bus, &invalid, None);
