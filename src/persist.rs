@@ -21,6 +21,11 @@ pub(crate) fn resolve_target(path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("Too many symlinks"))
 }
 
+/// Whether the file is there but cannot be read just now.
+pub(crate) fn unreadable(path: &Path) -> bool {
+    std::fs::read(path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+}
+
 pub fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> std::io::Result<()> {
     let target = resolve_target(path)?;
     let path = target.as_path();
@@ -67,6 +72,14 @@ impl Held {
     pub(crate) fn unreadable(file: &Path) -> Self {
         #[cfg(windows)]
         return Self::open(file, 0);
+        #[cfg(unix)]
+        Self::with_mode(file, 0o000)
+    }
+
+    /// It can't be read, but it can be replaced and removed.
+    pub(crate) fn unreadable_for_now(file: &Path) -> Self {
+        #[cfg(windows)]
+        return Self::open(file, 2 | 4);
         #[cfg(unix)]
         Self::with_mode(file, 0o000)
     }

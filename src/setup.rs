@@ -15,6 +15,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const ICON: &[u8] = include_bytes!("../assets/icons/h0x-ade-icon.png");
 #[cfg(not(windows))]
@@ -578,9 +579,67 @@ try again without elevation";
         assert!(!crate::update::begin_start());
         assert!(!home.join("pending-rollback.json").exists());
     }
+
+    #[test]
+    fn retry_leaves_the_window_free_while_a_core_says_nothing() {
+        in_own_process("retry_slow_core", &[]);
+    }
+
+    #[gpui::test]
+    fn retry_slow_core(cx: &mut gpui::TestAppContext) {
+        if !running_alone("retry_slow_core") {
+            return;
+        }
+        let bin = crate::core_bin::tests::stub(&crate::mods::app_dir().join("slow core"), "h0x-core", "sleep 5; exit 1", "ping -n 6 127.0.0.1 >nul\r\nexit /b 1");
+        crate::core_bin::use_core(bin);
+        let (view, cx) = open(cx, Need::Connect("no answer".into()), super::State::Ready);
+        let start = std::time::Instant::now();
+        view.update_in(cx, |this, window, cx| this.start(window, cx));
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "the window stood still for {took:?}");
+        assert!(view.update(cx, |this, _| matches!(this.state, super::State::Busy(_))), "the screen says that it is connecting");
+    }
+
+    #[test]
+    fn a_chosen_core_that_cannot_be_remembered_is_used_and_told_once() {
+        in_own_process("choose_unsaved", &[]);
+    }
+
+    #[gpui::test]
+    fn choose_unsaved(cx: &mut gpui::TestAppContext) {
+        if !running_alone("choose_unsaved") {
+            return;
+        }
+        let bin = crate::core_bin::tests::stub(
+            &crate::mods::app_dir().join("my core"),
+            "h0x-core",
+            "[ \"$1\" = --version ] || exit 1\necho h0x-core 0.0.1",
+            "if not \"%1\"==\"--version\" exit /b 1\r\necho h0x-core 0.0.1",
+        );
+        let file = crate::settings::path();
+        std::fs::write(&file, "{}").unwrap();
+        let (_view, cx) = open(cx, Need::Install, super::State::Ready);
+        let choose = buttons(cx)[1];
+        let held = crate::persist::Held::irreplaceable(&file);
+        click(cx, choose);
+        let pick = bin.clone();
+        cx.simulate_path_prompt_response(move |_| Some(vec![pick]));
+        cx.run_until_parked();
+        drop(held);
+        let told = crate::mods::take_troubles();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.contains(&file.display().to_string()), "{told:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        assert_eq!(crate::core_bin::path(), bin, "it is used until the app closes");
+    }
 }
 
 const UPDATING: &str = "Updating h0x-core… your terminals keep running.";
+const CONNECTING: &str = "Connecting to h0x-core…";
+/// How long a start waits for the core before a window says so.
+const SOON: Duration = Duration::from_secs(1);
+
+type Answer = Result<Arc<Core>, Need>;
 
 enum State {
     Ready,
@@ -595,7 +654,39 @@ pub struct Setup {
     icon: Arc<Image>,
 }
 
+/// The first window of a start, once the core's `answer` is in. While it takes long, the setup
+/// screen says that it is connecting.
+pub fn first(answer: async_channel::Receiver<Answer>, requests: async_channel::Receiver<Request>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let since = Instant::now();
+        while answer.is_empty() && since.elapsed() < SOON {
+            cx.background_executor().timer(Duration::from_millis(10)).await;
+        }
+        let _ = cx.update(move |cx| match answer.try_recv() {
+            Ok(Ok(core)) => crate::open_gated(core, requests, cx),
+            Ok(Err(need)) => open(need, requests, cx),
+            Err(_) => show(Need::Connect(String::new()), requests, cx, |setup, window, cx| {
+                setup.state = State::Busy(CONNECTING);
+                cx.spawn_in(window, async move |this, cx| {
+                    let answer = answer.recv().await.unwrap_or(Err(Need::Install));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.connected(answer, window, cx);
+                        this.update_ours(window, cx);
+                    });
+                })
+                .detach();
+            }),
+        });
+    })
+    .detach();
+}
+
 pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App) {
+    show(need, requests, cx, Setup::update_ours);
+}
+
+/// The setup window; `then` starts what it waits for.
+fn show(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App, then: impl FnOnce(&mut Setup, &mut Window, &mut Context<Setup>) + 'static) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(620.0), px(460.0)), cx))),
         titlebar: Some(TitlebarOptions { title: Some("Hyper-0x ADE".into()), ..Default::default() }),
@@ -611,7 +702,7 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
         });
         cx.new(|cx| {
             let mut setup = Setup { need, state: State::Ready, requests: Some(requests), icon };
-            setup.update_ours(window, cx);
+            then(&mut setup, window, cx);
             setup
         })
     })
@@ -620,24 +711,32 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
 }
 
 impl Setup {
-    /// Connects to the core; if it serves this app, closes this window and
-    /// opens the main one, else says what's still needed.
+    /// Connects to the core, off the window's thread.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match Core::connect() {
-            Ok(core) => match crate::core_link::check(&core.hello) {
-                Ok(()) => {
-                    let Some(requests) = self.requests.take() else { return };
-                    window.remove_window();
-                    crate::open_gated(core, requests, cx);
-                    return;
-                }
-                Err(m) => {
-                    self.need = Need::Fix(m);
-                    self.state = State::Ready;
-                }
-            },
-            Err(e) => {
-                self.need = Need::connection(e);
+        self.state = State::Busy(CONNECTING);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = cx.background_executor().spawn(async {
+                Core::connect().map_err(Need::connection).and_then(|core| crate::core_link::check(&core.hello).map(|()| core).map_err(Need::Fix))
+            });
+            let answer = answer.await;
+            let _ = this.update_in(cx, |this, window, cx| this.connected(answer, window, cx));
+        })
+        .detach();
+    }
+
+    /// If the core serves this app, closes this window and opens the main one, else says what's
+    /// still needed.
+    fn connected(&mut self, answer: Answer, window: &mut Window, cx: &mut Context<Self>) {
+        match answer {
+            Ok(core) => {
+                let Some(requests) = self.requests.take() else { return };
+                window.remove_window();
+                crate::open_gated(core, requests, cx);
+                return;
+            }
+            Err(need) => {
+                self.need = need;
                 self.state = State::Ready;
             }
         }
@@ -724,8 +823,16 @@ impl Setup {
         .detach();
     }
 
+    /// The first connect of a start is slow: nothing is wrong yet.
+    fn starting(&self) -> bool {
+        matches!(&self.need, Need::Connect(error) if error.is_empty()) && matches!(self.state, State::Busy(CONNECTING))
+    }
+
     /// Title, what's going on, and the line under the buttons.
     fn words(&self) -> (String, String, String) {
+        if self.starting() {
+            return ("Hyper-0x ADE is starting".into(), "h0x-core has not answered yet.".into(), String::new());
+        }
         match &self.need {
             Need::Install => (
                 "Hyper-0x ADE needs h0x-core".into(),
@@ -782,6 +889,7 @@ impl Render for Setup {
                 .gap(px(10.0))
                 .child(button("install", "Install it for me", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.install(w, cx)))))
                 .child(button("choose", "I have it somewhere…", false).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.choose(w, cx))))),
+            _ if self.starting() => div(),
             Need::Connect(_) => div().child(button("retry", "Retry", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.start(w, cx))))),
             Need::Fix(Mismatch::Newer { .. }) => div()
                 .flex()

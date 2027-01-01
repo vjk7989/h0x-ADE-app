@@ -118,6 +118,7 @@ Close a pane and end its terminal.
 | Argument | Required |
 |---|---|
 | `pane` | no |
+| `confirmed` | no |
 
 ## `terminal.open`
 

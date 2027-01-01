@@ -7101,6 +7101,176 @@ fn settings_remote_a_panel_without_its_tunnel_says_why_until_a_link_comes(cx: &m
     }
 }
 
+// The ready line stays on the panel's screen for ever; its tunnel does not.
+#[gpui::test]
+fn settings_remote_a_tunnel_that_ended_is_not_running_whatever_its_ready_line_says(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let over = "The tunnel is not running: its time is up";
+    for view in IN_BOTH_VIEWS {
+        // It ended before the page was opened.
+        let replies = pair_replies_with(true, &ready_line(Some("tunnel"), None), Some(refusal("tunnel", over)));
+        let setup = format!("{view} this.reach = 'tunnel';");
+        let (trees, calls) = remote_acts(cx, &staged, &replies, &setup, &["this.ahead += 60000; this.loadRemote();"], unchanged);
+        for tree in &trees {
+            assert!(tree.contains(over) && tree.contains("st-r-qr-retry"), "{view}: {tree}");
+            for no in [PAIR_READY, "st-r-pair-qr", "Scan with your phone", "text \"Running\""] {
+                assert!(!tree.contains(no), "{view}: {no:?}: {tree}");
+            }
+        }
+        assert!(core_verbs(&calls).is_empty(), "{view}: nothing restarts by itself: {:?}", calls.borrow().cores);
+        // A core that knows no links says nothing about the tunnel: what the panel printed stays.
+        let old = json!({"code":2, "stdout":"", "stderr":"error: unexpected argument '--link' found"});
+        let replies = pair_replies_with(true, &ready_line(Some("tunnel"), None), Some(old));
+        let (trees, _) = remote_acts(cx, &staged, &replies, &setup, &[], unchanged);
+        assert!(trees[0].contains(PAIR_READY) && !trees[0].contains("st-r-web-error"), "{view}: {}", trees[0]);
+    }
+}
+
+// Every link asked for is a new code: asking all the time would change the one being scanned.
+#[gpui::test]
+fn settings_remote_a_tunnel_that_ends_while_the_page_is_open_is_noticed_once_its_code_is_used_up(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let over = "The tunnel is not running: its time is up";
+    for view in IN_BOTH_VIEWS {
+        let replies = pair_replies_with(true, &ready_line(Some("tunnel"), None), Some(fresh_code(json!(now_ms() + 600_000))));
+        let setup = format!("{view} this.reach = 'tunnel';");
+        let later = "this.ahead += 60000; this.loadRemote();";
+        let asked = |c: &Calls| c.cores.iter().filter(|a| **a == PAIR_LINK_ARGS).count();
+        let mut counts = Vec::new();
+        let (trees, _) = remote_acts(cx, &staged, &replies, &setup, &[later, later, "this.ahead += 600000; this.loadRemote();"], |act, c| {
+            counts.push(asked(c));
+            if act == 2 {
+                c.replies.insert(PANEL_LINK.into(), refusal("tunnel", over));
+            }
+        });
+        assert!(counts[2] <= 1, "{view}: a code is asked for once while it works: {counts:?}");
+        assert!(trees[3].contains(over) && !trees[3].contains("text \"Running\"") && !trees[3].contains("Scan with your phone"), "{view}: {}", trees[3]);
+    }
+}
+
+#[gpui::test]
+fn settings_remote_says_how_long_a_tunnel_stays_up_before_it_is_started(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for view in IN_BOTH_VIEWS {
+        for reach in ["tunnel", "lan", "tailscale", "vps"] {
+            let (tree, _) = describe_remote(cx, &staged, &terminal_replies(json!([])), &format!("{view} this.reach = '{reach}';"));
+            assert_eq!(tree.contains("24 hours"), reach == "tunnel", "{view} {reach}: {tree}");
+        }
+    }
+}
+
+// A code lives five minutes and works once; a locked bridge takes none.
+#[gpui::test]
+fn settings_remote_a_ready_code_nobody_can_use_is_not_offered_for_scanning(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut past: Value = serde_json::from_str(&ready_line(Some("lan"), None)).unwrap();
+    past["expires_ms"] = json!(now_ms() - 1000);
+    for view in IN_BOTH_VIEWS {
+        // The core says that it expired.
+        let (trees, _) = remote_acts(cx, &staged, &pair_replies_with(true, &format!("{past}\n"), None), view, &[], unchanged);
+        assert!(!trees[0].contains("Scan with your phone") && trees[0].contains("st-r-newcode"), "{view} expired: {}", trees[0]);
+        // The core says no time, and the page is open for longer than a code lives.
+        let replies = pair_replies_with(true, &ready_line(Some("lan"), None), None);
+        let (trees, _) = remote_acts(cx, &staged, &replies, view, &["this.ahead += 301000; this.loadRemote();"], unchanged);
+        assert!(trees[0].contains(PAIR_READY), "{view} new: {}", trees[0]);
+        assert!(!trees[1].contains("Scan with your phone") && trees[1].contains("st-r-newcode"), "{view} five minutes later: {}", trees[1]);
+        // Locked.
+        let mut replies = pair_replies_with(true, &ready_line(Some("lan"), None), None);
+        replies.push(("bridge ls", bridge_ls(json!([]), true, "set")));
+        let (trees, _) = remote_acts(cx, &staged, &replies, view, &[], unchanged);
+        assert!(!trees[0].contains("Scan with your phone") && !trees[0].contains(PAIR_READY), "{view} locked: {}", trees[0]);
+        assert!(trees[0].contains("Unlock it to pair"), "{view} locked: {}", trees[0]);
+    }
+}
+
+// The phone keeps the old address: after a restart of the app it needs the new one.
+#[gpui::test]
+fn settings_remote_says_that_a_remembered_tunnel_starts_at_a_new_address(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (kept, line) in [
+        (json!({"way":"tunnel"}), "text \"Starts again with the app, at a new address.\""),
+        (json!({"way":"lan"}), "text \"Starts again with the app.\""),
+        (json!({"way":"tailscale"}), "text \"Starts again with the app.\""),
+        (json!({"way":"vps", "via":"remote", "host":"vps.example.com"}), "text \"Starts again with the app.\""),
+    ] {
+        for terminals in [json!([]), json!([{"name":"h0x-bridge-web", "state":"live"}])] {
+            let calls = Rc::new(RefCell::new(Calls::default()));
+            calls.borrow_mut().replies = terminal_replies(terminals).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            calls.borrow_mut().shared.insert("remote.web_on".into(), kept.clone());
+            let tree = describe_settings_with(cx, &staged, &calls, "remote", "", "/fixture/app");
+            assert!(tree.contains(line), "{kept}: {tree}");
+            assert_eq!(tree.matches("Starts again with the app").count(), 1, "{kept}: {tree}");
+        }
+    }
+}
+
+// At the app start the lock kept them from starting, and nothing else starts them.
+#[gpui::test]
+fn settings_remote_unlock_starts_the_remembered_bridges_that_do_not_run(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (lan, on) = (json!({"way":"lan"}), json!(true));
+    let running = json!([{"name":"h0x-bridge-web", "state":"live"}, {"name":"h0x-bridge-telegram", "state":"live"}]);
+    let ok = core_ok(json!({}));
+    for (what, web, bot, terminals, unlock, want) in [
+        ("both", Some(&lan), Some(&on), json!([]), &ok, (Some(&lan), Some(&on))),
+        ("the panel", Some(&lan), None, json!([]), &ok, (Some(&lan), None)),
+        ("the bot", None, Some(&on), json!([]), &ok, (None, Some(&on))),
+        ("none was on", None, None, json!([]), &ok, (None, None)),
+        ("both run", Some(&lan), Some(&on), running, &ok, (None, None)),
+        ("still locked", Some(&lan), Some(&on), json!([]), &core_error("denied"), (None, None)),
+    ] {
+        let mut replies = terminal_replies(terminals);
+        replies.push(("bridge ls", bridge_ls(json!([]), true, "set")));
+        replies.push(("bridge unlock", unlock.clone()));
+        let (trees, calls) = remote_acts(cx, &staged, &replies, "", &["", "this.click('st-r-lock', cx);", ""], |act, c| {
+            if act == 0 {
+                c.shared.extend(web.map(|v| ("remote.web_on".to_owned(), v.clone())));
+                c.shared.extend(bot.map(|v| ("remote.bot_on".to_owned(), v.clone())));
+            }
+            if act == 1 {
+                assert!(!c.cores.iter().any(|a| a[0] == "run"), "{what}: locked: {:?}", c.cores);
+                if *unlock == ok {
+                    c.replies.insert("bridge ls".into(), bridge_ls(json!([]), false, "set"));
+                }
+            }
+        });
+        assert!(trees[1].contains("Remote control: Locked"), "{what}: {}", trees[1]);
+        let mut expected = crate::phone::tests::started(want.0, want.1);
+        let mut got = starts(&calls);
+        (expected.sort(), got.sort());
+        assert_eq!(got, expected, "{what}");
+        let cores = &calls.borrow().cores;
+        let at = |word: &str| cores.iter().position(|a| a.iter().any(|w| w == word));
+        assert!(at("unlock").is_some() && at("run").is_none_or(|run| at("unlock") < Some(run)), "{what}: {cores:?}");
+    }
+}
+
+#[gpui::test]
+fn settings_remote_says_that_a_remembered_panel_waits_for_the_sign_in(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let line = "Sign in to start it again.";
+    for (what, account, on, shown) in [
+        ("signed out", account_value(&[], None), json!({"way":"lan"}), true),
+        ("signed in", signed_in(), json!({"way":"lan"}), false),
+        ("signed out and never on", account_value(&[], None), Value::Null, false),
+    ] {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        calls.borrow_mut().replies = terminal_replies(json!([])).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        calls.borrow_mut().shared.insert("fixture.account".into(), account);
+        calls.borrow_mut().shared.insert("remote.web_on".into(), on);
+        let tree = describe_settings_with(cx, &staged, &calls, "remote", "", "/fixture/app");
+        assert!(tree.contains("st-r-web-start"), "{what}: {tree}");
+        assert_eq!(tree.contains(line), shown, "{what}: {tree}");
+    }
+}
+
 #[gpui::test]
 fn settings_remote_each_reason_for_no_link_is_shown_and_only_try_again_restarts(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
@@ -11291,6 +11461,99 @@ fn workspaces_save_over_and_delete_need_a_second_click(cx: &mut TestAppContext) 
     let tree = describe_ws(cx, &staged, values(), &host, "this.ask('delete', 'w1', cx); this.ask('delete', 'w1', cx);");
     assert_eq!(host.borrow().shared["workspaces"], ws_store(&[]));
     assert!(tree.contains("No workspaces yet") && tree.contains("ws-new"), "{tree}");
+}
+
+#[gpui::test]
+fn workspaces_save_over_keeps_the_spaces_of_a_computer_that_is_not_connected_and_names_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let far = ws_space("Far", json!("mac"), "/Users/ana/app", json!([{"name":"Build", "root":{"split":"down", "children":[
+        {"agent":"claude", "session":"m1", "argv":["claude"], "cwd":"/Users/ana/app", "terminal":"mac/t1"}, {"cwd":"/Users/ana", "argv":["zsh"], "terminal":"mac/t2"}
+    ]}}]));
+    let mut item = ws_item("w1", "Work", "/old", one_tab("/old"));
+    item["spaces"].as_array_mut().unwrap().push(far.clone());
+    let save_over = |values: BTreeMap<String, Value>, cx: &mut TestAppContext| {
+        let host = sessions_host(&[], &[("workspaces", ws_store(std::slice::from_ref(&item)))]);
+        describe_ws(cx, &staged, values, &host, "cx.spawn(async (cx) => { await cx.sleep(50); this.ask('over', 'w1', cx); this.ask('over', 'w1', cx); await cx.sleep(200); });");
+        host
+    };
+    for (what, mac, kept) in [
+        ("away", Some("unavailable"), true),
+        ("still connecting", Some("loading"), true),
+        // There to be seen: its space was closed by the person.
+        ("connected", Some("ready"), false),
+        // Removed for good: nothing could ever open it.
+        ("no longer a computer of this app", None, false),
+    ] {
+        let mut values = many_spaces(1, 0);
+        let mut machines = vec![json!({"name":null, "layout":"ready"})];
+        machines.extend(mac.map(|layout| json!({"name":"mac", "layout":layout})));
+        values.insert("machines".into(), json!(machines));
+        let host = save_over(values, cx);
+        let spaces = stored_items(&host)[0]["spaces"].as_array().unwrap().clone();
+        let of = |mac: bool| spaces.iter().filter(|s| (s["machine"] == "mac") == mac).cloned().collect::<Vec<_>>();
+        assert_eq!(of(false).iter().map(|s| s["folder"].clone()).collect::<Vec<_>>(), [json!("/s0")], "{what}: this computer's are replaced");
+        assert_eq!(of(true), if kept { vec![far.clone()] } else { vec![] }, "{what}");
+        let said = notes(&host);
+        assert_eq!(said.len(), 1, "{what}: {said:?}");
+        let text = format!("{} {}", said[0]["title"], said[0]["body"]);
+        assert_eq!((text.contains("mac"), said[0]["level"] == "warning"), (kept, kept), "{what}: {}", said[0]);
+    }
+    // Nothing is open and the only other computer is away: the stored one stays as it is.
+    let mut values = empty_window("linux");
+    values.insert("machines".into(), json!([{"name":null, "layout":"ready"}, {"name":"mac", "layout":"unavailable"}]));
+    let host = save_over(values, cx);
+    assert_eq!(stored_items(&host), std::slice::from_ref(&item));
+    assert_eq!(toasts(&host), ["Nothing to save"]);
+}
+
+#[gpui::test]
+fn workspaces_a_new_save_names_the_computer_whose_spaces_it_could_not_see(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (layout, named) in [("unavailable", true), ("loading", true), ("ready", false)] {
+        let mut values = many_spaces(1, 0);
+        values.insert("machines".into(), json!([{"name":null, "layout":"ready"}, {"name":"mac", "layout":layout}]));
+        let host = sessions_host(&[], &[]);
+        describe_ws(cx, &staged, values, &host, "cx.spawn(async (cx) => { await cx.sleep(50); this.save('New', cx); await cx.sleep(200); });");
+        assert_eq!(stored_items(&host).len(), 1, "{layout}");
+        let said = notes(&host);
+        assert_eq!(said.len(), 1, "{layout}: {said:?}");
+        assert_eq!(format!("{} {}", said[0]["title"], said[0]["body"]).contains("mac"), named, "{layout}: {}", said[0]);
+    }
+}
+
+#[gpui::test]
+fn workspaces_a_save_says_that_spaces_past_the_thirtieth_are_left_out(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (n, told) in [(30, false), (31, true)] {
+        let host = sessions_host(&[], &[]);
+        describe_ws(cx, &staged, many_spaces(n, 0), &host, "cx.spawn(async (cx) => { await cx.sleep(50); this.save('Big', cx); await cx.sleep(200); });");
+        let said = notes(&host);
+        assert_eq!(said.len(), 1, "{n}: {said:?}");
+        assert_eq!(said[0]["body"].as_str().unwrap_or_default().contains("30"), told, "{n}: {}", said[0]);
+    }
+}
+
+#[gpui::test]
+fn workspaces_a_save_or_a_delete_keeps_what_it_does_not_know_about_the_others(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let other = json!({"id":"w2", "name":"Other", "created":1, "saved":1, "active":0, "colour":"red", "spaces":[
+        {"name":"Here", "machine":null, "folder":"/x", "activeTab":0, "pinned":true, "tabs":[
+            {"name":"One", "colour":"green", "root":{"split":"right", "ratio":0.3, "children":[{"cwd":"/x", "zoom":2}, {"cwd":"/y", "argv":["vim"], "shell":false, "env":{"A":"1"}}]}}
+        ]}
+    ]});
+    let first = ws_item("w1", "Work", "/x", one_tab("/x"));
+    for press in ["this.save('New', cx);", "this.ask('over', 'w1', cx); this.ask('over', 'w1', cx);", "this.ask('delete', 'w1', cx); this.ask('delete', 'w1', cx);"] {
+        let stored = ws_store(&[first.clone(), other.clone()]);
+        let host = sessions_host(&[], &[("workspaces", stored.clone())]);
+        describe_ws(cx, &staged, many_spaces(1, 0), &host, &format!("cx.spawn(async (cx) => {{ await cx.sleep(50); {press} await cx.sleep(200); }});"));
+        let items = stored_items(&host);
+        assert_ne!(host.borrow().shared["workspaces"], stored, "{press}: it was done");
+        assert_eq!(items.iter().find(|i| i["id"] == "w2"), Some(&other), "{press}");
+    }
 }
 
 #[gpui::test]
@@ -17729,7 +17992,7 @@ fn settings_profile_activity_shows_the_summary_the_legend_and_a_tooltip_on_hover
 fn settings_profile_activity_treats_a_damaged_or_foreign_file_as_no_record(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    for record in ["{not json", "", "null", "[]", r#"{"version":2,"days":{"2026-11-03":{"seconds":600}}}"#, r#"{"version":1,"days":[]}"#, r#"{"version":1,"days":{"bad":{"seconds":600},"2026-11-03":5}}"#] {
+    for record in ["{not json", "", "null", "[]", r#"{"version":0,"days":{"2026-11-03":{"seconds":600}}}"#, r#"{"version":1,"days":[]}"#, r#"{"version":1,"days":{"bad":{"seconds":600},"2026-11-03":5}}"#] {
         let tree = describe_graph(cx, &staged, Some(record), "");
         assert!(tree.contains("No agent activity recorded yet") && tree.contains("st-prof-activity-grid"), "{record:?}: {tree}");
         assert!(!tree.contains("st-prof-activity-summary"), "{record:?}: {tree}");

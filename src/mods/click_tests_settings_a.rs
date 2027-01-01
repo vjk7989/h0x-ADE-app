@@ -4,7 +4,7 @@
 //! arguments, the file written, or the page that changed. A control that is not drawn fails the press.
 use super::allowed_link;
 use super::render_tests::{
-    AGENTS_FILE, ANALYTICS_TITLE, CORE_CONFIG, Calls, Empty, Staged, account_value, advance, agents_fixture, fixture,
+    AGENTS_FILE, ANALYTICS_TITLE, CORE_CONFIG, Calls, Empty, Staged, account_value, advance, agent_cost_part, agents_fixture, fixture,
     gate_stats_calls, gate_stats_reply, module, props, updates, written,
 };
 use gpui::TestAppContext;
@@ -2057,4 +2057,29 @@ fn settings_nav_send_feedback_closes_settings_then_opens_the_feedback_form(cx: &
     let staged = Staged::new();
     let (_, calls) = Page::settings("look").press(cx, &staged, &["st-feedback"]);
     assert_eq!(actions(&calls), [("closeOverlay".to_owned(), json!(["o1"])), ("run".to_owned(), json!(["app.feedback"]))]);
+}
+
+#[gpui::test]
+fn settings_profile_agent_cost_switch_says_why_it_did_not_turn_until_it_does(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let switch = "st-prof-agentcost-off";
+    for host in ["readTextFile", "writeTextFile"] {
+        let page = || {
+            let page = Page::graph().file(CORE_CONFIG, "a = 1\n");
+            page.calls.borrow_mut().refusals.insert(format!("{host} {CORE_CONFIG}"), vec![Some("access denied".into())]);
+            page
+        };
+        let (trees, calls) = page().press(cx, &staged, &[switch]);
+        let card = agent_cost_part(trees.last().unwrap());
+        assert!(calls.borrow().writes.is_empty(), "{host}");
+        assert!(card.contains("access denied") || card.contains("config.toml"), "{host}: the switch stays off without a word: {card}");
+    }
+    // The second press is saved: nothing is left to say.
+    let page = Page::graph().file(CORE_CONFIG, "a = 1\n");
+    page.calls.borrow_mut().refusals.insert(format!("writeTextFile {CORE_CONFIG}"), vec![Some("access denied".into()), None]);
+    let (trees, calls) = page.press(cx, &staged, &[switch, switch]);
+    assert_eq!(calls.borrow().writes.len(), 1);
+    let card = agent_cost_part(trees.last().unwrap());
+    assert!(card.contains("st-prof-agentcost-on") && !card.contains("access denied") && !card.contains("config.toml"), "{card}");
 }

@@ -144,9 +144,10 @@ fn mod_file_counts(rest: std::path::Components) -> bool {
 /// Folders mods watch (`watchFolder`): one OS watcher each, shared by every
 /// mod waiting on it. Bounded invalidations collect even while nobody waits.
 struct Folder {
-    _watcher: std::sync::mpsc::Sender<()>,
+    /// None while it is still being set up.
+    watcher: Option<std::sync::mpsc::Sender<()>>,
     /// Each with the panel that asked, if it named itself.
-    waiters: Vec<(Option<String>, async_channel::Sender<Vec<String>>)>,
+    waiters: Vec<(Option<String>, async_channel::Sender<Result<Vec<String>, String>>)>,
     pending: HashSet<String>,
 }
 
@@ -174,21 +175,22 @@ fn folders() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf
 /// names a panel that shows one folder: asking for another ends its earlier wait.
 pub async fn next_change(path: String, holder: Option<String>) -> Result<Vec<String>, String> {
     let root = Path::new(&path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
-    let rx = {
+    let (rx, first) = {
         let mut all = folders();
         if holder.is_some() {
             for (_, f) in all.iter_mut().filter(|(at, _)| **at != root) {
                 f.waiters.retain(|(by, _)| *by != holder);
             }
         }
-        if !all.contains_key(&root) {
+        let first = !all.contains_key(&root);
+        if first {
             if all.len() >= MAX_FOLDERS {
-                all.retain(|_, f| f.waiters.iter().any(|(_, w)| !w.is_closed()));
+                all.retain(|_, f| f.watcher.is_none() || f.waiters.iter().any(|(_, w)| !w.is_closed()));
             }
             if all.len() >= MAX_FOLDERS {
                 return Err(format!("already watching {MAX_FOLDERS} folders"));
             }
-            all.insert(root.clone(), Folder { _watcher: start_folder(&root)?, waiters: Vec::new(), pending: HashSet::new() });
+            all.insert(root.clone(), Folder { watcher: None, waiters: Vec::new(), pending: HashSet::new() });
         }
         let f = all.get_mut(&root).unwrap();
         if !f.pending.is_empty() {
@@ -197,9 +199,26 @@ pub async fn next_change(path: String, holder: Option<String>) -> Result<Vec<Str
         f.waiters.retain(|(_, w)| !w.is_closed());
         let (tx, rx) = async_channel::bounded(1);
         f.waiters.push((holder, tx));
-        rx
+        (rx, first)
     };
-    rx.recv().await.map_err(|_| "stopped watching".to_owned())
+    // Outside the lock: git can take long here, and other folders must not wait for it.
+    if first {
+        let started = start_folder(&root);
+        let mut all = folders();
+        match started {
+            Ok(watcher) => {
+                if let Some(f) = all.get_mut(&root) {
+                    f.watcher = Some(watcher);
+                }
+            }
+            Err(why) => {
+                for (_, w) in all.remove(&root).into_iter().flat_map(|f| f.waiters) {
+                    let _ = w.try_send(Err(why.clone()));
+                }
+            }
+        }
+    }
+    rx.recv().await.unwrap_or_else(|_| Err("stopped watching".to_owned()))
 }
 
 #[cfg(target_os = "linux")]
@@ -425,7 +444,7 @@ fn deliver_pending(root: &Path, pending: HashSet<String>) -> bool {
     if !f.waiters.is_empty() {
         let batch: Vec<_> = f.pending.drain().collect();
         for (_, w) in f.waiters.drain(..) {
-            let _ = w.try_send(batch.clone());
+            let _ = w.try_send(Ok(batch.clone()));
         }
     }
     true
@@ -1186,6 +1205,39 @@ mod tests {
 
         folders().clear();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Only on Linux is git asked which folders to watch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_git_that_hangs_in_one_folder_holds_up_no_other() {
+        const NAME: &str = "files::tests::a_git_that_hangs_in_one_folder_holds_up_no_other";
+        const CHILD: &str = "H0X_ADE_TEST_SLOW_GIT";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!("h0x-watch-git-{}", std::process::id()));
+            for folder in ["bin", "hangs", "quick"] { std::fs::create_dir_all(root.join(folder)).unwrap(); }
+            std::fs::write(root.join("bin/git"), "#!/bin/sh\ncase \"$*\" in */hangs*) exec sleep 5 ;; esac\nexit 1\n").unwrap();
+            std::fs::set_permissions(root.join("bin/git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, &root).env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display()))
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let hangs = root.join("hangs");
+        std::thread::spawn(move || {
+            let mut wait: Wait = Box::pin(next_change(hangs.to_string_lossy().into_owned(), Some("files".into())));
+            look(&mut wait);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let start = std::time::Instant::now();
+        let _wait = waiting(&root.join("quick"), "changes");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
     }
 }
 

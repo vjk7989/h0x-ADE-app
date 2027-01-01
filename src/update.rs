@@ -711,8 +711,8 @@ static RUNTIME: Mutex<RuntimeInfo> = Mutex::new(RuntimeInfo { ready: None, bin: 
 /// or owned by a package manager: left alone.
 mod runtime {
     use std::ffi::OsStr;
+    use crate::core_bin::{CORE_LIMIT, KEEP, VERSION_LIMIT, took_too_long};
     use std::path::{Path, PathBuf};
-    use std::process::Stdio;
 
     /// The one JSON line `h0x update --yes --json` prints.
     #[derive(serde::Deserialize, Default)]
@@ -752,8 +752,10 @@ mod runtime {
     pub fn run(bin: &Path) -> Result<Update, String> {
         let mut command = crate::spawn::command(bin);
         // Started from an h0x pane, the app inherits H0X_ENV and h0x would refuse the update.
-        command.args(["update", "--yes", "--json"]).env_remove("H0X_ENV").stdin(Stdio::null());
-        let out = command.output().map_err(|e| format!("cannot run h0x update: {e}"))?;
+        command.args(["update", "--yes", "--json"]).env_remove("H0X_ENV");
+        let out = crate::spawn::output_within(&mut command, CORE_LIMIT, KEEP)
+            .map_err(|e| format!("cannot run h0x update: {e}"))?
+            .ok_or_else(|| took_too_long("The runtime update"))?;
         // A failure keeps the end of what h0x said, as one line.
         let said = crate::analytics::one_line(&String::from_utf8_lossy(&out.stderr), usize::MAX);
         // unmanaged() reads this text, so that refusal is kept whole.
@@ -871,7 +873,7 @@ mod runtime {
     }
 
     pub fn version(bin: &Path) -> Option<String> {
-        let out = crate::spawn::command(bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        let out = crate::spawn::output_within(crate::spawn::command(bin).arg("--version"), VERSION_LIMIT, KEEP).ok()??;
         out.status.success().then(|| version_in(&String::from_utf8_lossy(&out.stdout))).flatten()
     }
 
@@ -1179,12 +1181,14 @@ pub fn update_core() {
         let started = unix_now();
         let result = crate::core_bin::update_detailed(None);
         let unheard = matches!(&result, Err(e) if !e.rolled_back) && offline(&core_sources());
+        // Asked before the lock: the window reads it while it draws.
+        let said = result.is_ok().then(|| crate::core_bin::version(&crate::core_bin::path())).flatten();
         let mut c = CORE.lock().unwrap();
         c.updating = false;
         match result {
             Ok(_) => {
                 // The core that runs now, else the release it was offered; else unknown.
-                let now = crate::core_bin::version(&crate::core_bin::path()).map(|v| v.trim_start_matches("h0x-core ").to_owned()).or(target);
+                let now = said.map(|v| v.trim_start_matches("h0x-core ").to_owned()).or(target);
                 crate::events::update_applied("core", known(from.as_deref()), known(now.as_deref()), unix_now().saturating_sub(started));
                 notify("success", now.as_deref().map_or_else(|| "Core updated".to_owned(), |v| format!("Core updated to {v}")));
                 if now.is_some() {
@@ -1525,7 +1529,7 @@ fn exe_in(app: &Path) -> PathBuf {
 
 /// What `h0x-ade --version` says in this folder or bundle (`0.2.0`).
 fn version_of(app: &Path) -> Option<String> {
-    let out = crate::spawn::command(exe_in(app)).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out = crate::spawn::output_within(crate::spawn::command(exe_in(app)).arg("--version"), crate::core_bin::VERSION_LIMIT, crate::core_bin::KEEP).ok()??;
     let text = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         return None;
@@ -7764,5 +7768,72 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         assert_eq!(State::load().old_told.as_deref(), Some(least));
         tell_old(status(least.into()), Ok(phone_bridges("0.0.1")));
         assert!(phone_notices().is_empty());
+    }
+
+    #[test]
+    fn a_runtime_that_never_answers_is_given_up_on() {
+        const CHILD: &str = "H0X_ADE_TEST_SILENT_RUNTIME";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "update::tests::a_runtime_that_never_answers_is_given_up_on", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("h0x runtime silent {}", std::process::id()));
+        let bin = crate::core_bin::tests::silent(&dir, "h0x");
+        let start = std::time::Instant::now();
+        assert_eq!(runtime::version(&bin), None);
+        let took = start.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(took < Duration::from_secs(15), "the wait has an end: {took:?}");
+    }
+
+    /// An update may take many minutes, so its limit is read here.
+    #[test]
+    fn every_program_the_runtime_part_starts_has_a_time_limit() {
+        let source = include_str!("update.rs");
+        let part = &source[source.find("\nmod runtime {").unwrap()..source.find("\nfn check_runtime()").unwrap()];
+        for call in [".output()", ".status()", ".wait()"] {
+            assert!(!part.contains(call), "{call} waits without an end");
+        }
+        assert!(part.contains("output_within(") || part.contains("output_fed("));
+    }
+
+    #[test]
+    fn the_core_can_be_asked_about_while_a_slow_one_says_its_new_version() {
+        const CHILD: &str = "H0X_ADE_TEST_SLOW_NEW_CORE";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("h0x-slow-new-core-{}", std::process::id()));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "update::tests::the_core_can_be_asked_about_while_a_slow_one_says_its_new_version", "--nocapture"])
+                .env(CHILD, "1").env("H0X_ADE_HOME", &home).output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        // The update is quick, its version takes 3 seconds, and it serves nobody.
+        let bin = crate::core_bin::tests::stub(
+            &crate::mods::app_dir().join("stub"),
+            "h0x-core",
+            "case \"$1\" in\nupdate) echo '{\"now\":\"h0x-core 9.9.9\"}' ;;\n--version) sleep 3; echo h0x-core 9.9.9 ;;\n*) exit 1 ;;\nesac",
+            "if \"%1\"==\"update\" goto update\r\nif \"%1\"==\"--version\" goto version\r\nexit /b 1\r\n:update\r\necho {\"now\":\"h0x-core 9.9.9\"}\r\nexit /b 0\r\n:version\r\nping -n 4 127.0.0.1 >nul\r\necho h0x-core 9.9.9",
+        );
+        crate::core_bin::use_core(bin);
+        set_core(Some("9.9.8".into()), None);
+        update_core();
+        let start = std::time::Instant::now();
+        let mut longest = Duration::ZERO;
+        let after = loop {
+            let asked = std::time::Instant::now();
+            let now = core();
+            longest = longest.max(asked.elapsed());
+            if !now.updating || start.elapsed() > Duration::from_secs(15) {
+                break now;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!((after.updating, after.error.as_deref(), after.version.as_deref()), (false, None, Some("9.9.9")));
+        assert!(longest < Duration::from_secs(1), "the window asks for this while it draws: {longest:?}");
     }
 }

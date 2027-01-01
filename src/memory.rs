@@ -62,6 +62,11 @@ pub fn agents_working(working: bool) {
     shared().working.store(working, Ordering::Relaxed);
 }
 
+/// Whether there is an engine to stop.
+pub fn running() -> bool {
+    root(&shared().app_dir).join("data").join("server.pid").exists()
+}
+
 /// Stops the engine as all terminals close; waits at most 15 s. Blocks: not on the window thread.
 pub fn stop_for_close() -> Result<(), String> {
     let (send, receive) = std::sync::mpsc::channel();

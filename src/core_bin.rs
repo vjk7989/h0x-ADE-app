@@ -7,7 +7,7 @@
 //! counts only if `--version` says `h0x-core …`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -79,7 +79,7 @@ fn merged_path(login: Option<&std::ffi::OsStr>, usual: &[PathBuf], current: &std
 
 /// `h0x-core X.Y.Z` if this binary is h0x-core and runs.
 pub fn version(bin: &Path) -> Option<String> {
-    let out = crate::spawn::command(bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out = crate::spawn::output_within(crate::spawn::command(bin).arg("--version"), VERSION_LIMIT, KEEP).ok()??;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && text.starts_with("h0x-core ")).then_some(text)
 }
@@ -137,10 +137,12 @@ fn usual_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 /// The most output kept of a program this file runs.
-const KEEP: usize = 1 << 20;
+pub(crate) const KEEP: usize = 1 << 20;
+/// How long a program may take to say its version.
+pub(crate) const VERSION_LIMIT: Duration = Duration::from_secs(10);
 /// How long a core install or update may take. Its downloads end by themselves when nothing
 /// arrives; this is for one that hangs, and long enough for a slow connection.
-const CORE_LIMIT: Duration = Duration::from_secs(60 * 60);
+pub(crate) const CORE_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// The PATH the person's login shell sets up, or None if it doesn't answer quickly.
 fn login_shell_path() -> Option<std::ffi::OsString> {
@@ -240,7 +242,7 @@ fn run_installer(file: &Path, version: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn took_too_long(what: &str) -> String {
+pub(crate) fn took_too_long(what: &str) -> String {
     format!("{what} took longer than {} minutes and was stopped. Check the connection, then try again.", CORE_LIMIT.as_secs() / 60)
 }
 
@@ -304,7 +306,7 @@ fn parse_update(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<String, U
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -631,5 +633,68 @@ echo '{hello}'
         assert_eq!(parse_update(true, b"not json", b"warning").ok().as_deref(), Some("the latest"));
         let e = parse_update(false, b"", br#"{"error":"cannot write C:\\Users\\me\\.h0x-core\\bin"}"#).err().unwrap();
         assert_eq!(e.message, r"cannot write C:\Users\me\.h0x-core\bin", "a Windows path in the error is kept whole");
+    }
+
+    /// A program in `dir`: `sh` on Unix, `cmd` on Windows.
+    pub(crate) fn stub(dir: &Path, name: &str, sh: &str, cmd: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let (file, text) = if cfg!(windows) { (format!("{name}.cmd"), format!("@echo off\r\n{cmd}\r\n")) } else { (name.to_owned(), format!("#!/bin/sh\n{sh}\n")) };
+        let path = dir.join(file);
+        std::fs::write(&path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    /// One that says nothing for 20 seconds, whatever it is asked.
+    pub(crate) fn silent(dir: &Path, name: &str) -> PathBuf {
+        stub(dir, name, "exec sleep 20", "ping -n 21 127.0.0.1 >nul")
+    }
+
+    #[test]
+    fn a_program_that_never_says_its_version_is_given_up_on() {
+        const CHILD: &str = "H0X_TEST_SILENT_CORE";
+        // A program just written may be refused while other tests start theirs.
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "core_bin::tests::a_program_that_never_says_its_version_is_given_up_on", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("h0x core silent {}", std::process::id()));
+        let good = stub(&dir, "answers", "echo h0x-core 1.2.3", "echo h0x-core 1.2.3");
+        assert_eq!(version(&good).as_deref(), Some("h0x-core 1.2.3"));
+        let bin = silent(&dir, "h0x-core");
+        let start = std::time::Instant::now();
+        assert_eq!(version(&bin), None);
+        let took = start.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(took < Duration::from_secs(15), "the wait has an end: {took:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_profile_that_leaves_a_program_running_still_gives_its_path() {
+        const CHILD: &str = "H0X_TEST_LOGIN_PROFILE";
+        const DIRS: &str = "/opt/my tools/bin:/usr/bin:/bin";
+        // SHELL and PATH are process-wide.
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("h0x-login-profile-{}", std::process::id()));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "core_bin::tests::a_login_profile_that_leaves_a_program_running_still_gives_its_path", "--nocapture"])
+                .env(CHILD, &dir).env("SHELL", dir.join("shell")).env("PATH", DIRS).output().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        // The program it leaves behind keeps the output open.
+        stub(Path::new(&std::env::var_os(CHILD).unwrap()), "shell", "echo Welcome\nsleep 12 &\nexec /bin/sh -c \"$2\"", "");
+        let start = std::time::Instant::now();
+        assert_eq!(login_shell_path().as_deref(), Some(std::ffi::OsStr::new(DIRS)));
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
     }
 }

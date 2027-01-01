@@ -381,6 +381,23 @@ pub struct Node {
     /// Dragging this node moves the window; a double-click maximizes it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub window_drag: bool,
+    /// A newer build's fields, written back as they were. Last: it takes what the others left.
+    #[serde(flatten, deserialize_with = "unknown_fields")]
+    pub rest: serde_json::Map<String, Value>,
+}
+
+/// `Kind` leaves its own keys behind when it reads them; those are not unknown.
+fn unknown_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<serde_json::Map<String, Value>, D::Error> {
+    let mut rest = serde_json::Map::deserialize(d)?;
+    let own: &[&str] = match rest.remove("type").as_ref().and_then(Value::as_str) {
+        Some("block") => &["content"],
+        Some("stack") => &["children", "active", "header"],
+        _ => &["children"],
+    };
+    for key in own {
+        rest.remove(*key);
+    }
+    Ok(rest)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +436,7 @@ impl Node {
             terminal_menu: None,
             toast: None,
             window_drag: false,
+            rest: Default::default(),
         }
     }
 
@@ -954,5 +972,24 @@ mod tests {
         let ids: Vec<_> = n.children().iter().map(|c| c.id.clone()).collect();
         assert_eq!(ids, ["c", "b", "a"]);
         assert_eq!(n.children()[0].size, Some(Size::Px { px: 100.0 }));
+    }
+
+    #[test]
+    fn unknown_fields_of_a_newer_version_stay_on_every_kind_of_node() {
+        let future = serde_json::json!({"nested": [1, {"b": null}], "null": null, "": "blank"});
+        let mut root = serde_json::json!({"id":"r", "type":"row", "gap":4.0, "children":[
+            {"id":"s", "type":"stack", "active":"p", "children":[{"id":"p", "type":"block", "content":{"terminal":"t1"}}]},
+            {"id":"c", "type":"column", "children":[{"id":"q", "type":"block", "font_size":15.0, "content":{"terminal":"t2"}}]}
+        ]});
+        let known: Node = serde_json::from_value(root.clone()).unwrap();
+        // Nodes without such fields are written as before, each key once.
+        let plain = serde_json::to_string(&known).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&plain).unwrap(), root);
+        assert_eq!((plain.matches("\"type\"").count(), plain.matches("\"font_size\"").count()), (5, 1), "{plain}");
+        for at in ["", "/children/0", "/children/0/children/0", "/children/1", "/children/1/children/0"] {
+            root.pointer_mut(at).unwrap()["future"] = future.clone();
+        }
+        let read: Node = serde_json::from_value(root.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), root);
     }
 }

@@ -531,6 +531,18 @@ pub struct AppWindow {
     changing_terminals: HashSet<String>,
     /// Closed terminals stay excluded until kill completes and a listing drops them.
     closing_terminals: HashMap<String, bool>,
+    /// The terminals that count as at work; one on a computer out of reach stays as it was.
+    at_work_last: HashSet<String>,
+    /// Sub-agents the person was told of, until they wait no more.
+    told_waiting: HashSet<String>,
+    /// A person's command is running: its new terminal is waited for off the window thread.
+    later: bool,
+    /// The tabs whose terminal is still starting.
+    starting: Vec<String>,
+    /// The terminal whose command is running.
+    closer: Option<String>,
+    /// The clicks on the shown layout could not be read: not written over.
+    clicks_unread: bool,
     pending_terminals: std::collections::BTreeMap<String, PendingTerminalChange>,
     /// Each machine owns a document; the empty key is this core.
     documents: std::collections::BTreeMap<String, crate::mirror_sync::Slot>,
@@ -675,6 +687,12 @@ impl AppWindow {
             draining: false,
             changing_terminals: HashSet::new(),
             closing_terminals: HashMap::new(),
+            at_work_last: HashSet::new(),
+            told_waiting: HashSet::new(),
+            later: false,
+            starting: Vec::new(),
+            closer: None,
+            clicks_unread: false,
             pending_terminals: Default::default(),
             documents: {
                 let mut local = crate::mirror_sync::Slot::default();
@@ -1246,6 +1264,7 @@ impl AppWindow {
             fill_ids(&mut chrome, &mut self.model);
         }
         self.file_chrome = chrome.clone();
+        self.clicks_unread = crate::persist::unreadable(&state_path(name));
         let mut state = read_state(name);
         if self.layout_file_ok {
             // Clicks on fields the file changed since (an edit while the app
@@ -1309,6 +1328,11 @@ impl AppWindow {
     }
 
     fn check_layout_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clicks_unread && !crate::persist::unreadable(&state_path(&self.layout_name)) {
+            self.load_layout(&self.layout_name.clone());
+            self.apply_look(window, cx);
+            self.sync(window, cx);
+        }
         let text = match std::fs::read_to_string(layout_path(&self.layout_name)) {
             Ok(text) => text,
             Err(e) => {
@@ -1434,10 +1458,10 @@ impl AppWindow {
             state.file = serde_json::to_value(&self.file_chrome).ok();
         }
         let text = state_text(&state);
-        if text == self.written_state {
+        let path = state_path(&self.layout_name);
+        if text == self.written_state || self.clicks_unread || crate::persist::unreadable(&path) {
             return;
         }
-        let path = state_path(&self.layout_name);
         let ok = if state.is_empty() {
             std::fs::remove_file(&path).is_ok() || !path.exists()
         } else {
@@ -2414,6 +2438,7 @@ impl AppWindow {
             if slot.connected { slot.error = None; slot.notified_error = None; }
             let kept = slot.document.as_ref() == Some(&document) && !replace;
             slot.document = Some(document.clone());
+            let newly_left_out = document.left_out.iter().filter(|id| slot.told_left_out.insert((*id).clone())).count();
             if !kept { self.problems.remove(&unsaved); }
             if replace {
                 let on = (!machine.is_empty()).then_some(machine.as_str());
@@ -2423,6 +2448,10 @@ impl AppWindow {
             }
             if conflict {
                 self.layout_notice("Layout changed elsewhere", "The other screen's layout is shown.", window, cx);
+            }
+            if newly_left_out > 0 {
+                let body = format!("{machine}: panes left out of its layout: {}. A change to that layout from here removes them there.", document.left_out.len());
+                self.layout_notice("Some panes are not shown here", &body, window, cx);
             }
         }
         if let Some(machines) = machines {
@@ -2564,7 +2593,8 @@ impl AppWindow {
                     tracing::debug!("launch folder not opened: {error}");
                     return None;
                 }
-                match self.new_space(&space_name_for(folder), Some(folder.to_owned()), None, None, None, None, window) {
+                let made = self.new_space(&space_name_for(folder), Some(folder.to_owned()), None, None, None, None, window);
+                match made.and_then(|start| self.started("space.new", start, window, cx)) {
                     Ok(made) => made["space"].as_str()?.to_owned(),
                     Err(error) => {
                         tracing::debug!("launch folder not opened: {error}");
@@ -2593,7 +2623,11 @@ impl AppWindow {
         let mut running = Vec::new();
         // Every tick comes through here, so a sub-record's time running out is seen without an event.
         let now = model::now_ms();
-        let above = above_at_work(&self.live, now);
+        self.at_work_last = self.live.iter()
+            .filter(|(a, r)| if self.out_of_reach(a) { self.at_work_last.contains(*a) } else { !sleep::is_asleep(r) && (at_work(&r["status"]) || works_in_records(r, now)) })
+            .map(|(a, _)| a.clone())
+            .collect();
+        let above = above_at_work(&self.live, &self.at_work_last);
         let mut working = false;
         for (addr, rec) in &self.live {
             let mut word = rec.get("status").and_then(Value::as_str).map(str::to_owned);
@@ -2601,7 +2635,8 @@ impl AppWindow {
             if word.is_some() && !busy_status(rec) && !sleep::is_asleep(rec) && (above.contains(addr.as_str()) || works_in_records(rec, now)) {
                 word = Some("working".into());
             }
-            working |= word.as_deref() == Some("working");
+            let away = self.out_of_reach(addr);
+            working |= !away && word.as_deref() == Some("working");
             let app = rec.get("report").and_then(|r| r.get("app")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let looking = visible.contains(addr) && self.window_active;
             let prev = self.model.agents.get(addr).and_then(|a| a.word.clone());
@@ -2609,8 +2644,18 @@ impl AppWindow {
             if let Some(app) = &app {
                 running.push(crate::events::Seen { address: addr.clone(), app: app.clone(), folder: self.cwds.get(addr).cloned(), session: rec.pointer("/labels/h0x.session").and_then(Value::as_str).map(str::to_owned) });
             }
-            if let Some(alert) = self.model.alert_for(addr, child, prev.as_deref(), word.as_deref(), looking) {
+            if !away && let Some(alert) = self.model.alert_for(addr, child, prev.as_deref(), word.as_deref(), looking) {
                 alerts.push((addr.clone(), alert, looking));
+            }
+            // A sub-agent whose parent ended its turn: only the person can answer it.
+            if child && !away {
+                if !waits(rec) || rec["status"] != "blocked" {
+                    self.told_waiting.remove(addr);
+                } else if rec["parent"].as_str().and_then(|p| self.live.get(p)).is_some_and(|p| p["status"].is_string() && !busy_status(p))
+                    && self.told_waiting.insert(addr.clone())
+                {
+                    alerts.push((addr.clone(), model::Alert::Blocked, looking));
+                }
             }
             if self.model.set_guard(addr, child, rec.pointer("/labels/h0x.guard").and_then(Value::as_str), looking) {
                 alerts.push((addr.clone(), model::Alert::Guard, looking));
@@ -2621,6 +2666,7 @@ impl AppWindow {
             changed |= self.model.set_turn(addr, turn, label.max(self.written_seen.get(addr).copied()));
         }
         self.written_seen.retain(|a, _| self.live.contains_key(a));
+        self.told_waiting.retain(|a| self.live.contains_key(a));
         crate::events::agents(&running, !self.listed_once, &self.core);
         crate::update::note_agents(working);
         crate::activity::tick(working);
@@ -2791,6 +2837,7 @@ impl AppWindow {
         let looking = if self.window_active { self.visible_addresses() } else { Vec::new() };
         addrs.retain(|addr| {
             !looking.contains(addr)
+                && !self.out_of_reach(addr)
                 && self.live.get(addr).is_some_and(|rec| match alert {
                     model::Alert::Done => matches!(self.model.status(addr), Some("idle" | "done")),
                     _ => waits(rec),
@@ -2871,8 +2918,10 @@ impl AppWindow {
                 if !self.documents.get(machine.unwrap_or("")).is_some_and(|s| s.available) { return None; }
                 let labels = r.get("labels")?;
                 let space = labels.get("h0x.space")?.as_str().filter(|s| !s.is_empty())?;
-                let tab = labels.get("h0x.tab").and_then(Value::as_str).filter(|s| !s.is_empty());
-                Some((a.clone(), crate::mirror::qualify(space, machine), tab.map(|t| crate::mirror::qualify(t, machine))))
+                let tab = labels.get("h0x.tab").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|t| crate::mirror::qualify(t, machine));
+                // Its own start places it.
+                if tab.as_ref().is_some_and(|t| self.starting.contains(t)) { return None; }
+                Some((a.clone(), crate::mirror::qualify(space, machine), tab))
             }).collect::<Vec<_>>();
         orphans.sort();
         for (addr, space, tab) in orphans {
@@ -3374,6 +3423,11 @@ impl AppWindow {
         found
     }
 
+    /// Whether `addr` is on a computer that is not connected: what is known of it is old.
+    fn out_of_reach(&self, addr: &str) -> bool {
+        addr.split_once('/').and_then(|(m, _)| self.documents.get(m)).is_some_and(|s| !s.connected)
+    }
+
     /// The machine a space's terminals run on, None for this one.
     fn require_document(&self, machine: Option<&str>) -> Result<(), String> {
         match self.documents.get(machine.unwrap_or("")) {
@@ -3390,30 +3444,82 @@ impl AppWindow {
         self.model.space(space).and_then(|p| p.machine.clone())
     }
 
-    /// Starts a terminal for `space`, on `on` (another machine) or here. An
+    /// The call that starts a terminal for `space`, on `on` (another machine) or
+    /// here; it answers with the address and folder, and may take long. An
     /// empty `cwd`: the machine's home. With no argv, that machine's core
     /// picks its own shell.
     /// `program`: the argv as asked for, before `agent_argv` wraps it in a shell.
-    fn spawn(&mut self, argv: Option<Vec<String>>, program: &[String], cwd: String, follow: bool, space: &str, ctx: &str, on: Option<&str>, size: Option<(u16, u16)>, window: &Window) -> Result<(String, String), String> {
+    fn spawn(&self, argv: Option<Vec<String>>, program: &[String], cwd: String, follow: bool, space: &str, ctx: &str, on: Option<&str>, size: Option<(u16, u16)>, window: &Window) -> Result<Job, String> {
         let argv = argv.unwrap_or_default();
         self.require_document(on)?;
         let labels = spawn_labels(space, ctx, on, program);
         let token_saver = Some(token_saver_flag());
         let claude = crate::programs::starts_claude(program);
-        let (addr, cwd) = run_following_folder(cwd, follow, on, |cwd| match self.core.run(argv.clone(), cwd.clone(), labels.clone(), on, size, crate::terminal::initial_display(window), token_saver, claude) {
-            // An agent on a machine without `sh` (Windows): in its PowerShell instead.
-            Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => {
-                self.core.run(Self::powershell_argv(&argv), cwd, labels.clone(), on, size, crate::terminal::initial_display(window), token_saver, claude)
-            }
-            r => r,
+        let core = self.core.clone();
+        let on = on.map(str::to_owned);
+        let display = crate::terminal::initial_display(window);
+        Ok(Box::new(move || {
+            let on = on.as_deref();
+            run_following_folder(cwd, follow, on, |cwd| match core.run(argv.clone(), cwd.clone(), labels.clone(), on, size, display.clone(), token_saver, claude) {
+                // An agent on a machine without `sh` (Windows): in its PowerShell instead.
+                Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => {
+                    core.run(Self::powershell_argv(&argv), cwd, labels.clone(), on, size, display.clone(), token_saver, claude)
+                }
+                r => r,
+            })
+            .map_err(|e| format!("cannot start a terminal: {e:#}"))
+        }))
+    }
+
+    /// Runs a start and puts its terminal on screen; for a person's command
+    /// that waits off the window thread, so a slow core leaves the window usable.
+    fn started(&mut self, command: &str, start: Start, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
+        let Start { tab, job, place } = start;
+        if !std::mem::take(&mut self.later) {
+            let ran = job()?;
+            return Ok(self.placed(ran, place).unwrap_or_default());
+        }
+        let command = command.to_owned();
+        self.starting.push(tab.clone());
+        let job = cx.background_executor().spawn(async move { job() });
+        cx.spawn_in(window, async move |this, cx| {
+            let ran = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(at) = this.starting.iter().position(|t| *t == tab) {
+                    this.starting.remove(at);
+                }
+                // Quitting: the next start finds it by its labels.
+                if this.draining {
+                    return;
+                }
+                match ran {
+                    Err(error) => this.command_error(&command, &error, window, cx),
+                    Ok(ran) => {
+                        let addr = ran.0.clone();
+                        // Closed while it started.
+                        if this.placed(ran, place).is_none() {
+                            return this.kill(&[addr], window, cx);
+                        }
+                        if this.keys_held {
+                            (this.keys_held, this.focused_pane) = (false, None);
+                        }
+                        this.sync(window, cx);
+                        this.flush_documents(false, window, cx);
+                    }
+                }
+            });
         })
-        .map_err(|e| format!("cannot start a terminal: {e:#}"))?;
+        .detach();
+        Ok(json!({ "pending": true }))
+    }
+
+    fn placed(&mut self, (addr, cwd): (String, String), place: Place) -> Option<Value> {
         self.born.borrow_mut().insert(addr.clone(), Instant::now());
         // Follow the launch folder until the first live folder report arrives.
         if !cwd.is_empty() {
             self.cwds.insert(addr.clone(), cwd.clone());
         }
-        Ok((addr, cwd))
+        place(self, &addr, cwd)
     }
 
     /// The PowerShell form of a remote agent start (`agent_argv`): the program,
@@ -3475,9 +3581,9 @@ impl AppWindow {
         }
     }
 
-    /// A space with its first tab and terminal, shown at once.
+    /// A space with its first tab and terminal, shown once that runs.
     /// `machine`: another machine (`h0x-core machine ls`); its space starts in that machine's home.
-    fn new_space(&mut self, name: &str, folder: Option<String>, ctx_name: Option<&str>, argv: Option<Vec<String>>, task: Option<&str>, machine: Option<String>, window: &Window) -> Result<Value, String> {
+    fn new_space(&mut self, name: &str, folder: Option<String>, ctx_name: Option<&str>, argv: Option<Vec<String>>, task: Option<&str>, machine: Option<String>, window: &Window) -> Result<Start, String> {
         let follow = folder.is_none();
         let on = machine.as_deref();
         // The focused pane's folder only means something on its own machine.
@@ -3491,17 +3597,20 @@ impl AppWindow {
         let argv = session_argv(argv, on);
         let program = argv.clone().unwrap_or_default();
         let route = Self::route_for(|p| self.core.call_timeout("route", p, std::time::Duration::from_millis(300)), argv.as_deref().unwrap_or_default(), &folder, task, on);
-        let (addr, folder) = self.spawn(Self::agent_argv(argv.clone(), task, on, route.as_ref()).or(argv), &program, folder, follow, &space, &ctx, on, size, window)?;
-        let ctx_name = ctx_name.map(str::trim).unwrap_or_default();
-        self.model.add_space(&space, name.trim(), &folder, Tab::new(&ctx, ctx_name, &pane, &addr));
-        if let Some(p) = self.model.space_mut(&space) {
-            p.machine = machine;
-        }
-        Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
+        let job = self.spawn(Self::agent_argv(argv.clone(), task, on, route.as_ref()).or(argv), &program, folder, follow, &space, &ctx, on, size, window)?;
+        let ctx_name = ctx_name.map(str::trim).unwrap_or_default().to_owned();
+        let name = name.trim().to_owned();
+        Ok(Start { tab: ctx.clone(), job, place: Box::new(move |this, addr, folder| {
+            this.model.add_space(&space, &name, &folder, Tab::new(&ctx, &ctx_name, &pane, addr));
+            if let Some(p) = this.model.space_mut(&space) {
+                p.machine = machine;
+            }
+            Some(json!({ "space": space, "tab": ctx, "terminal": addr }))
+        }) })
     }
 
-    /// A tab in a space (default: the shown one), shown at once.
-    fn new_tab(&mut self, space: Option<String>, name: &str, folder: Option<String>, argv: Option<Vec<String>>, task: Option<&str>, window: &Window) -> Result<Value, String> {
+    /// A tab in a space (default: the shown one), shown once its terminal runs.
+    fn new_tab(&mut self, space: Option<String>, name: &str, folder: Option<String>, argv: Option<Vec<String>>, task: Option<&str>, window: &Window) -> Result<Start, String> {
         let space = space.or_else(|| self.model.active_space().map(|p| p.id.clone())).ok_or("no space yet: make one first (space.new)")?;
         if self.model.space(&space).is_none() {
             return Err(format!("no space {space:?}"));
@@ -3514,10 +3623,15 @@ impl AppWindow {
         let argv = session_argv(argv, on.as_deref());
         let program = argv.clone().unwrap_or_default();
         let route = Self::route_for(|p| self.core.call_timeout("route", p, std::time::Duration::from_millis(300)), argv.as_deref().unwrap_or_default(), &folder, task, on.as_deref());
-        let (addr, _) = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref(), route.as_ref()).or(argv), &program, folder, follow, &space, &ctx, on.as_deref(), size, window)?;
-        self.model.add_tab(&space, Tab::new(&ctx, name.trim(), &pane, &addr));
-        self.model.active = Some(space.clone());
-        Ok(json!({ "space": space, "tab": ctx, "terminal": addr }))
+        let job = self.spawn(Self::agent_argv(argv.clone(), task, on.as_deref(), route.as_ref()).or(argv), &program, folder, follow, &space, &ctx, on.as_deref(), size, window)?;
+        let name = name.trim().to_owned();
+        Ok(Start { tab: ctx.clone(), job, place: Box::new(move |this, addr, _| {
+            if !this.model.add_tab(&space, Tab::new(&ctx, &name, &pane, addr)) {
+                return None;
+            }
+            this.model.active = Some(space.clone());
+            Some(json!({ "space": space, "tab": ctx, "terminal": addr }))
+        }) })
     }
 
     /// A terminal `parent` started, on its machine, in `folder` (default: the parent's).
@@ -3586,7 +3700,7 @@ impl AppWindow {
         Ok(json!({ "space": space, "tab": ctx, "pane": pane }))
     }
 
-    fn split(&mut self, pane: Option<String>, axis: Axis, argv: Option<Vec<String>>, folder: Option<String>, window: &Window) -> Result<Value, String> {
+    fn split(&mut self, pane: Option<String>, axis: Axis, argv: Option<Vec<String>>, folder: Option<String>, window: &Window) -> Result<Start, String> {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
         let (Some(p), Some(c)) = (self.model.space_of(&target), self.model.tab_of(&target)) else { return Err(format!("no pane {target:?}")) };
         let (space, ctx, fallback) = (p.id.clone(), c.id.clone(), p.folder.clone());
@@ -3603,9 +3717,10 @@ impl AppWindow {
         let argv = session_argv(argv, on.as_deref());
         let program = argv.clone().unwrap_or_default();
         let argv = if starts_agent(&program) { Self::agent_argv(argv, None, on.as_deref(), None) } else { argv };
-        let (addr, _) = self.spawn(argv, &program, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
-        self.model.split(&target, axis, &new, &addr);
-        Ok(json!({ "pane": new, "terminal": addr }))
+        let job = self.spawn(argv, &program, cwd, follow, &space, &ctx, on.as_deref(), size, window)?;
+        Ok(Start { tab: ctx, job, place: Box::new(move |this, addr, _| {
+            this.model.split(&target, axis, &new, addr).then(|| json!({ "pane": new, "terminal": addr }))
+        }) })
     }
 
     /// A mod as a pane beside the target (a viewer next to the shell).
@@ -3843,10 +3958,10 @@ impl AppWindow {
         }
     }
 
-    /// Kills terminals and their sub-agents, all the way down. Core keeps a
+    /// Terminals and their sub-agents, all the way down. Core keeps a
     /// sub-agent running when its parent dies; closing one here means done with
     /// its whole tree. Kept sub-agents (given a tab) are the person's: spared.
-    fn kill(&mut self, addresses: &[String], cx: &mut Context<Self>) {
+    fn doomed(&self, addresses: &[String]) -> Vec<String> {
         let mut doomed: Vec<String> = addresses.to_vec();
         let mut i = 0;
         while i < doomed.len() {
@@ -3863,16 +3978,48 @@ impl AppWindow {
             }
             i += 1;
         }
-        self.closing_terminals.extend(doomed.iter().cloned().map(|a| (a, false)));
+        doomed
+    }
+
+    /// Whether closing these would stop an agent at work, its own or a
+    /// sub-agent's. One that closes itself knows what it does.
+    fn stops_work(&self, addresses: &[String]) -> bool {
+        let now = model::now_ms();
+        self.doomed(addresses).iter()
+            .filter(|a| self.closer.as_deref().is_none_or(|c| c != a.as_str() && !self.descends(a, c)))
+            .filter_map(|a| self.live.get(a))
+            .any(|r| is_agent(r) && !sleep::is_asleep(r) && (r["status"] == "working" || works_in_records(r, now)))
+    }
+
+    fn ask_close(&mut self, command: &str, title: &str, args: Value, person: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !person {
+            return self.fail(format!("{command} would stop an agent at work: pass confirmed: true"));
+        }
+        self.confirm(title, "An agent is still working and would stop.", command, args, window, cx);
+    }
+
+    /// Kills the `doomed` of these, and says so if the core refuses.
+    fn kill(&mut self, addresses: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let doomed: Vec<(String, String)> = self.doomed(addresses).into_iter().map(|a| {
+            let app = self.model.agents.get(&a).and_then(|g| g.app.as_deref()).map(crate::programs::name);
+            let name = self.own_name(&a).or(app).unwrap_or_else(|| a.clone());
+            (a, name)
+        }).collect();
+        self.closing_terminals.extend(doomed.iter().map(|(a, _)| (a.clone(), false)));
         // Off the UI thread: a kill waits for the program to go, and for slow machines.
         let core = self.core.clone();
-        cx.spawn(async move |this, cx| {
-            for address in doomed {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut refused = Vec::new();
+            for (address, name) in doomed {
                 let core = core.clone();
                 let addr = address.clone();
                 let result = cx.background_executor().spawn(async move {
                     core.call("terminal.kill", json!({ "terminal": addr }))
                 }).await;
+                // One that is gone needs no word.
+                if let Err(e) = &result && crate::core_link::error_kind(e) != Some("not_found") {
+                    refused.push((name, format!("{e:#}")));
+                }
                 let _ = this.update(cx, |this, _| {
                     if result.is_ok() && this.live.contains_key(&address) {
                         // The live snapshot may still predate the kill's reply.
@@ -3882,6 +4029,12 @@ impl AppWindow {
                     }
                 });
             }
+            let Some((name, error)) = refused.first() else { return };
+            let title = match refused.len() {
+                1 => format!("Could not close {name}"),
+                n => format!("Could not close {n} terminals"),
+            };
+            let _ = this.update_in(cx, |this, window, cx| this.error_toast(&title, error, window, cx));
         }).detach();
     }
 
@@ -3941,7 +4094,10 @@ impl AppWindow {
     /// name is asked for.
     fn run(&mut self, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
         // A click or key has nobody to read the reply: show why it failed.
-        if let Some(error) = self.run_as(name, args, true, window, cx).get("error").and_then(Value::as_str) {
+        self.later = true;
+        let reply = self.run_as(name, args, true, window, cx);
+        self.later = false;
+        if let Some(error) = reply.get("error").and_then(Value::as_str) {
             self.command_error(name, error, window, cx);
         }
     }
@@ -3994,7 +4150,8 @@ impl AppWindow {
         if let Err(error) = crate::commands::validate_args(command, &args) {
             return json!({ "error": error });
         }
-        if let Some(caller) = self.caller.take()
+        self.closer = self.caller.take();
+        if let Some(caller) = self.closer.clone()
             && let Err(error) = crate::control::aim_at_caller(&self.model, name, &mut args, &caller)
         {
             return json!({ "error": error });
@@ -4086,7 +4243,8 @@ impl AppWindow {
             // ---- spaces
             "space.new" => {
                 let name = Self::arg(a, "name").unwrap_or_default();
-                let r = self.new_space(name, Self::owned(a, "folder"), Self::arg(a, "tab"), Self::argv(a), Self::arg(a, "task"), Self::owned(a, "machine").filter(|m| !m.is_empty()), window);
+                let start = self.new_space(name, Self::owned(a, "folder"), Self::arg(a, "tab"), Self::argv(a), Self::arg(a, "task"), Self::owned(a, "machine").filter(|m| !m.is_empty()), window);
+                let r = start.and_then(|start| self.started("space.new", start, window, cx));
                 self.answer(r);
             }
             "space.close" => {
@@ -4102,7 +4260,7 @@ impl AppWindow {
                     return;
                 }
                 let addrs = self.model.remove_space(&id);
-                self.kill(&addrs, cx);
+                self.kill(&addrs, window, cx);
             }
             "space.rename" => {
                 let Some(id) = Self::owned(a, "id").or_else(|| self.model.active.clone()) else { return self.fail("no space to rename") };
@@ -4144,11 +4302,15 @@ impl AppWindow {
                 let name = Self::arg(a, "name").unwrap_or_default();
                 let r = match Self::owned(a, "mod") {
                     Some(m) => self.new_mod_tab(Self::owned(a, "space"), name, m, a.get("props").cloned().unwrap_or(Value::Null)),
-                    // A person's new tab with no space open starts one, as space.new does.
-                    None if person && Self::arg(a, "space").is_none_or(str::is_empty) && self.model.active_space().is_none() => {
-                        self.new_space("", Self::owned(a, "folder"), Some(name), Self::argv(a), Self::arg(a, "task"), None, window)
+                    None => {
+                        // A person's new tab with no space open starts one, as space.new does.
+                        let start = if person && Self::arg(a, "space").is_none_or(str::is_empty) && self.model.active_space().is_none() {
+                            self.new_space("", Self::owned(a, "folder"), Some(name), Self::argv(a), Self::arg(a, "task"), None, window)
+                        } else {
+                            self.new_tab(Self::owned(a, "space"), name, Self::owned(a, "folder"), Self::argv(a), Self::arg(a, "task"), window)
+                        };
+                        start.and_then(|start| self.started("tab.new", start, window, cx))
                     }
-                    None => self.new_tab(Self::owned(a, "space"), name, Self::owned(a, "folder"), Self::argv(a), Self::arg(a, "task"), window),
                 };
                 self.answer(r);
             }
@@ -4161,8 +4323,12 @@ impl AppWindow {
                     args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
                     return self.dispatch("space.close", &args, person, window, cx);
                 }
+                let addrs = self.model.tab(&id).map(|t| model::addresses(&t.root)).unwrap_or_default();
+                if a.get("confirmed").and_then(Value::as_bool) != Some(true) && self.stops_work(&addrs) {
+                    return self.ask_close("tab.close", "Close tab?", json!({ "id": id, "confirmed": true }), person, window, cx);
+                }
                 let (addrs, _) = self.model.remove_tab(&id);
-                self.kill(&addrs, cx);
+                self.kill(&addrs, window, cx);
             }
             "tab.rename" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab to rename") };
@@ -4213,7 +4379,8 @@ impl AppWindow {
                 };
                 let r = match Self::owned(a, "mod") {
                     Some(name) => self.split_mod(Self::owned(a, "pane"), axis, name, a.get("props").cloned().unwrap_or(Value::Null)),
-                    None => self.split(Self::owned(a, "pane"), axis, Self::argv(a), Self::owned(a, "folder"), window),
+                    None => self.split(Self::owned(a, "pane"), axis, Self::argv(a), Self::owned(a, "folder"), window)
+                        .and_then(|start| self.started("pane.split", start, window, cx)),
                 };
                 self.answer(r);
             }
@@ -4225,11 +4392,14 @@ impl AppWindow {
                 }
                 if c.root.panes().len() == 1 {
                     let id = c.id.clone();
-                    return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
+                    return self.dispatch("tab.close", &json!({ "id": id, "confirmed": a.get("confirmed") }), person, window, cx);
                 }
-                let addr = self.model.address_of(&pane);
+                let addrs: Vec<String> = self.model.address_of(&pane).into_iter().collect();
+                if a.get("confirmed").and_then(Value::as_bool) != Some(true) && self.stops_work(&addrs) {
+                    return self.ask_close("pane.close", "Close pane?", json!({ "pane": pane, "confirmed": true }), person, window, cx);
+                }
                 self.model.remove_pane(&pane);
-                self.kill(&addr.into_iter().collect::<Vec<_>>(), cx);
+                self.kill(&addrs, window, cx);
             }
             "pane.zoom" => {
                 if let Some(pane) = Self::owned(a, "pane").or_else(|| self.model.focused_pane()) {
@@ -4310,7 +4480,8 @@ impl AppWindow {
                             self.new_tab(Self::owned(a, "space"), &name, Self::owned(a, "folder"), argv, None, window)
                         }
                     }
-                };
+                }
+                .and_then(|start| self.started("terminal.open", start, window, cx));
                 self.answer(r);
             }
             "terminal.keep" => {
@@ -4408,7 +4579,7 @@ impl AppWindow {
                 if !self.live.contains_key(t) {
                     return self.fail(format!("no running terminal {t:?}"));
                 }
-                self.kill(&[t.to_owned()], cx);
+                self.kill(&[t.to_owned()], window, cx);
             }
             "terminal.peek" => {
                 let t = Self::arg(a, "terminal").unwrap_or_default();
@@ -4535,7 +4706,8 @@ impl AppWindow {
                 self.focus_agent(&addr, window, cx);
             }
             "agent.waiting" => {
-                let order = waiting_order(&self.live);
+                let mut order = waiting_order(&self.live);
+                order.retain(|a| !self.out_of_reach(a));
                 if order.is_empty() {
                     self.layout_notice("No agent needs you", "", window, cx);
                     return;
@@ -6382,6 +6554,17 @@ fn overlay_layout(mut n: Node, overlay: &str) -> Node {
     n
 }
 
+/// The call that starts a terminal: its address and folder.
+type Job = Box<dyn FnOnce() -> Result<(String, String), String> + Send>;
+/// Puts a started terminal on screen; None: where it was meant to go is gone.
+type Place = Box<dyn FnOnce(&mut AppWindow, &str, String) -> Option<Value>>;
+
+struct Start {
+    tab: String,
+    job: Job,
+    place: Place,
+}
+
 /// What a terminal's folder last said about its repo, and what ran there then.
 struct FolderCheck {
     at: Instant,
@@ -6437,9 +6620,9 @@ fn works_in_records(rec: &Value, now: u64) -> bool {
 }
 
 /// Everyone above a sub-agent still at work; each is walked once, so loops end.
-fn above_at_work(live: &HashMap<String, Value>, now: u64) -> HashSet<&str> {
+fn above_at_work<'a>(live: &'a HashMap<String, Value>, working: &HashSet<String>) -> HashSet<&'a str> {
     let mut above = HashSet::new();
-    for rec in live.values().filter(|r| !sleep::is_asleep(r) && (at_work(&r["status"]) || works_in_records(r, now))) {
+    for rec in working.iter().filter_map(|a| live.get(a)) {
         let mut up = rec["parent"].as_str();
         while let Some((addr, parent)) = up.and_then(|a| live.get_key_value(a)) {
             if !above.insert(addr.as_str()) {
@@ -9968,6 +10151,8 @@ export default class Files extends View {
     include!("window/caller_tests.rs");
     include!("window/idle_parent_tests.rs");
     include!("window/notices_tests.rs");
+    include!("window/close_tests.rs");
+    include!("window/told_tests.rs");
 
     #[test]
     fn pane_split_opens_in_the_given_folder_beside_the_named_pane() {
