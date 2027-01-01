@@ -15,6 +15,7 @@ mod core_bin;
 mod files;
 mod git_read;
 mod core_link;
+mod hints;
 mod keys;
 mod launch;
 mod layout;

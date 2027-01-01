@@ -2,6 +2,7 @@
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
 use crate::core_link::{Core, Stream};
+use crate::hints::{self, Hint, Typed};
 use crate::vt::{self, CursorShape, Rgb, Select, Vt};
 use ghostty_sys::*;
 use gpui::prelude::FluentBuilder as _;
@@ -108,6 +109,8 @@ struct Grid {
     chip: Option<(Bounds<Pixels>, u16)>,
     /// The link under the pointer to underline: (row, first column, last column).
     link_spans: vt::Spans,
+    /// Hint labels to draw: how many letters are typed, and each (row, column, label).
+    labels: (usize, Vec<(u16, u16, String)>),
     /// Text an input method is still composing ("nihao" before "\u{4f60}\u{597d}"),
     /// drawn at the cursor; the program sees only the finished text.
     marked: Option<String>,
@@ -122,6 +125,23 @@ struct Grid {
     painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
     /// Font size, cell size, font, loaded fonts and ligature setting used to draw.
     painted_with: (u32, Size<Pixels>, String, u64, bool),
+}
+
+/// Open hints: they hold the keyboard until one is chosen or they close.
+struct Hinting {
+    hints: Vec<Hint>,
+    /// The first letter typed of a two-letter label.
+    first: Option<char>,
+    /// Shift chose a marked link: `hints` holds it alone, its real address shows, and Enter opens it.
+    confirm: bool,
+    /// Labels whose text output has removed.
+    gone: Vec<String>,
+    /// Output came since the places were last checked.
+    stale: bool,
+    /// The grid and cell they were found on: another one closes them.
+    size: (u16, u16, Size<Pixels>),
+    /// Losing the focus or the window closes them.
+    _closes: [Subscription; 2],
 }
 
 /// What a sleeping terminal shows in place of its screen.
@@ -183,8 +203,21 @@ pub struct TerminalView {
     /// Wheel lines still to scroll, one line at a time (see `ScrollAnim`).
     scroll_anim: RefCell<ScrollAnim>,
     scroll_task: Option<Task<()>>,
-    /// When "Copied" last showed (`COPIED_SHOWN`), and the timer that hides it.
+    hinting: Option<Hinting>,
+    /// The key that closed the hints, and when it was last seen: its repeats are not the program's.
+    done_key: Option<(String, Instant)>,
+    /// Linux only: forgets `done_key` once its release proves not to be a repeat's.
+    done_release: Option<Task<()>>,
+    /// When a paste or `send:` key that closed the hints last ran: nor are its repeats.
+    done_action: Option<Instant>,
+    /// The last wheel event of a gesture that closed hints.
+    wheel_held: Option<Instant>,
+    /// When output took the last label: keys on their way to it are not the program's.
+    gone_at: Option<Instant>,
+    /// When the chip last showed (`COPIED_SHOWN`), and the timer that hides it.
     copied_at: Option<Instant>,
+    /// What the chip says instead of "Copied".
+    chip_says: Option<String>,
     copied_task: Option<Task<()>>,
     scrollbar_task: Option<Task<()>>,
     /// Search UI and query belong to this terminal view, not the window. Each
@@ -346,6 +379,7 @@ impl TerminalView {
                 scrolled_at: None,
                 chip: None,
                 link_spans: Vec::new(),
+                labels: Default::default(),
                 marked: None,
                 cursor_at: None,
                 thumb: None,
@@ -363,7 +397,14 @@ impl TerminalView {
             scrolled: point(0.0, 0.0),
             scroll_anim: RefCell::new(ScrollAnim::default()),
             scroll_task: None,
+            hinting: None,
+            done_key: None,
+            done_release: None,
+            done_action: None,
+            wheel_held: None,
+            gone_at: None,
             copied_at: None,
+            chip_says: None,
             copied_task: None,
             scrollbar_task: None,
             search_open: false,
@@ -387,6 +428,7 @@ impl TerminalView {
         }
         self.ended = None;
         self.lost = false;
+        self.close_hints(cx);
         self.connect(core, cx);
         cx.notify();
     }
@@ -397,6 +439,7 @@ impl TerminalView {
             return;
         }
         let woke = asleep.is_none();
+        self.close_hints(cx);
         self.asleep = asleep;
         self.ended = None;
         if woke {
@@ -620,10 +663,14 @@ impl TerminalView {
                     Stream::Closed(why) => {
                         open = false;
                         g.channel = None;
+                        self.hinting = None;
+                        g.labels.1.clear();
                         self.ended = Some(why.get("reason").and_then(|r| r.as_str()).unwrap_or("ended").to_owned());
                     }
                     Stream::Lost => {
                         g.channel = None;
+                        self.hinting = None;
+                        g.labels.1.clear();
                         self.lost = true;
                         cx.notify();
                         return false;
@@ -632,6 +679,9 @@ impl TerminalView {
             }
             g.vt.take_title()
         };
+        if let Some(hinting) = &mut self.hinting {
+            hinting.stale = true;
+        }
         if let Some(title) = title {
             let title = if title.is_empty() { self.address.clone() } else { title };
             self.set_title(&title, cx);
@@ -692,6 +742,9 @@ impl TerminalView {
 
     /// A hidden pane cannot render its focus loss.
     pub fn blur(&mut self) {
+        self.hinting = None;
+        self.done_key = None;
+        self.grid.borrow_mut().labels.1.clear();
         if self.was_focused {
             self.was_focused = false;
             let g = self.grid.borrow();
@@ -710,7 +763,11 @@ impl TerminalView {
         self.shown_in.get() == FRAME.load(Ordering::Relaxed)
     }
 
+    /// Everything put in goes through here: nothing does while hints are open.
     fn send(&self, bytes: &[u8]) {
+        if self.hinting.is_some() {
+            return;
+        }
         self.typed_at.set(Some(Instant::now()));
         #[cfg(test)]
         self.sent.borrow_mut().push(bytes.to_vec());
@@ -730,9 +787,9 @@ impl TerminalView {
         self.send(bytes);
     }
 
-    /// Pastes dictated text; false when no running program is there to take it.
+    /// Pastes dictated text; false when no running program is there to take it, or hints are open.
     pub(crate) fn type_text(&self, text: &str) -> bool {
-        if !self.takes_input() {
+        if !self.takes_input() || self.hinting.is_some() {
             return false;
         }
         let bytes = self.grid.borrow().vt.paste_bytes(text);
@@ -744,9 +801,9 @@ impl TerminalView {
         self.ended.is_none() && !self.lost && self.grid.borrow().channel.is_some()
     }
 
-    /// Enter as a typed one; false when no running program is there to take it.
+    /// Enter as a typed one; false when no running program is there to take it, or hints are open.
     pub(crate) fn press_enter(&self) -> bool {
-        if !self.takes_input() {
+        if !self.takes_input() || self.hinting.is_some() {
             return false;
         }
         let Ok(keystroke) = Keystroke::parse("enter") else { return false };
@@ -778,6 +835,9 @@ impl TerminalView {
     /// (agents read a dropped image that way). A terminal on another machine
     /// gets each file copied there first (`h0x-core put`), and its path there.
     fn dropped(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if self.close_hints(cx) {
+            return;
+        }
         if !self.address.contains('/') {
             let paths = stage_temporary_screenshot(&paths).unwrap_or(paths);
             let names: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -852,6 +912,8 @@ impl TerminalView {
                 if !there.is_empty() {
                     let text = quote_paths(there, shell);
                     if !text.is_empty() {
+                        // Put in before hints were opened: it closes them and goes on.
+                        this.close_hints(cx);
                         let bytes = this.grid.borrow().vt.paste_bytes(&text);
                         this.send(&bytes);
                     }
@@ -867,6 +929,9 @@ impl TerminalView {
     /// Text as a paste; copied files (Finder, a clipboard manager's image) as
     /// if dropped; an image alone (a screenshot) as Ctrl+V pastes it.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.close_hints(cx) {
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else { return };
         if let Some(paths) = copied_files(&item) {
             self.dropped(paths, cx);
@@ -881,6 +946,9 @@ impl TerminalView {
     /// Ctrl+V: a remote image, a local image's file path or clipboard text on
     /// Windows, or the key itself.
     pub fn paste_image(&mut self, cx: &mut Context<Self>) {
+        if self.close_hints(cx) {
+            return;
+        }
         if self.send_image(cx) {
             return;
         }
@@ -943,16 +1011,256 @@ impl TerminalView {
     }
 
     /// Writes the clipboard (on Linux the primary selection too) and shows "Copied" for `COPIED_SHOWN`.
-    fn put_on_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text(&text, cfg!(windows))));
+    /// False, and the chip says so, when the clipboard does not hold the text afterwards.
+    fn put_on_clipboard(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let wanted = clipboard_text(&text, cfg!(windows));
+        cx.write_to_clipboard(ClipboardItem::new_string(wanted.clone()));
+        let kept = cx.read_from_clipboard().and_then(|item| item.text()).is_some_and(|held| held.replace('\r', "") == wanted.replace('\r', ""));
         #[cfg(target_os = "linux")]
         cx.write_to_primary(ClipboardItem::new_string(text));
+        self.show_chip((!kept).then(|| "Couldn't copy".to_owned()), cx);
+        kept
+    }
+
+    fn show_chip(&mut self, says: Option<String>, cx: &mut Context<Self>) {
+        self.chip_says = says;
         self.copied_at = Some(Instant::now());
         self.copied_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPIED_SHOWN + Duration::from_millis(50)).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         }));
         cx.notify();
+    }
+
+    /// `terminal.hints`: labels the links, paths and commit ids on screen, or closes the labels.
+    pub fn toggle_hints(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_hints(cx) || self.asleep.is_some() || self.ended.is_some() || self.lost {
+            return;
+        }
+        if self.search_open {
+            self.close_search(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        self.hide_hint(cx);
+        let (hints, size) = {
+            let mut g = self.grid.borrow_mut();
+            g.marked = None;
+            // The cursor's cell as last drawn; before any drawing, the bottom left.
+            let cursor = g.cursor_at.map_or((g.vt.rows - 1, 0), |at| {
+                let row = f32::from(at.origin.y - g.origin.y) / f32::from(g.cell.height);
+                let col = f32::from(at.origin.x - g.origin.x) / f32::from(g.cell.width);
+                (row.round() as u16, col.round() as u16)
+            });
+            (hints::scan(&g.vt.visible_lines(), cursor), (g.vt.cols, g.vt.rows, g.cell))
+        };
+        if hints.is_empty() {
+            return self.show_chip(Some("Nothing to label".into()), cx);
+        }
+        let blurred = cx.on_blur(&self.focus, window, |this, _, cx| {
+            this.close_hints(cx);
+        });
+        let left = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.close_hints(cx);
+            }
+        });
+        self.gone_at = None;
+        self.hinting = Some(Hinting { hints, first: None, confirm: false, gone: Vec::new(), stale: false, size, _closes: [blurred, left] });
+        cx.notify();
+    }
+
+    /// Just after output took the last label.
+    fn hints_just_gone(&self, cx: &App) -> bool {
+        self.gone_at.is_some_and(|at| cx.background_executor().now().saturating_duration_since(at) < GONE_KEYS)
+    }
+
+    /// False when none were open.
+    pub(crate) fn close_hints(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.hinting.take().is_none() {
+            return false;
+        }
+        self.grid.borrow_mut().labels.1.clear();
+        cx.notify();
+        true
+    }
+
+    /// Closes hints before a command a key runs; true when the command must not run.
+    fn hints_take_command(&mut self, name: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+        let types = matches!(name, "terminal.paste" | "terminal.paste_image") || name.starts_with("send:");
+        // A held key repeats its command after the first press closed the hints.
+        let now = cx.background_executor().now();
+        if types && window.key_is_held() && self.done_action.is_some_and(|last| now.saturating_duration_since(last) < REPEAT_GAP) {
+            self.done_action = Some(now);
+            return true;
+        }
+        self.done_action = None;
+        if name == "terminal.hints" || !self.close_hints(cx) {
+            return false;
+        }
+        self.done_action = types.then_some(now);
+        // With nothing selected the copy key would go on to the program.
+        types || (name == "terminal.copy" && self.grid.borrow().vt.selection_text().is_none())
+    }
+
+    /// Drops the places output has taken away; closes when none is left.
+    fn refresh_hints(&mut self, cx: &mut Context<Self>) {
+        let Some(hinting) = &mut self.hinting else { return };
+        if !std::mem::take(&mut hinting.stale) {
+            return;
+        }
+        let lines = self.grid.borrow().vt.visible_lines();
+        let before: Vec<String> = hinting.hints.iter().map(|h| h.label.clone()).collect();
+        hints::keep_present(&mut hinting.hints, &lines);
+        hinting.gone.extend(before.into_iter().filter(|label| !hinting.hints.iter().any(|h| h.label == *label)));
+        if hinting.hints.is_empty() {
+            self.close_hints(cx);
+            self.gone_at = Some(cx.background_executor().now());
+            self.show_chip(Some(GONE.to_owned()), cx);
+        }
+    }
+
+    /// A key while hints are open. None of them reaches the program.
+    fn hint_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        if matches!(k.key.as_str(), "shift" | "control" | "alt" | "platform" | "function" | "capslock") {
+            return;
+        }
+        let m = k.modifiers;
+        let chord = m.control || m.alt || m.platform || m.function;
+        // `key` is the Latin letter of the key on other layouts too, as shortcuts see it.
+        let letter = k.key.chars().next().filter(|c| k.key.len() == 1 && c.is_ascii_alphabetic() && !chord);
+        match letter {
+            _ if self.confirming() => {
+                if k.key == "enter" && !chord {
+                    self.open_confirmed(cx);
+                } else {
+                    self.close_hints(cx);
+                }
+            }
+            // Shift opens; Caps Lock alone does not.
+            Some(letter) => self.type_hint(letter, m.shift, cx),
+            None if k.key == "backspace" && !chord => {
+                if let Some(hinting) = &mut self.hinting {
+                    hinting.first = None;
+                }
+                cx.notify();
+            }
+            None => {
+                self.close_hints(cx);
+            }
+        }
+        // The key that closed the hints, or asked to confirm: its repeats mean nothing.
+        if self.hinting.as_ref().is_none_or(|h| h.confirm) {
+            self.done_key = Some((k.key.clone(), cx.background_executor().now()));
+            self.done_release = None;
+        }
+    }
+
+    fn confirming(&self) -> bool {
+        self.hinting.as_ref().is_some_and(|h| h.confirm)
+    }
+
+    /// A letter of a label; `open`: with Shift.
+    fn type_hint(&mut self, letter: char, open: bool, cx: &mut Context<Self>) {
+        let remote = self.address.contains('/');
+        let Some(hinting) = &mut self.hinting else { return };
+        // What is under the label is checked again before it is copied.
+        hinting.stale = true;
+        self.refresh_hints(cx);
+        let typed = self.hinting.as_ref().map(|h| hints::type_letter(&h.hints, h.first, letter));
+        match (typed, &mut self.hinting) {
+            (Some(Typed::More(first)), Some(hinting)) => hinting.first = Some(first),
+            (Some(Typed::Copy(at)), Some(hinting)) => {
+                let hint = hinting.hints.swap_remove(at);
+                // The screen does not say where a marked link goes: show that first.
+                if open && hint.shown.is_some() && hints::may_open(hint.kind, &hint.text, remote) {
+                    hinting.hints = vec![hint];
+                    hinting.confirm = true;
+                } else {
+                    self.close_hints(cx);
+                    if open {
+                        self.open_hint(hint, cx);
+                    } else {
+                        self.copy_hint(hint, cx);
+                    }
+                }
+            }
+            _ => {
+                let gone = self.hinting.as_ref().is_some_and(|h| {
+                    let typed: String = h.first.into_iter().chain([letter.to_ascii_lowercase()]).collect();
+                    h.gone.iter().any(|label| label.starts_with(&typed))
+                });
+                self.close_hints(cx);
+                if gone {
+                    self.show_chip(Some(GONE.to_owned()), cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Enter on a shown address, if it is still on screen.
+    fn open_confirmed(&mut self, cx: &mut Context<Self>) {
+        if let Some(hinting) = &mut self.hinting {
+            hinting.stale = true;
+        }
+        self.refresh_hints(cx);
+        // Gone: the check above has closed them and said so.
+        if let Some(hint) = self.hinting.as_mut().and_then(|h| h.hints.pop()) {
+            self.close_hints(cx);
+            self.open_hint(hint, cx);
+        }
+    }
+
+    fn copy_hint(&mut self, hint: Hint, cx: &mut Context<Self>) {
+        let says = hint.shown.is_some().then(|| format!("Copied {}", shown_address(&hint.text)));
+        if self.put_on_clipboard(hint.text, cx) && says.is_some() {
+            self.chip_says = says;
+        }
+    }
+
+    /// Opens a hint as Ctrl (Cmd) + click would, or copies what names nothing to open.
+    fn open_hint(&mut self, hint: Hint, cx: &mut Context<Self>) {
+        let remote = self.address.contains('/');
+        if hints::may_open(hint.kind, &hint.text, remote) {
+            let cwd = self.cwd.as_deref().filter(|_| !remote);
+            match links::resolve_with_line(&hint.text, cwd) {
+                Some((target, line)) if !(remote && matches!(target, links::Target::File(_))) => {
+                    return self.follow(LinkTarget::External(target), line, cx);
+                }
+                _ if !remote => {
+                    if let Some(address) = crate::mods::terminal_address(&hint.text, &self.address) {
+                        return self.follow(LinkTarget::Terminal(address), None, cx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.copy_hint(hint, cx);
+    }
+
+    /// Follows a link, for Ctrl (Cmd) + click and for Shift + a hint's letter.
+    fn follow(&mut self, target: LinkTarget, line: Option<u32>, cx: &mut Context<Self>) {
+        let (target, default_app) = match target {
+            // A file on another machine is not ours to open: it is shown in its folder as before.
+            LinkTarget::External(links::Target::File(path)) if !self.address.contains('/') => match links::kind(&path) {
+                links::Kind::Text => return cx.emit(TerminalEvent::OpenFile(path, line)),
+                links::Kind::System => (links::Target::File(path), true),
+                links::Kind::Reveal => (links::Target::File(path), false),
+            },
+            LinkTarget::External(target) => (target, false),
+            LinkTarget::Terminal(address) => return cx.emit(TerminalEvent::Peek(address)),
+        };
+        // Its own thread: the system can take long, and what it could not open is said.
+        let (done, answer) = async_channel::bounded(1);
+        std::thread::spawn(move || done.send_blocking(links::try_open(&target, default_app)));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(body)) = answer.recv().await {
+                let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::Notice { title: "Couldn't open it".into(), body }));
+            }
+        })
+        .detach();
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
@@ -1078,6 +1386,32 @@ impl TerminalView {
             // leak its keystrokes into the shell running in this terminal.
             return;
         }
+        self.done_action = None;
+        // Windows, macOS and Wayland mark a repeat. X11 does not: there the release ends it, or a
+        // gap longer than any repeat's, should the release never arrive.
+        let now = cx.background_executor().now();
+        let unmarked = cfg!(any(target_os = "linux", target_os = "freebsd"));
+        if let Some((key, last)) = &mut self.done_key
+            && *key == ev.keystroke.key
+            && (ev.is_held || (unmarked && now.saturating_duration_since(*last) < REPEAT_GAP))
+        {
+            *last = now;
+            self.done_release = None;
+            cx.stop_propagation();
+            return;
+        }
+        self.done_key = None;
+        if self.hinting.is_some() {
+            self.hint_key(ev, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let m = ev.keystroke.modifiers;
+        if self.hints_just_gone(cx) && !(m.control || m.alt || m.platform) {
+            self.done_key = Some((ev.keystroke.key.clone(), now));
+            cx.stop_propagation();
+            return;
+        }
         if self.asleep.is_some() {
             if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.modified() {
                 cx.emit(TerminalEvent::Wake);
@@ -1103,8 +1437,26 @@ impl TerminalView {
         }
     }
 
+    /// X11 may send a held key as release and press: the release counts once no press follows it.
+    fn key_up(&mut self, ev: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !cfg!(any(target_os = "linux", target_os = "freebsd")) || self.done_key.as_ref().is_none_or(|(key, _)| *key != ev.keystroke.key) {
+            return;
+        }
+        self.done_release = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+            let _ = this.update(cx, |this, _| this.done_key = None);
+        }));
+    }
+
     fn scroll(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        // The wheel that closes hints does nothing else, nor does the rest of its gesture and
+        // inertia: a full-screen program gets the wheel as arrow keys.
+        let now = cx.background_executor().now();
+        if self.close_hints(cx) || self.wheel_held.is_some_and(|last| now.saturating_duration_since(last) < WHEEL_HELD) {
+            self.wheel_held = Some(now);
+            return;
+        }
         self.hide_hint(cx);
         let mut g = self.grid.borrow_mut();
         let steps = scroll_delta_steps(&mut self.scrolled, ev.delta, ev.touch_phase, g.cell, g.vt.cols, g.vt.rows);
@@ -1180,6 +1532,7 @@ impl TerminalView {
     }
 
     pub fn scroll_history(&mut self, target: ScrollTarget, cx: &mut Context<Self>) {
+        self.close_hints(cx);
         let mut g = self.grid.borrow_mut();
         let rows = g.vt.rows;
 
@@ -1796,6 +2149,18 @@ const HINT_DELAY: Duration = Duration::from_millis(400);
 fn clipboard_text(text: &str, windows: bool) -> String {
     if windows { text.replace("\r\n", "\n").replace('\n', "\r\n") } else { text.to_owned() }
 }
+
+/// Longer than the wait before a held key repeats.
+const REPEAT_GAP: Duration = Duration::from_secs(2);
+
+/// How long keys are still taken for labels that output has just removed.
+const GONE_KEYS: Duration = Duration::from_millis(500);
+
+/// Said when the text under a chosen label has left the screen.
+const GONE: &str = "Nothing copied: the text is gone";
+
+/// A wheel gesture that closed hints is over after this long without an event.
+const WHEEL_HELD: Duration = Duration::from_millis(300);
 
 /// How long the "Copied" chip shows.
 const COPIED_SHOWN: Duration = Duration::from_millis(1200);
@@ -2579,6 +2944,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     }
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
+    let (typed, labels) = g.labels.clone();
     let marked = g.marked.clone();
     drop(g);
 
@@ -2778,6 +3144,24 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
         let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
         window.paint_quad(fill(snap_box(underline), fg));
     }
+    // Hint labels, over the text at each place and kept inside the pane.
+    for (row, col, label) in labels {
+        let ink = crate::settings::color("accent_foreground");
+        let runs: Vec<TextRun> = [(typed, ink.opacity(0.45)), (label.len().saturating_sub(typed), ink)]
+            .into_iter()
+            .filter(|(len, _)| *len > 0)
+            .map(|(len, color)| TextRun { len, font: cell_font(true, false), color, background_color: None, underline: None, strikethrough: None })
+            .collect();
+        let line = window.text_system().shape_line(label.into(), px(crate::settings::font_size()), &runs, None);
+        let width = line.width + px(4.0);
+        let p = at(col as usize, row as usize);
+        let x = p.x.min(bounds.origin.x + bounds.size.width - width).max(bounds.origin.x);
+        let y = p.y.min(bounds.origin.y + bounds.size.height - cell.height).max(bounds.origin.y);
+        let mut back = crate::settings::color("accent");
+        back.a = 1.0;
+        window.paint_quad(fill(snap_box(Bounds::new(point(x, y), size(width, cell.height))), back).corner_radii(px(3.0)));
+        let _ = line.paint(point(x + px(2.0), y), cell.height, TextAlign::Left, None, window, cx);
+    }
     {
         let mut g = grid.borrow_mut();
         g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(x as usize, y as usize), cell));
@@ -2862,7 +3246,14 @@ impl EntityInputHandler for TerminalView {
         // While the find field holds the keys, the input-method path must not
         // be a way around that (see `key_down`); with the terminal focused,
         // input methods type into the program as usual.
-        if !self.find_field_focused(window, cx) && !text.is_empty() {
+        if self.hinting.is_some() {
+            // Committed ASCII letters are typed letters; other text goes nowhere.
+            if self.confirming() && !text.is_empty() {
+                self.close_hints(cx);
+            } else if text.chars().all(|c| c.is_ascii_alphabetic()) {
+                text.chars().for_each(|letter| self.type_hint(letter, false, cx));
+            }
+        } else if !self.find_field_focused(window, cx) && !text.is_empty() && !(self.hints_just_gone(cx) && text.chars().all(|c| c.is_ascii_alphabetic())) {
             self.send_by_hand(text.as_bytes(), text);
         }
         cx.notify();
@@ -2878,7 +3269,7 @@ impl EntityInputHandler for TerminalView {
     ) {
         // Composition previews stay out of the terminal too while the find
         // field holds the keys; with the terminal focused they show as usual.
-        if self.find_field_focused(window, cx) {
+        if self.hinting.is_some() || self.find_field_focused(window, cx) {
             return;
         }
         self.grid.borrow_mut().marked = (!text.is_empty()).then(|| text.to_owned());
@@ -2963,6 +3354,26 @@ impl Render for TerminalView {
             self.link_hint = self.link.as_ref().map(|l| hint_text(l, cfg!(target_os = "macos")));
         }
         self.grid.borrow_mut().link_spans = spans.unwrap_or_default();
+        self.refresh_hints(cx);
+        let mut labels = Vec::new();
+        // A link's real address, while its label is still a candidate after the first letter.
+        let mut addresses = Vec::new();
+        let mut typed = 0;
+        if let Some(hinting) = self.hinting.as_ref().filter(|h| h.confirm) {
+            addresses.push("Enter opens, Esc closes".to_owned());
+            addresses.extend(hinting.hints.iter().map(|h| h.text.clone()));
+        } else if let Some(hinting) = &self.hinting {
+            typed = usize::from(hinting.first.is_some());
+            for hint in hinting.hints.iter().filter(|h| hinting.first.is_none_or(|c| h.label.starts_with(c))) {
+                labels.extend(hint.places.iter().filter_map(|place| place.first()).map(|&(row, col, _)| (row, col, hint.label.clone())));
+                if hinting.first.is_some() && hint.shown.is_some() {
+                    addresses.push(format!("{}  {}", hint.label, hint.text));
+                }
+            }
+        }
+        self.grid.borrow_mut().labels = (typed, labels);
+        let hinted = self.hinting.as_ref().map(|h| h.size);
+        let fit_view = cx.entity().downgrade();
         let grid = self.grid.clone();
         let grid_paint = self.grid.clone();
         let selection_view = cx.entity().downgrade();
@@ -2992,6 +3403,10 @@ impl Render for TerminalView {
             // Below 1, the layout's background shows through (cells a program colors stay solid).
             .bg(hsla(vt::theme().bg).opacity(crate::settings::get().terminal_opacity))
             .on_action(cx.listener(|this, a: &gpui_shell::action::ShellAction, window, cx| {
+                if this.hints_take_command(a.id(), window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.find_field_focused(window, cx) {
                     let action: Option<Box<dyn gpui::Action>> = match a.id() {
                         "terminal.copy" => Some(Box::new(gpui_base::input::Copy)),
@@ -3011,7 +3426,21 @@ impl Render for TerminalView {
                     None => cx.propagate(),
                 }
             }))
+            .on_action(cx.listener(|this, a: &crate::keys::CommandBinding, window, cx| {
+                if a.command().is_ok_and(|(name, _)| this.hints_take_command(&name, window, cx)) {
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
+            // A click that closes hints does nothing else.
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.close_hints(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.dropped(paths.paths().to_vec(), cx)))
             .on_scroll_wheel(cx.listener(Self::scroll))
             .when(self.link.is_some(), |d| d.cursor_pointer())
@@ -3037,16 +3466,7 @@ impl Render for TerminalView {
                 if link_mods(&ev.modifiers)
                     && let Some((target, _)) = this.link_at(ev.position)
                 {
-                    match target {
-                        // A file on another machine is not ours to open: it is shown in its folder as before.
-                        LinkTarget::External(links::Target::File(path)) if !this.address.contains('/') => match links::kind(&path) {
-                            links::Kind::Text => cx.emit(TerminalEvent::OpenFile(path, this.link_line.get())),
-                            links::Kind::System => links::open_default(&path),
-                            links::Kind::Reveal => links::open(&links::Target::File(path)),
-                        },
-                        LinkTarget::External(target) => links::open(&target),
-                        LinkTarget::Terminal(address) => cx.emit(TerminalEvent::Peek(address)),
-                    }
+                    this.follow(target, this.link_line.get(), cx);
                     return;
                 }
                 let mut g = this.grid.borrow_mut();
@@ -3138,9 +3558,17 @@ impl Render for TerminalView {
             }))
             .child(
                 canvas(
-                    move |bounds, window, _cx| {
+                    move |bounds, window, cx| {
                         let (cols, rows) = grid_size(bounds.size, cell);
                         grid.borrow_mut().fit(cols, rows, cell, window.scale_factor());
+                        let now = {
+                            let g = grid.borrow();
+                            (g.vt.cols, g.vt.rows, cell)
+                        };
+                        // A resize or zoom closes hints before they are drawn out of place.
+                        if hinted.is_some_and(|size| size != now) {
+                            let _ = fit_view.update(cx, |this, cx| this.close_hints(cx));
+                        }
                     },
                     move |bounds, _, window, cx| {
                         paint_grid(bounds, &grid_paint, focused, window, cx);
@@ -3313,7 +3741,29 @@ impl Render for TerminalView {
                         .bg(crate::settings::color("popover"))
                         .text_color(crate::settings::color("foreground"))
                         .text_xs()
-                        .child("Copied ✓"),
+                        .max_w(relative(0.9))
+                        .truncate()
+                        .child(self.chip_says.clone().unwrap_or_else(|| "Copied ✓".to_owned())),
+                )
+            })
+            .when(!addresses.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom_2()
+                        .left_2()
+                        .right_2()
+                        .max_h(relative(0.5))
+                        .overflow_hidden()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(crate::settings::color("border"))
+                        .bg(crate::settings::color("popover"))
+                        .text_color(crate::settings::color("foreground"))
+                        .text_xs()
+                        .children(addresses),
                 )
             })
             .when_some(self.asleep.clone(), |d, a| d.child(asleep_card(a, cx)))
@@ -6960,5 +7410,552 @@ mod pointer_tests {
         cx.run_until_parked();
         let used: Vec<_> = sent().into_iter().filter(|(_, text)| text.starts_with("\x1b[<0;") || text.starts_with("\x1b[<32;")).collect();
         assert_eq!(used.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), ["typed"; 3], "{used:?}");
+    }
+}
+
+/// Nothing here may open a link or a file: Shift is pressed only where that copies or asks
+/// first, and then on a scheme that is refused.
+#[cfg(test)]
+mod hint_tests {
+    use super::{Asleep, GONE, GONE_KEYS, REPEAT_GAP, ScrollTarget, TerminalEvent, TerminalView, WHEEL_HELD};
+    use crate::{core_link::Stream, hints, keys::CommandBinding, links};
+    use gpui::{
+        AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+        MouseButton, ParentElement as _, Render, ScrollDelta, ScrollWheelEvent, Styled as _, TestAppContext, TouchPhase, VisualTestContext, Window, div, point, px, size,
+    };
+    use gpui_shell::action::ShellAction;
+    use serde_json::json;
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+
+    impl TerminalView {
+        /// Output, for this module and the window's tests.
+        pub(crate) fn printed(&mut self, output: &str, cx: &mut Context<Self>) {
+            assert!(self.ingest([Stream::Data(output.as_bytes().to_vec())], cx));
+            cx.notify();
+        }
+    }
+
+    struct Root(Entity<TerminalView>);
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // As the app's window: a paste command the terminal lets pass pastes into it.
+            let paste = cx.listener(|this, _: &CommandBinding, _, cx| this.0.update(cx, |t, cx| t.paste(cx)));
+            div().size_full().on_action(paste).child(self.0.clone())
+        }
+    }
+
+    /// A focused terminal in an active window that shows `output` with its hints open, and what
+    /// its program was sent since the last call.
+    fn hinted<'a>(output: &str, cx: &'a mut TestAppContext) -> (Entity<TerminalView>, &'a mut VisualTestContext, impl Fn() -> String + use<>) {
+        cx.update(gpui_base::init);
+        let (core, sent) = crate::core_link::recording();
+        let (root, cx) = cx.add_window_view(|_, cx| Root(cx.new(|cx| TerminalView::attach(core, "t1".into(), (40, 5), cx))));
+        cx.run_until_parked();
+        let terminal = root.read_with(cx, |root, _| root.0.clone());
+        let typed = move || sent().into_iter().filter(|(kind, _)| *kind == "typed").map(|(_, text)| text).collect::<String>();
+        reopen(&terminal, output, cx);
+        assert_eq!(typed(), "", "opening hints sends nothing");
+        (terminal, cx, typed)
+    }
+
+    fn reopen(terminal: &Entity<TerminalView>, output: &str, cx: &mut VisualTestContext) {
+        terminal.update(cx, |t, _| {
+            t.plug_in();
+            (t.asleep, t.hinting) = (None, None);
+        });
+        cx.simulate_resize(size(px(800.), px(200.)));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        print(terminal, &format!("\x1bc{output}"), cx);
+        toggle(terminal, cx);
+        assert!(open(terminal, cx), "hints are open");
+    }
+
+    /// Output, and the frame that draws it.
+    fn print(terminal: &Entity<TerminalView>, output: &str, cx: &mut VisualTestContext) {
+        terminal.update(cx, |t, cx| t.printed(output, cx));
+        cx.run_until_parked();
+    }
+
+    fn toggle(terminal: &Entity<TerminalView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| terminal.update(cx, |t, cx| t.toggle_hints(window, cx)));
+        cx.run_until_parked();
+    }
+
+    fn open(terminal: &Entity<TerminalView>, cx: &mut VisualTestContext) -> bool {
+        terminal.read_with(cx, |t, _| {
+            let labels = t.grid.borrow().labels.1.len();
+            assert!(t.hinting.is_some() || labels == 0, "{labels} labels of closed hints");
+            t.hinting.is_some()
+        })
+    }
+
+    fn label(terminal: &Entity<TerminalView>, text: &str, cx: &mut VisualTestContext) -> String {
+        terminal.read_with(cx, |t, _| {
+            let hints = &t.hinting.as_ref().expect("hints are open").hints;
+            hints.iter().find(|h| h.text == text).unwrap_or_else(|| panic!("{text:?} is not in {hints:?}")).label.clone()
+        })
+    }
+
+    fn says(terminal: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Option<String> {
+        terminal.read_with(cx, |t, _| {
+            assert!(t.copied_at.is_some(), "a chip shows");
+            t.chip_says.clone()
+        })
+    }
+
+    /// The test platform's clipboard, not the person's.
+    fn clipboard(cx: &VisualTestContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    fn keystroke(spec: &str) -> Keystroke {
+        let mut keystroke = Keystroke::parse(spec).unwrap();
+        if spec.len() == 1 {
+            keystroke.key_char = Some(spec.to_owned());
+        }
+        keystroke
+    }
+
+    fn press(spec: &str, is_held: bool, cx: &mut VisualTestContext) {
+        cx.simulate_event(KeyDownEvent { keystroke: keystroke(spec), is_held, prefer_character_input: false });
+    }
+
+    /// The key comes up, and X11's wait for a repeat's next press is over.
+    fn release(spec: &str, cx: &mut VisualTestContext) {
+        cx.simulate_event(KeyUpEvent { keystroke: keystroke(spec) });
+        wait(Duration::from_millis(60), cx);
+    }
+
+    fn wait(time: Duration, cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    }
+
+    /// Every file, terminal and notice `terminal` asks for from now on.
+    fn asked(terminal: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec<String>>> {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        cx.update(|_, app| {
+            app.subscribe(terminal, move |_, event: &TerminalEvent, _| match event {
+                TerminalEvent::OpenFile(path, _) => seen.borrow_mut().push(path.display().to_string()),
+                TerminalEvent::Peek(what) | TerminalEvent::Notice { title: what, .. } => seen.borrow_mut().push(what.clone()),
+                _ => {}
+            })
+            .detach()
+        });
+        asked
+    }
+
+    #[gpui::test]
+    fn a_labels_letter_copies_its_text_and_closes_and_the_next_key_is_the_programs(cx: &mut TestAppContext) {
+        let (t, cx, typed) = hinted("https://a.example/x 1a2b3c4", cx);
+        assert_eq!(t.read_with(cx, |t, _| t.grid.borrow().labels.1.len()), 2, "one label a text is drawn");
+        let key = label(&t, "https://a.example/x", cx);
+        press(&key, false, cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("https://a.example/x"));
+        assert!(!open(&t, cx));
+        assert_eq!(says(&t, cx), None, "the chip says Copied");
+        assert_eq!(typed(), "");
+        release(&key, cx);
+        press("x", false, cx);
+        assert_eq!(typed(), "x");
+    }
+
+    #[gpui::test]
+    fn a_two_letter_label_waits_for_its_second_letter_and_backspace_takes_the_first_back(cx: &mut TestAppContext) {
+        let ids: Vec<String> = (0..30).map(|n| format!("a0000{n:02}")).collect();
+        let (t, cx, typed) = hinted(&ids.join(" "), cx);
+        let labels: Vec<(String, String)> = t.read_with(cx, |t, _| t.hinting.as_ref().unwrap().hints.iter().map(|h| (h.label.clone(), h.text.clone())).collect());
+        assert_eq!(labels.len(), 30);
+        let (long, text) = labels.iter().find(|(label, _)| label.len() == 2).unwrap();
+        let (first, second) = long.split_at(1);
+        press(first, false, cx);
+        assert!(open(&t, cx) && clipboard(cx).is_none(), "the first letter chooses nothing");
+        press("backspace", false, cx);
+        assert_eq!(t.read_with(cx, |t, _| t.hinting.as_ref().unwrap().first), None);
+        press(first, false, cx);
+        press(second, false, cx);
+        assert_eq!(clipboard(cx).as_ref(), Some(text));
+        assert!(!open(&t, cx));
+
+        // A second letter of no label closes and copies nothing.
+        release(second, cx);
+        toggle(&t, cx);
+        let wrong = ('a'..='z').map(String::from).find(|c| labels.iter().all(|(label, _)| *label != format!("{first}{c}"))).unwrap();
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+        press(first, false, cx);
+        press(&wrong, false, cx);
+        assert!(!open(&t, cx));
+        assert_eq!(clipboard(cx).as_deref(), Some("before"));
+        assert_eq!(typed(), "");
+    }
+
+    #[gpui::test]
+    fn escape_or_the_command_again_closes_hints_and_a_screen_without_any_says_so(cx: &mut TestAppContext) {
+        let (t, cx, typed) = hinted("1a2b3c4", cx);
+        press("escape", false, cx);
+        assert!(!open(&t, cx));
+        assert_eq!(typed(), "", "the Esc that closes is not the program's");
+        release("escape", cx);
+        press("escape", false, cx);
+        assert_eq!(typed(), "\x1b", "the next one is");
+        toggle(&t, cx);
+        assert!(open(&t, cx));
+        toggle(&t, cx);
+        assert!(!open(&t, cx));
+        assert!(clipboard(cx).is_none() && t.read_with(cx, |t, _| t.copied_at.is_none()));
+
+        for output in ["\x1bc", "\x1bcnothing here to mark"] {
+            print(&t, output, cx);
+            toggle(&t, cx);
+            assert!(!open(&t, cx), "{output:?}");
+            assert_eq!(says(&t, cx).as_deref(), Some("Nothing to label"), "{output:?}");
+        }
+        press("x", false, cx);
+        assert_eq!(typed(), "x", "and the keys stay the program's");
+    }
+
+    #[gpui::test]
+    fn repeats_of_the_closing_key_are_dropped_and_a_new_press_types_again(cx: &mut TestAppContext) {
+        let (t, cx, typed) = hinted("1a2b3c4", cx);
+        let key = label(&t, "1a2b3c4", cx);
+        press(&key, false, cx);
+        for _ in 0..3 {
+            wait(REPEAT_GAP - Duration::from_millis(1), cx);
+            press(&key, true, cx);
+        }
+        wait(REPEAT_GAP * 3, cx);
+        press(&key, true, cx);
+        assert_eq!(typed(), "", "what the system marks as a repeat never types, however late");
+        // Another key at once, and the same one when its release never came.
+        press("7", false, cx);
+        assert_eq!(typed(), "7");
+        toggle(&t, cx);
+        press(&key, false, cx);
+        wait(REPEAT_GAP, cx);
+        press(&key, false, cx);
+        assert_eq!(typed(), key);
+    }
+
+    #[gpui::test]
+    fn a_held_paste_or_send_binding_that_closes_hints_reaches_the_program_only_after_the_gap(cx: &mut TestAppContext) {
+        let (t, cx, typed) = hinted("1a2b3c4", cx);
+        let paste = CommandBinding { value: json!({ "command": "terminal.paste" }).as_object().unwrap().clone() };
+        cx.update(|_, app| {
+            app.bind_keys([
+                KeyBinding::new("f7", ShellAction::new("send:told"), None),
+                KeyBinding::new("f8", paste, None),
+                KeyBinding::new("f9", ShellAction::new("terminal.copy"), None),
+            ]);
+            app.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
+        });
+        for (key, text) in [("f7", "told"), ("f8", "pasted")] {
+            if !open(&t, cx) {
+                toggle(&t, cx);
+            }
+            press(key, false, cx);
+            assert!(!open(&t, cx), "{key}");
+            for _ in 0..3 {
+                wait(REPEAT_GAP - Duration::from_millis(1), cx);
+                press(key, true, cx);
+            }
+            assert_eq!(typed(), "", "{key}: neither the press that closes nor its repeats");
+            wait(REPEAT_GAP, cx);
+            press(key, true, cx);
+            assert_eq!(typed(), text, "{key}: the dropping ends by itself");
+            // A new press needs no wait.
+            toggle(&t, cx);
+            press(key, false, cx);
+            press(key, false, cx);
+            assert_eq!(typed(), text, "{key}");
+        }
+        // The copy key with nothing selected, which would go on to the program.
+        toggle(&t, cx);
+        press("f9", false, cx);
+        assert!(!open(&t, cx));
+        assert_eq!(typed(), "");
+    }
+
+    #[gpui::test]
+    fn a_paste_a_drop_an_input_method_and_dictation_do_not_reach_the_program_while_hints_show(cx: &mut TestAppContext) {
+        let (t, cx, typed) = hinted("1a2b3c4", cx);
+        cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("pasted".into())));
+        // Dictation is told no (the voice bar then keeps the words), and hints stay.
+        assert!(t.update(cx, |t, _| t.takes_input() && !t.type_text("said ") && !t.press_enter()));
+        // An input method's composition and its text.
+        cx.update(|window, cx| {
+            t.update(cx, |t, cx| {
+                EntityInputHandler::replace_and_mark_text_in_range(t, None, "\u{65e5}", None, window, cx);
+                assert!(t.grid.borrow().marked.is_none(), "no composition is drawn");
+                EntityInputHandler::replace_text_in_range(t, None, "\u{65e5}\u{672c}", window, cx);
+                EntityInputHandler::replace_text_in_range(t, None, "", window, cx);
+            })
+        });
+        assert!(open(&t, cx));
+        t.update(cx, |t, cx| t.paste(cx));
+        assert!(!open(&t, cx));
+        toggle(&t, cx);
+        t.update(cx, |t, cx| t.paste_image(cx));
+        assert!(!open(&t, cx));
+        toggle(&t, cx);
+        t.update(cx, |t, cx| t.dropped(vec!["/tmp/a".into()], cx));
+        assert!(!open(&t, cx));
+        assert_eq!(typed(), "");
+        // Its letters choose, as typed ones.
+        toggle(&t, cx);
+        let key = label(&t, "1a2b3c4", cx);
+        cx.update(|window, cx| t.update(cx, |t, cx| EntityInputHandler::replace_text_in_range(t, None, &key, window, cx)));
+        assert_eq!(clipboard(cx).as_deref(), Some("1a2b3c4"));
+        assert_eq!(typed(), "");
+
+        // Closed, each arrives.
+        t.update(cx, |t, cx| t.dropped(vec!["/tmp/a".into()], cx));
+        assert!(typed().contains("/tmp/a"));
+        assert!(t.update(cx, |t, _| t.type_text("said ") && t.press_enter()));
+        assert_eq!(typed(), "said \r");
+    }
+
+    #[gpui::test]
+    fn shift_only_copies_a_commit_a_missing_file_and_all_files_of_another_computer(cx: &mut TestAppContext) {
+        const MISSING: &str = "./h0x-no-such-folder/a.txt";
+        let folder = std::env::temp_dir();
+        assert!(links::resolve_with_line(MISSING, Some(&folder)).is_none());
+        let (t, cx, typed) = hinted("1a2b3c4", cx);
+        t.update(cx, |t, _| t.cwd = Some(folder.clone()));
+        let asked = asked(&t, cx);
+        for (address, texts) in [("t1", &["1a2b3c4", MISSING][..]), ("mac/t1", &["1a2b3c4", "/etc/hosts", "file:///etc/hosts", r"C:\work\a.txt", MISSING])] {
+            t.update(cx, |t, _| t.address = address.to_owned());
+            reopen(&t, &texts.join("\r\n"), cx);
+            for text in texts {
+                if !open(&t, cx) {
+                    toggle(&t, cx);
+                }
+                let kind = t.read_with(cx, |t, _| t.hinting.as_ref().unwrap().hints.iter().find(|h| h.text == *text).expect(text).kind);
+                assert!(*text == MISSING || !hints::may_open(kind, text, address.contains('/')), "{text} would open");
+                let key = label(&t, text, cx);
+                press(&format!("shift-{key}"), false, cx);
+                assert_eq!(clipboard(cx).as_deref(), Some(*text), "{address}");
+                assert!(!open(&t, cx), "{address} {text}");
+                release(&key, cx);
+            }
+            assert!(asked.borrow().is_empty(), "{address}: {:?}", asked.borrow());
+            assert_eq!(typed(), "", "{address}");
+        }
+    }
+
+    // The address has a scheme the opener refuses, should any of this go wrong.
+    #[gpui::test]
+    fn a_marked_link_shows_its_whole_address_and_waits_for_enter(cx: &mut TestAppContext) {
+        let address = format!("h0x-test://a/{}", "long/".repeat(40));
+        assert!(links::try_open(&links::Target::Url(address.clone()), false).is_err());
+        let marked = format!("\x1b]8;;{address}\x1b\\my-bank\x1b]8;;\x1b\\");
+        let (t, cx, typed) = hinted(&marked, cx);
+        let asked = asked(&t, cx);
+        let key = label(&t, &address, cx);
+        for cancel in ["escape", "x", "ctrl-enter"] {
+            if !open(&t, cx) {
+                toggle(&t, cx);
+            }
+            press(&format!("shift-{key}"), false, cx);
+            // Its repeats answer nothing.
+            press(&format!("shift-{key}"), true, cx);
+            t.read_with(cx, |t, _| {
+                let hinting = t.hinting.as_ref().expect("it asks first");
+                assert!(hinting.confirm);
+                assert_eq!(hinting.hints.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), [address.as_str()]);
+            });
+            press(cancel, false, cx);
+            assert!(!open(&t, cx), "{cancel}");
+            release(cancel, cx);
+        }
+        assert!(clipboard(cx).is_none(), "asking copies nothing");
+
+        // The link left the screen before Enter.
+        toggle(&t, cx);
+        press(&format!("shift-{key}"), false, cx);
+        t.update(cx, |t, cx| assert!(t.ingest([Stream::Data(b"\x1b[2J".to_vec())], cx)));
+        press("enter", false, cx);
+        assert!(!open(&t, cx));
+        assert_eq!(says(&t, cx).as_deref(), Some(GONE));
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+        release("enter", cx);
+
+        // A small letter copies the address, and the chip names it.
+        reopen(&t, &marked, cx);
+        press(&key, false, cx);
+        assert_eq!(clipboard(cx), Some(address));
+        assert!(says(&t, cx).is_some_and(|says| says.starts_with("Copied h0x-test://a/")));
+        assert_eq!(typed(), "");
+    }
+
+    #[gpui::test]
+    fn output_drops_a_text_at_the_next_frame_and_the_others_keep_their_labels(cx: &mut TestAppContext) {
+        let (t, cx, typed) = hinted("1a2b3c4 5d6e7f8", cx);
+        let gone = label(&t, "1a2b3c4", cx);
+        t.update(cx, |t, cx| {
+            for _ in 0..50 {
+                assert!(t.ingest([Stream::Data(b"\x1b[H       ".to_vec())], cx));
+            }
+            let hinting = t.hinting.as_ref().unwrap();
+            assert!(hinting.stale && hinting.hints.len() == 2, "output alone looks at nothing: only the next frame does");
+        });
+        // Chosen before that frame: checked again, and said.
+        press(&gone, false, cx);
+        assert!(!open(&t, cx));
+        assert_eq!(says(&t, cx).as_deref(), Some(GONE));
+        assert!(clipboard(cx).is_none());
+        release(&gone, cx);
+
+        reopen(&t, "1a2b3c4 5d6e7f8", cx);
+        let kept = label(&t, "5d6e7f8", cx);
+        print(&t, "\x1b[H       ", cx);
+        t.read_with(cx, |t, _| {
+            let hinting = t.hinting.as_ref().unwrap();
+            assert!(!hinting.stale);
+            assert_eq!(hinting.hints.iter().map(|h| (h.label.clone(), h.text.as_str())).collect::<Vec<_>>(), [(kept.clone(), "5d6e7f8")]);
+            assert_eq!(t.grid.borrow().labels.1, [(0, 8, kept.clone())]);
+        });
+        // Its letter, pressed when the label is already off the screen.
+        t.update(cx, |t, _| (t.copied_at, t.chip_says) = (None, None));
+        press(&gone, false, cx);
+        assert!(!open(&t, cx));
+        assert_eq!(says(&t, cx).as_deref(), Some(GONE));
+        assert!(clipboard(cx).is_none());
+        release(&gone, cx);
+
+        // As a capital from an input method too, but not a letter that was never a label.
+        for (letter, chip) in [(gone.to_uppercase(), Some(GONE)), ("z".to_owned(), None)] {
+            reopen(&t, "1a2b3c4 5d6e7f8", cx);
+            print(&t, "\x1b[H       ", cx);
+            t.update(cx, |t, _| (t.copied_at, t.chip_says) = (None, None));
+            cx.update(|window, cx| t.update(cx, |t, cx| EntityInputHandler::replace_text_in_range(t, None, &letter, window, cx)));
+            assert!(!open(&t, cx), "{letter}");
+            t.read_with(cx, |t, _| assert_eq!((t.copied_at.is_some(), t.chip_says.as_deref()), (chip.is_some(), chip), "{letter}"));
+        }
+        // The same for the second letter: "z" follows the first in no label of 30.
+        let ids: Vec<String> = (0..30).map(|n| format!("a0000{n:02}")).collect();
+        for never in [false, true] {
+            reopen(&t, &ids.join(" "), cx);
+            let (long, (row, col, _)) = t.read_with(cx, |t, _| {
+                let hints = &t.hinting.as_ref().unwrap().hints;
+                let hint = hints.iter().find(|h| h.label.len() == 2 && h.places[0].len() == 1).unwrap();
+                (hint.label.clone(), hint.places[0][0])
+            });
+            print(&t, &format!("\x1b[{};{}H       ", row + 1, col + 1), cx);
+            t.update(cx, |t, _| (t.copied_at, t.chip_says) = (None, None));
+            let (first, second) = long.split_at(1);
+            press(first, false, cx);
+            assert!(open(&t, cx), "{first} still begins other labels");
+            let second = if never { "z" } else { second };
+            press(second, false, cx);
+            assert!(!open(&t, cx), "{first}{second}");
+            let chip = (!never).then_some(GONE);
+            t.read_with(cx, |t, _| assert_eq!((t.copied_at.is_some(), t.chip_says.as_deref()), (chip.is_some(), chip), "{first}{second}"));
+            release(second, cx);
+        }
+        assert!(clipboard(cx).is_none());
+        assert_eq!(typed(), "");
+    }
+
+    #[gpui::test]
+    fn keys_meant_for_the_last_label_that_output_took_are_dropped_for_half_a_second(cx: &mut TestAppContext) {
+        let (t, cx, typed) = hinted("1a2b3c4", cx);
+        let ime = |text: &str, cx: &mut VisualTestContext| cx.update(|window, cx| t.update(cx, |t, cx| EntityInputHandler::replace_text_in_range(t, None, text, window, cx)));
+        print(&t, "\x1b[2J", cx);
+        assert!(!open(&t, cx), "nothing left to choose");
+        assert_eq!(says(&t, cx).as_deref(), Some(GONE), "said at once, with no key pressed");
+        press("q", false, cx);
+        press("enter", false, cx);
+        ime("q", cx);
+        wait(GONE_KEYS - Duration::from_millis(1), cx);
+        press("w", false, cx);
+        press("enter", false, cx);
+        ime("w", cx);
+        assert_eq!(typed(), "");
+        assert!(clipboard(cx).is_none());
+        press("ctrl-c", false, cx);
+        assert_eq!(typed(), "\x03", "a program can always be stopped");
+        wait(Duration::from_millis(1), cx);
+        press("e", false, cx);
+        press("enter", false, cx);
+        ime("z", cx);
+        assert_eq!(typed(), "e\rz");
+
+        // Hints opened and closed again meanwhile: only the closing key is dropped.
+        reopen(&t, "1a2b3c4", cx);
+        print(&t, "\x1b[2J", cx);
+        assert!(!open(&t, cx));
+        print(&t, "1a2b3c4", cx);
+        toggle(&t, cx);
+        assert!(open(&t, cx));
+        press("escape", false, cx);
+        assert!(!open(&t, cx));
+        assert_eq!(typed(), "");
+        press("v", false, cx);
+        assert_eq!(typed(), "v");
+    }
+
+    #[gpui::test]
+    fn the_wheel_that_closes_hints_and_its_inertia_stay_from_the_program_and_a_later_one_does_not(cx: &mut TestAppContext) {
+        let (t, cx, typed) = hinted("\x1b[?1000h\x1b[?1006h1a2b3c4", cx);
+        let wheel = |cx: &mut VisualTestContext| {
+            cx.simulate_event(ScrollWheelEvent { position: point(px(100.), px(50.)), delta: ScrollDelta::Lines(point(0., -3.)), modifiers: Modifiers::default(), touch_phase: TouchPhase::Moved });
+        };
+        wheel(cx);
+        assert!(!open(&t, cx));
+        for _ in 0..5 {
+            wait(WHEEL_HELD - Duration::from_millis(1), cx);
+            wheel(cx);
+        }
+        assert_eq!(typed(), "", "each event less than the gap after the last");
+        wait(WHEEL_HELD, cx);
+        wheel(cx);
+        assert!(typed().starts_with("\x1b[<65;"), "a new gesture is the program's");
+    }
+
+    #[gpui::test]
+    fn everything_that_takes_the_screen_or_the_keys_away_closes_hints(cx: &mut TestAppContext) {
+        type Pane = Entity<TerminalView>;
+        let output = "\x1b[?1000h\x1b[?1006h1a2b3c4";
+        let (t, cx, typed) = hinted(output, cx);
+        // The first three leave no program to label.
+        let ways: [(&str, fn(&Pane, &mut VisualTestContext)); 12] = [
+            ("sleep", |t, cx| {
+                let card = Asleep { name: "a".into(), folder: "/a".into(), comes_back: String::new(), error: None, waking: false };
+                t.update(cx, |t, cx| t.set_asleep(Some(card), crate::core_link::offline(), cx));
+            }),
+            ("its end", |t, cx| assert!(!t.update(cx, |t, cx| t.ingest([Stream::Closed(json!({ "reason": "exited" }))], cx)))),
+            ("a lost connection", |t, cx| assert!(!t.update(cx, |t, cx| t.ingest([Stream::Lost], cx)))),
+            ("a hidden pane", |t, cx| t.update(cx, |t, _| t.blur())),
+            ("a resize", |_, cx| cx.simulate_resize(size(px(600.), px(150.)))),
+            ("a zoom", |t, cx| {
+                t.update(cx, |t, cx| {
+                    t.hinting.as_mut().unwrap().size.2.width += px(1.);
+                    cx.notify();
+                })
+            }),
+            ("focus elsewhere", |_, cx| cx.update(|window, cx| window.blur(cx))),
+            ("another window in front", |_, cx| cx.deactivate_window()),
+            ("the find bar", |t, cx| cx.update(|window, cx| t.update(cx, |t, cx| t.open_search(window, cx)))),
+            ("a scroll command", |t, cx| t.update(cx, |t, cx| t.scroll_history(ScrollTarget::Top, cx))),
+            ("a click", |_, cx| {
+                cx.simulate_mouse_down(point(px(100.), px(50.)), MouseButton::Left, Modifiers::default());
+                cx.simulate_mouse_up(point(px(100.), px(50.)), MouseButton::Left, Modifiers::default());
+            }),
+            ("a new connection", |t, cx| t.update(cx, |t, cx| t.reattach(crate::core_link::offline(), cx))),
+        ];
+        for (n, (why, way)) in ways.into_iter().enumerate() {
+            reopen(&t, output, cx);
+            assert!(!t.read_with(cx, |t, _| t.search_open), "{why}: opening hints closes the find bar");
+            way(&t, cx);
+            cx.run_until_parked();
+            assert!(!open(&t, cx), "{why}");
+            if n < 3 {
+                toggle(&t, cx);
+                assert!(!open(&t, cx), "{why}: there is no program to label");
+            }
+            assert_eq!(typed(), "", "{why}");
+        }
     }
 }

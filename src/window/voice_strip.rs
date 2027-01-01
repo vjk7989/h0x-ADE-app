@@ -644,7 +644,11 @@ impl AppWindow {
             cx.background_executor().timer(Duration::from_millis(200).saturating_sub(since)).await;
             let _ = this.update(cx, |this, cx| {
                 if this.voice_by_hand(&address, cx).is_none_or(|(at, _)| at <= entered) {
-                    this.terms.values().filter(|t| t.address == address).any(|t| t.view.update(cx, |v, _| v.press_enter()));
+                    this.terms.values().filter(|t| t.address == address).any(|t| t.view.update(cx, |v, cx| {
+                        // It belongs to words already put in: hints opened since do not lose it.
+                        v.close_hints(cx);
+                        v.press_enter()
+                    }));
                 }
             });
         })

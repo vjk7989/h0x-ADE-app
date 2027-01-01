@@ -2021,6 +2021,23 @@ fn voice_enter_gap(cx: &mut gpui::TestAppContext) {
     talk_later(1000, cx);
     assert!(talk_sent(&view, "a", cx).is_empty());
 
+    // Hints opened meanwhile close for it, and it goes out once.
+    send(cx);
+    talk_later(100, cx);
+    let a = view.read_with(cx, |this, _| this.terms["a"].view.clone());
+    a.update(cx, |t, cx| t.printed("1a2b3c4", cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| a.update(cx, |t, cx| t.toggle_hints(window, cx)));
+    cx.run_until_parked();
+    assert!(!a.update(cx, |t, _| t.type_text("x")), "hints are open");
+    talk_later(99, cx);
+    assert!(talk_sent(&view, "a", cx).is_empty());
+    talk_later(1, cx);
+    assert_eq!(talk_sent(&view, "a", cx), ["\r"]);
+    assert!(!a.update(cx, |t, cx| t.close_hints(cx)), "the Enter closed them");
+    talk_later(1000, cx);
+    assert!(talk_sent(&view, "a", cx).is_empty());
+
     // Typed on, or Esc.
     for keys in ["x", "backspace", "escape", "shift-enter"] {
         send(cx);

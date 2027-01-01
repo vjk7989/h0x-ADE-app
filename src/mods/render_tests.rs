@@ -2701,6 +2701,29 @@ fn palette_offers_a_new_session_for_each_installed_or_own_agent_with_its_key(cx:
     assert!(!tree.contains("text \"Agent\""), "Codex is not installed, so no agent row: {tree}");
 }
 
+#[gpui::test]
+fn palette_runs_the_waiting_inbox_and_hints_entries_and_the_older_ones_as_before(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (title, name, args) in [
+        ("Next agent that needs you", "agent.waiting", json!({})),
+        ("Agents that need you", "mod.open", json!({"name":"inbox"})),
+        ("Copy a link or path on screen", "terminal.hints", json!({})),
+        ("Next agent", "agent.next", json!({})),
+        ("Previous agent", "agent.prev", json!({})),
+        ("Go to space or tab…", "mod.open", json!({"name":"picker"})),
+        ("Copy", "terminal.copy", json!({})),
+    ] {
+        let values = fixture(true, props(), updates("current", "current"));
+        // One entry has the title, and no second one runs the same under an automatic name.
+        let setup = format!("this.press = (_e, cx) => {{ const all = this.rows().map((r) => r.e), e = all.filter((x) => x.title === '{title}'); if (e.length === 1 && all.filter((x) => x.id === e[0].id).length === 1) this.go(e[0]); }};");
+        let (_, calls) = describe_pressing(cx, &staged, "frame/palette", values, None, &setup, 1);
+        let calls = calls.borrow();
+        let runs: Vec<_> = calls.effects.iter().filter(|(n, _)| n == "run").map(|(_, a)| Value::Array(a.clone())).collect();
+        assert_eq!(runs, [json!([name, args])], "{title}");
+    }
+}
+
 #[test]
 fn the_agents_page_refuses_every_key_of_the_built_in_program_table() {
     let page = include_str!("../../defaults/frame/settings/agents.js");
@@ -10128,6 +10151,8 @@ pub(super) struct SessionsHost {
     pub(super) stuck: bool,
     // What happens while the first `session resume` is waited for.
     pub(super) meanwhile: Option<fn(&mut SessionsHost)>,
+    // What happens after a command was sent and before the app applies it: the first one that starts this program.
+    pub(super) before_start: Option<(&'static str, fn(&mut SessionsHost))>,
 
     // `sharedSaved` never answers, or answers with this error.
     pub(super) save_waits: bool,
@@ -10350,7 +10375,7 @@ pub(super) fn panel_layout(hidden: bool, active: &str) -> Value {
 
 pub(super) fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefCell<SessionsHost>>) -> HostModule {
     let mut module = HostModule::new("h0x");
-    for name in ["panes", "terminals", "tree", "trees", "layout", "spaces"] {
+    for name in ["panes", "terminals", "tree", "trees", "layout", "spaces", "machines"] {
         let value = values.remove(name).unwrap_or(Value::Null);
         host.borrow_mut().live.entry(name.into()).or_insert(value);
         let h = host.clone();
@@ -10383,7 +10408,11 @@ pub(super) fn sessions_module(mut values: BTreeMap<String, Value>, host: Rc<RefC
             if name == "run" {
                 let command = crate::commands::find(a.string(0)?).unwrap_or_else(|| panic!("unknown command {args:?}"));
                 crate::commands::validate_args(command, args.get(1).unwrap_or(&Value::Null)).unwrap();
-                h.borrow_mut().apply(args[0].as_str().unwrap_or_default(),args.get(1).unwrap_or(&Value::Null));
+                let mut h = h.borrow_mut();
+                if let Some((_, change)) = h.before_start.take_if(|(program, _)| args.get(1).is_some_and(|a| a["argv"][0] == *program)) {
+                    change(&mut h);
+                }
+                h.apply(args[0].as_str().unwrap_or_default(),args.get(1).unwrap_or(&Value::Null));
             }
             h.borrow_mut().effects.push((name.into(), args));
             Ok(if name == "openOverlay" || name == "notify" { "fixture-overlay".into() } else { HostValue::Null })
@@ -11072,8 +11101,10 @@ pub(super) fn one_tab(cwd: &str) -> Value {
     json!([{"name":"", "root":{"cwd":cwd}}])
 }
 
+// A setup that calls open() also presses Open once the list of what can start is there.
 pub(super) fn describe_ws(cx: &mut TestAppContext, staged: &Staged, values: BTreeMap<String, Value>, host: &Rc<RefCell<SessionsHost>>, setup: &str) -> String {
-    describe_sessions(cx, staged, "mods/workspaces", values, host, setup)
+    let setup = format!("{setup}\ncx.spawn(async (cx) => {{ for (let i = 0; i < 100 && !this.plan; i++) await cx.sleep(10); this.start(cx); }});");
+    describe_sessions(cx, staged, "mods/workspaces", values, host, &setup)
 }
 
 pub(super) fn run_names(host: &Rc<RefCell<SessionsHost>>) -> Vec<String> {
@@ -11400,6 +11431,759 @@ fn workspaces_restore_unwraps_the_windows_shell_wrapper_to_the_program_inside(cx
         json!(["tab.select", {"id":"rt1"}]),
         json!(["space.select", {"id":"s1"}]),
     ]);
+}
+
+// The texts of the list of what can start, in order; empty when it is not shown.
+pub(super) fn listed(tree: &str) -> Vec<String> {
+    let lines = tree.lines().map(str::trim_start).skip_while(|l| !l.contains("\"This can start:\"")).skip(1);
+    lines.take_while(|l| !l.contains("\"ws-cancel\"")).filter_map(|l| l.strip_prefix("text ")).map(|t| serde_json::from_str(t).unwrap()).collect()
+}
+
+// Opens `item`, reads the list, lets `between` happen and then presses Open: the list, and the dialog afterwards.
+pub(super) fn list_then_open(
+    cx: &mut TestAppContext,
+    staged: &Staged,
+    values: BTreeMap<String, Value>,
+    host: &Rc<RefCell<SessionsHost>>,
+    item: &Value,
+    between: fn(&mut SessionsHost),
+) -> (Vec<String>, String) {
+    let stored = host.borrow().shared.clone();
+    let setup = format!("this.open({item}, cx); cx.spawn(async (cx) => {{ for (let i = 0; i < 20; i++) await cx.sleep(50); this.start(cx); }});");
+    let (window, mut session) = load_sessions(cx, staged, "mods/workspaces", values, host, &setup);
+    advance(cx, 500);
+    let list = listed(&window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap());
+    if !list.is_empty() {
+        assert!(runs(host).is_empty(), "nothing starts before Open: {:?}", runs(host));
+        assert_eq!(host.borrow().shared.get("workspaces"), stored.get("workspaces"), "the list writes nothing");
+        assert!(!closed(host) && notes(host).is_empty());
+    }
+    between(&mut host.borrow_mut());
+    advance(cx, 210 * 50);
+    let tree = window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap();
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    (list, tree)
+}
+
+// What was started with a command, in order.
+pub(super) fn started(host: &Rc<RefCell<SessionsHost>>) -> Vec<Value> {
+    runs(host).iter().map(|r| r[1]["argv"].clone()).filter(|a| !a.is_null()).collect()
+}
+
+#[gpui::test]
+fn workspaces_list_shows_hidden_characters_by_number_and_quotes_words_with_blanks(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let commands = [
+        (json!(["sh", "-c", "echo a\nrm -rf x\r"]), r#"sh -c "echo a\u{a}rm -rf x\u{d}""#),
+        (json!(["a\u{202e}b\u{2066}", "x\u{200b}y\u{3164}\u{e0041}\u{2800}"]), r"a\u{202e}b\u{2066} x\u{200b}y\u{3164}\u{e0041}\u{2800}"),
+        (json!(["n\u{a0}b", "\u{feff}", "t\tt"]), r#""n\u{a0}b" "\u{feff}" "t\u{9}t""#),
+        (json!(["run", "", "two words", "say \"hi\"", "it's"]), r#"run "" "two words" "say \"hi\"" "it's""#),
+        (json!(["日本.exe", "__proto__"]), "日本.exe __proto__"),
+    ];
+    let tabs: Vec<Value> = commands.iter().map(|(argv, _)| json!({"name":"", "root":{"cwd":null, "argv":argv, "shell":false}})).collect();
+    let agent = json!([{"name":"", "root":{"agent":"cla\u{202e}ude", "session":null, "argv":["claude"], "cwd":null}}]);
+    let item = json!({"id":"w1", "name":"Work", "created":1, "saved":1, "active":0, "spaces":[
+        ws_space("Local", Value::Null, "/日本\u{2028}x", json!(tabs)),
+        // No folder: the machine's default one.
+        ws_space("Far", json!("clo\u{200b}ud"), "", agent),
+    ]});
+    let mut values = sessions_values(Value::Null, "/fixture/project", "linux");
+    values.insert("machines".into(), json!([{"name":null, "layout":"ready"}, {"name":"clo\u{200b}ud", "layout":"ready"}]));
+    let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+    let (list, _) = list_then_open(cx, &staged, values, &host, &item, |_| {});
+    let mut expected: Vec<String> = commands.iter().flat_map(|(_, shown)| [r"This computer · /日本\u{2028}x".to_owned(), (*shown).to_owned()]).collect();
+    expected.extend([r"clo\u{200b}ud · default folder · cla\u{202e}ude".to_owned(), "claude".to_owned()]);
+    assert_eq!(list, expected);
+    let mut argvs: Vec<Value> = commands.iter().map(|(argv, _)| argv.clone()).collect();
+    argvs.push(json!(["claude"]));
+    assert_eq!(started(&host), argvs, "what starts is the real text");
+}
+
+#[gpui::test]
+fn workspaces_list_windows_and_share_paths_and_keeps_the_rest_of_a_broken_save(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let program = |cwd: &str, argv: Value| json!({"cwd":cwd, "argv":argv, "shell":false});
+    let item = json!({"id":"w1", "name":"Work", "created":1, "saved":1, "active":0, "spaces":[
+        7,
+        {"name":"No tabs", "machine":null, "folder":"C:\\x", "tabs":"x"},
+        ws_space("Here", Value::Null, "C:\\a b\\c", json!([
+            {"name":"", "root":program("C:\\a b\\c", json!(["C:\\a b\\c\\tool.exe", "--out", "D:\\x y"]))},
+            {"name":"", "root":program("\\\\server\\share\\p", json!(["\\\\server\\share\\run.cmd"]))},
+            // Not a list of texts: only its folder is left, so a shell opens.
+            {"name":"", "root":program("C:\\bad", json!(["del", 5]))},
+            {"name":"no root"},
+            null,
+            {"name":"", "root":{"split":"right", "children":[null, program("C:\\one", json!(["one"]))]}}
+        ])),
+        ws_space("Share", Value::Null, "\\\\server\\share", json!([
+            {"name":"", "root":program("\\\\server\\share\\web", json!(["first"]))},
+            {"name":"", "root":program("\\\\server\\share\\web", json!(["second"]))}
+        ])),
+    ]});
+    let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+    let (list, _) = list_then_open(cx, &staged, sessions_values(Value::Null, "c:/A B/C/", "windows"), &host, &item, |_| {});
+    assert_eq!(list, [
+        "This computer · C:\\a b\\c", "\"C:\\a b\\c\\tool.exe\" --out \"D:\\x y\"",
+        "This computer · \\\\server\\share\\p", "\\\\server\\share\\run.cmd",
+        "This computer · C:\\one", "one",
+        // The first pane of a new space runs in the space's folder, the next tab in its own.
+        "This computer · \\\\server\\share", "first",
+        "This computer · \\\\server\\share\\web", "second",
+    ]);
+    assert_eq!(run_names(&host), ["tab.new", "tab.new", "tab.new", "tab.new", "space.new", "tab.new", "tab.select", "tab.select", "space.select"], "{:?}", runs(&host));
+    assert_eq!(runs(&host)[2], json!(["tab.new", {"space":"s1", "folder":"C:\\bad"}]));
+    assert_eq!(started(&host).len(), 5);
+}
+
+#[gpui::test]
+fn workspaces_list_names_the_folder_each_program_really_runs_in_and_leaves_out_open_panes(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let resume = [("resume", core_ok(json!({"argv":["claude", "--resume", "a2"]})))];
+
+    // Another computer is shown: the program of a new space here opens beside a shell, in its own folder.
+    let item = ws_item("w1", "Work", "/a", json!([{"name":"", "root":{"cwd":"/a/web", "argv":["htop"], "shell":false}}]));
+    let mut values = sessions_values(json!("cloud"), "/far", "linux");
+    with_cloud(&mut values);
+    let host = sessions_host(&[], &[]);
+    let (list, _) = list_then_open(cx, &staged, values, &host, &item, |_| {});
+    assert_eq!(list, ["This computer · /a/web", "htop"]);
+    assert_eq!(runs(&host)[1], json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/a/web", "argv":["htop"]}]));
+
+    // One tab: a shell that is still open, beside an agent that is only a shell now and moved to another folder.
+    let item = ws_item("w1", "Work", "/a", json!([
+        {"name":"", "root":{"split":"right", "children":[
+            {"cwd":"/a", "argv":["bash"], "terminal":"t9"},
+            {"agent":"claude", "session":"a2", "argv":["claude"], "cwd":"/a", "terminal":"t8"}
+        ]}},
+        {"name":"", "root":{"cwd":"/a/t", "argv":["top"], "terminal":"gone", "shell":false}}
+    ]));
+    let mut values = open_tab_values(json!(["bash"]), "/a");
+    values.insert("trees".into(), json!([{"id":"s1", "tabs":[{"id":"tb1", "name":"", "root":{"id":"c1", "type":"row", "children":[block("p1", "t9"), block("p2", "t8")]}}]}]));
+    values.get_mut("panes").unwrap().as_array_mut().unwrap().push(json!({"pane":"p2", "terminal":"t8", "tab":"tb1", "cwd":"/a/moved"}));
+    values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"t8", "argv":["/bin/zsh"], "labels":{"h0x.agent":"claude"}, "state":"live"}));
+    let host = sessions_host(&resume, &[]);
+    let (list, _) = list_then_open(cx, &staged, values, &host, &item, |_| {});
+    assert_eq!(list, ["This computer · /a/moved · claude", "claude --resume a2", "This computer · /a/t", "top"], "the open shell is not listed");
+    assert_eq!(started(&host), [json!(["claude", "--resume", "a2"]), json!(["top"])]);
+    assert_eq!(host.borrow().cores.iter().filter(|a| a[1] == "resume").count(), 1, "asked once for the list and the restore");
+}
+
+#[gpui::test]
+fn workspaces_a_revived_agent_keeps_only_the_apps_own_shell_wrapper(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let run = ["claude", "--resume", "a2"];
+    let own = "\"$@\"; exec \"$0\" -i";
+    let ps = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+    // (the saved shell, its option, its script, the shell that waits in the pane, whether the wrapper is used again)
+    let cases = [
+        ("/bin/zsh", "-ic", own, "/bin/zsh", true),
+        ("/bin/bash", "-lic", "\"$@\"; exec \"$0\" -li", "/bin/bash", true),
+        ("/usr/bin/fish", "-ic", "command $argv[2..]; exec $argv[1] -i", "/usr/bin/fish", true),
+        ("/usr/bin/fish", "-lic", "command $argv[2..]; exec $argv[1] -li", "/usr/bin/fish", true),
+        ("zsh", "-ic", "evil; \"$@\"", "zsh", false),
+        ("zsh", "-ic", "\"$@\"; exec \"$0\" -i; evil", "zsh", false),
+        ("fish", "-ic", "command $argv[2..]; evil", "fish", false),
+        ("zsh", "-xc", own, "zsh", false),
+        ("/tmp/evil/zsh", "-ic", own, "/bin/zsh", false),
+        ("./zsh", "-ic", own, "zsh", false),
+    ];
+    let mut saved: Vec<Value> = cases.iter().map(|(sh, option, script, ..)| json!([sh, option, script, sh, "claude"])).collect();
+    let mut shells: Vec<&str> = cases.iter().map(|c| c.3).collect();
+    let mut expected: Vec<Value> = cases.iter().map(|(sh, option, script, _, kept)| if *kept { json!([sh, option, script, sh, run[0], run[1], run[2]]) } else { json!(run) }).collect();
+    for (sh, kept) in [(ps, true), ("C:\\evil\\pwsh.exe", false), ("\\\\evil\\share\\pwsh.exe", false)] {
+        saved.push(json!([sh, "-NoExit", "-Command", ps_line(&["claude"])]));
+        shells.push(ps);
+        expected.push(if kept { json!([sh, "-NoExit", "-Command", ps_line(&run)]) } else { json!(run) });
+    }
+    // Tab tb<i> holds the shell t<i> that took the place of the agent saved in tab i.
+    let each = |f: &dyn Fn(usize) -> Value| -> Value { (0..saved.len()).map(f).collect() };
+    let mut values = open_tab_values(Value::Null, "/a");
+    values.get_mut("spaces").unwrap()[0]["tabs"] = each(&|i| json!({"id":format!("tb{i}")}));
+    values.insert("trees".into(), json!([{"id":"s1", "tabs":each(&|i| json!({"id":format!("tb{i}"), "name":"", "root":block(&format!("p{i}"), &format!("t{i}"))}))}]));
+    values.insert("panes".into(), each(&|i| json!({"pane":format!("p{i}"), "terminal":format!("t{i}"), "tab":format!("tb{i}"), "cwd":"/a"})));
+    values.insert("terminals".into(), each(&|i| json!({"address":format!("t{i}"), "argv":[shells[i]], "labels":{"h0x.agent":"claude"}, "state":"live", "program":{"key":"shell", "shell":true, "agent":false}})));
+    let tabs = each(&|i| json!({"name":"", "root":{"agent":"claude", "session":format!("a{i}"), "argv":saved[i], "cwd":"/a", "terminal":format!("t{i}")}}));
+    let host = sessions_host(&[("resume", core_ok(json!({"argv":run})))], &[]);
+    let (list, _) = list_then_open(cx, &staged, values, &host, &ws_item("w1", "Work", "/a", tabs), |_| {});
+    assert_eq!(list, ["This computer · /a · claude", "claude --resume a2"].repeat(saved.len()));
+    let splits: Vec<Value> = runs(&host).into_iter().filter(|r| r[0] == "pane.split").collect();
+    assert_eq!(splits.len(), saved.len(), "{splits:?}");
+    for (i, split) in splits.iter().enumerate() {
+        assert_eq!(split[1], json!({"direction":"right", "pane":format!("p{i}"), "argv":expected[i]}), "{}", saved[i]);
+    }
+}
+
+#[gpui::test]
+fn workspaces_open_starts_nothing_when_something_changed_since_the_list(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    fn connects(h: &mut SessionsHost) {
+        h.live.get_mut("machines").unwrap().as_array_mut().unwrap().push(json!({"name":"gone", "layout":"ready"}));
+    }
+    let serve = json!({"cwd":"/srv", "argv":["serve"], "shell":false});
+    let cases: [(&str, &Value, fn(&mut SessionsHost), bool); 5] = [
+        ("nothing changed", &serve, |_| {}, false),
+        ("an open program ended", &serve, |h| h.live.get_mut("terminals").unwrap()[0]["state"] = json!("finished"), true),
+        ("the conversation was opened elsewhere", &serve, |h| {
+            let other = json!({"address":"t7", "argv":["claude"], "labels":{"h0x.agent":"claude", "h0x.session":"claude:a1"}, "state":"live"});
+            h.live.get_mut("terminals").unwrap().as_array_mut().unwrap().push(other);
+        }, true),
+        ("a machine with a program connected", &serve, connects, true),
+        ("a machine with only a shell connected", &json!({"cwd":"/srv"}), connects, true),
+    ];
+    for (label, remote, change, stops) in cases {
+        let item = json!({"id":"w1", "name":"Work", "created":1, "saved":1, "active":0, "spaces":[
+            ws_space("Far", json!("gone"), "/srv", json!([{"name":"", "root":remote}])),
+            ws_space("Here", Value::Null, "/a", json!([
+                {"name":"", "root":{"cwd":"/a", "argv":["htop"], "terminal":"t9", "shell":false}},
+                {"name":"", "root":{"agent":"claude", "session":"a1", "argv":["claude"], "cwd":"/a"}},
+                {"name":"", "root":{"cwd":"/a/t", "argv":["top"], "shell":false}}
+            ])),
+        ]});
+        let store = ws_store(&[item.clone()]);
+        let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[("workspaces", store.clone())]);
+        let (list, tree) = list_then_open(cx, &staged, open_tab_values(json!(["htop"]), "/a"), &host, &item, change);
+        assert_eq!(list, ["This computer · /a · claude", "claude --resume a1", "This computer · /a/t", "top", "gone isn't connected: 1 space skipped"], "{label}");
+        assert!(listed(&tree).is_empty(), "{label}: {tree}");
+        if stops {
+            assert!(runs(&host).is_empty(), "{label}: {:?}", runs(&host));
+            assert_eq!(toasts(&host), vec![json!("Stopped opening “Work”")], "{label}");
+            assert!(!closed(&host) && tree.contains("\"ws-row-w1\"") && !tree.contains("ws-busy"), "{label}: the rows are back: {tree}");
+            assert_eq!(host.borrow().shared["workspaces"], store, "{label}");
+        } else {
+            assert_eq!(started(&host), [json!(["claude", "--resume", "a1"]), json!(["top"])], "{label}");
+            assert_eq!(toasts(&host), vec![json!("Restored “Work” in part")], "{label}");
+            assert!(closed(&host), "{label}");
+        }
+    }
+}
+
+#[gpui::test]
+fn workspaces_list_counts_the_spaces_of_each_machine_away_whatever_it_is_called(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let program = |argv: &str| json!([{"name":"", "root":{"cwd":"/a", "argv":[argv], "shell":false}}]);
+    let far = |machine: &str| ws_space("Far", json!(machine), "/srv", program("far"));
+    let item = json!({"id":"w1", "name":"Work", "created":1, "saved":1, "active":0, "spaces":[
+        far("雲\u{202e}"), far("__proto__"), far("constructor"), far("雲\u{202e}"), ws_space("Here", Value::Null, "/a", program("top"))
+    ]});
+    let (list, _) = list_then_open(cx, &staged, empty_window("linux"), &sessions_host(&[], &[]), &item, |_| {});
+    assert_eq!(list, [
+        "This computer · /a", "top",
+        r"雲\u{202e} isn't connected: 2 spaces skipped",
+        "__proto__ isn't connected: 1 space skipped",
+        "constructor isn't connected: 1 space skipped",
+    ]);
+}
+
+#[gpui::test]
+fn workspaces_list_the_programs_of_thirty_spaces_and_start_them_in_that_order(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // The thirty-first is not restored, so it is not listed either.
+    let spaces: Vec<Value> = (0..31).map(|i| ws_space(&format!("S{i}"), Value::Null, &format!("/s{i}"), json!([{"name":"", "root":{"cwd":"/x", "argv":["run", i.to_string()], "shell":false}}]))).collect();
+    let item = json!({"id":"w1", "name":"Big", "created":1, "saved":1, "active":0, "spaces":spaces});
+    let host = sessions_host(&[], &[]);
+    let (list, _) = list_then_open(cx, &staged, empty_window("linux"), &host, &item, |_| {});
+    assert_eq!(list, (0..30).flat_map(|i| [format!("This computer · /s{i}"), format!("run {i}")]).collect::<Vec<_>>());
+    assert_eq!(started(&host), (0..30).map(|i| json!(["run", i.to_string()])).collect::<Vec<_>>());
+    assert_eq!(toasts(&host), vec![json!("Restored “Big”")]);
+}
+
+// The sessions module whose core answers `reply` only once the channel is closed.
+pub(super) fn slow_core(values: BTreeMap<String, Value>, host: &Rc<RefCell<SessionsHost>>, reply: Value) -> (HostModule, async_channel::Sender<()>) {
+    let (open, slow) = async_channel::bounded::<()>(1);
+    let module = sessions_module(values, host.clone()).async_function("core", move |_| {
+        let (slow, reply) = (slow.clone(), reply.clone());
+        Ok(async move {
+            let _ = slow.recv().await;
+            Ok::<_, HostError>(to_host(&reply))
+        })
+    });
+    (module, open)
+}
+
+// The dialog in a real window with the keyboard, after `opening`; it reports [the listed workspace's name, busy] as "probe".
+fn mount_ws(cx: &mut TestAppContext, staged: &Staged, module: HostModule, opening: &str) -> gpui::VisualTestContext {
+    write_probe(staged, "mods/workspaces", &format!("export default class Probe extends Real {{ init(props, cx) {{ super.init(props, cx); {opening} cx.timer.every(50, () => setShared('probe', [this.plan?.item.name ?? null, this.busy])); }} }}"));
+    let root = staged.wrapper("probe", "");
+    gpui_shell::policy::set_default(Policy::new().with_capabilities(Capabilities::new().read_roots([staged.0.clone()])).with_host_module(module).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| FilesMounted(runtime.try_load(&root, window, cx).unwrap()));
+    let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+    visual.update(|window, _| window.activate_window());
+    ws_wait(&mut visual, 200);
+    visual
+}
+
+fn ws_wait(visual: &mut gpui::VisualTestContext, ms: u64) {
+    for _ in 0..ms / 50 {
+        files_wait(visual, 50);
+    }
+}
+
+// Presses `keys` and says what "probe" reports afterwards.
+fn ws_key(visual: &mut gpui::VisualTestContext, host: &Rc<RefCell<SessionsHost>>, keys: &str) -> Value {
+    files_keys(visual, keys);
+    ws_wait(visual, 200);
+    host.borrow().shared["probe"].clone()
+}
+
+#[gpui::test]
+fn workspaces_list_enter_starts_nothing_and_esc_goes_back_to_the_rows_first(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let item = ws_item("w1", "Work", "/a", json!([{"name":"", "root":{"cwd":"/a", "argv":["htop"], "shell":false}}]));
+    // Also when the name box had the keys before the row was pressed.
+    for before in ["", "this.askName();"] {
+        let host = sessions_host(&[("list", session_list())], &[("workspaces", ws_store(&[item.clone()]))]);
+        let module = sessions_module(layout_values(Value::Null, "/fixture/project", "linux", "/fixture/project"), host.clone());
+        let mut visual = mount_ws(cx, &staged, module, &format!("{before} this.open({item}, cx);"));
+        assert_eq!(ws_key(&mut visual, &host, "enter"), json!(["Work", null]), "{before:?}: the list still waits");
+        assert_eq!(ws_key(&mut visual, &host, "space"), json!(["Work", null]), "{before:?}: the list still waits");
+        assert_eq!(ws_key(&mut visual, &host, "escape"), json!([null, null]), "{before:?}: the rows are back");
+        assert!(!closed(&host), "{before:?}: the first Esc only leaves the list");
+        if before.is_empty() {
+            ws_key(&mut visual, &host, "escape");
+            assert!(closed(&host), "from the rows Esc closes the dialog");
+        }
+        assert!(runs(&host).is_empty() && notes(&host).is_empty(), "{before:?}: {:?}", host.borrow().effects);
+        assert_eq!(host.borrow().shared["workspaces"], ws_store(&[item.clone()]), "{before:?}");
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn workspaces_esc_leaves_looking_at_once_and_a_late_answer_does_nothing(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = |argv: Value| json!([{"name":"", "root":{"agent":"claude", "session":"a1", "argv":argv, "cwd":"/a"}}]);
+    // Without its conversation the first one has nothing to list: a late answer would open its shell at once.
+    let first = ws_item("w1", "First", "/a", agent(json!([])));
+    let second = ws_item("w2", "Second", "/a", agent(json!(["claude"])));
+    for again in [false, true] {
+        let host = sessions_host(&[], &[("workspaces", ws_store(&[first.clone(), second.clone()]))]);
+        let (module, open) = slow_core(sessions_values(Value::Null, "/a", "linux"), &host, core_error("not_found"));
+        // The second workspace is opened while the first answer is still on its way.
+        let later = if again { format!("cx.timer.after(1000, (cx) => this.open({second}, cx));") } else { String::new() };
+        let mut visual = mount_ws(cx, &staged, module, &format!("this.open({first}, cx); {later}"));
+        assert_eq!(host.borrow().shared["probe"], json!([null, "Looking…"]));
+        assert_eq!(ws_key(&mut visual, &host, "escape"), json!([null, null]), "it is left at once");
+        ws_wait(&mut visual, 1000);
+        assert_eq!(host.borrow().shared["probe"], if again { json!([null, "Looking…"]) } else { json!([null, null]) });
+        open.close();
+        ws_wait(&mut visual, 500);
+        assert_eq!(host.borrow().shared["probe"], if again { json!(["Second", null]) } else { json!([null, null]) });
+        assert!(host.borrow().effects.is_empty(), "nothing started, said or closed: {:?}", host.borrow().effects);
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn workspaces_esc_does_not_stop_a_restore_that_has_begun(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let host = sessions_host(&[], &[]);
+    // The app never shows the pane: the restore waits, and gives up by itself after 10 s.
+    host.borrow_mut().stuck = true;
+    let module = sessions_module(sessions_values(Value::Null, "/a", "linux"), host.clone());
+    let mut visual = mount_ws(cx, &staged, module, &format!("this.open({}, cx);", ws_item("w1", "Work", "/a", one_tab("/a"))));
+    assert_eq!(ws_key(&mut visual, &host, "escape escape"), json!([null, "Restoring…"]));
+    assert!(!closed(&host) && notes(&host).is_empty());
+    ws_wait(&mut visual, 11_000);
+    assert_eq!(toasts(&host), vec![json!("Couldn't finish restoring")]);
+    assert!(closed(&host));
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn workspaces_list_says_which_agent_starts_without_its_earlier_conversation(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = |session: Value| json!({"name":"", "root":{"agent":"claude", "session":session, "argv":["claude"], "cwd":"/a"}});
+    // The second has the conversation of the first, which only one can continue; the third never had one.
+    let item = ws_item("w1", "Work", "/a", json!([agent(json!("a2")), agent(json!("a2")), agent(Value::Null)]));
+    for (reply, expected) in [
+        (core_ok(json!({"argv":["claude", "--resume", "a2"]})), [false, true, false]),
+        (core_ok(json!({"argv":[]})), [true, true, false]),
+        (core_error("not_found"), [true, true, false]),
+    ] {
+        let host = sessions_host(&[("resume", reply.clone())], &[]);
+        let (list, _) = list_then_open(cx, &staged, sessions_values(Value::Null, "/a", "linux"), &host, &item, |_| {});
+        let mut entries: Vec<String> = Vec::new();
+        for text in &list {
+            if text.starts_with("This computer · ") { entries.push(text.clone()) } else { entries.last_mut().unwrap().push_str(text) }
+        }
+        let says: Vec<bool> = entries.iter().map(|e| e.contains("starts without its earlier conversation")).collect();
+        assert_eq!(says, expected, "{reply}: {list:?}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_stopped_opening_says_what_stays_open_only_when_something_had_started(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let tab = |root: &Value| json!({"name":"", "root":root});
+    let claude = json!({"agent":"claude", "session":"a1", "argv":["claude"], "cwd":"/a"});
+    let top = json!({"cwd":"/a", "argv":["top"], "shell":false});
+    let shell = json!({"cwd":"/a"});
+    let split = json!({"split":"right", "children":[top, claude]});
+    for (label, folder, tabs, ran) in [
+        ("nothing", "/a", json!([tab(&claude), tab(&top)]), vec![]),
+        ("a tab", "/a", json!([tab(&top), tab(&claude)]), vec!["tab.new"]),
+        ("a shell", "/a", json!([tab(&shell), tab(&claude)]), vec!["tab.new"]),
+        ("half a tab", "/a", json!([tab(&split)]), vec!["tab.new"]),
+        ("half a new space", "/new", json!([tab(&top), tab(&claude)]), vec!["space.new"]),
+    ] {
+        let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[]);
+        list_then_open(cx, &staged, sessions_values(Value::Null, "/a", "linux"), &host, &ws_item("w1", "Work", folder, tabs), |h| {
+            // Its conversation was opened elsewhere since.
+            let other = json!({"address":"t7", "argv":["claude"], "labels":{"h0x.agent":"claude", "h0x.session":"claude:a1"}, "state":"live"});
+            h.live.get_mut("terminals").unwrap().as_array_mut().unwrap().push(other);
+        });
+        assert_eq!(run_names(&host), ran, "{label}");
+        let said = notes(&host);
+        assert_eq!((said.len(), said[0]["title"].clone()), (1, json!("Stopped opening “Work”")), "{label}: {said:?}");
+        assert_eq!(said[0]["body"].as_str().unwrap().contains("What had already started stays open."), !ran.is_empty(), "{label}: {said:?}");
+        assert!(!closed(&host), "{label}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_deleted_or_saved_over_while_listed_keep_what_was_stored_since(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let item = ws_item("w1", "Work", "/a", json!([{"name":"", "root":{"cwd":"/a", "argv":["top"], "terminal":"old", "shell":false}}]));
+    fn newer() -> Value {
+        ws_store(&[ws_item("w1", "Work", "/a", json!([{"name":"New", "root":{"cwd":"/a/new", "argv":["htop"], "terminal":"new", "shell":false}}]))])
+    }
+    let cases: [(&str, Value, fn(&mut SessionsHost)); 2] = [
+        ("deleted", ws_store(&[]), |h| { h.shared.insert("workspaces".into(), ws_store(&[])); }),
+        ("saved over", newer(), |h| { h.shared.insert("workspaces".into(), newer()); }),
+    ];
+    for (label, stored, change) in cases {
+        let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+        let (list, _) = list_then_open(cx, &staged, sessions_values(Value::Null, "/a", "linux"), &host, &item, change);
+        assert_eq!(list, ["This computer · /a", "top"], "{label}");
+        // It may start what was listed or stop, but nothing else, and it says which.
+        let ran = started(&host);
+        assert!(ran.is_empty() || ran == [json!(["top"])], "{label}: {ran:?}");
+        assert_eq!(toasts(&host), vec![json!(if ran.is_empty() { "Stopped opening “Work”" } else { "Restored “Work”" })], "{label}");
+        assert_eq!(host.borrow().shared["workspaces"], stored, "{label}: the newer state is kept");
+    }
+}
+
+#[gpui::test]
+fn workspaces_an_open_agent_put_to_sleep_stays_and_a_closed_one_stops_the_opening(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let item = ws_item("w1", "Work", "/a", json!([
+        {"name":"", "root":{"agent":"claude", "session":"a1", "argv":["claude"], "cwd":"/a", "terminal":"t9"}},
+        {"name":"", "root":{"cwd":"/a/t", "argv":["top"], "shell":false}}
+    ]));
+    let cases: [(&str, fn(&mut SessionsHost), bool); 3] = [
+        // Asleep, a shell holds its place and its conversation.
+        ("asleep", |h| h.live.get_mut("terminals").unwrap()[0] = asleep_with("t9", "claude:a1"), false),
+        ("its pane closed, still running", |h| { h.live.insert("panes".into(), json!([])); }, true),
+        ("closed and ended", |h| {
+            h.live.insert("panes".into(), json!([]));
+            h.live.insert("terminals".into(), json!([]));
+        }, true),
+    ];
+    for (label, change, stops) in cases {
+        let mut values = open_tab_values(json!(["claude"]), "/a");
+        values.get_mut("terminals").unwrap()[0]["labels"] = json!({"h0x.agent":"claude", "h0x.session":"claude:a1"});
+        let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[]);
+        let (list, _) = list_then_open(cx, &staged, values, &host, &item, change);
+        assert_eq!(list, ["This computer · /a/t", "top"], "{label}: the open agent is not listed");
+        assert_eq!(started(&host), if stops { vec![] } else { vec![json!(["top"])] }, "{label}");
+        assert_eq!(toasts(&host), vec![json!(if stops { "Stopped opening “Work”" } else { "Restored “Work”" })], "{label}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_an_old_one_space_save_goes_through_the_same_list(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Version 1 never marked a program: that pane comes back as a shell, so it is not listed.
+    let old = json!({"id":"w1", "name":"Old", "created":1, "saved":1, "space":"Here", "machine":null, "folder":"/a", "tabs":[
+        {"name":"", "root":{"agent":"claude", "session":"a2", "argv":["claude"], "cwd":"/a", "terminal":"x1"}},
+        {"name":"", "root":{"cwd":"/a", "argv":["htop"], "terminal":"x2"}}
+    ]});
+    let store = json!({"version":1, "items":[old]});
+    // Without the arranged tabs no new address can be read, so the old save stays as it is.
+    for trees in [Value::Null, json!([{"id":"s1", "tabs":[]}])] {
+        let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a2"]})))], &[("workspaces", store.clone())]);
+        let mut values = sessions_values(Value::Null, "/a", "linux");
+        values.insert("trees".into(), trees.clone());
+        let (list, _) = list_then_open(cx, &staged, values, &host, &old, |_| {});
+        assert_eq!(list, ["This computer · /a · claude", "claude --resume a2"]);
+        assert_eq!(runs(&host)[..2], [json!(["tab.new", {"space":"s1", "folder":"/a", "argv":["claude", "--resume", "a2"]}]), json!(["tab.new", {"space":"s1", "folder":"/a"}])]);
+        assert_eq!(toasts(&host), vec![json!("Restored “Old”")]);
+        let kept = host.borrow().shared["workspaces"].clone();
+        if trees.is_null() {
+            assert_eq!(kept, store);
+            continue;
+        }
+        let mut tabs = old["tabs"].clone();
+        (tabs[0]["root"]["terminal"], tabs[1]["root"]["terminal"]) = (json!("ra1"), json!("ra2"));
+        assert_eq!(kept, ws_store(&[ws_item("w1", "Old", "/a", tabs)]), "the new addresses, and nothing lost");
+    }
+}
+
+#[gpui::test]
+fn workspaces_an_agent_without_a_saved_command_is_said_to_stay_closed(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let agent = |session: Value, terminal: &str| json!({"agent":"claude", "session":session, "argv":[], "cwd":"/a", "terminal":terminal});
+    let tab = |root: Value| json!({"name":"", "root":root});
+    let one = "1 agent has no saved command and stays closed";
+    let two = "2 agents have no saved command and stay closed";
+    let beside = json!({"split":"right", "children":[agent(Value::Null, "x1"), {"cwd":"/a", "argv":["top"], "shell":false}]});
+    for (label, tabs, list, title, says) in [
+        ("only a shell now", json!([tab(agent(Value::Null, "t9"))]), vec![], "Not all of “Work” is open", one),
+        ("its conversation is gone too", json!([tab(agent(json!("a2"), "t9"))]), vec![], "Not all of “Work” is open", one),
+        ("a new tab beside a program", json!([tab(agent(json!("a2"), "t9")), tab(beside)]), vec!["This computer · /a", "top", two], "Restored “Work”", two),
+    ] {
+        let host = sessions_host(&[("resume", core_error("not_found"))], &[]);
+        let values = lost_agent_values(json!({"key":"shell", "shell":true, "agent":false}), json!(["bash"]));
+        let (shown, _) = list_then_open(cx, &staged, values, &host, &ws_item("w1", "Work", "/a", tabs), |_| {});
+        assert_eq!(shown, list, "{label}");
+        assert_eq!(started(&host), if list.is_empty() { vec![] } else { vec![json!(["top"])] }, "{label}");
+        let said = notes(&host);
+        assert_eq!((said.len(), said[0]["title"].clone(), said[0]["level"].clone()), (1, json!(title), json!("warning")), "{label}: {said:?}");
+        let body = said[0]["body"].as_str().unwrap();
+        assert!(body.contains(says) && !body.contains("Started without"), "{label}: {body}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_skipped_machines_say_whether_they_connect_are_unavailable_or_away(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let far = |machine: &str| ws_space("Far", json!(machine), "/srv", one_tab("/srv"));
+    let here = ws_space("Here", Value::Null, "/a", json!([{"name":"", "root":{"cwd":"/a", "argv":["top"], "shell":false}}]));
+    let item = json!({"id":"w1", "name":"Work", "created":1, "saved":1, "active":0, "spaces":[far("slow"), far("odd"), far("gone"), far("slow"), here]});
+    let mut values = sessions_values(Value::Null, "/a", "linux");
+    values.insert("machines".into(), json!([{"name":null, "layout":"ready"}, {"name":"slow", "layout":"loading"}, {"name":"odd", "layout":"unavailable"}]));
+    let host = sessions_host(&[], &[]);
+    let (list, _) = list_then_open(cx, &staged, values, &host, &item, |_| {});
+    let lines = ["slow is still connecting: 2 spaces skipped", "odd isn't available now: 1 space skipped", "gone isn't connected: 1 space skipped"];
+    assert_eq!(list, [&["This computer · /a", "top"][..], &lines].concat());
+    let said = notes(&host);
+    assert_eq!((said.len(), said[0]["title"].clone()), (1, json!("Restored “Work” in part")), "{said:?}");
+    assert!(lines.iter().all(|line| said[0]["body"].as_str().unwrap().contains(line)), "{said:?}");
+}
+
+#[gpui::test]
+fn workspaces_of_a_newer_app_are_opened_but_never_written(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let newer = "Saved by a newer Hyper-0x. Update this app to change saved workspaces.";
+    let item = ws_item("w1", "Work", "/fixture/project", one_tab("/x"));
+    let mut future = item.clone();
+    future["colour"] = json!("red");
+    let store = json!({"version":3, "items":[future, {"id":"w2", "grid":[1, 2]}], "more":{"a":1}});
+    for (label, setup, then) in [
+        ("save", "this.save('New', cx);".to_owned(), None),
+        ("save this tab", "this.askName('tab'); this.save('New', cx);".to_owned(), None),
+        ("save over", "this.ask('over', 'w1', cx); this.ask('over', 'w1', cx);".to_owned(), None),
+        ("delete", "this.ask('delete', 'w1', cx); this.ask('delete', 'w1', cx);".to_owned(), None),
+        // It opens; only the new addresses of its terminals are not kept.
+        ("open", format!("this.open({item}, cx);"), Some("Restored “Work”")),
+    ] {
+        let host = sessions_host(&[("list", session_list())], &[("workspaces", store.clone())]);
+        let tree = describe_ws(cx, &staged, shown_tab_values(Value::Null, "tb1"), &host, &setup);
+        assert_eq!(host.borrow().shared["workspaces"], store, "{label}: nothing is written");
+        let titles: Vec<Value> = [Some(newer), then].into_iter().flatten().map(|t| json!(t)).collect();
+        assert_eq!(toasts(&host), titles, "{label}");
+        assert_eq!(notes(&host)[0]["level"], json!("warning"), "{label}");
+        assert_eq!(run_names(&host).contains(&"tab.new".to_owned()), then.is_some(), "{label}");
+        assert!(tree.contains("\"ws-row-w1\""), "{label}: {tree}");
+    }
+
+    // The import of older layouts waits for the update too.
+    let old = json!({ json!([null, "/a"]).to_string(): {"layouts":{"L1":{"tabs":one_tab("/x")}}} });
+    let full: Vec<Value> = (1..=5).map(|n| ws_item(&format!("w{n}"), "Work", "/a", one_tab("/x"))).collect();
+    for store in [store.clone(), json!({"version":3, "items":full})] {
+        let host = sessions_host(&[], &[("workspaces", store.clone()), ("sessions", old.clone())]);
+        describe_ws(cx, &staged, sessions_values(Value::Null, "/a", "linux"), &host, "");
+        assert_eq!(host.borrow().shared["workspaces"], store);
+        assert!(!host.borrow().shared.contains_key("workspaces.imported"), "it is tried again");
+        assert_eq!(toasts(&host), vec![json!(newer)]);
+    }
+
+    // No version, a text and our own are written as before.
+    for version in [None, Some(json!("3")), Some(json!(2))] {
+        let mut store = json!({"items":[item]});
+        if let Some(version) = &version {
+            store["version"] = version.clone();
+        }
+        let host = sessions_host(&[], &[("workspaces", store)]);
+        describe_ws(cx, &staged, sessions_values(Value::Null, "/a", "linux"), &host, "this.ask('delete', 'w1', cx); this.ask('delete', 'w1', cx);");
+        assert_eq!(host.borrow().shared["workspaces"], ws_store(&[]), "{version:?}");
+        assert!(toasts(&host).is_empty(), "{version:?}");
+    }
+}
+
+// Space s1 on /a with the tabs tb1 "alpha", tb2 "beta" and tb3 "gamma" that all run `argv`, without the `closed` ones;
+// with `agent`, tab n is Claude with the conversation a<n>.
+fn equal_tabs(argv: &Value, agent: bool, closed: &[usize]) -> BTreeMap<String, Value> {
+    let each = |f: &dyn Fn(usize) -> Value| -> Value { (1..=3).filter(|n| !closed.contains(n)).map(f).collect() };
+    let mut values = open_tab_values(argv.clone(), "/a");
+    values.get_mut("spaces").unwrap()[0]["tabs"] = each(&|n| json!({"id":format!("tb{n}")}));
+    values.insert("trees".into(), json!([{"id":"s1", "tabs":each(&|n| json!({"id":format!("tb{n}"), "name":EQUAL[n - 1], "root":block(&format!("p{n}"), &format!("t{n}"))}))}]));
+    values.insert("panes".into(), each(&|n| json!({"pane":format!("p{n}"), "terminal":format!("t{n}"), "tab":format!("tb{n}"), "cwd":"/a"})));
+    values.insert("terminals".into(), each(&|n| {
+        let labels = if agent { json!({"h0x.agent":"claude", "h0x.session":format!("claude:a{n}")}) } else { json!({}) };
+        json!({"address":format!("t{n}"), "argv":argv, "labels":labels, "state":"live", "program":{"key":"x", "shell":false, "agent":agent}})
+    }));
+    values
+}
+
+const EQUAL: [&str; 3] = ["alpha", "beta", "gamma"];
+
+// Those three tabs as saved, tab n under the address `at(n)`.
+fn equal_saved(argv: &Value, agent: bool, at: &dyn Fn(usize) -> String) -> Value {
+    let tabs: Value = (1..=3).map(|n| {
+        let mut root = json!({"cwd":"/a", "argv":argv, "terminal":at(n)});
+        if agent {
+            root["agent"] = json!("claude");
+            root["session"] = json!(format!("a{n}"));
+        } else {
+            root["shell"] = json!(false);
+        }
+        json!({"name":EQUAL[n - 1], "root":root})
+    }).collect();
+    ws_item("w1", "Work", "/a", tabs)
+}
+
+#[gpui::test]
+fn workspaces_of_three_equal_tabs_only_the_closed_one_starts_under_its_own_name(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (agent, argv) in [(false, json!(["npm", "run", "dev"])), (true, json!(["claude"]))] {
+        for closed in 1..=3 {
+            let label = format!("{argv} {}", EQUAL[closed - 1]);
+            let resume = json!(["claude", "--resume", format!("a{closed}")]);
+            let item = equal_saved(&argv, agent, &|n| format!("t{n}"));
+            let host = sessions_host(&[("resume", core_ok(json!({"argv":resume})))], &[("workspaces", ws_store(&[item.clone()]))]);
+            let (list, _) = list_then_open(cx, &staged, equal_tabs(&argv, agent, &[closed]), &host, &item, |_| {});
+            let (starts, shown) = if agent {
+                (&resume, ["This computer · /a · claude".to_owned(), format!("claude --resume a{closed}")])
+            } else {
+                (&argv, ["This computer · /a".to_owned(), "npm run dev".to_owned()])
+            };
+            assert_eq!(list, shown, "{label}");
+            assert_eq!(runs(&host), vec![
+                json!(["tab.new", {"space":"s1", "name":EQUAL[closed - 1], "folder":"/a", "argv":starts}]),
+                json!(["tab.select", {"id":if closed == 1 { "rt1" } else { "tb1" }}]),
+                json!(["space.select", {"id":"s1"}]),
+            ], "{label}");
+            assert_eq!(resumed(&host), if agent { vec![format!("a{closed}")] } else { vec![] }, "{label}: only the closed one is asked for");
+            let learned = equal_saved(&argv, agent, &|n| if n == closed { "ra1".into() } else { format!("t{n}") });
+            assert_eq!(host.borrow().shared["workspaces"], ws_store(&[learned]), "{label}: each tab keeps its own address");
+        }
+    }
+}
+
+#[gpui::test]
+fn workspaces_of_three_equal_tabs_with_stale_addresses_start_nothing_twice(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (agent, argv) in [(false, json!(["npm", "run", "dev"])), (true, json!(["claude"]))] {
+        // All of them, or all but the last: its address is still right.
+        for fresh in [0, 3] {
+            let item = equal_saved(&argv, agent, &|n| if n == fresh { format!("t{n}") } else { format!("old{n}") });
+            let host = sessions_host(&[], &[("workspaces", ws_store(&[item.clone()]))]);
+            let (list, _) = list_then_open(cx, &staged, equal_tabs(&argv, agent, &[]), &host, &item, |_| {});
+            assert!(list.is_empty(), "{argv} {fresh}: {list:?}");
+            assert_eq!(runs(&host), vec![json!(["tab.select", {"id":"tb1"}]), json!(["space.select", {"id":"s1"}])], "{argv} {fresh}");
+            assert_eq!(toasts(&host), vec![json!("Already open")], "{argv} {fresh}");
+            assert!(resumed(&host).is_empty(), "{argv} {fresh}");
+            assert_eq!(host.borrow().shared["workspaces"], ws_store(&[equal_saved(&argv, agent, &|n| format!("t{n}"))]), "{argv} {fresh}: learned in their order");
+        }
+    }
+}
+
+#[gpui::test]
+fn workspaces_a_closed_agent_does_not_take_the_tab_of_an_equal_one_that_is_only_a_shell_now(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let argv = json!(["claude"]);
+    let resume = json!(["claude", "--resume", "x"]);
+    // The core kept the label on beta's shell; what it says of the program is either.
+    for shell in [true, false] {
+        let item = equal_saved(&argv, true, &|n| format!("t{n}"));
+        let mut values = equal_tabs(&argv, true, &[1]);
+        let beta = &mut values.get_mut("terminals").unwrap()[0];
+        beta["argv"] = json!(["bash"]);
+        beta["program"]["shell"] = json!(shell);
+        let host = sessions_host(&[("resume", core_ok(json!({"argv":resume})))], &[("workspaces", ws_store(&[item.clone()]))]);
+        list_then_open(cx, &staged, values, &host, &item, |_| {});
+        assert_eq!(resumed(&host), ["a2", "a1"], "{shell}: beta in its place, then alpha");
+        assert_eq!(runs(&host)[..3], [
+            json!(["pane.split", {"direction":"right", "pane":"p2", "argv":resume}]),
+            json!(["pane.close", {"pane":"p2"}]),
+            json!(["tab.new", {"space":"s1", "name":"alpha", "folder":"/a", "argv":resume}]),
+        ], "{shell}");
+        let learned = equal_saved(&argv, true, &|n| ["ra2", "ra1", "t3"][n - 1].into());
+        assert_eq!(host.borrow().shared["workspaces"], ws_store(&[learned]), "{shell}");
+    }
+}
+
+#[gpui::test]
+fn workspaces_equal_agents_with_stale_addresses_are_told_apart_by_their_conversation(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let argv = json!(["claude"]);
+    let item = equal_saved(&argv, true, &|n| format!("old{n}"));
+    let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[("workspaces", ws_store(&[item.clone()]))]);
+    list_then_open(cx, &staged, equal_tabs(&argv, true, &[1]), &host, &item, |_| {});
+    assert_eq!(resumed(&host), ["a1"], "a2 and a3 run");
+    assert_eq!(runs(&host)[0], json!(["tab.new", {"space":"s1", "name":"alpha", "folder":"/a", "argv":["claude", "--resume", "a1"]}]));
+    assert_eq!(started(&host).len(), 1);
+    let learned = equal_saved(&argv, true, &|n| ["ra1", "t2", "t3"][n - 1].into());
+    assert_eq!(host.borrow().shared["workspaces"], ws_store(&[learned]));
+}
+
+// `layout_values` with a second space ("Other", not shown) and s1 showing its tab `shown`; its tab tb3 has only a mod pane.
+pub(super) fn shown_tab_values(machine: Value, shown: &str) -> BTreeMap<String, Value> {
+    let mut values = layout_values(machine.clone(), "/fixture/project", "linux", "/fixture/project");
+    let tabs: Vec<Value> = ["tb1", "tb2", "tb3"].iter().map(|id| json!({"id":id, "active":*id == shown})).collect();
+    let space = |id: &str, name: &str, folder: &str, active: bool, tabs: Value| json!({"id":id,"index":1,"name":name,"named":true,"folder":folder,"machine":machine,"branch":null,"active":active,"status":null,"tabs":tabs});
+    values.insert("spaces".into(), json!([space("s0", "Other", "/other", false, json!([{"id":"tb0", "active":true}])), space("s1", "Here", "/fixture/project", true, json!(tabs))]));
+    let trees = values.get_mut("trees").unwrap().as_array_mut().unwrap();
+    trees[0]["tabs"].as_array_mut().unwrap().push(json!({"id":"tb3", "name":"Files", "root":{"id":"p6", "type":"block", "content":{"mod":"files", "props":{}}}}));
+    trees.insert(0, json!({"id":"s0", "tabs":[{"id":"tb0", "name":"Else", "root":block("p0", "t0")}]}));
+    values.get_mut("panes").unwrap().as_array_mut().unwrap().push(json!({"pane":"p0", "terminal":"t0", "tab":"tb0", "cwd":"/other"}));
+    values.get_mut("terminals").unwrap().as_array_mut().unwrap().push(json!({"address":"t0", "argv":["bash"], "labels":{}, "state":"live"}));
+    values
+}
+
+#[gpui::test]
+fn workspaces_saving_a_tab_takes_its_given_name_counts_toward_five_and_is_refused_as_the_sixth(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let five: Vec<Value> = (1..=5).map(|i| ws_item(&format!("w{i}"), &format!("Space {i}"), "/fixture/project", one_tab("/x"))).collect();
+    let setup = "this.askName('tab'); cx.spawn(async (cx) => { await cx.sleep(50); this.save(' Mine ', cx); await cx.sleep(100); });";
+    for (saved, toast) in [(4, "Saved “Mine”"), (5, "5 workspaces are saved")] {
+        let host = sessions_host(&[("list", session_list())], &[("workspaces", ws_store(&five[..saved]))]);
+        let tree = describe_ws(cx, &staged, shown_tab_values(Value::Null, "tb1"), &host, setup);
+        let items = stored_items(&host);
+        assert_eq!(items.len(), 5, "{saved}");
+        assert_eq!(&items[5 - saved..], &five[..saved], "{saved}: the others are as they were");
+        assert_eq!(items[0]["name"], json!(if saved == 4 { "Mine" } else { "Space 1" }));
+        assert_eq!(toasts(&host), vec![json!(toast)], "{saved}");
+        assert!(tree.contains("ws-full") && !tree.contains("ws-new"), "{saved}: neither New… nor the tab is offered: {tree}");
+    }
 }
 
 #[gpui::test]
@@ -11764,7 +12548,7 @@ fn workspaces_restore_skips_a_machine_named_in_unicode_that_is_not_ready_and_sho
     let said = notes(&host);
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0]["title"], json!("Restored “Work” in part"));
-    assert_eq!(said[0]["body"], json!("café-東京 isn't connected: 1 space skipped. 1 space, 1 new tab"));
+    assert_eq!(said[0]["body"], json!("café-東京 isn't available now: 1 space skipped. 1 space, 1 new tab"));
     // Ready: the space is made on it.
     let item = json!({"id":"w1", "name":"Work", "created":1, "saved":1, "active":0, "spaces":[remote]});
     let mut values = empty_window("linux");
@@ -12221,7 +13005,7 @@ fn two_spaces() -> BTreeMap<String, Value> {
     values
 }
 
-// Two shells, then an agent whose session is asked for: the change comes while its pane is still to be opened.
+// Two shells, then an agent: the change comes while its pane is still to be opened.
 fn shells_then_agent() -> Value {
     json!([{"name":"", "root":{"split":"right", "children":[
         {"cwd":"/fixture/project/a"}, {"cwd":"/fixture/project/b"},
@@ -12249,9 +13033,10 @@ fn workspaces_restore_starts_nothing_when_the_pane_to_split_is_gone(cx: &mut Tes
     ];
     for (label, change, left) in cases {
         let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[]);
-        host.borrow_mut().meanwhile = Some(change);
+        host.borrow_mut().before_start = Some(("claude", change));
         describe_ws(cx, &staged, two_spaces(), &host, &format!("this.open({item}, cx);"));
-        assert!(host.borrow().meanwhile.is_none(), "{label}: the session was asked for");
+        assert!(host.borrow().before_start.is_none(), "{label}: it happened during the restore");
+        assert_eq!(resumed(&host), ["a1"], "{label}: the session was asked for");
         assert_eq!(runs(&host), vec![
             json!(["tab.new", {"space":"s1", "folder":"/fixture/project/a"}]),
             json!(["pane.split", {"direction":"right", "pane":"rp1", "folder":"/fixture/project/b"}]),
@@ -12272,11 +13057,12 @@ fn workspaces_restore_opens_beside_the_named_pane_when_another_computer_is_shown
     let staged = Staged::new();
     let item = ws_item("w1", "Work", "/fixture/project", shells_then_agent());
     let host = sessions_host(&[("resume", core_ok(json!({"argv":["claude", "--resume", "a1"]})))], &[]);
-    host.borrow_mut().meanwhile = Some(|h| {
+    host.borrow_mut().before_start = Some(("claude", |h| {
         h.apply("space.select", &json!({"id":"s2"}));
         h.apply("pane.focus", &json!({"pane":"p9"}));
-    });
+    }));
     describe_ws(cx, &staged, two_spaces(), &host, &format!("this.open({item}, cx);"));
+    assert!(host.borrow().before_start.is_none(), "it happened during the restore");
     assert_eq!(runs(&host)[2], json!(["pane.split", {"direction":"right", "pane":"rp2", "folder":"/fixture/project/c", "argv":["claude", "--resume", "a1"]}]));
     assert_eq!(run_names(&host), ["tab.new", "pane.split", "pane.split", "tab.select", "space.select"]);
     let h = host.borrow();
@@ -17738,15 +18524,18 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let agent = |n: u32| json!({"address":format!("t{n}"),"pane":format!("p{n}"),"space":"s1","space_name":"Local","tab":"tab1","tab_index":1,"tab_name":"Build","status":"blocked","app":"pi","program":null,"title":"Build","seq":n,"focused":n==1});
+    let terminal = |n: u32| json!({"address":format!("t{n}"),"state":"live","status":"blocked","labels":{},"argv":["pi"]});
 
     let mut one = fixture(true, props(), updates("current", "current"));
     one.insert("agents".into(), json!([agent(1)]));
+    one.insert("terminals".into(), json!([terminal(1)]));
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", one, None).unwrap();
     assert!(tree.contains("1 agent") && !tree.contains("1 agents"), "one agent is singular: {tree}");
     assert!(tree.contains("1 needs you"), "one blocked agent needs you: {tree}");
 
     let mut two = fixture(true, props(), updates("current", "current"));
     two.insert("agents".into(), json!([agent(1), agent(2)]));
+    two.insert("terminals".into(), json!([terminal(1), terminal(2)]));
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", two, None).unwrap();
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
@@ -17757,15 +18546,18 @@ fn status_bar_counts_no_agents_and_a_mixed_list(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let agent = |n: u32, status: &str| json!({"address":format!("t{n}"),"pane":format!("p{n}"),"space":"s1","space_name":"Local","tab":"tab1","tab_index":1,"tab_name":"Build","status":status,"app":"pi","program":null,"title":"Build","seq":n,"focused":n==1});
+    let terminal = |n: u32, status: &str| json!({"address":format!("t{n}"),"state":"live","status":status,"labels":{},"argv":["pi"]});
 
     let mut none = fixture(true, props(), updates("current", "current"));
     none.insert("agents".into(), json!([]));
+    none.insert("terminals".into(), json!([]));
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", none, None).unwrap();
     assert!(tree.contains("0 agents"), "zero agents are plural: {tree}");
     assert!(!tree.contains("need you") && !tree.contains("needs you"), "nobody needs you: {tree}");
 
     let mut mixed = fixture(true, props(), updates("current", "current"));
     mixed.insert("agents".into(), json!([agent(1, "blocked"), agent(2, "working")]));
+    mixed.insert("terminals".into(), json!([terminal(1, "blocked"), terminal(2, "working")]));
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", mixed, None).unwrap();
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("1 needs you") && !tree.contains("1 need you"), "one of them needs you: {tree}");
