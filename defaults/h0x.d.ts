@@ -16,8 +16,9 @@ export interface ExecResult {
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
 export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number; readOnly?: boolean }): Promise<ExecResult>;
 
-/** Runs `h0x-core` with the given arguments. Add "--json" for machine output. */
-export function core(args: string[]): Promise<ExecResult>;
+/** Runs `h0x-core` with the given arguments. Add "--json" for machine output.
+ *  `stdin`: written to its input, which is then closed; use it for a secret, never an argument. */
+export function core(args: string[], options?: { stdin?: string }): Promise<ExecResult>;
 
 /** Calls a read-only core method ("machine.list", "gate.stats") over the app's own core link, without starting a process. */
 export function rpc(method: string, params?: object): Promise<{ ok: boolean; result?: any; error?: string }>;

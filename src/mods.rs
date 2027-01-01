@@ -1099,16 +1099,24 @@ fn strings(v: Option<&HostValue>) -> Vec<String> {
     v.and_then(HostValue::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-/// The only web pages a mod may open: the ones the Info page links to.
+/// The only web pages a mod may open: the Info page's links, and Telegram's to create a bot and to pair it.
 fn allowed_link(url: &str) -> bool {
-    matches!(url, "https://pavii.tech" | "https://www.pavii.tech/products/dev-tools/docs/" | "https://buckleson.com" | "https://pavii.tech/hyperox/privacy")
+    let pairs = |(bot, code): (&str, &str)| {
+        (5..=32).contains(&bot.len())
+            && bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && bot.to_ascii_lowercase().ends_with("bot")
+            && (1..=64).contains(&code.len())
+            && code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    matches!(url, "https://pavii.tech" | "https://www.pavii.tech/products/dev-tools/docs/" | "https://buckleson.com" | "https://pavii.tech/hyperox/privacy" | "https://t.me/BotFather?text=%2Fnewbot")
+        || url.strip_prefix("https://t.me/").and_then(|rest| rest.split_once("?start=")).is_some_and(pairs)
 }
 
 fn opt_str(v: Option<&HostValue>, key: &str) -> Option<String> {
     v.and_then(|o| o.get(key)).and_then(HostValue::as_str).map(str::to_owned)
 }
 
-const EXEC_LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const EXEC_LIMIT: Duration = Duration::from_secs(30);
 const EXEC_MAX: Duration = Duration::from_secs(600);
 pub(crate) const EXEC_OUTPUT: u64 = 8 << 20;
 
@@ -1141,18 +1149,18 @@ fn retry_start(mut attempt: impl FnMut() -> Result<Run, String>, mut sleep: impl
     }
 }
 
-fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<Run, String> {
-    retry_start(|| run_once(command, args, cwd.clone(), limit), std::thread::sleep)
+pub(crate) fn run_blocking(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<Run, String> {
+    retry_start(|| run_once(command, args, cwd.clone(), None, limit), std::thread::sleep)
 }
 
-fn run_once(command: &str, args: &[String], cwd: Option<String>, limit: Duration) -> Result<Run, String> {
+fn run_once(command: &str, args: &[String], cwd: Option<String>, stdin: Option<&str>, limit: Duration) -> Result<Run, String> {
     let mut cmd = crate::spawn::command(command);
     cmd.args(args).current_dir(cwd.map(PathBuf::from).unwrap_or_else(home));
     // The chosen core's folder first, for mods' `core()`, without touching this process's PATH.
     if let Some(path) = crate::core_bin::path_with_core() {
         cmd.env("PATH", path);
     }
-    let out = crate::spawn::output_within(&mut cmd, limit, EXEC_OUTPUT as usize)
+    let out = crate::spawn::output_fed(&mut cmd, stdin, limit, EXEC_OUTPUT as usize)
         .map_err(|e| format!("cannot run {command}: {e}"))?
         .ok_or_else(|| format!("{command} took longer than {} s and was stopped", limit.as_secs_f64()))?;
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -1360,11 +1368,16 @@ fn read_remote_with(path: &str, mut run: impl FnMut(&str, &[String]) -> Result<(
 }
 
 fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Option<String>, limit: Duration, read_only: bool) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+    fed_future(command, args, cwd, on, None, limit, read_only)
+}
+
+/// [`exec_future`], with `stdin` for a program started here.
+fn fed_future(command: String, args: Vec<String>, cwd: Option<String>, on: Option<String>, stdin: Option<String>, limit: Duration, read_only: bool) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
     let (tx, rx) = async_channel::bounded(1);
     let run = move || {
         let once = |args: &[String]| match &on {
             Some(m) => run_remote_with_limit(m, &command, args, cwd.clone(), limit).map(|(c, o, e)| (c, String::from_utf8_lossy(&o).into_owned(), String::from_utf8_lossy(&e).into_owned())),
-            None => run_blocking(&command, args, cwd.clone(), limit),
+            None => retry_start(|| run_once(&command, args, cwd.clone(), stdin.as_deref(), limit), std::thread::sleep),
         };
         let r = match read_only {
             false => once(&args),
@@ -1435,7 +1448,7 @@ const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames"
 
 /// Pairing a phone or Telegram, and starting the web panel, need a signed-in account: the core's
 /// `bridge pair`, `bridge web` and `bridge login set|off`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
-fn pairing_gate(args: &[String], signed_in: bool) -> Result<(), HostError> {
+pub(crate) fn pairing_gate(args: &[String], signed_in: bool) -> Result<(), HostError> {
     // The words of a command line: flags (the global `--json` too) and empty elements do not count.
     let bridge = |a: &[String]| {
         let words: Vec<&str> = a.iter().map(String::as_str).filter(|w| !w.is_empty() && !w.starts_with('-')).take(3).collect();
@@ -1518,7 +1531,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .async_function("core", |a| {
             let args = strings(a.get(0));
             pairing_gate(&args, crate::auth::signed_in())?;
-            Ok(exec_future("h0x-core".into(), args, None, None, EXEC_LIMIT, false))
+            Ok(fed_future("h0x-core".into(), args, None, None, opt_str(a.get(1), "stdin"), EXEC_LIMIT, false))
         })
         .async_function("rpc", |a| {
             let params = a.get(1).map_or(Value::Null, from_host);
@@ -1672,7 +1685,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             if !settings_frame { return Err(HostError::new("opening links is frame-only")); }
             let url = a.string(0)?;
             if !allowed_link(url) { return Ok(HostValue::Str("that link is not allowed".into())); }
-            crate::links::open(&crate::links::Target::Url(url.to_owned()));
+            crate::links::open_private(url);
             Ok(HostValue::Null)
         })
         .function("openFile", move |a| {
@@ -2695,6 +2708,91 @@ mod tests {
     }
 
     #[test]
+    fn allowed_link_accepts_only_the_botfather_link_and_a_bots_pairing_link() {
+        let pair = |bot: &str, code: &str| format!("https://t.me/{bot}?start={code}");
+        let bot = |n: usize| format!("{}bot", "a".repeat(n - 3));
+        let good = "https://t.me/my_test_bot?start=AB12CD";
+        for url in [
+            "https://t.me/BotFather?text=%2Fnewbot".to_owned(),
+            good.to_owned(),
+            pair(&bot(5), "A"),
+            pair(&bot(32), &"z".repeat(64)),
+            pair("My_9BOT", "a-Z_09"),
+        ] {
+            assert!(allowed_link(&url), "{url:?}");
+        }
+        for url in [
+            pair(&bot(4), "AB12CD"),
+            pair(&bot(33), "AB12CD"),
+            pair("", "AB12CD"),
+            pair("my_test_bot", ""),
+            pair("my_test_bot", &"z".repeat(65)),
+            pair("BotFather", "AB12CD"),
+            pair("my_test_boss", "AB12CD"),
+            pair("my-test-bot", "AB12CD"),
+            pair("my_t\u{e9}st_bot", "AB12CD"),
+            pair("my_test_bot", "AB\u{661}2"),
+            pair("my_test_bot", "AB%31"),
+            pair("my_test_bot", "AB=CD"),
+            pair("evil/my_bot", "AB12CD"),
+            pair("..\\my_bot", "AB12CD"),
+            format!("{good}&x=1"),
+            format!("{good}#x"),
+            format!("{good}/"),
+            format!("{good} "),
+            format!("{good}\n"),
+            format!("{good}?start=EF"),
+            format!(" {good}"),
+            good.replace("https", "http"),
+            good.replace("https", "HTTPS"),
+            good.replace("t.me", "t.me:443"),
+            good.replace("t.me", "T.me"),
+            good.replace("t.me", "me@t.me"),
+            good.replace("t.me", "t.me.evil.com"),
+            good.replace("t.me", "telegram.me"),
+            good.replace("?start=", "/?start="),
+            good.replace("start", "startgroup"),
+            "https://t.me/my_test_bot".to_owned(),
+            "https://t.me/BotFather".to_owned(),
+            "https://t.me/BotFather?text=/newbot".to_owned(),
+            "https://t.me/BotFather?text=%2Fnewbot&x=1".to_owned(),
+            "https://t.me/BotFather?text=%2Fnewbot ".to_owned(),
+            "https://t.me/botfather?text=%2Fnewbot".to_owned(),
+            "tg://resolve?domain=my_test_bot&start=AB12CD".to_owned(),
+        ] {
+            assert!(!allowed_link(&url), "{url:?} must be refused");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_text_for_the_core_reaches_the_programs_input_and_no_error_names_it(_cx: &mut gpui::TestAppContext) {
+        // `sort` is on Windows, macOS and Linux, and prints only what it was given.
+        for (stdin, lines) in [(Some("b-second\na-first\n"), vec!["a-first", "b-second"]), (Some(""), vec![]), (None, vec![])] {
+            let r = fed_future("sort".into(), Vec::new(), None, None, stdin.map(str::to_owned), EXEC_LIMIT, false).await.unwrap();
+            assert_eq!(r.get("stdout").and_then(HostValue::as_str).unwrap().lines().collect::<Vec<_>>(), lines, "{stdin:?}");
+        }
+        let secret = "123456:SECRET-TOKEN";
+        let (program, args) = if cfg!(windows) { ("ping", vec!["-n", "15", "127.0.0.1"]) } else { ("sleep", vec!["15"]) };
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        for (program, args, why) in [(program, args, "took longer than"), ("h0x-no-such-program", Vec::new(), "cannot run")] {
+            let e = run_once(program, &args, None, Some(secret), Duration::from_millis(300)).unwrap_err();
+            assert!(e.contains(why) && !e.contains("SECRET"), "{e}");
+        }
+    }
+
+    #[test]
+    fn only_core_takes_a_text_and_the_new_telegram_commands_keep_the_sign_in_gate() {
+        let line = |name: &str| DECLARATIONS.lines().find(|l| l.starts_with(&format!("export function {name}("))).unwrap();
+        assert!(line("core").contains("options?: { stdin?: string }"), "{}", line("core"));
+        assert!(!line("exec").contains("stdin"), "{}", line("exec"));
+        let v = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert!(pairing_gate(&v("bridge pair --transport telegram --link --json"), false).is_err());
+        for free in ["bridge telegram token --check --json", "bridge qr https://t.me/BotFather?text=%2Fnewbot --json", "read h0x-bridge-telegram"] {
+            assert!(pairing_gate(&v(free), false).is_ok(), "{free}");
+        }
+    }
+
+    #[test]
     fn the_settings_page_embeds_no_android_app_qr_or_download_address() {
         assert!(!FRAME_MODS.iter().any(|(p, _)| *p == "settings/android-qr.svg"), "the APK QR is not shipped");
         let page = FRAME_MODS.iter().find(|(p, _)| *p == "settings/main.js").map(|(_, b)| *b).expect("settings/main.js is embedded");
@@ -3350,10 +3448,12 @@ mod tests {
         // The render tests act out these handlers; this keeps them wired as acted out.
         let page = include_str!("../defaults/frame/settings/main.js");
         assert!(page.contains(r#"const TOKEN_SHAPE = /^\d+:[A-Za-z0-9_-]{20,}$/;"#), "the core's token rule");
-        assert!(page.contains(r#"this.tokenInput.on("submit", (_e, cx) => { this.tokenAt = 0; this.saveToken(cx, true); });"#));
+        assert!(page.contains(r#"this.tokenInput.on("submit", (_e, cx) => this.saveToken(cx, true));"#));
         assert!(page.contains(r#"this.tokenInput.on("change", (_e, cx) => { this.tokenAt = Date.now();"#));
         assert!(page.contains("this.tokenInput.set_masked(true);"), "the token is masked");
-        assert!(page.contains("if (TOKEN_SHAPE.test(this.tokenInput.value().trim())) this.saveToken(cx);"), "the pause saves only the shape");
+        let flat = page.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("this.checkAt = Date.now(); this.tokenAt = 0;"), "Enter during a check keeps the newer token waiting");
+        assert!(flat.contains("const token = this.tokenInput.value().trim(); if (TOKEN_SHAPE.test(token)) { this.tokenAt = 0; this.saveToken(cx); }"), "the pause saves only the shape");
         assert!(!page.contains("\"st-r-token\""), "no Save button");
         assert!(page.contains("copyText(command)") && page.contains("const command = this.pairing ? `/pair ${this.pairing.code}` : \"\";"));
     }

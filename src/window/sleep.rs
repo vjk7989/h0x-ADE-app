@@ -45,7 +45,8 @@ fn can_sleep(hello: &Value) -> bool {
 
 fn open_terminals(live: &HashMap<String, Value>) -> Open {
     let mut open = Open::default();
-    for (_, rec) in live.iter().filter(|(a, r)| !a.contains('/') && !is_asleep(r)) {
+    // The core leaves the `h0x-bridge` ones running, so they are not asked about.
+    for (_, rec) in live.iter().filter(|(a, r)| !a.contains('/') && !is_asleep(r) && r.pointer("/labels/h0x-bridge").is_none()) {
         open.terminals += 1;
         let agent = rec["program"]["agent"] == true;
         if agent && rec["status"] == "working" {
@@ -320,6 +321,28 @@ mod tests {
         let open = open_terminals(&live);
         assert_eq!(open, Open { terminals: 3, agents: 1, programs: 1 });
         assert!(question(&open).starts_with("3 terminals are open. 1 agent is still working and would stop. 1 other program would stop."));
+    }
+
+    #[test]
+    fn the_question_leaves_out_bridges_but_not_look_alikes() {
+        let mut live: HashMap<String, Value> = [
+            ("t1", json!({ "labels": { "h0x-bridge": "web" }, "program": {} })),
+            ("t2", json!({ "labels": { "h0x-bridge": "telegram", "ws": "x9" }, "program": { "agent": true }, "status": "working" })),
+            ("t3", json!({ "labels": { "h0x-bridge": "" }, "program": { "shell": true } })),
+        ]
+        .map(|(a, r)| (a.to_owned(), r))
+        .into();
+        assert_eq!(open_terminals(&live), Open::default());
+        live.extend(
+            [
+                ("t4", json!({ "labels": { "h0x-bridge2": "web" }, "program": {} })),
+                ("t5", json!({ "labels": { "role": "h0x-bridge" }, "program": { "agent": true }, "status": "working" })),
+                ("t6", json!({ "labels": {}, "program": { "shell": true } })),
+                ("t7", json!({ "labels": null, "program": { "shell": true } })),
+            ]
+            .map(|(a, r)| (a.to_owned(), r)),
+        );
+        assert_eq!(open_terminals(&live), Open { terminals: 4, agents: 1, programs: 1 });
     }
 
     #[test]
