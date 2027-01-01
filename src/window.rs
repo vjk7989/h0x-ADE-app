@@ -5151,7 +5151,7 @@ impl AppWindow {
         self.flush_documents(false, window, cx);
         self.tell_problems(window, cx);
         for notice in crate::update::take_notices() {
-            let spec = json!({"kind":"toast", "notification":{"title":"Updates","body":notice.text,"level":notice.level}});
+            let spec = json!({"kind":"toast", "notification":{"title":"Updates","body":notice.text,"level":notice.level,"action":notice.action}});
             self.open_overlay(mods::new_overlay_id(), spec, window, cx);
         }
         // A sign-in just finished: the to-do mod's confetti (the one its "Celebrate" button plays).

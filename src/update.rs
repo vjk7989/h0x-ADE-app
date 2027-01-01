@@ -372,12 +372,14 @@ fn idle(last_working: u64, now: u64) -> bool {
 pub struct Notice {
     pub level: &'static str,
     pub text: String,
+    /// The command a click on it runs.
+    pub action: Option<serde_json::Value>,
 }
 
 static NOTICES: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
 
 fn notify(level: &'static str, text: String) {
-    NOTICES.lock().unwrap().push(Notice { level, text });
+    NOTICES.lock().unwrap().push(Notice { level, text, action: None });
 }
 
 pub fn take_notices() -> Vec<Notice> {
@@ -1151,6 +1153,14 @@ fn after_update_target<'a>(have: &str, latest: Option<&'a CoreRelease>, generati
     }
 }
 
+/// Once per core version.
+pub(crate) fn phone_is_old(version: &str) {
+    if State::change(|state| state.old_told.replace(version.into()).as_deref() != Some(version)) {
+        let action = serde_json::json!({ "name": "app.settings", "args": { "section": "remote" } });
+        NOTICES.lock().unwrap().push(Notice { level: "info", text: "Phone access still runs the old version. Restart it.".into(), action: Some(action) });
+    }
+}
+
 /// `h0x-core update` (terminals keep running; the app reconnects when the core restarts).
 pub fn update_core() {
     {
@@ -1181,6 +1191,8 @@ pub fn update_core() {
                     c.version = now;
                 }
                 c.ready = None;
+                // A new link: the old one died with the old core.
+                std::thread::spawn(|| crate::core_link::Core::connect().map(crate::phone::tell_old));
             }
             Err(e) => {
                 if e.rolled_back {
@@ -2304,6 +2316,8 @@ struct State {
     bad: Option<String>,
     /// Failure reports of the last day (a hash of each, never its text), and when each went out (unix seconds).
     reported: std::collections::BTreeMap<String, u64>,
+    /// The core version the "phone access is old" notice was last shown for.
+    old_told: Option<String>,
 }
 
 impl State {
@@ -2486,6 +2500,7 @@ pub fn after_update(connected: std::sync::Arc<crate::core_link::Core>) {
                 tracing::info!("h0x-core is {now}");
                 core.version = Some(now.trim_start_matches("h0x-core ").to_owned());
                 core.error = None;
+                std::thread::spawn(|| crate::core_link::Core::connect().map(crate::phone::tell_old));
             }
             Err(e) => {
                 tracing::warn!("h0x-core update: {e}");
@@ -7648,5 +7663,106 @@ ZJhj3MtbsDPyt278bwB0BcVRB5ZoKqA6VCCZ5s51lq49BobYTBUuzlJqofyqGhaBwWB6iLyCd1cVXXQh
         set_core(None, None);
         check_core().unwrap();
         assert_eq!(shown(), (None, None), "no core, no check");
+    }
+
+    /// The notice about old phone access: level, text, action.
+    fn phone_notices() -> Vec<(&'static str, String, Option<serde_json::Value>)> {
+        take_notices().into_iter().map(|n| (n.level, n.text, n.action)).collect()
+    }
+
+    /// One `phone::tell_old` against a core that answers `status` and lists `terminals`; gives the methods it was asked.
+    fn tell_old(status: Result<serde_json::Value, serde_json::Value>, terminals: Result<serde_json::Value, serde_json::Value>) -> Vec<String> {
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let core = crate::core_link::answering(move |method, _| {
+            seen.lock().unwrap().push(method.to_owned());
+            Some(match method {
+                "server.status" => status.clone(),
+                "terminal.list" => terminals.clone(),
+                _ => Ok(serde_json::json!({})),
+            })
+        });
+        crate::phone::tell_old(core);
+        let asked = asked.lock().unwrap();
+        asked.clone()
+    }
+
+    /// The panel and the bot, both started by the core `by`.
+    fn phone_bridges(by: &str) -> serde_json::Value {
+        let bridge = |kind: &str, sub: &str| {
+            serde_json::json!({"address": "t1", "name": format!("h0x-bridge-{kind}"), "state": "live", "argv": ["h0x-core", "bridge", sub],
+                "labels": {"h0x-bridge": kind, "h0x-bridge-core": by}})
+        };
+        serde_json::json!({ "terminals": [bridge("web", "web"), bridge("telegram", "run")] })
+    }
+
+    /// Never told, the phone stays on old code; told at each app start, it is noise.
+    #[test]
+    fn old_phone_access_is_told_once_per_core_version_and_nothing_is_restarted() {
+        if !in_own_home("old_phone_access_is_told_once_per_core_version_and_nothing_is_restarted") {
+            return;
+        }
+        // No `old_told`: written by the app before this one.
+        let file = crate::mods::app_dir().join("update-state.json");
+        std::fs::write(&file, r#"{"current":"0.2.0","ok":2,"trying":"0.2.1","failures":3,"bad":"0.2.2","reported":{"ab":7}}"#).unwrap();
+        let before = State::load();
+        assert_eq!((before.old_told.as_deref(), before.ok, before.bad.as_deref()), (None, 2, Some("0.2.2")));
+
+        let notice = (
+            "info",
+            "Phone access still runs the old version. Restart it.".to_owned(),
+            Some(serde_json::json!({"name": "app.settings", "args": {"section": "remote"}})),
+        );
+        // Each look reads the state file again, as the next app start does.
+        for (version, by, told) in [
+            ("h0x-core 9.0.0", "9.0.0", 0),
+            ("h0x-core 9.0.0", "8.0.0", 1),
+            ("h0x-core 9.0.0", "8.0.0", 0),
+            ("9.0.0", "8.0.0", 0),
+            ("h0x-core 9.0.1", "9.0.1", 0),
+            ("h0x-core 9.0.1", "8.0.0", 1),
+            ("h0x-core 9.0.1", "8.0.0", 0),
+        ] {
+            let asked = tell_old(Ok(serde_json::json!({ "version": version })), Ok(phone_bridges(by)));
+            assert_eq!(asked, ["server.status", "terminal.list"], "{version}: only looked at");
+            assert_eq!(phone_notices(), vec![notice.clone(); told], "{version}, bridges of {by}");
+        }
+        assert_eq!(State::load(), State { old_told: Some("9.0.1".into()), ..before }, "the rest is as it was");
+
+        notify("success", "Core updated to 9.0.1".into());
+        assert_eq!(phone_notices(), [("success", "Core updated to 9.0.1".to_owned(), None)], "no click for the others");
+    }
+
+    /// Noting a check that could not look, or an old core's, would swallow the one notice of the new version.
+    #[test]
+    fn a_core_that_cannot_say_or_is_too_old_leaves_the_phone_notice_for_later() {
+        if !in_own_home("a_core_that_cannot_say_or_is_too_old_leaves_the_phone_notice_for_later") {
+            return;
+        }
+        let away = || Err(serde_json::json!({"kind": "unavailable", "message": "no answer"}));
+        let status = |version: serde_json::Value| Ok(serde_json::json!({ "version": version }));
+        let least = crate::core_link::core_min();
+        for (what, status, terminals) in [
+            ("no status", away(), Ok(phone_bridges("8.0.0"))),
+            ("no version", Ok(serde_json::json!({})), Ok(phone_bridges("8.0.0"))),
+            ("version null", status(serde_json::Value::Null), Ok(phone_bridges("8.0.0"))),
+            ("version a number", status(9.into()), Ok(phone_bridges("8.0.0"))),
+            ("version empty", status("".into()), Ok(phone_bridges("8.0.0"))),
+            ("too old", status("h0x-core 0.0.1".into()), Ok(phone_bridges("8.0.0"))),
+            ("a test build of the least", status(format!("h0x-core {least}-rc.1").into()), Ok(phone_bridges("8.0.0"))),
+            ("no list", status(least.into()), away()),
+            ("list null", status(least.into()), Ok(serde_json::Value::Null)),
+        ] {
+            tell_old(status, terminals);
+            assert!(phone_notices().is_empty(), "{what}");
+            assert_eq!(State::load().old_told, None, "{what}");
+        }
+        tell_old(status(format!("h0x-core {least}").into()), Ok(phone_bridges("0.0.1")));
+        assert_eq!(phone_notices().len(), 1, "the least version is new enough");
+        // Back on an old core and up again: still told for that version, and only once.
+        tell_old(status("0.0.1".into()), Ok(phone_bridges("8.0.0")));
+        assert_eq!(State::load().old_told.as_deref(), Some(least));
+        tell_old(status(least.into()), Ok(phone_bridges("0.0.1")));
+        assert!(phone_notices().is_empty());
     }
 }

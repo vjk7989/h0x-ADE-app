@@ -23,6 +23,8 @@ struct Bridge {
     /// The word after `bridge`, and what follows it.
     sub: &'static str,
     options: Vec<String>,
+    /// The answering core's version, for the bridge's label.
+    core: Option<String>,
 }
 
 pub fn restore(core: Arc<crate::core_link::Core>, cx: &mut gpui::App) {
@@ -31,6 +33,9 @@ pub fn restore(core: Arc<crate::core_link::Core>, cx: &mut gpui::App) {
             mods::set_shared(key.into(), Value::Null);
         }
     }
+    // A bridge of an older app is not remembered, so this comes before the return below.
+    let link = core.clone();
+    std::thread::spawn(move || tell_old(link));
     let bridges = wanted(mods::shared(WEB_ON).as_ref(), mods::shared(BOT_ON).as_ref());
     if bridges.is_empty() {
         return;
@@ -38,6 +43,8 @@ pub fn restore(core: Arc<crate::core_link::Core>, cx: &mut gpui::App) {
     let signed_in = crate::auth::signed_in();
     let (tx, rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
+        let version = version(&core);
+        let bridges = bridges.into_iter().map(|b| Bridge { core: version.clone(), ..b }).collect();
         let terminals = || core.call("terminal.list", json!({})).map_err(|e| format!("{e:#}"));
         let cli = |args: &[String]| mods::run_blocking("h0x-core", args, None, mods::EXEC_LIMIT);
         let _ = tx.send_blocking(start(bridges, signed_in, terminals, cli, std::thread::sleep));
@@ -47,6 +54,25 @@ pub fn restore(core: Arc<crate::core_link::Core>, cx: &mut gpui::App) {
         let _ = cx.update(move |_| report(failed));
     })
     .detach();
+}
+
+fn version(core: &crate::core_link::Core) -> Option<String> {
+    let status = core.call("server.status", json!({})).ok()?;
+    Some(status["version"].as_str()?.trim_start_matches("h0x-core ").to_owned())
+}
+
+/// A bridge of ours that another core version started still runs the old code. One typed in by hand has no label.
+fn old_bridge(list: &Value, version: &str) -> bool {
+    let ours = |t: &Value, kind: &str, sub: &str| t["name"] == format!("h0x-bridge-{kind}") && t["labels"]["h0x-bridge"] == kind && runs(t, sub);
+    all(list).any(|t| t["labels"]["h0x-bridge-core"] != version && (ours(t, "web", "web") || ours(t, "telegram", "run")))
+}
+
+/// Says so, once per core version; kills and starts nothing. Blocks.
+pub(crate) fn tell_old(core: Arc<crate::core_link::Core>) {
+    let Some(version) = version(&core).filter(|v| !crate::update::newer(crate::core_link::core_min(), v)) else { return };
+    if core.call("terminal.list", json!({})).is_ok_and(|list| old_bridge(&list, &version)) {
+        crate::update::phone_is_old(&version);
+    }
 }
 
 fn report(failed: Vec<(Bridge, String)>) {
@@ -85,10 +111,10 @@ fn wanted(web: Option<&Value>, bot: Option<&Value>) -> Vec<Bridge> {
         _ => None,
     };
     if let Some(options) = options {
-        bridges.push(Bridge { on: WEB_ON, failed: WEB_FAILED, name: "h0x-bridge-web", label: "h0x-bridge=web", sub: "web", options });
+        bridges.push(Bridge { on: WEB_ON, failed: WEB_FAILED, name: "h0x-bridge-web", label: "h0x-bridge=web", sub: "web", options, core: None });
     }
     if bot == Some(&Value::Bool(true)) {
-        bridges.push(Bridge { on: BOT_ON, failed: BOT_FAILED, name: "h0x-bridge-telegram", label: "h0x-bridge=telegram", sub: "run", options: Vec::new() });
+        bridges.push(Bridge { on: BOT_ON, failed: BOT_FAILED, name: "h0x-bridge-telegram", label: "h0x-bridge=telegram", sub: "run", options: Vec::new(), core: None });
     }
     bridges
 }
@@ -120,9 +146,11 @@ fn start(
         if bridge.sub == "run" && status["telegram_token"] != "set" {
             continue;
         }
-        let mut args: Vec<String> = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", bridge.name, "--label", bridge.label, "--", "h0x-core", "bridge", bridge.sub]
-            .map(String::from)
-            .to_vec();
+        let mut args: Vec<String> = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", bridge.name, "--label", bridge.label].map(String::from).to_vec();
+        if let Some(version) = &bridge.core {
+            args.extend(["--label".to_owned(), format!("h0x-bridge-core={version}")]);
+        }
+        args.extend(["--", "h0x-core", "bridge", bridge.sub].map(String::from));
         args.extend(bridge.options.iter().cloned());
         if mods::pairing_gate(&args, signed_in).is_err() || all(&list).any(|t| runs(t, bridge.sub)) {
             continue;
@@ -308,8 +336,14 @@ pub(crate) mod tests {
 
     /// The start commands for what shared.json holds. Compared with the Start buttons in mods/render_tests.rs.
     pub(crate) fn started(web: Option<&Value>, bot_on: Option<&Value>) -> Vec<Vec<String>> {
+        started_by(Some("0.1.5"), web, bot_on)
+    }
+
+    /// The same with the core at version `core`.
+    pub(crate) fn started_by(core: Option<&str>, web: Option<&Value>, bot_on: Option<&Value>) -> Vec<Vec<String>> {
         let fake = Fake::new(&[], &[list(&[]), list(&[panel(), bot()])]);
-        assert_eq!(fake.start(wanted(web, bot_on), true), NONE);
+        let bridges = wanted(web, bot_on).into_iter().map(|b| Bridge { core: core.map(String::from), ..b }).collect();
+        assert_eq!(fake.start(bridges, true), NONE);
         fake.calls.take().into_iter().filter(|a| a[0] == "run").collect()
     }
 
@@ -607,5 +641,81 @@ pub(crate) mod tests {
             assert_eq!(mods::shared(key), Some(Value::Null), "{key}");
         }
         mods::finish_shared();
+    }
+
+    /// A bridge the app started, as `terminal.list` shows it.
+    fn own(mut terminal: Value, kind: &str, core: Option<&str>) -> Value {
+        terminal["labels"] = json!({ "h0x-bridge": kind });
+        if let Some(core) = core {
+            terminal["labels"]["h0x-bridge-core"] = json!(core);
+        }
+        terminal
+    }
+
+    /// Too wide, it blames a terminal the person started; too narrow, the phone keeps the old code unnoticed.
+    #[test]
+    fn only_a_running_bridge_of_ours_from_another_core_is_old() {
+        let old = |terminals: &[Value]| old_bridge(&list(terminals).unwrap(), "0.1.40");
+        let with = |key: &str, value: Value| {
+            let mut t = own(panel(), "web", Some("0.1.39"));
+            t[key] = value;
+            t
+        };
+        let windows = [r"C:\Program Files\Hyper-0x\H0X-CORE.EXE", "bridge", "web", "--json", "--lan"];
+        for (what, terminal) in [
+            ("no version", own(panel(), "web", None)),
+            ("an older version", own(panel(), "web", Some("0.1.39"))),
+            ("a newer version", own(bot(), "telegram", Some("0.1.41"))),
+            ("a longer version", own(bot(), "telegram", Some("0.1.400"))),
+            ("an empty version", own(bot(), "telegram", Some(""))),
+            ("a version that is no text", with("labels", json!({"h0x-bridge": "web", "h0x-bridge-core": 7}))),
+            ("a Windows path", own(terminal(WEB, &windows), "web", None)),
+        ] {
+            assert!(old(&[terminal.clone()]), "{what}");
+            let current = own(panel(), "web", Some("0.1.40"));
+            assert!(old(&[current, terminal]), "{what}, beside a current one");
+        }
+        for (what, terminal) in [
+            ("a current panel", own(panel(), "web", Some("0.1.40"))),
+            ("a current bot", own(bot(), "telegram", Some("0.1.40"))),
+            ("only the name", panel()),
+            ("only the label", with("name", json!("mine"))),
+            ("no name", with("name", Value::Null)),
+            ("a longer name", with("name", json!("h0x-bridge-web2"))),
+            ("the name in capitals", with("name", json!("H0X-BRIDGE-WEB"))),
+            ("the bot's label on the panel", own(panel(), "telegram", None)),
+            ("a label like ours", own(panel(), "web2", None)),
+            ("the label with a space", own(panel(), "web ", None)),
+            ("another label key", with("labels", json!({"my-h0x-bridge": "web"}))),
+            ("labels null", with("labels", Value::Null)),
+            ("labels a text", with("labels", json!("h0x-bridge"))),
+            ("labels a list", with("labels", json!(["h0x-bridge", "web"]))),
+            ("finished", with("state", json!("finished"))),
+            ("asleep", with("asleep", json!(true))),
+            ("a plain shell", own(terminal(WEB, &["bash"]), "web", None)),
+            ("on a connected computer", with("address", json!("mac/t7"))),
+        ] {
+            assert!(!old(&[terminal]), "{what}");
+        }
+        for odd in [Value::Null, json!({}), json!([]), json!("x"), json!({"terminals": null}), json!({"terminals": {}}), json!({"terminals": []}), json!({"terminals": [null, 7, "x", []]})] {
+            assert!(!old_bridge(&odd, "0.1.40"), "{odd}");
+        }
+    }
+
+    /// A start with a guessed version would hide an old bridge from the notice and the Settings line.
+    #[test]
+    fn a_started_bridge_carries_the_core_version_only_when_it_is_known() {
+        let lan = json!({"way": "lan"});
+        for (core, label) in [(Some("0.1.40"), vec!["--label", "h0x-bridge-core=0.1.40"]), (None, vec![])] {
+            let runs = started_by(core, Some(&lan), Some(&json!(true)));
+            for (run, name, kind, command) in [(&runs[0], WEB, "h0x-bridge=web", &["web", "--json", "--lan"][..]), (&runs[1], BOT, "h0x-bridge=telegram", &["run"][..])] {
+                let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", name, "--label", kind];
+                want.extend(&label);
+                want.extend(["--", "h0x-core", "bridge"]);
+                want.extend(command);
+                assert_eq!(*run, want, "{core:?}");
+            }
+            assert_eq!(runs.len(), 2);
+        }
     }
 }

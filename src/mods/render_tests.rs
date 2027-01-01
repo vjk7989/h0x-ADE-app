@@ -5991,7 +5991,7 @@ fn settings_remote_web_starts_once_with_the_chosen_reach(cx: &mut TestAppContext
         let (_, calls) = describe_remote(cx, &staged, &replies, &setup);
         let runs = starts(&calls);
         assert_eq!(runs.len(), 1, "{reach}: a second Start while busy is ignored: {runs:?}");
-        let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web"];
+        let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web", "--label", "h0x-bridge-core=0.1.5"];
         want.extend(["--", "h0x-core", "bridge", "web", "--json"]);
         want.extend(tail);
         assert_eq!(runs[0], want, "{reach}");
@@ -6411,7 +6411,7 @@ fn pair_start_and_show_qr_runs_the_existing_start_once_with_the_chosen_path(cx: 
         let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &pair_replies(false, None), &setup, 2);
         let runs = starts(&calls);
         assert_eq!(runs.len(), 1, "{reach}: a double-click starts once: {runs:?}");
-        let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web", "--", "h0x-core", "bridge", "web", "--json"];
+        let mut want = vec!["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-web", "--label", "h0x-bridge=web", "--label", "h0x-bridge-core=0.1.5", "--", "h0x-core", "bridge", "web", "--json"];
         want.extend(tail);
         assert_eq!(runs[0], want, "{reach}");
         assert_eq!(link_calls(&calls), 0, "{reach}: no code is asked of a stopped panel: {:?}", calls.borrow().cores);
@@ -6964,7 +6964,7 @@ fn tunnel_day_start_bot_is_unchanged_and_never_passes_for(cx: &mut TestAppContex
     let staged = Staged::new();
     let setup = format!("this.reach = 'tunnel'; {}", press_each(&["st-r-bot-start"], false));
     let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(json!([])), &setup, 1);
-    let want = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-telegram", "--label", "h0x-bridge=telegram", "--", "h0x-core", "bridge", "run"];
+    let want = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-telegram", "--label", "h0x-bridge=telegram", "--label", "h0x-bridge-core=0.1.5", "--", "h0x-core", "bridge", "run"];
     assert_eq!(starts(&calls), [want], "the bot ignores the panel's path: {:?}", calls.borrow().cores);
 }
 
@@ -6981,7 +6981,7 @@ fn qr_wait_the_telegram_bot_row_uses_the_same_rule(cx: &mut TestAppContext) {
     }
     // Start bot runs without --keep.
     let (_, calls) = describe_pair(cx, &staged, "remote", signed_in(), &terminal_replies(json!([])), &press_each(&["st-r-bot-start"], false), 1);
-    let want = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-telegram", "--label", "h0x-bridge=telegram", "--", "h0x-core", "bridge", "run"];
+    let want = ["run", "--bg", "--no-parent", "--outlive-parent", "--name", "h0x-bridge-telegram", "--label", "h0x-bridge=telegram", "--label", "h0x-bridge-core=0.1.5", "--", "h0x-core", "bridge", "run"];
     assert_eq!(starts(&calls), [want], "{:?}", calls.borrow().cores);
 }
 
@@ -7487,6 +7487,351 @@ fn settings_remote_opens_with_the_remembered_way_and_survives_a_malformed_one(cx
         let (tree, calls) = open(cx, &odd, "");
         assert!(tree.contains("st-r-web-start") && tree.contains("st-r-reach-lan"), "{odd}: {tree}");
         assert!(core_verbs(&calls).is_empty(), "{odd}: {:?}", calls.borrow().cores);
+    }
+}
+
+// What `core get` says of a bridge: its command after `h0x-core bridge`, and its labels.
+fn bridge_facts(command: &[&str], labels: Value) -> Value {
+    let argv = [&["h0x-core", "bridge"][..], command].concat();
+    core_ok(json!({"argv":argv, "labels":labels}))
+}
+
+// The Remote page's replies with the bot and a `panel` running, both with `labels`.
+fn bridge_replies(panel: &[&str], labels: Value) -> Vec<(&'static str, Value)> {
+    let mut replies = telegram_replies(json!([]), "set", both_bridges("t1"));
+    replies.push(("read h0x-bridge-web", screen("")));
+    replies.push(("get h0x-bridge-telegram --json", bridge_facts(&["run"], labels.clone())));
+    replies.push(("get h0x-bridge-web --json", bridge_facts(&[&["web", "--json"][..], panel].concat(), labels)));
+    replies
+}
+
+// From now on both bridges say that the running core started them.
+fn now_current(c: &mut Calls) {
+    for (name, command) in [("h0x-bridge-telegram", "run"), ("h0x-bridge-web", "web")] {
+        c.replies.insert(format!("get {name} --json"), bridge_facts(&[command], json!({"h0x-bridge-core":"0.1.5"})));
+    }
+}
+
+// A restart never unpairs, never touches the token and never opens the lock.
+fn assert_restart_only(calls: &Rc<RefCell<Calls>>) {
+    let c = calls.borrow();
+    let other = c.cores.iter().find(|a| a[0] == "bridge" && ["unpair", "unlock", "lock", "telegram"].contains(&a[1].as_str()));
+    assert_eq!(other, None, "{:?}", c.cores);
+    assert!(c.core_options.iter().all(Value::is_null), "nothing is sent to an input");
+}
+
+// The updater's values with another core version.
+fn core_at(version: Value, state: &str) -> Value {
+    let mut value = updates("current", state);
+    value["core"]["version"] = version;
+    value
+}
+
+// A false line asks for restarts that change nothing; a missing one leaves an old bridge that refuses new codes.
+#[gpui::test]
+fn settings_remote_a_bridge_of_another_core_version_shows_one_line_and_a_restart_button(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let with = |key: &str, value: Value| {
+        let mut terminals = both_bridges("t1");
+        terminals.as_array_mut().unwrap().iter_mut().for_each(|t| t[key] = value.clone());
+        terminals
+    };
+    let here = both_bridges("t1");
+    let fixed = updates("current", "current");
+    // (what, labels (None: `get` fails), terminals, the updater, the line is shown)
+    for (what, labels, terminals, updater, shown) in [
+        ("no labels", Some(json!({})), here.clone(), fixed.clone(), true),
+        ("labels null", Some(Value::Null), here.clone(), fixed.clone(), true),
+        ("only the older label", Some(json!({"h0x-bridge":"web"})), here.clone(), fixed.clone(), true),
+        ("an older core", Some(json!({"h0x-bridge-core":"0.1.4"})), here.clone(), fixed.clone(), true),
+        ("a longer version", Some(json!({"h0x-bridge-core":"0.1.50"})), here.clone(), fixed.clone(), true),
+        ("current", Some(json!({"h0x-bridge":"web", "h0x-bridge-core":"0.1.5"})), here.clone(), fixed.clone(), false),
+        ("the core can't answer", None, here.clone(), fixed.clone(), false),
+        ("the version is unknown", Some(json!({})), here.clone(), core_at(Value::Null, "current"), false),
+        ("the core is being updated", Some(json!({})), here, updates("current", "updating"), false),
+        ("finished", Some(json!({})), with("state", json!("finished")), fixed.clone(), false),
+        ("asleep", Some(json!({})), with("asleep", json!(true)), fixed.clone(), false),
+        ("on a connected computer", Some(json!({})), both_bridges("mac/t7"), fixed.clone(), false),
+        ("another name", Some(json!({})), with("name", json!("my-bridge")), fixed, false),
+    ] {
+        for view in IN_BOTH_VIEWS {
+            let mut replies = bridge_replies(&["--lan"], labels.clone().unwrap_or_default());
+            if labels.is_none() {
+                replies.extend([("get h0x-bridge-telegram --json", core_error("unavailable")), ("get h0x-bridge-web --json", core_error("unavailable"))]);
+            }
+            replies.push(("ls --json", core_ok(json!({ "terminals": terminals }))));
+            let (trees, calls) = remote_acts(cx, &staged, &replies, view, &["this.loadRemote();"], |_, c| {
+                c.shared.insert("fixture.updates".into(), updater.clone());
+            });
+            for id in ["\"st-r-bot-old\"", "\"st-r-bot-old-restart\"", "\"st-r-web-old\"", "\"st-r-web-old-restart\""] {
+                let drawn = trees[1].lines().filter(|l| l.contains(id)).count();
+                assert_eq!(drawn, usize::from(shown), "{what} {view}: {id}: {}", trees[1]);
+            }
+            assert!(!trees[1].contains("fixture unavailable"), "{what} {view}: {}", trees[1]);
+            assert!(core_verbs(&calls).is_empty(), "{what} {view}: nothing restarts by itself: {:?}", calls.borrow().cores);
+            assert!(!calls.borrow().cores.iter().flatten().any(|a| a == "my-bridge"), "{what} {view}: {:?}", calls.borrow().cores);
+        }
+    }
+}
+
+// Restarting the selected way instead would cut off a phone that is away from home.
+#[gpui::test]
+fn settings_remote_restart_of_an_old_panel_keeps_the_way_it_runs(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let none: &[&str] = &[];
+    let day = ["--tunnel", "--for", "1440", "--yes"];
+    let own = ["--via", "cloud", "--public-host", "b\u{fc}ro.example.com"];
+    let typed = ["--via", "remote", "--public-host", "typed.example.com"];
+    let (scan, plain) = ("New version ready. Restart, then scan the new QR.", "New version ready. Restart to use it.");
+    let phone = json!([{"id":"i1", "transport":"web", "user_id":"1", "label":"Phone", "paired_at_ms":1700000000000i64}]);
+    for (panel, selected, want, kept) in [
+        (&["--lan"][..], "tunnel", &["--lan"][..], json!({"way":"lan"})),
+        (&["--tailscale"][..], "lan", &["--tailscale"][..], json!({"way":"tailscale"})),
+        (&["--tunnel", "--for", "30", "--yes"][..], "vps", &day[..], json!({"way":"tunnel"})),
+        (&own[..], "lan", &own[..], json!({"way":"vps", "via":"cloud", "host":"b\u{fc}ro.example.com"})),
+        // Nothing to read there: the selected way.
+        (none, "tailscale", &["--tailscale"][..], json!({"way":"tailscale"})),
+        (&["--via"][..], "tunnel", &day[..], json!({"way":"tunnel"})),
+        (&["--via", "cloud"][..], "vps", &typed[..], json!({"way":"vps", "via":"remote", "host":"typed.example.com"})),
+    ] {
+        for view in IN_BOTH_VIEWS {
+            let mut replies = bridge_replies(panel, json!({}));
+            // Only the panel runs, and remote control is locked.
+            let alone = both_bridges("t1")[0].clone();
+            replies.push(("ls --json", core_ok(json!({"terminals":[alone]}))));
+            replies.push(("bridge ls", bridge_ls(phone.clone(), true, "set")));
+            let setup = format!("{view} this.reach = '{selected}'; this.via = 'remote'; this.publicHost.set_value('typed.example.com');");
+            let (trees, calls) = remote_acts(cx, &staged, &replies, &setup, &["this.click('st-r-web-old-restart', cx);"], |_, c| now_current(c));
+            let tunnel = panel.contains(&"--tunnel");
+            assert_eq!((trees[0].contains(scan), trees[0].contains(plain)), (tunnel, !tunnel), "{panel:?} {view}: {}", trees[0]);
+            assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{panel:?} {view}: {:?}", calls.borrow().cores);
+            let runs = starts(&calls);
+            let at = runs[0].iter().position(|a| a == "--").unwrap();
+            assert_eq!(runs[0][at + 1..], [&["h0x-core", "bridge", "web", "--json"][..], want].concat(), "{panel:?}, selected {selected} {view}");
+            assert!(runs[0][..at].ends_with(&["--label", "h0x-bridge-core=0.1.5"].map(String::from)), "{runs:?}");
+            assert_eq!(calls.borrow().shared.get("remote.web_on"), Some(&kept), "{panel:?} {view}: the next app start keeps it too");
+            assert!(!trees[1].contains("st-r-web-old"), "{panel:?} {view}: {}", trees[1]);
+            assert_restart_only(&calls);
+        }
+    }
+}
+
+#[gpui::test]
+fn settings_remote_restart_of_an_old_bot_replaces_it_and_leaves_lock_and_pairings(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let paired = json!([{"id":"i1", "transport":"telegram", "user_id":"42", "label":"My phone", "paired_at_ms":1700000000000i64}]);
+    let mut replies = bridge_replies(&["--lan"], json!({"h0x-bridge-core":"0.1.4"}));
+    replies.push(("bridge ls", bridge_ls(paired, true, "set")));
+    let (trees, calls) = remote_acts(cx, &staged, &replies, "", &["this.click('st-r-bot-old-restart', cx);"], |_, c| now_current(c));
+    assert_eq!(core_verbs(&calls), ["kill", "rm", "run"], "{:?}", calls.borrow().cores);
+    assert_eq!(kills(&calls), [["kill", "h0x-bridge-telegram"]], "the panel runs on");
+    assert_eq!(starts(&calls), crate::phone::tests::started(None, Some(&json!(true))));
+    assert_eq!(asked(&calls, &TG_LINK_ARGS), 0, "{:?}", calls.borrow().cores);
+    assert_restart_only(&calls);
+    assert!(!trees[1].contains("st-r-bot-old") && trees[1].contains("st-r-bot-stop") && trees[1].contains("Remote control: Locked"), "{}", trees[1]);
+}
+
+// Signed out the panel's start is refused; the bot needs no account to run.
+#[gpui::test]
+fn settings_remote_signed_out_an_old_panel_cannot_be_restarted_but_the_bot_can(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for view in IN_BOTH_VIEWS {
+        for (account, live) in [(account_value(&[], None), false), (signed_in(), true)] {
+            let (tree, _) = describe_pair(cx, &staged, "remote", account, &bridge_replies(&["--lan"], json!({})), view, 0);
+            assert_eq!(id_line(&tree, "st-r-web-old-restart").contains(":on_click(fn)"), live, "{view}: {tree}");
+            assert!(id_line(&tree, "st-r-bot-old-restart").contains(":on_click(fn)"), "{view}: {tree}");
+        }
+    }
+}
+
+// An old bot can't use a new code; without a running one the code is no use either.
+#[gpui::test]
+fn settings_remote_pairing_restarts_an_old_bot_first_and_makes_no_code_when_that_fails(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    // Once killed, the bot is gone from the list.
+    let gone = "const ask = this.coreJson.bind(this); let gone = false; \
+        this.coreJson = (args, o) => { if (args[0] === 'kill') gone = true; return gone && args[0] === 'ls' ? Promise.resolve({ terminals: [] }) : ask(args, o); };";
+    let none: &[&str] = &[];
+    let ran = core_ok(json!({}));
+    for (what, version, setup, run, verbs, codes) in [
+        ("old", "0.1.4", "", ran.clone(), &["kill", "rm", "run"][..], 1),
+        ("current", "0.1.5", "", ran, none, 1),
+        ("old, and the start fails", "0.1.4", gone, core_error("spawn_failed"), &["kill", "rm", "run"][..], 0),
+    ] {
+        let mut replies = bridge_replies(&["--lan"], json!({"h0x-bridge-core":version}));
+        replies.push(("run", run));
+        let (trees, calls) = remote_acts(cx, &staged, &replies, setup, &["this.click('st-r-pair', cx);"], unchanged);
+        assert_eq!(core_verbs(&calls), verbs, "{what}: {:?}", calls.borrow().cores);
+        assert_eq!(asked(&calls, &TG_LINK_ARGS), codes, "{what}: {:?}", calls.borrow().cores);
+        let at = |word: &str| calls.borrow().cores.iter().position(|a| a.iter().any(|w| w == word));
+        assert!(codes == 0 || at("run") < at("telegram"), "{what}: {:?}", calls.borrow().cores);
+        assert_eq!(trees[1].contains("st-r-tg-qr"), codes == 1, "{what}: {}", trees[1]);
+        assert_eq!(trees[1].contains("The token is saved, but the bot didn't start: fixture spawn_failed"), codes == 0, "{what}: {}", trees[1]);
+    }
+}
+
+const CORE_BUSY: &str = "The core is being updated. Try again in a moment.";
+
+// The running bot may be the old one then, and an old bot refuses the code the person just scanned.
+#[gpui::test]
+fn settings_remote_no_pairing_code_is_made_while_the_core_is_updated(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    hear_the_token_field(&staged);
+    let save = format!("this.typeToken('{TG_TOKEN}', cx); this.ahead += 400;");
+    for (act, sent) in [("this.click('st-r-pair', cx);", 0), (save.as_str(), 1)] {
+        for version in ["0.1.4", "0.1.5"] {
+            let replies = bridge_replies(&["--lan"], json!({"h0x-bridge-core":version}));
+            let (trees, calls) = remote_acts(cx, &staged, &replies, "", &[act, ""], |_, c| {
+                c.shared.insert("fixture.updates".into(), updates("current", "updating"));
+            });
+            assert!(!trees[0].contains(CORE_BUSY), "{}", trees[0]);
+            assert_eq!(asked(&calls, &TG_CHECK), sent, "{act}: {:?}", calls.borrow().cores);
+            assert_eq!(asked(&calls, &TG_LINK_ARGS), 0, "{act}: {:?}", calls.borrow().cores);
+            assert!(trees[2].contains(CORE_BUSY) && !trees[2].contains("st-r-tg-qr"), "{act}: {}", trees[2]);
+        }
+    }
+}
+
+// A refusal that outlives the update would leave pairing closed until the app restarts.
+#[gpui::test]
+fn settings_remote_pairing_works_again_after_a_core_update_that_went_in_or_failed(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (what, label, updater, by) in [
+        ("went in", "0.1.5", core_at(json!("0.1.6"), "current"), Some("0.1.6")),
+        ("failed", "0.1.5", updates("current", "error"), None),
+        ("failed, and the bot was old before", "0.1.4", updates("current", "error"), Some("0.1.5")),
+        ("failed, version unknown", "0.1.4", core_at(Value::Null, "error"), None),
+    ] {
+        let replies = bridge_replies(&["--lan"], json!({"h0x-bridge-core":label}));
+        let press = "this.click('st-r-pair', cx);";
+        let (trees, calls) = remote_acts(cx, &staged, &replies, "", &[press, press], |act, c| {
+            let value = if act == 0 { updates("current", "updating") } else { updater.clone() };
+            c.shared.insert("fixture.updates".into(), value);
+        });
+        assert!(trees[1].contains(CORE_BUSY), "{what}: {}", trees[1]);
+        assert!(!trees[2].contains(CORE_BUSY) && trees[2].contains("st-r-tg-qr"), "{what}: {}", trees[2]);
+        assert_eq!(asked(&calls, &TG_LINK_ARGS), 1, "{what}: {:?}", calls.borrow().cores);
+        let runs = starts(&calls);
+        assert_eq!(runs.len(), usize::from(by.is_some()), "{what}: {runs:?}");
+        if let Some(by) = by {
+            assert!(runs[0].contains(&format!("h0x-bridge-core={by}")), "{what}: {runs:?}");
+            let at = |word: &str| calls.borrow().cores.iter().position(|a| a.iter().any(|w| w == word));
+            assert!(at("run") < at("telegram"), "{what}: {:?}", calls.borrow().cores);
+        }
+    }
+}
+
+// Otherwise a stopped bridge comes back with the next app start.
+#[gpui::test]
+fn settings_remote_stop_forgets_the_bridge_even_when_the_kill_fails_or_something_remembered_it_again(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let hold = "const ask = this.coreJson.bind(this); \
+        this.coreJson = (args, o) => args[0] === 'kill' ? new Promise((done, fail) => { this.end = { done, fail }; }) : ask(args, o);";
+    for (stop, on, value) in [("st-r-web-stop", "remote.web_on", json!({"way":"lan"})), ("st-r-bot-stop", "remote.bot_on", json!(true))] {
+        for (end, fails) in [("this.end.done({});", false), ("this.end.fail(Error('the core is away'));", true)] {
+            for again in [false, true] {
+                let press = format!("this.click('{stop}', cx);");
+                let (trees, calls) = remote_acts(cx, &staged, &bridge_replies(&["--lan"], json!({})), hold, &[press.as_str(), end], |act, c| {
+                    if act == 0 || again {
+                        c.shared.insert(on.into(), value.clone());
+                    }
+                });
+                assert_eq!(calls.borrow().shared.get(on), Some(&Value::Null), "{stop} {end} {again}");
+                assert_eq!(trees[2].contains("the core is away"), fails, "{stop} {end}: a failed stop is said: {}", trees[2]);
+            }
+        }
+    }
+}
+
+// The calls named in `this.hold` wait, once each, for `this.late[name](answer)`.
+const HOLD_NAMED: &str = "const ask = this.coreJson.bind(this); this.late = {}; this.hold = []; \
+    this.coreJson = (args, o) => { const name = `${args[0]} ${args[1]}`; if (!this.hold.includes(name)) return ask(args, o); \
+    this.hold = this.hold.filter((n) => n !== name); return new Promise((done) => { this.late[name] = done; }); };";
+
+#[gpui::test]
+fn settings_remote_an_old_state_read_before_a_restart_does_not_bring_the_line_back(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = json!({"argv":["h0x-core", "bridge", "web", "--json", "--lan"], "labels":{}});
+    for (kind, name) in [("bot", "h0x-bridge-telegram"), ("web", "h0x-bridge-web")] {
+        let acts = [
+            "this.hold = ['get h0x-bridge-web']; this.loadRemote();".to_owned(),
+            format!("this.click('st-r-{kind}-old-restart', cx);"),
+            format!("this.late['get h0x-bridge-web']({old});"),
+        ];
+        let acts: Vec<&str> = acts.iter().map(String::as_str).collect();
+        let (trees, calls) = remote_acts(cx, &staged, &bridge_replies(&["--lan"], json!({})), HOLD_NAMED, &acts, |act, c| {
+            if act == 1 {
+                now_current(c);
+            }
+        });
+        assert_eq!(kills(&calls), [["kill", name]], "{:?}", calls.borrow().cores);
+        assert!(trees[1].contains(&format!("st-r-{kind}-old-restart")), "{kind}: {}", trees[1]);
+        assert!(!trees[3].contains(&format!("st-r-{kind}-old")), "{kind}: {}", trees[3]);
+    }
+}
+
+// The same for a look at the terminals begun before the press and answered while the old bridge is still being ended.
+#[gpui::test]
+fn settings_remote_a_look_begun_before_a_restart_and_ended_during_it_does_not_bring_the_line_back(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let old = json!({"argv":["h0x-core", "bridge", "web", "--json", "--lan"], "labels":{}});
+    let list = json!({"terminals":both_bridges("t1")});
+    for (kind, name) in [("bot", "h0x-bridge-telegram"), ("web", "h0x-bridge-web")] {
+        let acts = [
+            format!("this.hold = ['ls --json', 'get h0x-bridge-web', 'kill {name}']; this.loadRemote();"),
+            format!("this.click('st-r-{kind}-old-restart', cx);"),
+            format!("this.late['ls --json']({list});"),
+            format!("this.late['kill {name}']({{}});"),
+            format!("this.late['get h0x-bridge-web']({old});"),
+        ];
+        let acts: Vec<&str> = acts.iter().map(String::as_str).collect();
+        let (trees, calls) = remote_acts(cx, &staged, &bridge_replies(&["--lan"], json!({})), HOLD_NAMED, &acts, |act, c| {
+            if act == 3 {
+                now_current(c);
+            }
+        });
+        assert_eq!(starts(&calls).len(), 1, "{kind}: {:?}", calls.borrow().cores);
+        assert!(!trees[5].contains(&format!("st-r-{kind}-old")), "{kind}: {}", trees[5]);
+    }
+}
+
+#[gpui::test]
+fn settings_remote_the_token_stays_out_of_every_command_while_an_old_bot_is_replaced(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    hear_the_token_field(&staged);
+    let save = format!("this.typeToken('{TG_TOKEN}', cx); this.ahead += 400;");
+    let acts = [save.as_str(), "", "this.click('st-r-bot-old-restart', cx);"];
+    let (trees, calls) = remote_acts(cx, &staged, &bridge_replies(&["--lan"], json!({})), "", &acts, unchanged);
+    assert_eq!(starts(&calls).len(), 2, "one for the new token, one for the press: {:?}", calls.borrow().cores);
+    for tree in &trees {
+        assert_token_only_on_stdin(&calls, tree, &[TG_TOKEN]);
+    }
+}
+
+// A wrong version in the label would hide an old bridge; without one the page only asks for a restart too many.
+#[gpui::test]
+fn settings_remote_a_start_while_the_core_version_is_unknown_or_changes_gives_no_version(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for updater in [core_at(Value::Null, "current"), updates("current", "updating")] {
+        for (start, web, bot) in [("st-r-web-start", Some(json!({"way":"lan"})), None), ("st-r-bot-start", None, Some(json!(true)))] {
+            let press = format!("this.click('{start}', cx);");
+            let (_, calls) = remote_acts(cx, &staged, &terminal_replies(json!([])), "", &["", press.as_str()], |_, c| {
+                c.shared.insert("fixture.updates".into(), updater.clone());
+            });
+            assert_eq!(starts(&calls), crate::phone::tests::started_by(None, web.as_ref(), bot.as_ref()), "{start}");
+        }
     }
 }
 

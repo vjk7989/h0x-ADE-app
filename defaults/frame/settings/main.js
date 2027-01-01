@@ -1244,6 +1244,20 @@ export default class Settings extends View {
     return true;
   }
 
+  // The running core's version; unknown while it is being updated.
+  coreVersion() {
+    const c = updates().core;
+    return c?.updating ? null : c?.version ?? null;
+  }
+
+  // Our running bridge that another core started: it still runs the old code. `ls` sends no labels, `get` does.
+  async oldBridge(name) {
+    const version = this.coreVersion();
+    if (!version || !this.termRunning(name)) return null;
+    const t = await this.coreJson(["get", name, "--json"]).catch(() => null);
+    return t?.argv && t.labels?.["h0x-bridge-core"] !== version ? t : null;
+  }
+
   async loadRemote() {
     if (!this.remoteLoading) this.remoteLoading = this.loadRemoteOnce().finally(() => { this.remoteLoading = null; });
     return this.remoteLoading;
@@ -1272,8 +1286,13 @@ export default class Settings extends View {
       const log = await this.coreJson(["bridge", "log", "-n", "20", "--json"]).catch(() => null);
       this.remoteLog = Array.isArray(log?.entries) ? log.entries.slice(-20).reverse() : [];
       const gen = this.webGen;
+      // A look that overlaps a restart may still see the old bridge.
+      const gens = () => this.botStart || this.webStart ? null : `${this.botGen} ${this.webGen}`;
+      const before = gens();
       const terms = await this.coreJson(["ls", "--json"]).catch(() => null);
       this.remoteTerms = Array.isArray(terms?.terminals) ? this.ownTerminals(terms.terminals) : [];
+      const old = [await this.oldBridge(BOT), await this.oldBridge("h0x-bridge-web")];
+      if (before !== null && before === gens()) [this.botOld, this.webOld] = old;
       // Only the bot's own screen: listed as running, or, once this app has run one, ended (`ls` leaves it out).
       const listed = this.remoteTerms.some((t) => t.name === BOT);
       if (ls.telegram_token === "set" && (listed ? this.termRunning(BOT) : this.botStartAt || this.botName())) await this.loadBot();
@@ -1469,6 +1488,7 @@ export default class Settings extends View {
     if (stops !== this.botStops) return false;
     setShared(BOT_FAILED, null);
     this.botGen++;
+    this.botOld = null;
     this.botEvent = null;
     this.botError = null;
     this.botStartAt = Date.now();
@@ -1495,7 +1515,8 @@ export default class Settings extends View {
     setShared(BOT_FAILED, null);
     const pending = this.botStart;
     await pending;
-    await this.coreJson(["kill", BOT]).catch((e) => { if (!pending) throw e; });
+    // Cleared again: a start elsewhere may have remembered it meanwhile.
+    await this.coreJson(["kill", BOT]).catch((e) => { if (!pending) throw e; }).finally(() => setShared(BOT_ON, null));
     this.botStartAt = 0;
     this.botError = null;
   }
@@ -1504,6 +1525,8 @@ export default class Settings extends View {
     this.codeError = null;
     const known = this.telegramIds().map(pairKey);
     try {
+      // The running bot may be the old version, which can't use the code.
+      if (updates().core?.updating) throw new Error("The core is being updated. Try again in a moment.");
       const r = await this.coreJson(["bridge", "pair", "--transport", "telegram", "--link", "--json"]);
       if (typeof r?.link !== "string" || !this.qrFits(r.qr)) throw new Error("Couldn't make a pairing code.");
       this.tgCode = { link: r.link, qr: r.qr, endsAt: Number(r.expires_ms) || 0, known }; // an absolute epoch time
@@ -1518,7 +1541,7 @@ export default class Settings extends View {
     this.pairingAnother = true;
     this.justPaired = null;
     this.remoteAction("code", async () => {
-      if (!this.termRunning(BOT) && !(await this.startBot())) return;
+      if ((!this.termRunning(BOT) || await this.oldBridge(BOT)) && !(await this.startBot())) return;
       await this.makeCode();
     }, cx);
   }
@@ -1529,7 +1552,9 @@ export default class Settings extends View {
   }
 
   startArgs(name, label, command) {
-    return ["run", "--bg", "--no-parent", "--outlive-parent", "--name", name, "--label", label, "--", "h0x-core", ...command];
+    const version = this.coreVersion();
+    const by = version ? ["--label", `h0x-bridge-core=${version}`] : [];
+    return ["run", "--bg", "--no-parent", "--outlive-parent", "--name", name, "--label", label, ...by, "--", "h0x-core", ...command];
   }
 
   // Clears what is in the way of `name`: leftovers that are not a live bridge (all of them when `force`), then runs `args`.
@@ -1542,12 +1567,18 @@ export default class Settings extends View {
     await this.coreJson(args);
   }
 
-  startWeb(cx, retry = false, way = this.reach) {
-    const host = this.publicHost.value().trim();
-    const options = way === "tailscale" ? ["--tailscale"] : way === "tunnel" ? ["--tunnel", "--for", String(TUNNEL_MINUTES), "--yes"] : way === "vps" ? ["--via", this.via, "--public-host", host] : ["--lan"];
+  // The running panel's own way from its argv; the selected one when that can't be read.
+  ownWay(argv) {
+    const after = (flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
+    if (after("--via") && after("--public-host")) return ["vps", after("--via"), after("--public-host")];
+    return [["tunnel", "tailscale", "lan"].find((way) => argv.includes(`--${way}`)) ?? this.reach];
+  }
+
+  startWeb(cx, retry = false, way = this.reach, via = this.via, host = this.publicHost.value().trim()) {
+    const options = way === "tailscale" ? ["--tailscale"] : way === "tunnel" ? ["--tunnel", "--for", String(TUNNEL_MINUTES), "--yes"] : way === "vps" ? ["--via", via, "--public-host", host] : ["--lan"];
     const stops = this.webStops;
     this.remoteAction("web", async () => {
-      if (way === "vps" && (!this.via || !host)) throw new Error("Pick a machine and type its public host.");
+      if (way === "vps" && (!via || !host)) throw new Error("Pick a machine and type its public host.");
       if (stops !== this.webStops) return;
       setShared(WEB_FAILED, null);
       this.webStarted = false;
@@ -1555,6 +1586,7 @@ export default class Settings extends View {
       this.webEnded = null;
       this.webGen++;
       this.webWay = way;
+      this.webOld = null;
       this.webLink = null;
       this.webQr = null;
       this.pairCode = null;
@@ -1568,7 +1600,7 @@ export default class Settings extends View {
       try { await this.webStart; } finally { this.webStart = null; }
       if (stops !== this.webStops) return;
       this.webStarted = true;
-      setShared(WEB_ON, way === "vps" ? { way, via: this.via, host } : { way });
+      setShared(WEB_ON, way === "vps" ? { way, via, host } : { way });
     }, cx);
   }
 
@@ -1580,7 +1612,7 @@ export default class Settings extends View {
     setShared(WEB_FAILED, null);
     const pending = this.webStart;
     await pending?.catch(() => {});
-    await this.coreJson(["kill", "h0x-bridge-web"]).catch((e) => { if (!pending) throw e; });
+    await this.coreJson(["kill", "h0x-bridge-web"]).catch((e) => { if (!pending) throw e; }).finally(() => setShared(WEB_ON, null));
   }
 
   startsAgain(t, key, id, stopped) {
@@ -1591,6 +1623,19 @@ export default class Settings extends View {
         setShared(key === WEB_ON ? WEB_FAILED : BOT_FAILED, null);
         cx.notify();
       })));
+  }
+
+  oldLine(t, id, text, button) {
+    return v_flex().id(id).w_full().py(6).gap(6)
+      .child(div().text_size(12.5).line_height("18px").text_color(t.ansi3).child(text))
+      .child(h_flex().child(button));
+  }
+
+  webOldLine(t) {
+    if (!this.webOld || this.remoteBusy.web || !this.termRunning("h0x-bridge-web")) return null;
+    const argv = this.webOld.argv, id = "st-r-web-old-restart";
+    return this.oldLine(t, "st-r-web-old", argv.includes("--tunnel") ? "New version ready. Restart, then scan the new QR." : "New version ready. Restart to use it.",
+      !account().current ? this.disabledButton(t, id, "Restart") : this.button(t, id, "Restart", (_e, cx) => this.startWeb(cx, true, ...this.ownWay(argv))));
   }
 
   // Why the stopped panel is not running, when a start failed.
@@ -1737,6 +1782,7 @@ export default class Settings extends View {
     };
     const other = on ? this.waySwitch(t) : null;
     const ended = on ? null : this.endedLine(t);
+    const old = this.webOldLine(t);
     return v_flex().w_full()
       .child(this.heading(t, "Pair phone"))
       .child(div().pb(4).text_size(12.5).line_height("18px").text_color(t.dim).child("Pair phone: scan the code once with your phone."))
@@ -1748,6 +1794,7 @@ export default class Settings extends View {
       .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
       .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
       .when(this.reach === "vps", (el) => el.child(server))
+      .when(Boolean(old), (el) => el.child(old))
       .when(Boolean(other), (el) => el.child(other))
       .when(Boolean(ended), (el) => el.child(ended))
       .when(!on, (el) => el.child(h_flex().py(8).child(!account().current ? this.disabledButton(t, "st-r-pair-start", "Start and show QR")
@@ -1933,6 +1980,8 @@ export default class Settings extends View {
       .when(saved, (el) => el.child(this.row(t, "Bot", starting ? "Starting the bot…" : on ? "Running" : "Stopped", on || this.botStart
         ? this.remoteButton(t, "st-r-bot-stop", "Stop bot", () => this.stopBot())
         : this.remoteButton(t, "st-r-bot-start", "Start bot", () => this.startBot()))))
+      .when(on && Boolean(this.botOld) && !this.botStart, (el) => el.child(this.oldLine(t, "st-r-bot-old", "New version ready. Restart to use it.",
+        this.remoteButton(t, "st-r-bot-old-restart", "Restart", () => this.startBot()))))
       .when(Boolean(shared(BOT_ON)), (el) => el.child(this.startsAgain(t, BOT_ON, "st-r-bot-forget", !on && !this.botStart)))
       .when(!on && !this.botStart && Boolean(shared(BOT_FAILED)), (el) => el.child(this.telegramLine(`Phone access could not start again: ${shared(BOT_FAILED)}`, t.blocked)))
       .child(h_flex().pt(8).pb(14).child(this.button(t, "st-r-help", this.showHelp ? "Hide how to use" : "How to use", (_e, cx) => { this.showHelp = !this.showHelp; cx.notify(); })))
@@ -1957,6 +2006,7 @@ export default class Settings extends View {
     if (this.pairView) return this.pairPanel(t, choice, server);
     const other = on ? this.waySwitch(t) : null;
     const ended = on || this.webStart ? null : this.endedLine(t);
+    const old = this.webOldLine(t);
     return v_flex().w_full()
       .child(this.heading(t, "Phone / web panel"))
       .child(h_flex().pb(4).child(!account().current ? this.disabledButton(t, "st-r-pair-phone", "Pair phone") : this.button(t, "st-r-pair-phone", "Pair phone", (_e, cx) => this.openPair(cx), undefined, "primary")))
@@ -1974,6 +2024,7 @@ export default class Settings extends View {
         : this.button(t, "st-r-web-start", this.remoteBusy.web ? "…" : "Start", (_e, cx) => this.startWeb(cx))))
       .when(Boolean(shared(WEB_ON)), (el) => el.child(this.startsAgain(t, WEB_ON, "st-r-web-forget", !on && !this.webStart)))
       .when(Boolean(ended), (el) => el.child(ended))
+      .when(Boolean(old), (el) => el.child(old))
       .when(Boolean(other), (el) => el.child(other))
       .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
       .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
