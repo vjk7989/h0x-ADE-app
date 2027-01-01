@@ -29,6 +29,7 @@ mod place;
 mod persist;
 #[cfg(target_os = "macos")]
 mod macos;
+mod memory;
 mod mods;
 mod mod_files;
 mod os_notice;

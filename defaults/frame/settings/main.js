@@ -6,6 +6,7 @@ import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
 import { VoicePage, voiceModes } from "./voice.js";
+import { memoryInit, memoryLeave, memoryTick, memoryModes } from "./memory.js";
 import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSignInLink, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
 const I = (name) => `frame/settings/${name}.svg`;
@@ -221,6 +222,7 @@ export default class Settings extends View {
     this.tick = 0;
     this.webWaitAt = 0; // when the phone panel started waiting for its link
     agentsInit(this);
+    memoryInit(this);
     securityInit(this);
     // The agent activity graph is a nested view of its own (see activity.js), kept for as long as this page is open.
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
@@ -257,7 +259,7 @@ export default class Settings extends View {
       } else cx.notify(); // the pairing countdown
     });
     // Tokens saved: live while 0x Modes is the page shown.
-    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") this.refreshSaved(cx); if (this.section === "security") securityRefresh(this, cx); });
+    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") { this.refreshSaved(cx); memoryTick(this, cx); } if (this.section === "security") securityRefresh(this, cx); });
     cx.timer.every(200, (cx) => {
       if (this.section !== "remote" || !this.tokenAt || Date.now() - this.tokenAt < 400 || this.checkAt > 0) return;
       const token = this.tokenInput.value().trim();
@@ -287,6 +289,7 @@ export default class Settings extends View {
     this.machineEdit = null;
     this.acctMenu = null;
     this.acctConfirm = null;
+    memoryLeave(this);
     this.handle.focus();
     if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
     if (id === "remote") cx.spawn(async (cx) => { await this.loadRemote(); cx.notify(); });
@@ -2243,6 +2246,7 @@ export default class Settings extends View {
         el.child(div().id("st-modes-zero-hint").pb(4).text_size(12.5).line_height("18px").text_color(t.dim)
           .child("Counts Claude Code started in a Hyper-0x ADE tab, when a Bash, Read or Grep output is big enough to shrink.")))
       .child(voiceModes(this, t))
+      .child(memoryModes(this, t))
       .child(soon("ZK Proofs"))
       .child(soon("Observability"));
   }

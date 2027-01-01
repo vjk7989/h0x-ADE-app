@@ -167,8 +167,14 @@ impl AppWindow {
             // The layout is saved while its terminals still run.
             let _ = this.update_in(cx, |this, window, cx| this.drain_documents(window, cx));
             let slept = cx.background_executor().spawn(async move { core.call_timeout("terminal.sleep", json!({}), SLEEP_WAIT) }).await;
-            if let Err(e) = slept {
-                tracing::warn!("terminals not put to sleep: {e:#}");
+            match slept {
+                // Only now: terminals that still run may still use it.
+                Ok(_) => {
+                    if let Err(e) = cx.background_executor().spawn(async { crate::memory::stop_for_close() }).await {
+                        tracing::warn!("Pavii Memory: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("terminals not put to sleep: {e:#}"),
             }
             let _ = this.update(cx, |this, cx| {
                 this.sleep.leaving = Leaving::Done;
@@ -756,6 +762,61 @@ export default class Probe extends View {
             assert!(view.update(cx, |this, _| this.model.pane_of("t1").is_some()));
         }
         assert_eq!(named(&calls, "terminal.sleep").len(), 2);
+    }
+
+    #[test]
+    fn close_all_stops_the_memory_engine_after_the_terminals_and_never_waits_long() {
+        in_own_process("close_memory");
+    }
+
+    #[gpui::test]
+    fn close_memory(cx: &mut gpui::TestAppContext) {
+        if !running_alone("close_memory") {
+            return;
+        }
+        // Before the window, which would make the real one.
+        let engine = Arc::new(crate::memory::tests::Stand::of_this_process("closing", cx));
+        let calls = Calls::default();
+        let seen = Arc::downgrade(&engine);
+        let agreeing = core(&calls, &BOTH, move |method, params| {
+            if method == "terminal.sleep" {
+                // Takes what was noted so far: a stop before the sleep is then missing below.
+                seen.upgrade().unwrap().calls();
+            }
+            yes(method, params)
+        });
+        let refusing = core(&calls, &BOTH, |_, _| Some(Err(json!({ "message": "the disk is full" }))));
+        let (view, cx) = open(cx, agreeing.clone(), &[("sp1", &[1])]);
+        list(&view, &[awake("t1", json!(["claude"]))], cx);
+        let gone = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.sleep.leaving == Leaving::Done);
+
+        run(&view, "app.quit", json!({ "terminals": "keep" }), true, cx);
+        assert!(stays(&view, cx) && engine.calls().is_empty(), "kept running");
+        view.update(cx, |this, _| this.core = refusing);
+        run(&view, "app.quit", json!({ "terminals": "close" }), true, cx);
+        assert!(gone(cx) && engine.calls().is_empty(), "the terminals may still run");
+        assert!(!engine.takes_mark());
+
+        // The stand-in leaves server.pid: a failed stop.
+        view.update(cx, |this, _| (this.core, this.sleep) = (agreeing, State::default()));
+        run(&view, "app.quit", json!({ "terminals": "close" }), true, cx);
+        assert!(gone(cx), "the app goes on closing");
+        assert_eq!(engine.calls(), ["stop"]);
+        assert!(engine.takes_mark(), "for the next start");
+
+        let hang = engine.flag("stop.hang");
+        view.update(cx, |this, _| (this.person.on_close, this.sleep) = (OnClose::Close, State::default()));
+        let started = Instant::now();
+        run(&view, "app.quit", json!({}), true, cx);
+        assert!(gone(cx) && started.elapsed() < Duration::from_secs(25), "{:?}", started.elapsed());
+        assert_eq!(engine.calls(), ["stop"], "remembered");
+        assert!(engine.takes_mark());
+        assert_eq!(named(&calls, "terminal.sleep").len(), 3);
+
+        std::fs::remove_file(engine.server_pid()).unwrap();
+        std::fs::remove_file(hang).unwrap();
+        assert_eq!(crate::memory::stop_for_close(), Ok(()), "after the one that hung");
+        assert!(!engine.takes_mark());
     }
 
     #[test]

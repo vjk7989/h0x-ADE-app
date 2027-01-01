@@ -1,0 +1,2 @@
+# Imported only by the engine's claude-code provider, which the app does not offer; it bundles a second Claude Code CLI.
+claude-agent-sdk

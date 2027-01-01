@@ -1101,7 +1101,7 @@ fn strings(v: Option<&HostValue>) -> Vec<String> {
     v.and_then(HostValue::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-/// The only web pages a mod may open: the Info page's links, and Telegram's to create a bot and to pair it.
+/// The only web pages a mod may open: the Info page's links, Node.js, and Telegram's to create a bot and to pair it.
 fn allowed_link(url: &str) -> bool {
     let pairs = |(bot, code): (&str, &str)| {
         (5..=32).contains(&bot.len())
@@ -1110,7 +1110,7 @@ fn allowed_link(url: &str) -> bool {
             && (1..=64).contains(&code.len())
             && code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     };
-    matches!(url, "https://pavii.tech" | "https://www.pavii.tech/products/dev-tools/docs/" | "https://buckleson.com" | "https://pavii.tech/hyperox/privacy" | "https://t.me/BotFather?text=%2Fnewbot")
+    matches!(url, "https://pavii.tech" | "https://www.pavii.tech/products/dev-tools/docs/" | "https://buckleson.com" | "https://pavii.tech/hyperox/privacy" | "https://t.me/BotFather?text=%2Fnewbot" | "https://nodejs.org")
         || url.strip_prefix("https://t.me/").and_then(|rest| rest.split_once("?start=")).is_some_and(pairs)
 }
 
@@ -1447,6 +1447,7 @@ fn rpc_future(method: String, params: Value, core: Option<std::sync::Arc<crate::
 const OPEN_FILE_REFUSED: &str = "opening files is for the files panel";
 const INSTALL_REFUSED: &str = "installing OpenCode is for the welcome frame";
 const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames";
+const MEMORY_REFUSED: &str = "memory is for the settings frame";
 
 /// Pairing a phone or Telegram, and starting the web panel, need a signed-in account: the core's
 /// `bridge pair`, `bridge web` and `bridge login set|off`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
@@ -1766,6 +1767,20 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(to_host(&crate::voice::listing(&keys, voice_shortcut_problem(&keys))))
         })
         .function("voiceShortcutProblem", |a| Ok(to_host(&json!(voice_shortcut_problem(a.string(0)?)))))
+        .function("memory", move |_| {
+            if !settings_frame { return Err(HostError::new(MEMORY_REFUSED)); }
+            Ok(to_host(&crate::memory::page()))
+        })
+        // Not a command: `h0x-ade do` runs every command, and an agent must not delete memory or choose its model.
+        .async_function("memoryAction", move |a| {
+            if !settings_frame { return Err(HostError::new(MEMORY_REFUSED)); }
+            let args = a.get(1).map_or(Value::Null, from_host);
+            let done = crate::memory::act(a.string(0)?, &args).map_err(HostError::new)?;
+            Ok(async move {
+                done.recv().await.map_err(|_| HostError::new("the memory action was lost"))?.map_err(HostError::new)?;
+                Ok::<HostValue, HostError>(HostValue::Null)
+            })
+        })
         .function("openOverlay", |a| {
             let mut spec = from_host(a.value(0)?);
             if spec.get("mod").is_none()
@@ -2652,7 +2667,7 @@ mod tests {
 
     #[test]
     fn allowed_link_accepts_only_the_info_page_addresses() {
-        for url in ["https://pavii.tech", "https://www.pavii.tech/products/dev-tools/docs/", "https://buckleson.com", "https://pavii.tech/hyperox/privacy"] {
+        for url in ["https://pavii.tech", "https://www.pavii.tech/products/dev-tools/docs/", "https://buckleson.com", "https://pavii.tech/hyperox/privacy", "https://nodejs.org"] {
             assert!(allowed_link(url), "{url}");
         }
         for url in [
@@ -2682,6 +2697,9 @@ mod tests {
             "https://evil.com@pavii.tech",
             "https://user:pass@buckleson.com",
             "https://pavii.tech.evil.com",
+            "http://nodejs.org",
+            "https://nodejs.org/",
+            "https://nodejs.org.evil.com",
             "https://buckleson.com.evil",
             "https://evilpavii.tech",
             "https://pav\u{456}i.tech",
@@ -3044,6 +3062,64 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn memory_is_refused_to_every_mod_but_the_settings_frame_and_is_no_command() {
+        std::thread::spawn(|| {
+            use gpui_shell::HostArguments;
+            let refused = |name: &str, props: Value| {
+                let host = module(Instance { name: name.into(), props: props.clone() }, 1);
+                let err = host.call("memory", &HostArguments::default()).expect_err(name);
+                assert_eq!(err.message(), MEMORY_REFUSED, "{name:?} {props}");
+                for args in [vec![], vec!["remove".into()], vec!["cancel".into()], vec![HostValue::Null], vec!["forget".into(), to_host(&json!({"bank": "b"}))]] {
+                    let begun = host.begin("memoryAction", &HostArguments::new(args)).err().map(|e| e.message().to_string());
+                    assert_eq!(begun.as_deref(), Some(MEMORY_REFUSED), "{name:?} {props}");
+                }
+            };
+            // The empty name is the module of whatever has no identity of its own.
+            for name in [
+                "",
+                "test",
+                "settings",
+                "memory",
+                "frame-account",
+                "frame-welcome",
+                "frame-palette",
+                "frame-feedback",
+                "workspace-chrome",
+                "frame-settings-x",
+                "frame-settings ",
+                " frame-settings",
+                "frame-settings\n",
+                "frame-settings\0",
+                "Frame-Settings",
+                "frame_settings",
+                "frame-setting",
+                "frame-settings\u{200b}",
+                "fr\u{430}me-settings",
+                "frame/settings",
+                "my-mod/frame-settings",
+                "my-mod\\frame-settings",
+                "frame-settings/main.js",
+            ] {
+                refused(name, Value::Null);
+            }
+            for props in [json!({"name": "frame-settings"}), json!({"from": "frame-settings", "frame": "settings"}), json!({"mod": "frame-settings"})] {
+                refused("my-mod", props);
+            }
+        })
+        .join()
+        .unwrap();
+        // `h0x-ade commands` lists these, and `h0x-ade do` finds these.
+        let listing = crate::commands::listing().to_string().to_lowercase();
+        assert!(!listing.contains("pavii") && !listing.contains("memoryaction"));
+        for name in ["memory", "memoryAction", "memory.remove", "memory.delete-all", "memory.setup", "pavii-memory.remove"] {
+            assert!(crate::commands::find(name).is_none(), "{name}");
+        }
+        for button in ["st-memory", "st-memory-setup", "st-memory-delete-all-yes", "st-memory-remove-yes"] {
+            assert!(crate::commands::refused_outside_e2e(&format!("frame-settings.press:{button}"), false), "{button}");
+        }
     }
 
     #[test]

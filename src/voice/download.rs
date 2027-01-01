@@ -70,7 +70,7 @@ fn whole(file: &Path, model: &Model) -> bool {
     std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() == model.size)
 }
 
-fn state_in(dir: &Path, model: &Model) -> State {
+pub(crate) fn state_in(dir: &Path, model: &Model) -> State {
     // Taken first: a download ending in between would read as not downloaded.
     let jobs = JOBS.lock().unwrap();
     if whole(&dir.join(model.file()), model) {
@@ -85,7 +85,7 @@ fn state_in(dir: &Path, model: &Model) -> State {
 }
 
 /// `copy` is the folder address of the backup.
-fn download_from(dir: &Path, model: &Model, copy: &str) -> Result<(), String> {
+pub(crate) fn download_from(dir: &Path, model: &Model, copy: &str) -> Result<(), String> {
     let part = part_in(dir, model);
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -195,20 +195,25 @@ fn fetch(model: &Model, url: &str, part: &Path, cancel: &AtomicBool) -> Result<(
     Err(if out.status.code() == Some(23) { failed(why) } else { Miss::Site(why) })
 }
 
+/// The length and sha256 of `file`, read in pieces.
+pub(crate) fn hashed(file: &Path) -> std::io::Result<(u64, String)> {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    let read = std::io::copy(&mut std::fs::File::open(file)?, &mut hash)?;
+    Ok((read, format!("{:x}", hash.finalize())))
+}
+
 /// Gives `part` its final name if it has the pinned size and sha256, else deletes it.
 fn finish(model: &Model, part: &Path, file: &Path) -> Result<(), Miss> {
-    use sha2::Digest;
-    let unreadable = |e: std::io::Error| Miss::Here(format!("{}: {e}", part.display()));
-    let mut hash = sha2::Sha256::new();
-    let read = std::io::copy(&mut std::fs::File::open(part).map_err(unreadable)?, &mut hash).map_err(unreadable)?;
-    if read != model.size || format!("{:x}", hash.finalize()) != model.sha256 {
+    let (read, sha256) = hashed(part).map_err(|e| Miss::Here(format!("{}: {e}", part.display())))?;
+    if read != model.size || sha256 != model.sha256 {
         let _ = std::fs::remove_file(part);
         return Err(Miss::Site("the file was damaged and has been deleted".into()));
     }
     std::fs::rename(part, file).map_err(|e| Miss::Here(format!("{}: {e}", file.display())))
 }
 
-fn cancel_in(dir: &Path, model: &Model) {
+pub(crate) fn cancel_in(dir: &Path, model: &Model) {
     if let Some(Job::Running(cancel)) = JOBS.lock().unwrap().get(&part_in(dir, model)) {
         cancel.store(true, Ordering::Relaxed);
     }

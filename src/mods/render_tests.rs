@@ -189,6 +189,7 @@ pub(super) fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<
         ("themes".into(), json!([{"name":"graphite", "colors": &*crate::settings::theme()}])),  ("fonts".into(), json!(["Monospace", "Sans"])),
         ("updates".into(), update),
         ("voice".into(), json!({"models": [], "shortcut": "Ctrl+Shift+M", "problem": null})),
+        ("memory".into(), json!({"state": "off", "setUp": false, "size": 0, "tokensToday": 0, "dailyTokens": 0, "model": null, "projects": null, "problem": null, "canStop": false, "saveFailed": false, "installed": false})),
         // Signed in by default, so the pairing buttons are live; a test signs out by replacing it.
         ("account".into(), account_value(&[("u1", "google.com", "vijay")], Some("u1"))),
         ("window".into(), json!({"platform":"linux","titlebar":"none","buttons":true,"maximized":false,"fullscreen":false,"active":true})),
@@ -273,6 +274,7 @@ pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Call
         Ok(async move { Ok(agents) })
     });
     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
+    module = module.async_function("memoryAction", |_| Ok(async { Ok(HostValue::Null) }));
     let signing_in = calls.clone();
     module = module.async_function("accountSignIn", move |_| {
         signing_in.borrow_mut().effects.push(("accountSignIn".into(), Vec::new()));
@@ -14155,7 +14157,8 @@ pub(super) fn todo_module(values: BTreeMap<String, Value>, host: Rc<RefCell<Todo
             Ok(if name == "openOverlay" || name == "notify" { "fixture-overlay".into() } else { HostValue::Null })
         });
     }
-    // The settings frame imports the account calls; this host never signs in.
+    // The settings frame imports the account and memory calls; this host never signs in.
+    module = module.async_function("memoryAction", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("accountSignIn", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("knownAgents", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
     for name in ["nextCommand", "watchFolder"] {
