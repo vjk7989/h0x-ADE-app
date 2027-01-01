@@ -7,11 +7,12 @@ import { core, home, notify, run as command, setShared, shared, windowVisible } 
 import { askCore, blockCount, blockLog, clip, date, failure, kindOf, logLines, plural, readCoreFlag, readExtensions, reportPart, short, slashed, OLD, REASON } from "./security.js";
 
 const PAGE = 50; // held items drawn at first and per "Show more"
-const ABOUT_ANY = "Keeps new or changed skills and MCP servers off until you allow them. Works for Claude Code started in a Hyper-0x ADE terminal. Claude started by its full path or outside Hyper-0x ADE terminals isn't covered.";
+const WHEN_ON = "Agents already running when you switch it on are only checked after you start them again.";
+const ABOUT_ANY = `Keeps new or changed skills and MCP servers off until you allow them. Works for Claude Code started in a Hyper-0x ADE terminal. Claude started by its full path or outside Hyper-0x ADE terminals isn't covered. ${WHEN_ON}`;
 const ABOUT = `${ABOUT_ANY} Codex isn't covered.`;
 const COVER = "Claude Code only. Codex isn't covered.";
 const CODEX_WHEN = "Codex is checked when it starts: a change during a session counts from its next start.";
-const ABOUT_CODEX = `Keeps new or changed skills, agents and MCP servers, and project settings that start something, off until you allow them. Works for Claude Code and Codex started in a Hyper-0x ADE terminal. ${CODEX_WHEN} Codex plugins, your own Codex hooks, Gemini and other agents, and an agent started by its full path or outside the app aren't covered.`;
+const ABOUT_CODEX = `Keeps new or changed skills, agents and MCP servers, and project settings that start something, off until you allow them. Works for Claude Code and Codex started in a Hyper-0x ADE terminal. ${CODEX_WHEN} ${WHEN_ON} Codex plugins, your own Codex hooks, Gemini and other agents, and an agent started by its full path or outside the app aren't covered.`;
 const COVER_CODEX = "Claude Code and Codex. Codex plugins, your own Codex hooks, Gemini and other agents aren't covered.";
 const TOOLS_NOTE = "Each tool is stopped the first time it is used and then shows up here.";
 const CLAUDE_ONLY = "The list counts in Claude Code only.";
@@ -110,11 +111,10 @@ function summary(stdout, holdAll) {
   const on = n("on"), held = n("held");
   const agents = n("agents") ? `${plural(n("agents"), "agent")}, ` : "";
   const kept = ` ${on} ${on === 1 ? "stays on as it is" : "stay on as they are"}.`;
-  const why = holdAll ? `${held === 1 ? "is" : "are"} on hold until you allow ${held === 1 ? "it" : "them"}.`
-    : `${held === 1 ? "is on hold because it looks" : "are on hold because they look"} risky or changed.`;
+  const why = held === 1 ? "is on hold until you allow it." : "are on hold until you allow them.";
   const projects = n("projects") ? `${plural(n("projects"), "project")} with settings that start something, ` : "";
   return `${projects}${plural(n("skills"), "skill")}, ${agents}${plural(n("plugins"), "plugin")} and ${plural(n("servers"), "MCP server")} found.`
-    + (holdAll && !on ? "" : kept)
+    + (on ? kept : "")
     + (held ? ` ${held} ${why}` : "")
     + (Array.isArray(found?.notes) && found.notes.length ? ` ${clip(found.notes.slice(0, 3).join(" "), 400)}` : "")
     + (holdAll ? " What only a project brings is checked when that project first starts." : "");
@@ -396,7 +396,7 @@ function listed(view, t, part) {
   limitedPart(view, t, part, limited);
   const undo = (id, x) => view.button(t, id, "Undo", (_e, cx) => decide(view, cx, ["undo", x.key]));
   if (blocked.length) part.child(title(t, "Blocked by you"));
-  blocked.forEach((x, i) => part.child(item(view, t, `st-ext-blocked-${i}`, x, [short(x.place)], [undo(`st-ext-unblock-${i}`, x)])));
+  blocked.forEach((x, i) => part.child(item(view, t, `st-ext-blocked-${i}`, x, [short(x.place), ...(x.undo === false && x.detail ? [clip(x.detail, 200)] : [])], x.undo === false ? [] : [undo(`st-ext-unblock-${i}`, x)])));
   if (recent.length) part.child(title(t, "Recent decisions"));
   recent.forEach((x, i) => part.child(item(view, t, `st-ext-recent-${i}`, x, [short(x.place), x.action === "allowed" ? "Allowed" : x.action === "blocked" ? "Blocked" : "Decided"], [undo(`st-ext-undo-${i}`, x)])));
   return part;

@@ -22291,7 +22291,7 @@ fn extensions_keep_blocked_and_undo_send_their_key_only(cx: &mut TestAppContext)
     let staged = Staged::new();
     let list = ext_list(
         json!([ext_held("a", json!({"key":"k-a"}))]),
-        json!([ext_held("b", json!({"key":"k-b"}))]),
+        json!([ext_held("b", json!({"key":"k-b", "undo":true}))]),
         json!([ext_held("c", json!({"key":"k-c", "action":"allowed"})), ext_held("d", json!({"key":"k-d", "action":"blocked"}))]),
     );
     let ok = core_ok(json!({}));
@@ -22316,7 +22316,7 @@ fn extensions_switching_on_checks_first_then_writes_its_line_only(cx: &mut TestA
         (Some("skill_scan = true\r\n[a]\r\nextension_hold = false\r\n"), "extension_hold = true\r\nskill_scan = true\r\n[a]\r\nextension_hold = false\r\n".to_string()),
         (Some("k = 1\nextension_hold = false\n"), "k = 1\nextension_hold = true\n".to_string()),
     ] {
-        for (held, said) in [(0, ""), (1, " 1 is on hold because it looks risky or changed."), (4, " 4 are on hold because they look risky or changed.")] {
+        for (held, said) in [(0, ""), (1, " 1 is on hold until you allow it."), (4, " 4 are on hold until you allow them.")] {
             let (trees, calls) = ext_page(cx, &staged, file, list(), &[("extensions start", start(held))], &["this.pressId('st-ext-is-off', cx); this.pressId('st-ext-is-off', cx);", "this.pressId('st-ext-ask-keep', cx); this.pressId('st-ext-ask-keep', cx);"]);
             assert!(trees[0].contains("st-ext-is-off"), "{file:?}: {}", trees[0]);
             assert_eq!(ext_calls(&calls), [["list", "--json"], ["start", "--json"], ["list", "--json"]], "{file:?}");
@@ -24605,7 +24605,7 @@ fn extensions_a_decision_the_core_takes_only_from_the_app_shows_its_sentence_and
     let staged = Staged::new();
     let said = "this can only be done in the Hyper-0x app, not from a terminal";
     let held = desk_for(desk_held_server("files", json!({})), &Some(json!("Claude Code and Codex")));
-    let blocked = ext_held("old", json!({}));
+    let blocked = ext_held("old", json!({"undo":true}));
     let list = || core_ok(json!({"on":true, "state":"ok", "blocks":0, "agents":["Claude Code", "Codex"], "held":[held], "blocked":[blocked], "recent":[], "limited":[], "log":[]}));
     for (press, row) in [("st-ext-allow-0", "st-ext-held-0"), ("st-ext-allow-tools-0", "st-ext-held-0"), ("st-ext-block-0", "st-ext-held-0"), ("st-ext-unblock-0", "st-ext-blocked-0")] {
         let mut page = Notice::page(cx, &staged, list(), "modes");
@@ -24831,6 +24831,51 @@ fn extensions_after_hold_all_the_number_on_hold_is_right_and_nothing_is_promised
             }
         }
         page.close(cx);
+    }
+}
+
+#[gpui::test]
+fn extensions_after_keep_the_note_names_only_what_stays_on_and_what_is_on_hold(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (on, held, said) in [
+        // Nothing there: only what was found.
+        (0, 0, "0 skills, 0 plugins and 0 MCP servers found."),
+        (0, 1, "1 skill, 0 plugins and 0 MCP servers found. 1 is on hold until you allow it."),
+        (0, 3, "3 skills, 0 plugins and 0 MCP servers found. 3 are on hold until you allow them."),
+        (1, 1, "2 skills, 0 plugins and 0 MCP servers found. 1 stays on as it is. 1 is on hold until you allow it."),
+        (5, 2, "7 skills, 0 plugins and 0 MCP servers found. 5 stay on as they are. 2 are on hold until you allow them."),
+        (5, 0, "5 skills, 0 plugins and 0 MCP servers found. 5 stay on as they are."),
+    ] {
+        let mut page = desk_open(cx, &staged, "", desk_state(false, "missing"));
+        page.calls.borrow_mut().replies.insert("extensions start".into(), desk_found(on, held));
+        page.press(cx, "st-ext");
+        notice_next(&page.calls, "s2", desk_state(true, "ok"));
+        let tree = page.press(cx, "st-ext-ask-keep");
+        assert_eq!(notice_text(&tree, "st-ext-note"), skills_text(said), "{on} {held}: {tree}");
+        page.close(cx);
+    }
+}
+
+#[gpui::test]
+fn extensions_the_switch_says_that_running_agents_are_checked_after_a_new_start(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let running = "Agents already running when you switch it on are only checked after you start them again.";
+    for file in ["", EXT_ON] {
+        let on = file == EXT_ON;
+        for list in [
+            desk_agents(desk_state(on, "missing"), desk_both()),
+            desk_agents(desk_state(on, "ok"), desk_both()),
+            desk_state(on, "missing"),
+            desk_state(on, "ok"),
+            ext_error("locked"),
+            json!({"code":2, "stdout":"", "stderr":"error: unrecognized subcommand 'extensions'"}),
+        ] {
+            let (trees, _) = ext_page(cx, &staged, Some(file), list.clone(), &[], &[]);
+            let about = desk_texts(&trees[0]).into_iter().find(|l| l.contains("off until you allow them")).unwrap_or_else(|| panic!("{file:?} {list}: {}", trees[0]));
+            assert!(about.contains(running) && trees[0].matches(running).count() == 1, "{file:?} {list}: {}", trees[0]);
+        }
     }
 }
 
@@ -25188,5 +25233,94 @@ fn extensions_project_settings_are_called_that_in_every_list(cx: &mut TestAppCon
     for (tree, id) in [(&page[2], "st-ext-blocked-0"), (&page[2], "st-ext-recent-0"), (&page[2], "st-ext-log-0"), (&profile[3], "st-prof-ext-log-0")] {
         let row = ext_row(tree, id);
         assert!(row.contains(&skills_text("Project settings")) && row.contains(&skills_text("app")) && row.contains("/w/app"), "{id}: {row}");
+    }
+}
+
+fn desk_blocked(rows: &[Value]) -> Value {
+    core_ok(json!({"on":true, "state":"ok", "blocks":0, "agents":["Claude Code", "Codex"], "held":[], "blocked":rows, "recent":[], "limited":[], "log":[]}))
+}
+
+// A second worktree of a project that is blocked elsewhere has nothing of its own to undo.
+#[gpui::test]
+fn extensions_a_project_blocked_elsewhere_says_where_and_offers_no_undo(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let row = |i: usize, more: Value| {
+        let mut item = desk_project(json!({"key":format!("k{i}"), "place":format!("/w/tree{i}"), "detail":format!("Blocked in C:/work/app{i}.")}));
+        for (k, v) in more.as_object().unwrap() {
+            item[k] = v.clone();
+        }
+        item
+    };
+    let mut older = row(3, json!({}));
+    older.as_object_mut().unwrap().remove("undo");
+    let rows = [row(0, json!({"undo":false})), row(1, json!({"undo":false})), row(2, json!({"undo":true})), older];
+    for (press, key) in [("st-ext-unblock-2", "k2"), ("st-ext-unblock-3", "k3")] {
+        let mut page = Notice::page(cx, &staged, desk_blocked(&rows), "modes");
+        page.calls.borrow_mut().replies.insert("extensions undo".into(), core_ok(json!({})));
+        let tree = page.press(cx, press);
+        for (i, elsewhere) in [true, true, false, false].into_iter().enumerate() {
+            let row = ext_row(&tree, &format!("st-ext-blocked-{i}"));
+            assert!(row.contains(&skills_text(&format!("/w/tree{i}"))), "{i}: {row}");
+            assert_eq!(row.contains(&skills_text(&format!("Blocked in C:/work/app{i}."))), elsewhere, "{i}: {row}");
+            assert_eq!(row.contains(&format!("\"st-ext-unblock-{i}\"")), !elsewhere, "{i}: {row}");
+        }
+        assert_eq!(ext_actions(&page.calls), [["undo", key]], "{press}");
+        page.close(cx);
+    }
+}
+
+#[gpui::test]
+fn extensions_an_odd_detail_of_a_blocked_row_is_plain_and_cut_and_breaks_nothing(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (detail, shown) in [
+        (Value::Null, None),
+        (json!(""), None),
+        (json!(" \n\r\n"), None),
+        (json!(7), None),
+        (json!({}), None),
+        (json!(["x"]), None),
+        (json!("Blocked in C:\\work\\<b>app</b>."), Some("Blocked in C:\\work\\<b>app</b>.")),
+        (json!("Blocked in /w/\u{202e}a\u{7}pp."), Some("Blocked in /w/app.")),
+        (json!(format!("Blocked in /w/{}.", "n".repeat(10_000))), Some("")),
+    ] {
+        let (trees, _) = ext_page(cx, &staged, Some(EXT_ON), desk_blocked(&[desk_project(json!({"undo":false, "detail":detail})), ext_held("next", json!({"undo":true}))]), &[], &[]);
+        let row = ext_row(&trees[0], "st-ext-blocked-0");
+        assert!(row.contains(&skills_text("Project settings")) && trees[0].contains("\"st-ext-unblock-1\""), "{detail}: {}", trees[0]);
+        for bad in ["undefined", "text \"null", "\u{202e}", "u{202e}", "u{7}"] {
+            assert!(!row.contains(bad), "{detail}: {bad}: {row}");
+        }
+        assert!(!row.contains(&"n".repeat(411)), "{row}");
+        match shown {
+            None => {}
+            Some("") => assert!(row.contains("text \"Blocked in /w/nnn"), "{row}"),
+            Some(shown) => assert!(row.contains(&skills_text(shown)), "{detail}: {row}"),
+        }
+    }
+}
+
+#[gpui::test]
+fn extensions_allow_refused_for_a_project_blocked_elsewhere_says_where_to_allow_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for place in ["C:\\Work Files\\app".to_string(), format!("/w/{}", "d".repeat(200))] {
+        let said = format!("This project is blocked in {place}. Allow it there.");
+        let list = || desk_list(&[desk_project(json!({}))], &[], &[]);
+        let mut page = Notice::page(cx, &staged, list(), "modes");
+        page.calls.borrow_mut().replies.insert("extensions allow".into(), ext_error(&said));
+        let tree = page.press(cx, "st-ext-allow-0");
+        for tree in [tree, page.tick(cx)] {
+            assert_eq!(notice_text(&tree, "st-ext-action-error"), skills_text(&said), "{tree}");
+            assert!(tree.contains("\"st-ext-held-0\"") && !tree.contains("st-ext-note"), "{tree}");
+        }
+        page.close(cx);
+        let calls = notice_calls(list());
+        calls.borrow_mut().replies.insert("extensions allow".into(), ext_error(&said));
+        let mut notice = Notice::open(cx, &staged, &calls);
+        let tree = notice.press(cx, "st-alert-allow");
+        assert_eq!(notice_text(&tree, "st-alert-note"), skills_text(&said), "{tree}");
+        assert!(tree.contains("\"st-alert-title\"") && notice_told(&calls).is_empty(), "nothing was allowed: {tree}");
+        notice.close(cx);
     }
 }
