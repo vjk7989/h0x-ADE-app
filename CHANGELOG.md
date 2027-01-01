@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.62] - 2027-01-01
+
+An edited message in Claude Code no longer shows twice. Bundles h0x-core 0.1.37.
+
+### Fixed
+
+- Editing an earlier message in Claude Code no longer leaves the old conversation above the new one. Claude starts in its full-screen view unless you chose a view yourself. To go back: type `/tui classic` in Claude Code; it counts from the next start on.
+- On Windows, closing a terminal first asks its programs to end, and ends them by force only after that.
+- Linux: the connection to the desktop can no longer stop answering because of a deadlock in the zbus library (now 5.19.3).
+
 ## [0.1.61] - 2027-01-01
 
 One window, even after a fast double start. Closing can free your memory, and opening brings your terminals back. Bundles h0x-core 0.1.36.
