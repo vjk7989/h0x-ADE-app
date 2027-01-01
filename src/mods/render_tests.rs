@@ -2519,7 +2519,7 @@ fn settings_info_shows_the_product_makers_and_versions_with_no_source_links(cx: 
             "Learn more",
             "Installation guide",
             "Documentation",
-            "Send feedback",
+            "Report a bug",
             "Built by",
             "Team Pavii",
             "pavii.tech",

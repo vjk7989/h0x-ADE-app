@@ -1505,6 +1505,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let files_panel = inst.name == "files";
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
     let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
+    let form = RefCell::new(crate::feedback::Form::default());
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
     COMMANDS.with_borrow_mut(|commands| {
         commands.retain(|(_, _, tx)| !tx.is_closed());
@@ -1553,7 +1554,16 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("feedbackPreview", move |a| {
             let images = a.get(2).and_then(|v| match v { HostValue::Number(n) => Some(*n as usize), _ => None }).unwrap_or(0);
             let body = crate::feedback::draft(a.string(0)?, a.string(1)?, images, &feedback_from, &feedback_layout);
-            Ok(to_host(&json!({ "body": body })))
+            if !(feedback_frame && crate::analytics::reporting()) {
+                return Ok(to_host(&json!({ "body": body })));
+            }
+            let redact = |text: &str| {
+                let reply = CORE.get()?.call_timeout("text.redact", json!({ "text": text }), Duration::from_millis(500)).ok()?;
+                reply.get("text")?.as_str().map(str::to_owned)
+            };
+            let with_log = matches!(a.get(3), Some(HostValue::Bool(true)));
+            let home = home().to_string_lossy().into_owned();
+            Ok(to_host(&form.borrow_mut().preview(body, with_log, crate::feedback::log_tail, &redact, &home, crate::analytics::take_unsent)))
         })
         .function("feedbackPasteImage", move |_| {
             if !feedback_frame { return Err(HostError::new("feedback screenshots are frame-only")); }
@@ -1620,11 +1630,25 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let body = from_host(a.value(0)?);
             let shots: Vec<String> = from_host(a.value(1).unwrap_or(&HostValue::Null)).as_array()
                 .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            // Pictures and the upload take a while: off the window's thread. The thread goes on
+            // when the window closes.
+            let (direct, github) = if crate::analytics::reporting() {
+                let (tx, rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send_blocking(crate::feedback::report(body, shots));
+                });
+                (Some(rx), None)
+            } else {
+                (None, Some((body, shots)))
+            };
             Ok(async move {
-                Ok(match crate::feedback::send(body, shots).await {
-                    Ok(()) => HostValue::Null,
-                    Err(why) => HostValue::Str(why),
-                })
+                let done = match (direct, github) {
+                    (Some(rx), _) => rx.recv().await.unwrap_or_else(|_| Err("Sending stopped. Your text is still here.".into()))
+                        .map(|(number, sent)| to_host(&json!({ "number": number, "sent": sent }))),
+                    (None, Some((body, shots))) => crate::feedback::send(body, shots).await.map(|()| HostValue::Null),
+                    (None, None) => Ok(HostValue::Null),
+                };
+                Ok(done.unwrap_or_else(HostValue::Str))
             })
         })
         .function("account", move |_| {
@@ -1698,7 +1722,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(HostValue::Str(open_file(path, reveal)))
         })
         .function("copyText", move |a| {
-            if !settings_frame { return Err(HostError::new("copying is frame-only")); }
+            if !(settings_frame || feedback_frame) { return Err(HostError::new("copying is frame-only")); }
             let text = a.string(0)?;
             if text.len() > 4096 { return Ok(HostValue::Str("that is too long to copy".into())); }
             let text = text.to_owned();
@@ -3450,16 +3474,19 @@ mod tests {
     }
 
     #[test]
-    fn copy_text_is_settings_frame_only_and_refuses_more_than_4096_bytes() {
+    fn copy_text_is_for_settings_and_feedback_frames_and_refuses_more_than_4096_bytes() {
         std::thread::spawn(|| {
             use gpui_shell::HostArguments;
             let text = |s: &str| HostArguments::new([HostValue::Str(s.into())]);
-            for name in ["", "test", "settings", "frame-feedback", "frame-settings-x", "Frame-Settings", "frame-settings ", "my-mod/frame-settings"] {
+            for name in ["", "test", "settings", "feedback", "frame-feedback-x", "frame-settings-x", "Frame-Settings", "frame-settings ", "my-mod/frame-settings"] {
                 let host = module(Instance { name: name.into(), props: Value::Null }, 1);
                 let err = host.call("copyText", &text("/pair 123456")).expect_err(name);
                 assert_eq!(err.message(), "copying is frame-only", "{name:?}");
                 assert!(host.call("copyText", &HostArguments::default()).is_err(), "{name:?}");
             }
+            // The report's number has a Copy button.
+            let feedback = module(Instance { name: "frame-feedback".into(), props: Value::Null }, 3);
+            assert_eq!(feedback.call("copyText", &text("HX-7K2M")), Ok(HostValue::Str("no window to copy from".into())));
             let host = module(Instance { name: "frame-settings".into(), props: Value::Null }, 2);
             let too_long = Ok(HostValue::Str("that is too long to copy".into()));
             // No app runs here: text that passes the checks reaches the clipboard step, which has no window.

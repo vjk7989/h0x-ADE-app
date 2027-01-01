@@ -1,10 +1,10 @@
-//! Explicit, person-reviewed feedback. No usage-data consent or install id.
-//! Nothing is posted anywhere: sending opens a new issue on the app's GitHub
-//! repository in the browser, prefilled with the reviewed draft. Screenshots
-//! are what the person pastes or picks, each shown before sending; they stay
-//! in the form's folder so the person can drag them into the issue.
+//! Explicit, person-reviewed bug reports. A build with our PostHog key sends the report the
+//! person reviewed, pictures and (if ticked) the core's last log lines, cleaned. Any other build
+//! posts nothing: it opens a prefilled GitHub issue in the browser, and the screenshots stay in
+//! the form's folder for the person to drag in.
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
 
 pub const MAX_IMAGES: usize = 3;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -106,6 +106,199 @@ fn shot_file(rel: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+const LOG_LINES: usize = 200;
+/// The core's redaction takes 64 KB.
+const LOG_MAX: usize = 60_000;
+const LOG_LINE_MAX: usize = 4000;
+const LOG_READ: u64 = 256 * 1024;
+/// Base64 bytes of one picture; PostHog takes about 1 MB an event.
+const PICTURE_MAX: usize = 700_000;
+const PICTURE_SIDE: u32 = 1920;
+
+/// The local core's log, found the way the core finds its state folder.
+fn core_log(env: impl Fn(&str) -> Option<PathBuf>, home: &Path, windows: bool) -> PathBuf {
+    let env = |k: &str| env(k).filter(|v| !v.as_os_str().is_empty());
+    let state = env("XDG_STATE_HOME").unwrap_or_else(|| {
+        if windows {
+            env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"))
+        } else {
+            home.join(".local").join("state")
+        }
+    });
+    let session = env("H0X_CORE_SESSION").map(|s| s.to_string_lossy().trim().to_owned()).filter(|s| !s.is_empty());
+    state.join("h0x-core").join(session.as_deref().unwrap_or("default")).join("core.log")
+}
+
+/// The last whole lines of `text`, within the line and size limits.
+fn last_lines(text: &str) -> String {
+    let mut size = 0;
+    let mut kept: Vec<&str> = text
+        .lines()
+        .rev()
+        .take(LOG_LINES)
+        // Left out whole: a cut could leave half a secret that redaction no longer knows.
+        .map(|l| if l.len() > LOG_LINE_MAX { "[long line left out]" } else { l })
+        .take_while(|l| {
+            size += l.len() + 1;
+            size <= LOG_MAX
+        })
+        .collect();
+    kept.reverse();
+    kept.join("\n")
+}
+
+/// The raw last lines of a log file; `None` when there is none.
+fn tail(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let skipped = file.metadata().ok()?.len().saturating_sub(LOG_READ);
+    file.seek(std::io::SeekFrom::Start(skipped)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(LOG_READ).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    // The first line after a jump is cut.
+    let text = if skipped > 0 { text.split_once('\n').map_or("", |(_, rest)| rest) } else { &text };
+    Some(last_lines(text)).filter(|t| !t.is_empty())
+}
+
+pub fn log_tail() -> Option<String> {
+    tail(&core_log(|k| std::env::var_os(k).map(PathBuf::from), &crate::mods::home(), cfg!(windows)))
+}
+
+/// What one open window has cleaned already: the core is asked once for each text.
+#[derive(Default)]
+pub struct Form {
+    message: Option<(String, String)>,
+    /// `Ok(None)`: there is no log. `Err`: it could not be cleaned, so it is left out.
+    log: Option<Result<Option<String>, ()>>,
+    /// The core did not redact once; it is not asked again.
+    core_silent: bool,
+    /// The line about earlier reports that could not be sent.
+    unsent: Option<Option<String>>,
+}
+
+impl Form {
+    /// The report as it will be sent, from `draft`: `{body, direct, hasLog, note}`. `redact`
+    /// is the core's secret redaction.
+    pub fn preview(
+        &mut self,
+        mut draft: Value,
+        with_log: bool,
+        log: impl FnOnce() -> Option<String>,
+        redact: &dyn Fn(&str) -> Option<String>,
+        home: &str,
+        unsent: impl FnOnce() -> Vec<String>,
+    ) -> Value {
+        let raw = draft["message"].as_str().unwrap_or_default().to_owned();
+        if self.message.as_ref().is_none_or(|(was, _)| *was != raw) {
+            let redacted = if raw.is_empty() || self.core_silent { None } else { redact(&raw) };
+            self.core_silent |= redacted.is_none() && !raw.is_empty();
+            let mut clean = crate::analytics::clean_lines(redacted.as_deref().unwrap_or(&raw), home);
+            // Cleaning can lengthen a text that fitted.
+            if raw.encode_utf16().count() <= 4000 {
+                let mut units = 0;
+                clean = clean.chars().take_while(|c| {
+                    units += c.len_utf16();
+                    units <= 4000
+                }).collect();
+            }
+            self.message = Some((raw, clean));
+        }
+        let silent = self.core_silent;
+        let log = self.log.get_or_insert_with(|| {
+            let Some(raw) = log() else { return Ok(None) };
+            let redacted = if silent { None } else { redact(&raw) };
+            redacted.map(|t| Some(last_lines(&crate::analytics::clean_lines(&t, home)))).ok_or(())
+        });
+        draft["message"] = self.message.as_ref().map(|(_, clean)| clean.clone()).into();
+        draft["system"] = crate::analytics::device_details();
+        if with_log && let Ok(Some(text)) = log {
+            draft["log"] = text.clone().into();
+        }
+        let unsent = self.unsent.get_or_insert_with(|| {
+            let numbers = unsent();
+            let what = if numbers.len() == 1 { "Report" } else { "Reports" };
+            (!numbers.is_empty()).then(|| format!("{what} {} could not be sent.", numbers.join(", ")))
+        });
+        let cleaning = match (log.is_err(), self.core_silent) {
+            (true, true) => Some("The log lines are left out: they could not be cleaned. Secrets in your text were not checked either: read it below."),
+            (true, false) => Some("The log lines are left out: they could not be cleaned."),
+            (false, true) => Some("Secrets in your text could not be checked: read it below."),
+            (false, false) => None,
+        };
+        let note = [unsent.as_deref(), cleaning].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let note = Some(note).filter(|n| !n.is_empty());
+        json!({ "body": draft, "direct": true, "hasLog": matches!(log, Ok(Some(_))), "note": note })
+    }
+}
+
+/// `bytes` as base64 JPEG, made smaller until it fits one event. Encoding again also drops
+/// whatever else the file held.
+fn picture(bytes: &[u8]) -> Result<String, String> {
+    use base64::Engine;
+    let unreadable = || "A screenshot can't be read. Remove it and add it again.".to_owned();
+    let full = image::DynamicImage::ImageRgb8(image::load_from_memory(bytes).map_err(|_| unreadable())?.into_rgb8());
+    let mut side = PICTURE_SIDE;
+    loop {
+        let small = (full.width().max(full.height()) > side).then(|| full.resize(side, side, image::imageops::FilterType::Triangle));
+        let shown = small.as_ref().unwrap_or(&full);
+        for quality in [85, 70, 55] {
+            let mut jpeg = Vec::new();
+            shown.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)).map_err(|_| unreadable())?;
+            let text = base64::engine::general_purpose::STANDARD.encode(jpeg);
+            if text.len() < PICTURE_MAX {
+                return Ok(text);
+            }
+        }
+        side = side * 3 / 4;
+    }
+}
+
+/// `HX-` and 4 characters without look-alikes (no 0/O, 1/I).
+fn number() -> String {
+    use sha2::Digest;
+    const LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let hash = sha2::Sha256::digest(format!("{nanos} {} {n} {}", std::process::id(), crate::mods::app_dir().display()).as_bytes());
+    format!("HX-{}", hash.iter().take(4).map(|b| LETTERS[usize::from(*b % 32)] as char).collect::<String>())
+}
+
+/// The `$exception` properties of one report: PostHog names the issue after the first line.
+fn properties(number: &str, body: &Value) -> Value {
+    let mut p = body.clone();
+    let text = p.as_object_mut().and_then(|o| {
+        o.remove("v");
+        o.remove("message")
+    });
+    let text = text.and_then(|t| t.as_str().map(str::to_owned)).unwrap_or_default();
+    let name: String = text.lines().next().unwrap_or_default().chars().take(200).collect();
+    p["number"] = number.into();
+    p["text"] = text.into();
+    p["$exception_list"] = json!([{ "type": "BugReport", "value": name, "mechanism": { "handled": true, "synthetic": false } }]);
+    p["$exception_level"] = "error".into();
+    p
+}
+
+fn checked(body: &Value, shots: &[String]) -> Result<Vec<PathBuf>, String> {
+    validate(body)?;
+    if shots.len() > MAX_IMAGES || body["images"].as_u64() != Some(shots.len() as u64) {
+        return Err("Up to 3 screenshots.".into());
+    }
+    shots.iter().map(|s| shot_file(s)).collect()
+}
+
+/// Sends the reviewed report to PostHog (blocking): its number, and whether it arrived or waits.
+pub fn report(body: Value, shots: Vec<String>) -> Result<(String, bool), String> {
+    let pictures = checked(&body, &shots)?
+        .iter()
+        .map(|file| picture(&std::fs::read(file).map_err(|e| format!("A screenshot can't be read: {e}"))?))
+        .collect::<Result<Vec<_>, _>>()?;
+    let number = number();
+    let sent = crate::analytics::bug_report(&number, properties(&number, &body), &pictures)?;
+    Ok((number, sent))
+}
+
 fn validate(body: &Value) -> Result<(), String> {
     let message = body["message"].as_str().unwrap_or_default();
     if message.is_empty() { return Err("Write a message first.".into()); }
@@ -126,11 +319,7 @@ fn validate(body: &Value) -> Result<(), String> {
 /// Screenshots are checked but never uploaded: they stay in the form's folder
 /// for the person to drag into the issue.
 pub async fn send(body: Value, shots: Vec<String>) -> Result<(), String> {
-    validate(&body)?;
-    if shots.len() > MAX_IMAGES || body["images"].as_u64() != Some(shots.len() as u64) {
-        return Err("Up to 3 screenshots.".into());
-    }
-    shots.iter().map(|s| shot_file(s)).collect::<Result<Vec<_>, _>>()?;
+    checked(&body, &shots)?;
     crate::links::open(&crate::links::Target::Url(issue_url(&body)));
     Ok(())
 }
@@ -263,6 +452,78 @@ mod tests {
         assert!(emoji.is_ascii(), "{emoji}");
         // A Windows line ending ends the first line too.
         assert_eq!(title(&issue_url(&draft("crash\r\nat start", "", 0, "person", "main"))), "crash");
+    }
+
+    #[test]
+    fn the_preview_cleans_text_and_log_and_says_when_it_cannot() {
+        let home = r"C:\Users\Jane Doe";
+        let redact = |t: &str| Some(t.replace("sk-secret", "[redacted]"));
+        let log = || Some("opened C:\\Users\\Jane Doe\\app\\x.rs\nkey sk-secret".to_owned());
+        let said = "It broke at C:\\Users\\Jane Doe\\a b\\c.txt\nkey sk-secret, mail jane@example.com";
+        let mut form = Form::default();
+        let p = form.preview(draft(said, "jane@example.com", 0, "person", "main"), true, log, &redact, home, Vec::new);
+        assert_eq!(p["body"]["message"], "It broke at ~\\a b\\c.txt\nkey [redacted], mail [email]");
+        assert_eq!(p["body"]["log"], "opened ~\\app\\x.rs\nkey [redacted]");
+        assert_eq!((&p["body"]["email"], &p["hasLog"], &p["note"]), (&json!("jane@example.com"), &json!(true), &Value::Null));
+        let sent = properties("HX-TEST", &p["body"]);
+        assert_eq!(sent["text"], p["body"]["message"]);
+        assert_eq!(sent["$exception_list"][0]["value"], "It broke at ~\\a b\\c.txt");
+        assert_eq!(sent["$exception_list"][0]["type"], "BugReport");
+        let unticked = form.preview(draft(said, "", 0, "person", "main"), false, || panic!("read once"), &redact, home, Vec::new);
+        assert!(unticked["body"].get("log").is_none() && unticked["hasLog"] == true);
+
+        let silent = Form::default().preview(draft("x", "", 0, "person", "main"), true, log, &|_| None, home, Vec::new);
+        assert!(silent["body"].get("log").is_none() && silent["hasLog"] == false, "{silent}");
+        assert!(silent["note"].as_str().unwrap().starts_with("The log lines are left out"), "{silent}");
+        let none = Form::default().preview(draft("", "", 0, "person", "main"), true, || None, &|_| None, home, Vec::new);
+        assert!(none["hasLog"] == false && none["note"].is_null(), "{none}");
+        let mut form = Form::default();
+        let lost = form.preview(draft("", "", 0, "person", "main"), true, || None, &redact, home, || vec!["HX-7K2M".into()]);
+        assert_eq!(lost["note"], "Report HX-7K2M could not be sent.");
+        let typed = form.preview(draft("a", "", 0, "person", "main"), true, || None, &redact, home, || panic!("asked once"));
+        assert_eq!(typed["note"], lost["note"], "it stays while the window is open");
+    }
+
+    #[test]
+    fn a_log_keeps_200_whole_lines_and_60_kb_from_the_end() {
+        let many: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        let kept = last_lines(&many);
+        assert_eq!((kept.lines().count(), kept.lines().next(), kept.lines().last()), (200, Some("line 300"), Some("line 499")));
+        let wide = format!("{}\n", "w".repeat(1000)).repeat(200);
+        assert!(last_lines(&wide).len() <= LOG_MAX);
+        assert_eq!(last_lines(&format!("a\n{}\nb", "x".repeat(5000))), "a\n[long line left out]\nb");
+        assert_eq!(tail(Path::new("no/such/core.log")), None);
+        let home = Path::new("/home/u");
+        let env = |k: &str| (k == "H0X_CORE_SESSION").then(|| PathBuf::from("test-1"));
+        assert_eq!(core_log(env, home, false), home.join(".local/state").join("h0x-core").join("test-1").join("core.log"));
+        assert_eq!(core_log(|_| None, home, true), home.join("AppData").join("Local").join("h0x-core").join("default").join("core.log"));
+    }
+
+    #[test]
+    fn a_huge_picture_becomes_a_small_jpeg_and_a_broken_one_is_refused() {
+        use base64::Engine;
+        // Noise does not compress: both the quality and the size have to go down.
+        let mut seed = 1u32;
+        let noise = image::RgbImage::from_fn(3000, 2000, |_, _| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            image::Rgb(seed.to_be_bytes()[..3].try_into().unwrap())
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        noise.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let text = picture(&png.into_inner()).unwrap();
+        assert!(text.len() < PICTURE_MAX, "{}", text.len());
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(text).unwrap();
+        let shown = image::load_from_memory(&jpeg).unwrap();
+        assert!(sniff(&jpeg) == Some("jpg") && shown.width() <= PICTURE_SIDE);
+        assert!(picture(b"\x89PNG\r\n\x1a\nbroken").is_err());
+    }
+
+    #[test]
+    fn a_report_number_has_no_look_alikes() {
+        for _ in 0..200 {
+            let n = number();
+            assert!(n.len() == 7 && n.starts_with("HX-") && !n[3..].contains(['0', 'O', '1', 'I']), "{n}");
+        }
     }
 
     #[test]

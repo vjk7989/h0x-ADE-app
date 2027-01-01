@@ -735,6 +735,36 @@ fn feedback_open_issue_does_nothing_without_a_message_and_sends_once_when_presse
 }
 
 #[gpui::test]
+fn report_a_bug_sends_the_previewed_text_without_an_unticked_log_and_shows_the_number(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (sent, said) in [(true, "Sent. Thank you."), (false, "Saved. It goes out when you are online.")] {
+        let host = feedback_host(vec![json!({"number": "HX-7K2M", "sent": sent})], vec![]);
+        let p = Click::new("frame/feedback", &["feedback-log", "feedback-send", "feedback-copy"]).run_with(
+            cx,
+            &staged,
+            values_with(props()),
+            Calls::default(),
+            move |m, calls| {
+                host(m, calls).function("feedbackPreview", |a| {
+                    let mut body = json!({"message": a.string(0)?});
+                    if a.get(3).map(from_host) == Some(Value::Bool(true)) {
+                        body["log"] = "first log line\nsecond".into();
+                    }
+                    Ok(to_host(&json!({"body": body, "direct": true, "hasLog": true, "note": null})))
+                })
+            },
+        );
+        assert!(p.trees[0].contains("Report a bug") && holder(&p.trees[0], "Send report").contains("\"feedback-send\""), "{}", p.trees[0]);
+        assert!(p.trees[0].contains("first log line") && p.trees[0].contains("they are sent as they are"), "{}", p.trees[0]);
+        assert!(!p.trees[1].contains("first log line"), "{}", p.trees[1]);
+        assert_eq!(p.effects("sendFeedback"), [json!([{"message": "A prefilled message"}, []])]);
+        assert!(p.trees[2].contains(said) && p.trees[2].contains("HX-7K2M"), "{}", p.trees[2]);
+        assert_eq!(p.effects("copyText"), [json!(["HX-7K2M"])]);
+    }
+}
+
+#[gpui::test]
 fn feedback_add_screenshot_takes_three_and_each_cross_removes_its_own(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();

@@ -370,8 +370,9 @@ export function updates(): {
 /** Record only spotlight versions actually shown expanded, never collapsed headlines. */
 export function presentUpdateNotes(versions: string[]): null;
 
-/** The explicit feedback draft. Sending is restricted to the app-owned feedback frame. */
-export function feedbackPreview(message: string, email: string, images?: number): { body: import("gpui-kit").HostValue };
+/** The bug report draft. Sending is restricted to the app-owned feedback frame. `direct`: this build sends the
+ *  report itself; only then are `log` (the last core log lines, `hasLog` when there are some) and `note` filled. */
+export function feedbackPreview(message: string, email: string, images?: number, log?: boolean): { body: import("gpui-kit").HostValue; direct?: boolean; hasLog?: boolean; note?: string | null };
 /** The clipboard's image, kept for the form (`path` for `image()`); null when it holds none. Frame-only. */
 export function feedbackPasteImage(): { path: string } | { error: string } | null;
 /** Picks image files (at most 3), each kept like a pasted one. Frame-only. */
@@ -380,9 +381,9 @@ export function feedbackPickImages(): Promise<({ path: string } | { error: strin
 export function feedbackAttachImages(paths: string[]): ({ path: string } | { error: string })[];
 /** Drops the form's kept screenshots. Frame-only. */
 export function feedbackClearImages(): null;
-/** Opens a new issue on the app's GitHub repository in the browser, prefilled with the draft
- *  (nothing is posted by the app). Resolves to an error message, or null. Frame-only. */
-export function sendFeedback(body: import("gpui-kit").HostValue, images?: string[]): Promise<string | null>;
+/** Sends the report (`{number, sent}`; `sent` false: it waits and goes out later), or, in a build
+ *  without our key, opens a prefilled GitHub issue in the browser (null). A string is why not. Frame-only. */
+export function sendFeedback(body: import("gpui-kit").HostValue, images?: string[]): Promise<{ number: string; sent: boolean } | string | null>;
 /** Opens one of the Info page's links (pavii.tech, its docs, buckleson.com) in the browser; any other URL is refused. Resolves to an error message, or null. Settings frame only. */
 export function openLink(url: string): string | null;
 /** Who is signed in: the current account and every account on this computer (never tokens). App frames only (Settings and the logo menu). */
@@ -400,7 +401,7 @@ export function accountSwitch(uid: string): string | null;
 export function accountSignOut(uid: string): string | null;
 /** Removes an account and its local profile data from this computer. Returns an error message, or null. App frames only (Settings and the logo menu). */
 export function accountRemove(uid: string): string | null;
-/** Copies plain text (at most 4096 bytes) to the system clipboard. Returns an error message, or null. Settings frame only. */
+/** Copies plain text (at most 4096 bytes) to the system clipboard. Returns an error message, or null. Settings and feedback frames only. */
 export function copyText(text: string): string | null;
 
 /** What the app runs with: the shown layout's look (theme name, fonts, sizes, terminal
