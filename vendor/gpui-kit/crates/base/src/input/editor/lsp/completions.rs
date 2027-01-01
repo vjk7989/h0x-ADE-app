@@ -454,7 +454,10 @@ impl InputBaseState<EditorMode> {
         let cursor = self.cursor();
         let range_utf16 = self.range_to_utf16(&(cursor..cursor));
         let completion_text = completion_item.insert_text;
+        // HyperOx: undo takes back the suggestion, not the letters typed around it.
+        self.break_undo();
         self.replace_text_in_range_silent(Some(range_utf16), &completion_text, window, cx);
+        self.break_undo();
         true
     }
 }

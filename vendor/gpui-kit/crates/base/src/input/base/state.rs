@@ -3823,6 +3823,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         ))
     }
 
+    /// HyperOx: the next edit is its own undo step.
+    pub(crate) fn break_undo(&mut self) {
+        self.undo_manager.break_transaction_coalescing();
+    }
+
     /// Replace text in range in silent.
     ///
     /// This will not trigger any UI interaction, such as auto-completion.

@@ -8,8 +8,9 @@ export const BRANCH_LIMIT = 300;
 export const reader = (cwd, on) => (args) => exec("git", args, { cwd, on, readOnly: true });
 
 // What git printed, without its advice lines (one of them suggests `branch -D`).
-// A password inside a link is not repeated.
-const said = (r) => `${r.stderr}\n${r.stdout}`.split("\n").filter((l) => l.trim() && !/^hint:|^If you are sure/.test(l)).join("\n").replace(/\/\/[^/@\s]*:[^/@\s]*@/g, "//").slice(0, 600);
+// Whatever stands before a link's host is not repeated: it can be a password or a token.
+// Merge progress lines are left out so the conflicts stay within the cut.
+const said = (r) => `${r.stderr}\n${r.stdout}`.split("\n").filter((l) => l.trim() && !/^hint:|^If you are sure|^Auto-merging /.test(l)).join("\n").replace(/\/\/[^/\s]*@/g, "//").slice(0, 600);
 
 const nextStep = (text) => {
   if (/would be overwritten/i.test(text)) return "Commit your changes first, then try again.";
@@ -51,8 +52,12 @@ export async function deleteBranch(cwd, on, name) {
 
 // The current branch (also one without commits yet), or the short id of a detached head.
 export async function readHead(git) {
-  const branch = await git(["symbolic-ref", "-q", "--short", "HEAD"]);
-  if (branch.code === 0) return { branch: branch.stdout.trim(), label: branch.stdout.trim() };
+  // The full ref: `--short` says `heads/x` when a tag is also called `x`.
+  const ref = await git(["symbolic-ref", "-q", "HEAD"]);
+  if (ref.code === 0) {
+    const name = ref.stdout.trim().replace(/^refs\/heads\//, "");
+    return { branch: name, label: name };
+  }
   const id = await git(["rev-parse", "--short", "HEAD"]);
   return { branch: null, label: id.code === 0 ? id.stdout.trim() : "HEAD" };
 }
@@ -135,6 +140,9 @@ export function ago(time, now) {
   return "just now";
 }
 
+// A path as a pathspec that is not read as a pattern, for a diff through `readOnly`.
+export const literal = (path) => /^:|[*?[\\]/.test(path) ? `:(literal)${path}` : path;
+
 // Why git found no repository to show: none here, or something that needs fixing.
 export function problem(r, cwd) {
   if (r.stderr.includes("safe.directory")) {
@@ -193,9 +201,9 @@ export async function readRemote(git, branch) {
   const names = r.stdout.split("\n").filter(Boolean);
   const name = names.includes("origin") ? "origin" : names[0] ?? null;
   if (!name || !branch) return { name, upstream: null, ahead: 0, behind: 0 };
-  const u = await git(["for-each-ref", "--format=%(upstream:short)%00%(upstream:remotename)%00%(upstream:track)", `refs/heads/${branch}`]);
-  const [upstream = "", remote = "", track = ""] = u.stdout.replace(/\n$/, "").split("\0");
-  return { name, upstream: upstream || null, remote, gone: track.includes("gone"), ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0), behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0) };
+  const u = await git(["for-each-ref", "--format=%(upstream:short)%00%(upstream:remotename)%00%(upstream:track)%00%(upstream)", `refs/heads/${branch}`]);
+  const [upstream = "", remote = "", track = "", ref = ""] = u.stdout.replace(/\n$/, "").split("\0");
+  return { name, upstream: upstream || null, remote, ref, gone: track.includes("gone"), ahead: Number(/ahead (\d+)/.exec(track)?.[1] ?? 0), behind: Number(/behind (\d+)/.exec(track)?.[1] ?? 0) };
 }
 
 // Why a repository link is not used, or null. https, ssh and git@host: only.
@@ -218,13 +226,14 @@ export async function markedFile(cwd, on, paths) {
   return r.stdout.split("\0")[0];
 }
 
-// The git commands of a commit. `paths` null: everything, as `add -A` sees it.
+// The git commands of a commit: all files ticked is `add -A`.
 export function commitSteps(message, files, unticked) {
   const ticked = files.filter((f) => !unticked.has(f.path));
   if (ticked.length === files.length) return [["add", "-A"], ["commit", "-m", message]];
   // A deletion that is already staged has nothing left to add, and `add` would not find it.
   const add = ticked.filter((f) => !f.staged).map((f) => f.path);
-  return [...(add.length ? [["--literal-pathspecs", "add", "-A", "--", ...add]] : []), ["--literal-pathspecs", "commit", "-m", message, "--only", "--", ...ticked.map((f) => f.path)]];
+  // A new file that was deleted again is only taken out by `add`: the commit knows nothing of it.
+  return [...(add.length ? [["--literal-pathspecs", "add", "-A", "--", ...add]] : []), ["--literal-pathspecs", "commit", "-m", message, "--only", "--", ...ticked.filter((f) => !f.gone).map((f) => f.path)]];
 }
 
 // Windows takes about 32,000 characters on a command line, and exec has no input for a list file.

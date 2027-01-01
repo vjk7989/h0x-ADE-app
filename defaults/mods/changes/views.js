@@ -161,7 +161,7 @@ export function fileList(p, t) {
         .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
       const line = h_flex().flex_none().gap(4).items_center().child(tickBox(`tick-${f.path}`, !p.unticked.has(f.path), t, (cx) => p.toggle(f.path, cx))).child(row);
       // Only a file Git already has can be put back.
-      if (canDiscard && (f.status === "M" || f.status === "D")) line.child(div().id(`discard-${f.path}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover))
+      if (canDiscard && !f.gone && (f.status === "M" || f.status === "D")) line.child(div().id(`discard-${f.path}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => p.discard(f.path, cx)).child("↺"));
       return line;
     })).when(!p.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(p.error || (p.loading ? "Loading changes…" : p.root ? "No uncommitted changes" : "No folder")))))

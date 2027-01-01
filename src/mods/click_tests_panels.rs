@@ -3001,7 +3001,7 @@ fn changes_send_is_a_plain_push_that_cannot_wait_in_a_terminal(cx: &mut TestAppC
     assert!(tree.contains("2 to send"), "{tree}");
     let sent = writes(&execs);
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].contains("GIT_TERMINAL_PROMPT=0") && sent[0].ends_with(" h0x-quiet push") && !sent[0].contains("--force"), "{sent:?}");
+    assert!(sent[0].contains("GIT_TERMINAL_PROMPT=0") && sent[0].ends_with(" h0x-quiet push origin refs/heads/main:refs/heads/main") && !sent[0].contains("--force"), "{sent:?}");
 }
 
 #[gpui::test]
@@ -3012,6 +3012,70 @@ fn changes_unfinished_merge_is_cancelled_only_after_asking(cx: &mut TestAppConte
     assert!(tree.contains("A merge is not finished") && writes(&execs).is_empty(), "{tree} {execs:?}");
     let (_, execs) = press_changes(cx, &replies, &[("cancel-merge", "click"), ("ask-yes", "click")]);
     assert_eq!(writes(&execs), ["git merge --abort"]);
+}
+
+// Each case ends with no git write: answered with Keep, or refused with a reason.
+#[gpui::test]
+fn changes_refusals_and_keep_write_nothing(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let marked = git_ok("a.txt\0");
+    let cases: [(&str, Value, &[(&str, &str)], &str); 5] = [
+        (" M a.txt\0", Value::Null, &[("discard-a.txt", "click"), ("ask-no", "click")], "Commit 1"),
+        (" M a.txt\0 M b.txt\0", Value::Null, &[("tick-all", "click"), ("commit", "click")], "Tick at least one file to commit."),
+        ("UU a.txt\0", marked.clone(), &[("commit", "click")], "a.txt still has conflict marks"),
+        ("DU a.txt\0", marked, &[("commit", "click")], "a.txt still has conflict marks"),
+        ("UU a.txt\0", json!({"code":128, "stdout":"", "stderr":"fatal: no grep\n"}), &[("commit", "click")], "Could not look for conflict marks: fatal: no grep"),
+    ];
+    for (status, grep, steps, want) in cases {
+        let staged = Staged::new();
+        write_probe(&staged, "mods/changes", "export default class Probe extends Real { commit(cx) { this.message = 'x'; super.commit(cx); } }");
+        let replies = git_replies(&[("git status", git_ok(status)), ("git --literal-pathspecs grep", grep)]);
+        let (trees, calls) = press(cx, &staged, "probe", fixture(true, props(), updates("current", "current")), &replies, &[], steps);
+        let tree = trees.last().unwrap();
+        pressed(tree, steps);
+        assert!(tree.contains(want) && !tree.contains("ask-yes"), "{steps:?} {tree}");
+        for (args, options) in calls.borrow().execs.iter().zip(&calls.borrow().exec_options) {
+            assert!(options["readOnly"] == json!(true) || args.contains(&"grep".to_owned()), "{steps:?}: {args:?}");
+        }
+    }
+}
+
+// A link the panel does not use reaches no git call, and its secret is not shown.
+#[gpui::test]
+fn changes_connect_refuses_a_link_with_a_secret_or_another_program(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    for link in ["https://me:hunter2@host/p", "https://ghp_hunter2@github.com/p", "ext::sh -c hunter2", "file:///hunter2", "-hunter2", "https://host/a hunter2", r"C:\hunter2"] {
+        let staged = Staged::new();
+        write_probe(&staged, "mods/changes", &format!("export default class Probe extends Real {{ connect(cx) {{ this.link.set_value({}); super.connect(cx); this.link.set_value(''); }} }}", json!(link)));
+        let steps = [("connect", "click"), ("link-save", "click")];
+        let (trees, calls) = press(cx, &staged, "probe", fixture(true, props(), updates("current", "current")), &git_replies(&[]), &[], &steps);
+        let tree = trees.last().unwrap();
+        pressed(tree, &steps);
+        assert!(tree.contains("Paste") && !tree.contains("hunter2"), "{link}: {tree}");
+        assert!(calls.borrow().exec_options.iter().all(|o| o["readOnly"] == json!(true)), "{link}: {:?}", calls.borrow().execs);
+    }
+}
+
+// The space on "remote": its home folder is asked from it, and no call runs on this computer.
+#[gpui::test]
+fn changes_on_another_computer_asks_it_for_its_home_and_starts_git_there(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let none = json!({"code":128, "stdout":"", "stderr":"fatal: not a git repository (or any of the parent directories): .git\n"});
+    for (folder, start) in [(r"C:\Users\Me", false), (r"c:\users\me\", false), (r"D:\", false), (r"C:\Users\Me\project", true)] {
+        let staged = Staged::new();
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.get_mut("spaces").unwrap()[0]["machine"] = json!("remote");
+        values.get_mut("panes").unwrap()[0]["cwd"] = json!(folder);
+        let replies = [("git rev-parse --show-toplevel", none.clone()), ("git config --type=path", git_ok("C:/Users/Me/\n")), ("git init", git_ok(""))];
+        let steps: &[(&str, &str)] = if start { &[("start-version-control", "click")] } else { &[] };
+        let (trees, calls) = press(cx, &staged, "mods/changes", values, &replies, &[], steps);
+        let tree = trees.last().unwrap();
+        pressed(tree, steps);
+        assert_eq!(tree.contains("Start version control"), start, "{folder}: {tree}");
+        let c = calls.borrow();
+        assert_eq!(c.execs.iter().any(|a| a[1] == "init"), start, "{folder}: {:?}", c.execs);
+        assert!(c.exec_options.iter().all(|o| o["on"] == json!("remote") && o["cwd"] == json!(folder)), "{folder}: {:?}", c.exec_options);
+    }
 }
 
 // ---- todo ----

@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, windowVisible, layout } from "h0x";
-import { FILE, reader, write, network, branchName, deleteBranch, readHead, readBranches, readRemote, readLog, readCommit, linkProblem, markedFile, commitSteps, tooLong, leftBehind, problem, whyNoStart } from "./git.js";
+import { FILE, reader, write, network, branchName, deleteBranch, readHead, readBranches, readRemote, readLog, readCommit, linkProblem, literal, markedFile, commitSteps, tooLong, leftBehind, problem, whyNoStart } from "./git.js";
 import { header, remoteRow, mergeRow, askBar, identityForm, problemView, branchView, historyList, tickAll, fileList } from "./views.js";
 
 // Whether the layout shows this panel (as the sessions panel asks): no hidden
@@ -82,6 +82,8 @@ export default class Changes extends View {
     this.email = InputState.new({ placeholder: "Your email" });
     this.email.on("submit", (_e, cx) => this.saveIdentity(cx));
     this.unticked = new Set();
+    this.writing = {};
+    this.late = new Map(); // what failed in a folder left behind, by folder
     this.tab = "changes";
     this.refresh(cx);
     cx.timer.every(1000, (cx) => this.tick(cx));
@@ -109,8 +111,9 @@ export default class Changes extends View {
         while (this.watched === root) {
           await watchFolder(root, this.holder);
           if (this.watched !== root) return;
-          // Changed while a list is being read: that one may miss it.
-          if (this.loading) this.again = true;
+          // Hidden: read once when shown. Changed while a list is being read: that one may miss it.
+          if (!shown(layout()) || !windowVisible()) this.missed = true;
+          else if (this.loading) this.again = true;
           else this.refresh(cx);
         }
       } catch { if (this.loop === loop) this.watched = null; }
@@ -122,18 +125,28 @@ export default class Changes extends View {
     return this.context === context && key() === context.key;
   }
 
+  // The folder on screen is busy until the returned function is called; another folder is not.
+  hold(label) {
+    const at = this.context.key;
+    this.writing[at] = this.busy = label;
+    return () => {
+      delete this.writing[at];
+      if (this.context?.key === at) this.busy = false;
+    };
+  }
+
   refresh(cx) {
     const { cwd, on } = location(), next = key();
     if (next !== this.context?.key) {
       this.context = { key: next }; this.root = null; this.files = []; this.open = null;
-      this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.watched = null; this.closed = false; this.limited = false;
-      this.loading = false;
+      this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = this.late.get(next) ?? null; this.late.delete(next); this.watched = null; this.closed = false; this.limited = false;
+      this.loading = false; this.busy = this.writing[next] ?? false;
       this.head = null; this.problem = null; this.menu = false; this.naming = null; this.picked = null; this.confirm = null;
       this.branches = null; this.branchError = null; this.history = null; this.historyError = null; this.openCommit = null; this.count = 50;
       this.remote = null; this.merging = false; this.asking = null; this.identity = false; this.linking = false; this.sendFailed = false; this.unticked = new Set();
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
-    if (!cwd || this.busy || (this.loading && Date.now() - this.loading.at < STUCK_MS)) return;
+    if (!cwd || (this.busy && this.root) || (this.loading && Date.now() - this.loading.at < STUCK_MS)) return;
     const context = this.context, mark = this.loading = { at: Date.now() };
     // False once another folder or a later load took over.
     const latest = () => this.current(context) && this.loading === mark;
@@ -176,7 +189,7 @@ export default class Changes extends View {
           const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
           const s = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
           const stat = stats[path] ?? { add: 0, del: 0 };
-          files.push({ path, status: s, fresh, staged: !fresh && xy[1] === " ", ...stat });
+          files.push({ path, status: s, fresh, staged: !fresh && xy[1] === " ", gone: xy === "AD", ...stat });
         }
         // No branch name is no reason to lose the file list.
         const at = await readHead(git).catch(() => null);
@@ -222,7 +235,7 @@ export default class Changes extends View {
         lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
       }
     } else {
-      const r = await exec("git", ["diff", ...(this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on, readOnly: true });
+      const r = await exec("git", ["diff", ...(this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", literal(path)], { cwd: root, on, readOnly: true });
       if (r.code !== 0) throw new Error(r.stderr);
       const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
       lines = first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
@@ -303,13 +316,24 @@ export default class Changes extends View {
   run(work, close, cx, busy = "git") {
     const context = this.context;
     if (this.busy || context?.key !== key()) return;
-    this.busy = busy; this.note = null; this.confirm = null; this.asking = null;
+    const done = this.hold(busy);
+    this.note = null; this.confirm = null; this.asking = null;
     cx.spawn(async (cx) => {
       try {
         const said = await work();
         if (this.current(context)) { this.naming = null; this.picked = null; if (close) this.menu = false; if (typeof said === "string") this.note = said; }
-      } catch (e) { if (this.current(context)) this.note = String(e.message ?? e); }
-      finally { this.busy = false; this.reload(cx); cx.notify(); }
+      } catch (e) {
+        if (this.current(context)) {
+          this.note = String(e.message ?? e);
+          // Commit and Cancel merge are on the Changes tab.
+          if (/CONFLICT|Automatic merge failed/.test(this.note)) {
+            this.menu = false;
+            if (this.tab !== "changes") { this.tab = "changes"; this.openCommit = null; this.setLines([]); }
+          }
+        } else this.late.set(context.key, String(e.message ?? e));
+        // Back in the same folder already: a folder change shows it otherwise.
+        if (!this.current(context) && this.context?.key === context.key) { this.note = this.late.get(context.key); this.late.delete(context.key); }
+      } finally { done(); this.reload(cx); cx.notify(); }
     });
     cx.notify();
   }
@@ -329,7 +353,7 @@ export default class Changes extends View {
     if (this.refused(name, cx)) return;
     // Off a branch, git is told to say how to keep what is left behind.
     const advice = this.head?.branch === null ? ["-c", "advice.detachedHead=true"] : [];
-    this.run(async () => leftBehind((await write(root, on, [...advice, "checkout", ...(branch.remote ? ["--track"] : []), name, "--"], "Could not switch")).stderr), true, cx);
+    this.run(async () => leftBehind((await write(root, on, [...advice, "checkout", ...(branch.remote ? ["--track", `refs/remotes/${name}`] : [name]), "--"], "Could not switch")).stderr), true, cx);
   }
 
   askName(from, cx) {
@@ -349,10 +373,10 @@ export default class Changes extends View {
     }, !from, cx);
   }
 
-  merge(name, cx) {
-    const root = this.root, on = this.on;
-    if (this.refused(name, cx)) return;
-    this.run(() => write(root, on, ["merge", "--no-edit", name], "Could not merge"), true, cx);
+  // By its full ref: a tag of the same name would win over the short one.
+  merge(name, cx, ref = `refs/heads/${name}`) {
+    const root = this.root, on = this.on, kind = ref.startsWith("refs/remotes/") ? "remote-tracking branch" : "branch";
+    this.run(() => write(root, on, ["merge", "--no-edit", "-m", `Merge ${kind} '${name}'`, ref], "Could not merge"), true, cx);
   }
 
   remove(name, cx) {
@@ -407,7 +431,9 @@ export default class Changes extends View {
       if (this.merging) return this.say("A merge can only be committed with all files. Tick every file.", cx);
       if (tooLong(ticked.map((f) => f.path))) return this.say("Too many files are ticked for one commit. Tick all files, or commit them in smaller groups.", cx);
     }
-    this.busy = "commit"; this.note = null; this.asking = null;
+    if (ticked.length < files.length && ticked.every((f) => f.gone)) return this.say("These files were added and then deleted, so there is nothing to commit in them. Tick another file.", cx);
+    const done = this.hold("commit");
+    this.note = null; this.asking = null;
     cx.spawn(async (cx) => {
       try {
         const conflicted = files.filter((f) => f.status === "U").map((f) => f.path);
@@ -421,7 +447,7 @@ export default class Changes extends View {
           this.note = String(e.message ?? e);
           if (/tell me who you are|user\.(name|email)|empty ident/i.test(this.note)) { this.identity = true; this.note = "Git does not know your name and email yet. Enter them here; they are saved for this project only."; }
         }
-      } finally { this.busy = false; this.reload(cx); cx.notify(); }
+      } finally { done(); this.reload(cx); cx.notify(); }
     });
     cx.notify();
   }
@@ -453,6 +479,8 @@ export default class Changes extends View {
     this.ask(`Undo the commit "${commit.subject}"? Its changes stay in your files, ready to commit again.`, "Undo commit", async () => {
       const now = await write(root, on, ["rev-parse", "HEAD"], "Could not undo");
       if (now.stdout.trim() !== commit.id) throw new Error("The newest commit changed since you saw it. Nothing was undone.");
+      const sent = await write(root, on, ["for-each-ref", "--count=1", "--contains", commit.id, "refs/remotes"], "Could not undo");
+      if (sent.stdout.trim()) throw new Error("This commit has been sent since you saw it. Nothing was undone.");
       await write(root, on, ["reset", "--soft", "HEAD~1"], "Could not undo");
     }, cx);
   }
@@ -468,13 +496,19 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  // Sends the branch to where it came from, or for the first time to `remote`.
+  // Sends the branch under its own name, and has it follow that one. The full refspec keeps a
+  // name like "+x" from forcing.
   async push(root, on, remote, branch, upstream) {
-    if (!upstream && (remote.startsWith("-") || branch.startsWith("-"))) throw new Error('A name starting with "-" is not sent from here.');
+    const context = this.context;
+    if (remote.startsWith("-")) throw new Error('A remote whose name starts with "-" is not sent to from here.');
+    const follow = upstream === `${remote}/${branch}` ? [] : ["-u"];
     try {
-      await network(root, on, upstream ? ["push"] : ["push", "-u", remote, branch], "Could not send");
-      this.sendFailed = false;
-    } catch (e) { this.sendFailed = true; throw e; }
+      await network(root, on, ["push", ...follow, remote, `refs/heads/${branch}:refs/heads/${branch}`], "Could not send");
+      if (this.current(context)) this.sendFailed = false;
+    } catch (e) {
+      if (this.current(context)) this.sendFailed = true;
+      throw e;
+    }
   }
 
   connect(cx) {
@@ -492,8 +526,8 @@ export default class Changes extends View {
   }
 
   send(cx) {
-    const root = this.root, on = this.on, { name, upstream, gone } = this.remote, branch = this.head.branch;
-    this.run(() => this.push(root, on, name, branch, gone ? null : upstream), false, cx, "send");
+    const root = this.root, on = this.on, { name, upstream, remote } = this.remote, branch = this.head.branch;
+    this.run(() => this.push(root, on, upstream && remote !== "." ? remote : name, branch, upstream), false, cx, "send");
   }
 
   get(cx) {
@@ -508,7 +542,7 @@ export default class Changes extends View {
     }, false, cx, "get");
   }
 
-  mergeThem(cx) { this.merge(this.remote.upstream, cx); }
+  mergeThem(cx) { this.merge(this.remote.upstream, cx, this.remote.ref); }
 
   gutter(size) { return Math.ceil(this.gutterChars * charWidth(size)) + 2; }
 

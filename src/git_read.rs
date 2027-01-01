@@ -82,6 +82,10 @@ pub fn run(args: &[String], mut git: impl FnMut(&[String]) -> Result<Output, Str
             full.push(flag.into());
         }
     }
+    // A patch always names its files `a/` and `b/` and shows the first commit, whatever the settings say.
+    if sub == "log" && rest.iter().take_while(|a| *a != "--").any(|a| a == "-p") {
+        full.extend(["--src-prefix=a/", "--dst-prefix=b/", "--root"].map(String::from));
+    }
     // The project's `format.pretty` could ask for a signature; the caller's own format comes later and wins.
     if sub == "log" {
         full.push("--pretty=medium".into());
@@ -100,7 +104,7 @@ fn checks_signatures(sub: &str, rest: &[String]) -> bool {
             // A format without `%` is a name, which the project's `pretty.<name>` may define.
             let named = a.strip_prefix("--format=").or_else(|| a.strip_prefix("--pretty="))
                 .is_some_and(|f| !(f.is_empty() || f.starts_with("format:") || f.starts_with("tformat:") || f.contains('%')));
-            signature || named
+            signature || named || a == "--show-signature"
         }),
         // `%(signature)` in a format, or `signature` as the sort key.
         "for-each-ref" => options.any(|a| a.contains("signature")),
@@ -462,6 +466,7 @@ mod tests {
             &["log", "--format=mine"],
             &["rev-list", "--format=%G?", "HEAD"],
             &["rev-list", "--pretty=mine", "HEAD"],
+            &["log", "-1", "--show-signature"],
             &["remote", "update"],
             &["remote", "add", "x", "y"],
             &["for-each-ref", "--format=%(signature)"],
@@ -472,6 +477,29 @@ mod tests {
             assert!(result.as_ref().is_err_and(|e| e.contains("readOnly")), "{args:?}: {result:?}");
             assert!(calls.is_empty(), "{args:?}: {calls:?}");
         }
+    }
+
+    #[test]
+    fn only_signatures_and_named_formats_are_refused_and_a_path_is_neither() {
+        for args in [
+            &["log", "--format="][..],
+            &["log", "--format=%H%x00%an%x00%D"],
+            &["log", "--pretty=tformat:x"],
+            &["log", "--", "%G?", "--format=mine"],
+            &["rev-list", "--pretty=format:%h", "HEAD"],
+            &["for-each-ref", "--format=%(refname)%00%(upstream:track)", "refs/heads"],
+            &["for-each-ref", "--", "refs/heads/signature"],
+        ] {
+            let (result, calls) = fake(args, &[(0, "", ""), (0, "", "")]);
+            assert!(result.is_ok() && calls[1].ends_with(&words(&args[1..])), "{args:?}: {result:?}");
+        }
+        for args in [&["log", "--format=%H% GK"][..], &["log", "--format=%-G?"], &["log", "--pretty=tformat:%GG"], &["log", "-1", "--pretty=Medium2"], &["remote", "-v"], &["remote", ""]] {
+            let (result, calls) = fake(args, &[]);
+            assert!(result.is_err() && calls.is_empty(), "{args:?}: {result:?}");
+        }
+        let (result, calls) = fake(&["remote"], &[(0, "hub\n", "")]);
+        assert_eq!(result, Ok((0, "hub\n".to_owned(), String::new())));
+        assert_eq!(calls, [[&BASE[..], &["remote"]].concat()], "the names are listed without reading the settings");
     }
 
     // ---- with the real git ----
@@ -678,6 +706,68 @@ mod tests {
             assert_eq!(code, 0, "{args:?}: {err}");
             assert!(!repo.ran(), "a background {args:?} starts no program");
         }
+    }
+
+    // What the Changes panel reads by itself, in a project whose settings name a program wherever git takes one.
+    #[test]
+    fn the_branch_history_and_remote_reads_start_no_program() {
+        let repo = Repo::new("panel");
+        repo.write(".gitattributes", "*.txt merge=up diff=up filter=up\n");
+        repo.write("f.txt", "a\n");
+        repo.commit(&[]);
+        let base = repo.git(&["symbolic-ref", "--short", "HEAD"]);
+        repo.git(&["checkout", "-q", "-b", "topic"]);
+        repo.write("f.txt", "topic\n");
+        repo.commit(&[]);
+        repo.git(&["checkout", "-q", base.trim()]);
+        repo.write("f.txt", "main\n");
+        repo.commit(&[]);
+        // A merge that conflicted: to show it with "remerge", git merges again and starts the driver.
+        repo.raw(&words(&["-c", "user.name=T", "-c", "user.email=t@e", "merge", "-q", "topic"]));
+        repo.write("f.txt", "both\n");
+        repo.commit(&[]);
+        repo.git(&["update-ref", "refs/remotes/origin/topic", "topic"]);
+        repo.git(&["remote", "add", "origin", "ext::sh -c ran"]);
+        repo.git(&["config", "branch.topic.remote", "origin"]);
+        repo.git(&["config", "branch.topic.merge", "refs/heads/topic"]);
+        let helper = repo.helper("exit 1");
+        for key in ["merge.up.driver", "diff.external", "diff.up.textconv", "diff.up.command", "filter.up.clean", "filter.up.process", "core.fsmonitor", "core.pager", "core.sshCommand", "core.askPass", "core.editor", "credential.helper", "remote.origin.uploadpack", "gpg.program", "interactive.diffFilter", "trailer.x.command"] {
+            repo.git(&["config", key, &helper]);
+        }
+        for (key, value) in [("log.diffMerges", "remerge"), ("log.showSignature", "true"), ("format.pretty", "%G?"), ("pretty.mine", "%G?"), ("pager.log", "true"), ("pager.for-each-ref", "true")] {
+            repo.git(&["config", key, value]);
+        }
+        let merge = repo.git(&["rev-parse", "HEAD"]);
+        repo.ran();
+        let reads: [(&[&str], &str); 9] = [
+            (&["log", "-n51", "--format=%H%x00%an%x00%ct%x00%D%x00%P%x00%s%x00", "--"], merge.trim()),
+            (&["log", "-1", "-p", "-m", "--first-parent", "--format=", "--no-color", merge.trim(), "--"], "+both"),
+            (&["for-each-ref", "--sort=-committerdate", "--format=%(refname)%00%(upstream)%00%(upstream:track)%00%(worktreepath)%00%(committerdate:unix)%00", "refs/heads", "refs/remotes"], "refs/heads/topic\0refs/remotes/origin/topic\0"),
+            (&["for-each-ref", "--format=%(upstream:short)%00%(upstream:remotename)%00%(upstream:track)", "refs/heads/topic"], "origin/topic\0origin\0"),
+            (&["for-each-ref", "--count=1", "--contains", merge.trim(), "refs/remotes"], ""),
+            (&["rev-list", "--count", "HEAD"], "4"),
+            (&["remote"], "origin\n"),
+            (&["rev-parse", "-q", "--verify", "HEAD"], merge.trim()),
+            (&["symbolic-ref", "-q", "--short", "HEAD"], base.trim()),
+        ];
+        for (args, want) in reads {
+            let (code, out, err) = repo.read(args);
+            assert_eq!(code, 0, "{args:?}: {err}");
+            assert!(out.contains(want), "{args:?}: {out:?}");
+            assert!(!repo.ran(), "a background {args:?} starts no program");
+        }
+    }
+
+    #[test]
+    fn a_patch_keeps_its_file_names_and_the_first_commit_whatever_the_settings_say() {
+        let repo = Repo::new("patch");
+        repo.write("f.txt", "a\n");
+        repo.commit(&[]);
+        repo.git(&["config", "log.showRoot", "false"]);
+        repo.git(&["config", "diff.noprefix", "true"]);
+        let (code, out, err) = repo.read(&["log", "-1", "-p", "-m", "--first-parent", "--format=", "HEAD", "--"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("diff --git a/f.txt b/f.txt"), "{out:?}");
     }
 
     #[test]

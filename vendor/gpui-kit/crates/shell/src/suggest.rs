@@ -54,8 +54,9 @@ impl CompletionProvider for WordSuggestions {
     }
 }
 
+// A combining accent belongs to the letter before it.
 fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || ('\u{300}'..='\u{36f}').contains(&c)
 }
 
 /// The rest of the word that ends at byte `offset`.
@@ -214,5 +215,81 @@ mod tests {
         assert_eq!(at("fals|", "json").as_deref(), Some("e"));
         assert_eq!(at("nul|", "json"), None);
         assert_eq!(at("retain ret|", "rs").as_deref(), Some("ain"));
+    }
+
+    #[test]
+    fn the_ends_of_the_text_and_offsets_that_are_no_place_in_it() {
+        for (marked, want) in [
+            ("|", None),
+            ("|\nalpha", None),
+            ("|alpha", None),
+            ("al|", None),
+            ("al|\nalpha", Some("pha")),
+            ("__init__ __|", Some("init__")),
+            ("return|", None),
+        ] {
+            assert_eq!(at(marked, "rs").as_deref(), want, "{marked:?}");
+        }
+        // Past the end, and inside the two bytes of "ö".
+        for (text, offset) in [("", 1), ("alpha al", 9), ("alpha al", usize::MAX), ("größe", 3)] {
+            assert_eq!(suggest(&Rope::from(text), offset, "rs"), None, "{text:?} {offset}");
+        }
+    }
+
+    #[test]
+    fn letters_of_every_script_are_words_and_emoji_are_not() {
+        for (marked, want) in [
+            ("Straße_größe Straß|", Some("e_größe")),
+            ("日本語 日本|", Some("語")),
+            ("ÄPFEL äp|", None),
+            ("🎉alpha🎉 al|", Some("pha")),
+            ("alpha 🎉al|", Some("pha")),
+            ("alpha al|🎉", None),
+            ("alpha al|\u{301}", None),
+        ] {
+            assert_eq!(at(marked, "txt").as_deref(), want, "{marked:?}");
+        }
+    }
+
+    // "café" written as "e" and a combining accent: "cafe" is another word.
+    #[test]
+    fn a_word_with_a_combining_mark_is_whole_or_not_suggested() {
+        let rest = at("cafe\u{301}s ca|", "txt");
+        assert!(rest.is_none() || rest.as_deref() == Some("fe\u{301}s"), "{rest:?}");
+    }
+
+    #[test]
+    fn only_closing_characters_and_a_line_end_may_follow() {
+        for follows in ["", ")", "]", "}", ">", "\"", "'", "`", ";", ",", ");", " ) ", "\t}", "\nx", "\r\nx", ")\r\nx"] {
+            assert_eq!(at(&format!("alpha\r\nal|{follows}"), "txt").as_deref(), Some("pha"), "{follows:?}");
+        }
+        for follows in [".", ":", "(", "x", " x", "_", "1", "=", ") + b", "\u{a0}x"] {
+            assert_eq!(at(&format!("alpha\r\nal|{follows}"), "txt"), None, "{follows:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_of_100_characters_is_suggested_and_a_longer_one_is_not() {
+        let word = |n: usize| format!("a{}", "b".repeat(n - 1));
+        assert_eq!(at(&format!("{} ab|", word(100)), "txt"), Some("b".repeat(98)));
+        assert_eq!(at(&format!("{} ab|", word(101)), "txt"), None);
+        assert_eq!(at(&format!("{} {}|", word(100), word(99)), "txt").as_deref(), Some("b"));
+        assert_eq!(at(&format!("{} {}|", word(101), word(100)), "txt"), None);
+    }
+
+    #[test]
+    fn in_400_kb_on_one_line_only_whole_words_within_reach_count() {
+        // "alalpha" before the cursor: wholly in reach, then cut after "al", then out of reach.
+        for (gap, want) in [(REACH - 10, Some("alpha")), (REACH - 8, None), (REACH * 2, None)] {
+            assert_eq!(at(&format!("alalpha{} al|", " ".repeat(gap)), "txt").as_deref(), want, "before, {gap}");
+        }
+        // After it: a word that begins in reach is read to its end.
+        for (gap, want) in [(REACH - 2, Some("alpha")), (REACH - 1, None), (REACH * 2, None)] {
+            assert_eq!(at(&format!("al|\n{}alalpha", " ".repeat(gap)), "txt").as_deref(), want, "after, {gap}");
+        }
+        let data = "a".repeat(400 * 1024);
+        assert_eq!(at(&format!("{data} aa|"), "txt"), None);
+        assert_eq!(at(&format!("{data}|"), "txt"), None);
+        assert_eq!(at(&format!("aab {} aa|\n{data}", "1 ".repeat(50 * 1024)), "txt").as_deref(), Some("b"));
     }
 }
