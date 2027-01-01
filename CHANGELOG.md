@@ -11,8 +11,6 @@
 ### Fixed
 
 - An agent is no longer shown as idle, or announced as finished, while its sub-agent still works or waits for an answer, and an app update counts it as working.
-### Fixed
-
 - Linux: the connection to the desktop can no longer stop answering because of a deadlock in the zbus library (now 5.19.3).
 
 ## [0.1.61] - 2027-01-01
