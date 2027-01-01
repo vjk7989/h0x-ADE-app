@@ -209,11 +209,11 @@ fn the_only_zbus_5_is_the_fixed_release() {
         .filter(|package| package.starts_with("\nname = \"zbus\"\nversion = \"5."))
         .collect();
     assert_eq!(found.len(), 1, "{found:?}");
-    // 5.19.2 has the fixes of RUSTSEC-2026-0724 and RUSTSEC-2026-0740;
+    // 5.19.3 has the fixes of RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0752;
     // tests/dbus_unknown_header.rs shows the behaviour on Linux.
     assert!(
         found[0].starts_with(
-            "\nname = \"zbus\"\nversion = \"5.19.2\"\n\
+            "\nname = \"zbus\"\nversion = \"5.19.3\"\n\
              source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
         ),
         "{}",
