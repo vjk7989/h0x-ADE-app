@@ -1003,7 +1003,7 @@ export default class Settings extends View {
         this.row(
           t,
           "Keep this PC awake while agents work",
-          "While an agent in a terminal on this PC is working, the PC doesn't go to sleep. The display can still turn off and the screen still locks. Saved as keep_awake in h0x-core's config.toml.",
+          "While an agent in a terminal on this PC is working or remote access is running, the PC doesn't go to sleep. The display can still turn off and the screen still locks. Saved as keep_awake in h0x-core's config.toml.",
           this.toggle(t, "st-keep-awake", this.keepAwake, (_e, cx) => this.setKeepAwake(!this.keepAwake, cx)),
         ),
       )

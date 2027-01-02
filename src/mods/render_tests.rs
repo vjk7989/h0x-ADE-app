@@ -2402,7 +2402,7 @@ fn keep_awake_row_sits_under_terminal_after_scrollback(cx: &mut TestAppContext) 
     assert!(at("TERMINAL") < at("st-scrollback"), "{tree}");
     assert!(at("st-scrollback") < at("Keep this PC awake while agents work"), "{tree}");
     assert!(at("Keep this PC awake while agents work") < at("st-keep-awake"), "{tree}");
-    at("While an agent in a terminal on this PC is working, the PC doesn't go to sleep. The display can still turn off and the screen still locks. Saved as keep_awake in h0x-core's config.toml.");
+    at("While an agent in a terminal on this PC is working or remote access is running, the PC doesn't go to sleep. The display can still turn off and the screen still locks. Saved as keep_awake in h0x-core's config.toml.");
     assert_eq!(tree.matches("st-keep-awake").count(), 1, "one toggle: {tree}");
 }
 
