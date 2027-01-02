@@ -2,6 +2,9 @@
 //! sizes only, never what a terminal shows, nor a path, folder name or title. Each kind is
 //! throttled here so a busy session stays at a few hundred events an hour.
 
+#[path = "memory_use.rs"]
+mod memory_use;
+
 use crate::analytics::{device_details, event};
 use crate::agent_usage::{AgentKind, Turn, TurnCursor};
 use serde::{Deserialize, Serialize};
@@ -177,26 +180,29 @@ pub fn update_rolled_back(part: &str, from: &str, to: &str) {
     }
 }
 
-/// Once an hour, from the window's tick: memory in use (Linux only; the others have no cheap
-/// standard-library way).
-pub fn hourly() {
-    if allow("hourly", Duration::from_secs(3600))
-        && let Some(mb) = memory_mb()
-    {
-        event("memory_mb", json!({ "mb": mb }));
+/// True every ten minutes: time to look at the memory in use.
+pub fn memory_due() -> bool {
+    allow("memory", Duration::from_secs(600))
+}
+
+/// The `memory_mb` event: the app, its core and what runs in this computer's terminals, as
+/// `roots` lists them (process, agent). Numbers and agent kinds only. Runs off the UI thread.
+pub fn memory(core: Option<u32>, roots: Vec<(u32, Option<String>)>) {
+    static SENT: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let spawned = std::thread::Builder::new().name("analytics-memory".into()).spawn(move || {
+        let roots: Vec<_> = roots.into_iter().map(|(pid, app)| (pid, app.as_deref().map(agent_kind))).collect();
+        let used = memory_use::used(std::process::id(), core, &roots, &memory_use::processes(), &memory_use::mb);
+        tracing::info!("memory in MB: {used}");
+        let total = used["total_mb"].as_u64().unwrap_or(0);
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        if memory_use::worth_sending(sent.map(|(at, mb)| (at.elapsed(), mb)), total) {
+            *sent = Some((Instant::now(), total));
+            event("memory_mb", used);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("memory not measured: {e}");
     }
-}
-
-#[cfg(target_os = "linux")]
-fn memory_mb() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    Some(pages * 4096 / 1_048_576)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn memory_mb() -> Option<u64> {
-    None
 }
 
 fn today() -> u64 {

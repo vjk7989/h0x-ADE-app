@@ -610,6 +610,11 @@ impl Core {
         }
     }
 
+    /// The core's process, once it has answered.
+    pub fn pid(&self) -> Option<u32> {
+        self.routes.lock().unwrap().pid
+    }
+
     /// Ends the core process, for one that hangs: its holder keeps the programs, and the reconnect starts a new core.
     pub fn end(&self) -> std::result::Result<(), String> {
         let pid = {

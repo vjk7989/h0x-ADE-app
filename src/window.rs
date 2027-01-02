@@ -2625,7 +2625,14 @@ impl AppWindow {
         crate::update::note_agents(working);
         crate::activity::tick(working);
         crate::memory::agents_working(working);
-        crate::events::hourly();
+        if crate::events::memory_due() {
+            // A machine's terminal has a process number of that machine.
+            let roots = self.live.iter().filter(|(addr, _)| !addr.contains('/')).filter_map(|(_, r)| {
+                let app = r.pointer("/report/app").and_then(Value::as_str).filter(|s| !s.is_empty());
+                Some((u32::try_from(r["pid"].as_u64()?).ok()?, app.map(str::to_owned)))
+            });
+            crate::events::memory(self.core.pid(), roots.collect());
+        }
         if crate::events::daily_due() {
             crate::events::daily_device(self.workspace_shape(window));
             let (core, on) = (self.core.clone(), crate::settings::get().token_saver);
