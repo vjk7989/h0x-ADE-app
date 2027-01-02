@@ -23,6 +23,9 @@ fn in_own_process(name: &str) {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &format!("window::click_tests::{name}"), "--nocapture", "--test-threads=1"])
         .env("H0X_ADE_HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env_remove("H0X_CORE_SESSION")
         .env("H0X_ADE_TEST_WINDOW", name)
         .env("XDG_STATE_HOME", &home)
         .output()
@@ -317,6 +320,79 @@ fn core_update_error(cx: &mut TestAppContext) {
     click(cx, x);
     assert_eq!(view.update(cx, |this, _| this.core_update_error_dismissed.clone()).as_deref(), Some("disk full"));
     assert!(!overlay_ids(&view, cx).iter().any(|o| o == "settings"), "a second press where the card was opens nothing");
+}
+
+#[test]
+fn the_blocker_notice_keeps_the_keyboard_where_it_is_and_catches_clicks_only_where_it_shows() {
+    in_own_process("alert_slot");
+}
+
+/// The notice (window.rs poll) is loaded once the blocker was used, also later. Its place (render_overlays), top
+/// right above dialogs: with nothing to show it catches no click; a press on its card neither reaches what is below nor moves the keyboard.
+#[gpui::test]
+fn alert_slot(cx: &mut TestAppContext) {
+    if !running_alone("alert_slot") {
+        return;
+    }
+    // Settings reads its files on std threads, which wake the window from outside the test scheduler.
+    cx.executor().allow_parking();
+    let (view, cx) = open(cx, plain());
+    // Ten polls: it looks at every fifth. Whether the copy is there after them.
+    let loads = |cx: &mut VisualTestContext| {
+        for _ in 0..10 {
+            view.update_in(cx, |this, window, cx| this.poll(window, cx));
+        }
+        frame(cx);
+        frame(cx);
+        view.update(cx, |this, _| this.alerts.as_ref().is_some_and(|copy| copy.root.is_some()))
+    };
+    let home = crate::mods::app_dir();
+    let config = crate::mods::core_config();
+    let decisions = home.join("state/h0x-core/default/extensions.json");
+    for file in [&config, &decisions] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    assert!(!loads(cx), "no config and no decision file: the blocker was never used");
+    std::fs::write(&config, "telemetry = false\n").unwrap();
+    assert!(!loads(cx), "a config without the switch");
+    std::fs::write(&decisions, "{}").unwrap();
+    assert!(loads(cx), "a decision file");
+    std::fs::remove_file(&decisions).unwrap();
+    view.update(cx, |this, _| this.alerts = None);
+    assert!(!loads(cx), "neither again");
+    // The switch is used while the app runs. Written as off: on, the copy would start a real h0x-core.
+    std::fs::write(&config, "extension_hold = false\n").unwrap();
+    assert!(loads(cx), "the switch in the config");
+    let z = zoom();
+    let on_card = point(px(1000.0 - 200.0 * z), px(58.0 * z));
+    let below = point(px(1000.0 - 200.0 * z), px(240.0 * z));
+    let dialog = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |this, window, cx| this.open_overlay("dialog".into(), json!({"kind": "dialog", "mod": "fixture", "width": 200, "height": 100}), window, cx));
+        frame(cx);
+    };
+    let is_open = |cx: &mut VisualTestContext| overlay_ids(&view, cx).iter().any(|o| o == "dialog");
+
+    dialog(cx);
+    click(cx, on_card);
+    assert!(!is_open(cx), "nothing on hold: the press reaches the backdrop");
+
+    // The fixture's box stands in for the card.
+    view.update_in(cx, |this, window, cx| {
+        let copy = this.load(super::Instance { name: "fixture".into(), props: Value::Null }, window, cx);
+        copy.root.as_ref().unwrap().update(cx, |root, cx| root.set_fit_content(true, cx));
+        this.alerts = Some(copy);
+        cx.notify();
+    });
+    frame(cx);
+    dialog(cx);
+    frame(cx);
+    let keyboard = cx.update(|window, cx| window.focused(cx));
+    click(cx, on_card);
+    frame(cx);
+    assert!(is_open(cx), "a press on the card stops there");
+    assert_eq!(cx.update(|window, cx| window.focused(cx)), keyboard, "and leaves the keyboard");
+    click(cx, below);
+    assert!(!is_open(cx), "the card is only as high as what is in it");
 }
 
 /// The update pill's frame: 34 px high, at the bottom right.

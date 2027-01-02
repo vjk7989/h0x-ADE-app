@@ -2,9 +2,9 @@
 // Free for everyone: the page always opens and asks `safe` for its status.
 // The two switches live in h0x-core's config.toml as safe_agents = "log" | "block" (no key: off).
 
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { core, coreConfig, readTextFile, copyText, focused, home, terminals, openFile } from "h0x";
+import { core, coreConfig, readTextFile, copyText, focused, home, terminals, openFile, pickFolder, rpc, updates } from "h0x";
 
 // A table header; a line like `  [1,2],` (inside an array) is not one.
 const TABLE = /^\s*\[\[?\s*[A-Za-z0-9_."' -]+\s*\]\]?\s*(#.*)?$/;
@@ -38,24 +38,26 @@ async function readMode() {
   }
 }
 
-/** True when config.toml has `skill_scan = true` at the top level. */
-async function readSkillScan() {
+/** True when config.toml has `<key> = true` at the top level; null when it can't be read. */
+export async function readCoreFlag(key) {
   try {
-    const { parts, i } = coreKeyLine((await readTextFile(coreConfig())) ?? "", "skill_scan");
-    return i >= 0 && /^\s*skill_scan\s*=\s*true\s*(#.*)?\r?$/.test(parts[i]);
+    const { parts, i } = coreKeyLine((await readTextFile(coreConfig())) ?? "", key);
+    return i >= 0 && new RegExp(`^\\s*${key}\\s*=\\s*true\\s*(#.*)?\\r?$`).test(parts[i]);
   } catch {
-    return false;
+    return null;
   }
 }
 
-const OLD = /unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command/i;
+export const OLD = /unrecogni[sz]ed|unknown (sub)?command|invalid subcommand|no such command|^\s*(error:\s*)?unexpected argument '--/im;
 const LIMIT = 20;
 const MAX_ROWS = 50; // skill rows drawn; the rest are in the report
 const FLAG = "#fb923c";
 
 export function securityInit(view) {
   view.sec = { mode: "off", status: null, calls: null, old: false, error: null, loading: false, installing: false, installError: null,
-    skillScan: false, prof: { state: null, calls: [], counts: null, open: false, loading: false, skills: false, err: null, rows: [], shown: PAGE },
+    prof: { state: null, calls: [], counts: null, open: false, loading: false, err: null, rows: [], shown: PAGE,
+      ext: null, log: { lines: [], open: false, shown: PAGE }, warn: { open: false, shown: PAGE } },
+    report: { busy: false, path: null, error: null },
     sk: { report: null, error: null, old: false, busy: null, installError: null, confirm: null, open: {}, shown: false },
     rev: {} }; // the Profile card's "This session" results, by session id
   // What the page's controls do, by name.
@@ -80,7 +82,6 @@ export function securityRefresh(view, cx, withSkills = false) {
   cx.spawn(async (cx) => {
     try {
       s.mode = await readMode();
-      s.skillScan = await readSkillScan();
       await read(s);
       if (withSkills) await readSkills(s.sk);
     } finally {
@@ -122,7 +123,7 @@ async function read(s) {
 }
 
 // The last line of stderr; core prints a JSON {"error":{"message"}} there when piped, whose message is what to show (JSON without one: the generic line).
-function failure(stderr) {
+export function failure(stderr) {
   const line = String(stderr ?? "").trim().split("\n").pop().trim();
   try {
     const json = JSON.parse(line);
@@ -310,12 +311,23 @@ const worst = (findings) => {
 };
 const VERDICT = { DO_NOT_INSTALL: "SkillSpector: do not install", CAUTION: "SkillSpector: use with caution" };
 
+const shownFindings = (findings) => (Array.isArray(findings) ? findings : []).filter((f) => f !== null && typeof f === "object" && f.id !== "scanner-missing"); // that one is the Install note, not a finding of the skill
+function saidOf(color, findings, scanner) {
+  const top = worst(shownFindings(findings));
+  return top ? titleOf(top) : color === "none" ? "No known issues found" : VERDICT[scanner?.recommendation] ?? "Needs review";
+}
+
+/** The red and yellow rows of a skills report: the warnings that are counted. */
+function warned(r) {
+  const skills = (Array.isArray(r?.skills) ? r.skills : []).map((sk) => ({ kind: "skill", name: sk?.name, path: sk?.path, root: sk?.root, result: sk?.result }));
+  return [...skills, { kind: "mcp", name: "MCP servers", result: r?.mcp }].filter((x) => x.result?.color === "red" || x.result?.color === "yellow");
+}
+
 // One row: dot, name, the worst finding (or "No known issues found"), details; `path` set means it can be quarantined.
 function skillRow(view, t, id, name, color, findings, path, scanner) {
   const k = view.sec.sk;
-  const list = (Array.isArray(findings) ? findings : []).filter((f) => f !== null && typeof f === "object" && f.id !== "scanner-missing"); // that one is the Install note, not a finding of the skill
-  const top = worst(list);
-  const said = top ? titleOf(top) : color === "none" ? "No known issues found" : VERDICT[scanner?.recommendation] ?? "Needs review";
+  const list = shownFindings(findings);
+  const said = saidOf(color, findings, scanner);
   const dot = color === "red" ? t.blocked : color === "yellow" ? t.ansi3 : t.muted;
   const open = k.open[id] === true;
   const row = v_flex().id(`st-sk-row-${id}-${color}`).py(6).gap(2).border_b(1).border_color(t.border)
@@ -339,13 +351,9 @@ function skillsSection(view, t, page) {
   const s = view.sec, k = s.sk;
   const note = (id, text, color) => noteOf(t, id, text, color);
   page.child(div().pt(18).pb(4).text_size(12).font_semibold().text_color(t.dim).child("SKILLS & MCP CHECK"));
-  page.child(view.row(t, "Check skills when an agent starts", "Looks at skills and MCP servers for risky content. Hyper-0x's own checks and SkillSpector, offline.",
-    view.toggle(t, "st-sec-skillscan", s.skillScan, (_e, cx) => {
-      cx.spawn(async (cx) => {
-        if (await view.setCoreKey("skill_scan", s.skillScan ? null : "true")) s.skillScan = !s.skillScan;
-        cx.notify();
-      });
-    })));
+  page.child(h_flex().id("st-sec-modes-row").pt(4).gap(10).items_center()
+    .child(div().flex_1().text_size(12.5).line_height("18px").text_color(t.muted).child("The switch for this check is on 0x Modes."))
+    .child(view.button(t, "st-sec-modes", "Open 0x Modes", (_e, cx) => view.openSection("modes", cx), "arrow-right")));
   if (k.old) return page.child(note("st-sk-old", "Update Hyper-0x core", t.blocked));
   const r = k.report;
   // The core reports the missing scanner as a finding of each skill (and may also as a note of the report).
@@ -369,6 +377,7 @@ function skillsSection(view, t, page) {
       : view.button(t, "st-sk-install", "Install SkillSpector", (_e, cx) => k.install(cx))));
   }
   if (!r) return page.child(k.error ? div() : note("st-sk-reading", "Reading skills report…"));
+  page.child(note("st-sk-warnings", `Warnings: ${warned(r).length}`, t.foreground));
   return skillRows(view, t, page, r);
 }
 
@@ -390,18 +399,129 @@ function skillRows(view, t, page, r) {
 const PROFILE_ROWS = 100;
 const PAGE = 50; // rows drawn at first and per "Show more"
 const COUNT_KEYS = [["block", "blocked"], ["flag", "flagged"], ["warn", "suspicious"]];
+// Text from disk on one line, without control, direction or invisible characters.
+const plain = (v) => String(v ?? "").replace(/[\r\n\u2028\u2029]+/g, " ").replace(/[\p{Cc}\p{Cf}]/gu, "");
 // At most `n` characters (code points), then an ellipsis.
-const clip = (v, n) => { const a = Array.from(String(v ?? "").replace(/[\r\n\u2028\u2029]+/g, " ")); return a.length > n ? `${a.slice(0, n - 1).join("")}\u2026` : a.join(""); };
+export const clip = (v, n) => { const a = Array.from(plain(v)); return a.length > n ? `${a.slice(0, n - 1).join("")}\u2026` : a.join(""); };
 
-/** Reads the mode, the status and the latest calls for the Profile card; the drop-down (`withSkills`) also reads the skills report. */
-export function profileSecurityLoad(view, cx, withSkills = false) {
+const BAD_LIST = "Could not read the list.";
+
+/** `extensions list --json`: { list }, { old: true } or { error }. */
+export async function readExtensions() {
+  try {
+    const r = await core(["extensions", "list", "--json"]);
+    if (r.code !== 0) {
+      if (OLD.test(`${r.stderr}\n${r.stdout}`)) return { old: true };
+      const said = failure(r.stderr);
+      return { error: said === "The install failed." ? BAD_LIST : clip(said, 300) };
+    }
+    const list = JSON.parse(r.stdout);
+    return ["ok", "missing", "broken"].includes(list?.state) ? { list } : { error: BAD_LIST };
+  } catch {
+    return { error: BAD_LIST };
+  }
+}
+
+const KIND = { skill: "Skill", plugin: "Plugin", mcp: "MCP server", agent: "Agent", project: "Project settings" };
+export const kindOf = (x) => (Object.hasOwn(KIND, x.kind) ? KIND[x.kind] : clip(x.kind, 20));
+export const REASON = { new: "New", changed: "Changed", flagged: "Looks risky", unchecked: "Couldn't be checked", tool: "Asked for a tool that is not on your list" };
+const ACTION = { held: "On hold", stopped: "Use stopped" };
+
+export function date(seconds) {
+  const d = new Date(typeof seconds === "number" ? seconds * 1000 : NaN), p = (n) => String(n).padStart(2, "0");
+  return Number.isFinite(d.getTime()) ? `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}` : "";
+}
+
+export const slashed = (v) => String(v ?? "").replaceAll("\\", "/");
+
+// The home folder as "~", and only the end of a long path.
+export function short(place) {
+  const path = slashed(place), own = slashed(home());
+  const a = Array.from(own && path.startsWith(`${own}/`) ? `~${path.slice(own.length)}` : path);
+  return clip(a.length > 60 ? `\u2026${a.slice(-59).join("")}` : a.join(""), 60);
+}
+
+/** The block log of a `list` answer; an older core sends none. */
+export const logLines = (list) => (Array.isArray(list?.log) ? list.log.filter((x) => x !== null && typeof x === "object") : []);
+
+/** The log's lines, newest first; `box.shown` of them and "Show more". Ids are `<id>-<i>`. */
+export function blockLog(t, view, lines, box, id) {
+  const part = v_flex().w_full();
+  lines.slice(0, box.shown).forEach((x, i) => {
+    const word = (words, key, other) => (Object.hasOwn(words, key) ? words[key] : other);
+    const about = [word(ACTION, x.action, "Blocked"), word(REASON, x.reason, "Another reason"), short(x.place)].filter(Boolean);
+    part.child(v_flex().id(`${id}-${i}`).py(6).gap(2).border_b(1).border_color(t.border).text_size(12.5)
+      .child(h_flex().gap(8).child(div().text_color(t.dim).child(date(x.time))).child(div().text_color(t.foreground).child(clip(x.name, 60))).child(div().text_color(t.muted).child(kindOf(x))))
+      .child(div().text_color(t.dim).child(about.join(" \u00b7 "))));
+  });
+  if (lines.length > box.shown) part.child(h_flex().pt(6).child(view.button(t, `${id}-more`, "Show more", (_e, cx) => { box.shown += PAGE; cx.notify(); })));
+  return part;
+}
+
+/** A call only the app may make (`extensions.<method>`): its result, or a throw with core's message. */
+export async function askCore(method, params) {
+  const r = await rpc(`extensions.${method}`, params);
+  if (r.ok) return r.result;
+  const said = String(r.error ?? "").replace(/^extensions\.\w+: /, "").replace(/ \(see `[^`]*`\)$/, "");
+  throw new Error(said || "That didn't work. Try again.");
+}
+
+function saveReport(view, cx) {
+  const r = view.sec.report;
+  if (r.busy) return;
+  Object.assign(r, { busy: true, path: null, error: null });
+  cx.spawn(async (cx) => {
+    try {
+      const folder = await pickFolder({ prompt: "Save here" });
+      if (folder) {
+        const path = (await askCore("report", { folder, app_version: updates().app.version }))?.path;
+        if (typeof path !== "string" || !path) throw new Error("The report was not saved: no file name came back.");
+        r.path = path;
+      }
+    } catch (err) {
+      r.error = clip(err?.message ?? err, 300);
+    } finally {
+      r.busy = false;
+    }
+    cx.notify();
+  });
+  cx.notify();
+}
+
+/** "Save report" and what came of it. Draw it only for a core whose list has `limited`: an older one can't. */
+export function reportPart(view, t, id) {
+  const r = view.sec.report;
+  const part = v_flex().w_full().pt(6).gap(2)
+    .child(h_flex().child(r.busy ? noteOf(t, `${id}-saving`, "Saving\u2026", t.working) : view.button(t, id, "Save report", (_e, cx) => saveReport(view, cx))))
+    .child(noteOf(t, `${id}-note`, "One HTML file, only on this device. It is a record from this app, not legal advice."));
+  if (r.error) part.child(noteOf(t, `${id}-error`, r.error, t.blocked));
+  if (r.path) {
+    part.child(noteOf(t, `${id}-saved`, `Saved: ${clip(r.path.split(/[\\/]/).pop(), 120)}`, t.foreground))
+      .child(h_flex().gap(8).items_center()
+        .child(div().id(`${id}-path`).flex_1().min_w(0).text_size(12.5).text_color(t.dim).child(clip(r.path, 400)))
+        .child(view.button(t, `${id}-copy`, "Copy", () => copyText(r.path))));
+  }
+  return part;
+}
+
+/** Holds and stopped uses so far; null when the log can't be read. */
+export function blockCount(list) {
+  if (list?.state === "missing") return 0;
+  return list?.state === "ok" && Number.isInteger(list.blocks) && list.blocks >= 0 ? list.blocks : null;
+}
+
+/** Reads the mode, the status and the latest calls for the Profile card, the blocker's log and the skills report. */
+export function profileSecurityLoad(view, cx) {
   const p = view.sec.prof;
-  if (p.loading) { p.skills = p.skills || withSkills; return; } // the round under way also reads the skills when the drop-down opened meanwhile
+  if (p.loading) return;
   p.loading = true;
-  p.skills = withSkills;
   cx.spawn(async (cx) => {
     try {
       let state = "off", err = null;
+      const got = await readExtensions();
+      p.ext = got;
+      p.log.lines = logLines(got.list);
+      await readSkills(view.sec.sk);
       const mode = await readMode();
       let installed = false;
       if (mode !== "off") {
@@ -428,7 +548,6 @@ export function profileSecurityLoad(view, cx, withSkills = false) {
         } catch (e) {
           if (err === null && !(e instanceof SyntaxError)) err = lastLine(e?.message);
         }
-        if (p.skills && state === "ok") await readSkills(view.sec.sk);
       }
       p.state = state;
       p.err = err;
@@ -449,11 +568,53 @@ const subjectOf = (c) => {
   return `${SUBJECT[s.kind] ?? clip(s.kind, 12)} ${clip(s.name, 40)}`.trim();
 };
 
+// "<label>: <count>" with an expand icon when there is something to open; true when it is open.
+function total(view, t, card, id, label, count, lines, box) {
+  const row = h_flex().pt(6).gap(6).items_center().child(div().id(id).text_size(13).text_color(t.foreground).child(`${label}: ${count}`));
+  if (lines > 0) {
+    const toggle = (view.handlers[`${id}-open`] = (_e, cx) => { box.open = !box.open; box.shown = PAGE; cx.notify(); });
+    row.child(div().id(`${id}-open`).p(3).rounded(4).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(toggle)
+      .child(svg(`mods/workspace-chrome/chevron-${box.open ? "down" : "right"}.svg`).size(13).text_color(t.muted)));
+  }
+  card.child(row);
+  return lines > 0 && box.open;
+}
+
+function blockedTotal(view, t, card) {
+  const p = view.sec.prof, got = p.ext;
+  if (!got) return;
+  const count = blockCount(got.list);
+  if (count === null) return card.child(noteOf(t, "st-prof-blocked", got.old ? "Update Hyper-0x core to see what was blocked." : "Blocked: couldn't read the log", t.dim));
+  const lines = p.log.lines;
+  if (!total(view, t, card, "st-prof-blocked", "Blocked", count, lines.length, p.log)) return;
+  if (count > lines.length) card.child(noteOf(t, "st-prof-ext-kept", `The last ${lines.length} are kept.`));
+  card.child(blockLog(t, view, lines, p.log, "st-prof-ext-log"));
+}
+
+function warningTotal(view, t, card) {
+  const k = view.sec.sk, box = view.sec.prof.warn;
+  if (k.old) return card.child(noteOf(t, "st-prof-warnings", "Update Hyper-0x core to see warnings.", t.dim));
+  if (k.error) return card.child(noteOf(t, "st-prof-warnings", "Warnings: couldn't read the report", t.dim));
+  if (!k.report) return;
+  const rows = warned(k.report);
+  if (!total(view, t, card, "st-prof-warnings", "Warnings", rows.length, rows.length, box)) return;
+  rows.slice(0, box.shown).forEach((x, i) => {
+    const project = x.path && !String(x.root ?? "").startsWith("~") ? "Project" : x.path ? "Personal" : "";
+    card.child(v_flex().id(`st-prof-warn-${i}`).py(6).gap(2).border_b(1).border_color(t.border).text_size(12.5)
+      .child(h_flex().gap(8).child(div().text_color(t.foreground).child(clip(x.name, 60))).child(div().text_color(t.muted).child(kindOf(x))))
+      .child(div().text_color(t.dim).child([clip(saidOf(x.result.color, x.result.findings, x.result.scanner), 160), project, x.path ? short(x.path) : ""].filter(Boolean).join(" \u00b7 "))));
+  });
+  if (rows.length > box.shown) card.child(h_flex().pt(6).child(view.button(t, "st-prof-warn-more", "Show more", (_e, cx) => { box.shown += PAGE; cx.notify(); })));
+}
+
 /** The Profile card; `p` is view.sec.prof. */
 export function profileSecurity(view, t) {
   const p = view.sec.prof;
   const card = v_flex().id("st-prof-sec").w_full().child(view.subheading(t, "Agent security"));
   const note = (id, text, color) => noteOf(t, id, text, color);
+  blockedTotal(view, t, card);
+  warningTotal(view, t, card);
+  if (Array.isArray(p.ext?.list?.limited)) card.child(reportPart(view, t, "st-ext-prof-report"));
   if (p.state === null) return card.child(note("st-prof-sec-reading", "Reading…"));
   if (p.state === "off") {
     card.child(h_flex().pt(6).gap(10).items_center()
@@ -470,7 +631,7 @@ export function profileSecurity(view, t) {
   card.child(h_flex().pt(6).child(view.button(t, "st-prof-sec-all", p.open ? "Hide all" : "Show all", (_e, cx) => {
     p.open = !p.open;
     p.shown = PAGE;
-    if (p.open) profileSecurityLoad(view, cx, true);
+    if (p.open) profileSecurityLoad(view, cx);
     cx.notify();
   })));
   if (!p.open) return card;
@@ -540,7 +701,7 @@ function sessionRun(view, cx, what, session) {
   cx.notify();
 }
 
-const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+export const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function sessionBlock(view, t, card) {
   const note = (id, text, color) => noteOf(t, id, text, color);

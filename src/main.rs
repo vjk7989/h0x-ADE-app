@@ -9,6 +9,7 @@ mod auth;
 #[path = "analytics/events.rs"]
 mod events;
 mod bench;
+mod blocker_watch;
 mod commands;
 mod control;
 mod core_bin;
