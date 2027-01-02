@@ -18153,7 +18153,7 @@ fn settings_profile_and_info_keep_every_id(cx: &mut TestAppContext) {
     for id in ["st-info-version", "st-info-learn", "st-info-install", "st-info-docs", "st-info-feedback", "st-info-pavii", "st-info-buckleson", "st-analytics", "st-analytics-more"] {
         assert!(info.contains(id), "{id}: {info}");
     }
-    assert!(info.contains("Usage, agent and prompt data with secrets removed. Failure reports are always sent. Tap i for details."), "{info}");
+    assert!(info.contains("Usage data, including the prompts you type, with secrets removed. Turn it off any time. Failure reports are always sent."), "{info}");
 }
 
 // The Tokens card under the activity graph. `days` is a JS list of [days ago, day] pairs, dated by the scenario with
