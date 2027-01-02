@@ -1410,7 +1410,7 @@ pub fn set_core(core: std::sync::Arc<crate::core_link::Core>) {
 /// The read-only core methods a mod may call over the app's own link.
 const RPC_ALLOWED: [&str; 3] = ["machine.list", "gate.stats", "telemetry.stats"];
 /// The person's decisions about held items: for the settings frame only, no other mod may make them.
-const RPC_SETTINGS: [&str; 5] = ["extensions.report", "extensions.clean", "extensions.clean_keep", "extensions.allow", "extensions.tools"];
+const RPC_SETTINGS: [&str; 6] = ["extensions.switch", "extensions.report", "extensions.clean", "extensions.clean_keep", "extensions.allow", "extensions.tools"];
 
 fn rpc_result(ok: bool, key: &str, value: HostValue) -> HostValue {
     HostObject::new().field("ok", ok).field(key, value).into()
@@ -1433,7 +1433,11 @@ fn rpc_from(method: String, params: Value, core: Option<std::sync::Arc<crate::co
     };
     if let (None, Some(core)) = (early, core) {
         let run = move || {
-            let _ = tx.send_blocking(core.call_timeout(&method, params, Duration::from_secs(if decides { 60 } else { 10 })));
+            let result = core.call_timeout(&method, params, Duration::from_secs(if decides { 60 } else { 10 }));
+            if result.is_ok() && matches!(method.as_str(), "extensions.switch" | "extensions.allow" | "extensions.tools" | "extensions.clean_keep") {
+                crate::blocker_watch::look();
+            }
+            let _ = tx.send_blocking(result);
         };
         #[cfg(not(test))]
         std::thread::spawn(run);
@@ -2479,7 +2483,7 @@ mod tests {
             seen.lock().unwrap().push((method.to_owned(), params.clone()));
             Some(Ok(json!({"path": "C:\\Work Files\\blocked.html"})))
         });
-        let methods = ["extensions.report", "extensions.clean", "extensions.clean_keep", "extensions.allow", "extensions.tools"];
+        let methods = ["extensions.switch", "extensions.report", "extensions.clean", "extensions.clean_keep", "extensions.allow", "extensions.tools"];
         let params = json!({"folder": "C:\\Work Files", "tools": null});
         for method in methods {
             let r = rpc_from(method.into(), params.clone(), Some(core.clone()), false).await.unwrap();
@@ -2504,6 +2508,53 @@ mod tests {
         }
     }
 
+    // A decision is known to the watch at once, so a core that restarts right after it is not given the old one.
+    #[gpui::test]
+    async fn rpc_makes_the_watch_look_after_each_decision_that_was_taken(_cx: &mut gpui::TestAppContext) {
+        const NAME: &str = "mods::tests::rpc_makes_the_watch_look_after_each_decision_that_was_taken";
+        const CHILD: &str = "H0X_ADE_TEST_WATCH_LOOKS";
+        // Windows of other tests start a watch of their own.
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("h0x-mods-watch-{}", std::process::id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1").env("H0X_ADE_HOME", &home)
+                .output().unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let looks = Arc::new(Mutex::new(0));
+        let seen = looks.clone();
+        let core = crate::core_link::answering(move |method, params| {
+            if method == "extensions.watch" {
+                *seen.lock().unwrap() += 1;
+                return Some(Ok(json!({"seen": "s1"})));
+            }
+            Some(if params["fails"] == true { Err(json!({"code": -32000, "message": "busy"})) } else { Ok(json!({})) })
+        });
+        let mut core = Arc::into_inner(core).unwrap();
+        core.hello = json!({"methods": ["extensions.watch"]});
+        let core = Arc::new(core);
+        // Well under the 5 s of its own rhythm.
+        let reached = |n: i32| (0..300).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            *looks.lock().unwrap() >= n
+        });
+        crate::blocker_watch::start(&core);
+        assert!(reached(1), "the first look");
+        for (i, method) in ["extensions.switch", "extensions.allow", "extensions.tools", "extensions.clean_keep"].into_iter().enumerate() {
+            std::thread::sleep(Duration::from_millis(50));
+            rpc_from(method.into(), json!({}), Some(core.clone()), true).await.unwrap();
+            assert!(reached(i as i32 + 2), "{method}");
+        }
+        for (method, params) in [("extensions.switch", json!({"fails": true})), ("extensions.report", json!({})), ("gate.stats", json!({}))] {
+            rpc_from(method.into(), params, Some(core.clone()), true).await.unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(*looks.lock().unwrap(), 5, "{method}: nothing was decided");
+        }
+    }
+
     #[gpui::test]
     async fn rpc_gives_the_settings_frame_no_other_method_or_spelling(_cx: &mut gpui::TestAppContext) {
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2513,7 +2564,7 @@ mod tests {
             Some(Ok(Value::Null))
         });
         for method in [
-            "", "extensions", "extensions.", "extensions.list", "extensions.start", "extensions.block", "extensions.undo", "extensions.stop",
+            "", "extensions", "extensions.", "extensions.watch", "extensions.switches", "Extensions.Switch", "extensions.switch ", "extensions.list", "extensions.start", "extensions.block", "extensions.undo", "extensions.stop",
             "Extensions.Allow", "EXTENSIONS.ALLOW", "extensions.Clean", " extensions.allow", "extensions.allow ", "extensions.allow\n", "\textensions.report",
             "extensions.allow\0", "extensions.clean.keep", "extensions.clean-keep", "extensions.cleankeep", "extensions.tool", "extensions.toolsx", "extensions.reports", "extensions_allow",
             "skills.report", "skills.scan", "safe.status", "server.stop", "terminal.list", "machine.remove", "Machine.List", "gate.stats ",

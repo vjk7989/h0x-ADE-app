@@ -954,6 +954,7 @@ impl AppWindow {
             }
         }));
         Self::note_core(&w.core);
+        crate::blocker_watch::start(&w.core);
         w.sync(window, cx);
         w.restore_focus(window, cx);
         // The first time the app opens: the frame's welcome (it sets
@@ -1047,6 +1048,7 @@ impl AppWindow {
             slot.blocked = false;
         }
         Self::note_core(&core);
+        crate::blocker_watch::start(&core);
         self.core = core.clone();
         self.publish(cx);
         for t in self.terms.values() {
@@ -5403,10 +5405,11 @@ impl AppWindow {
         // The blocker's notice asks the core only when this changes.
         if self.polls.is_multiple_of(5) {
             let stamp = extensions_stamp();
+            let changed = crate::blocker_watch::changed();
             // The notice is a hidden copy of Settings that draws only its card, loaded once the blocker was used.
             if self.alerts.is_none()
                 && self.folders.contains_key("frame-settings")
-                && (stamp.is_some() || std::fs::read_to_string(mods::core_config()).is_ok_and(|text| text.contains("extension_hold")))
+                && (stamp.is_some() || !changed.is_null() || std::fs::read_to_string(mods::core_config()).is_ok_and(|text| text.contains("extension_hold")))
             {
                 let copy = self.load(Instance { name: "frame-settings".into(), props: json!({ "alert": true }) }, window, cx);
                 if let Some(root) = &copy.root {
@@ -5416,6 +5419,9 @@ impl AppWindow {
             }
             if stamp.is_some() || mods::shared(EXTENSIONS_STAMP).is_some() {
                 mods::set_shared(EXTENSIONS_STAMP.into(), json!(stamp.unwrap_or_default()));
+            }
+            if mods::shared(EXTENSIONS_CHANGED).unwrap_or_default() != changed {
+                mods::set_shared(EXTENSIONS_CHANGED.into(), changed);
             }
         }
         if self.file_events.is_none() || self.polls.is_multiple_of(25) {
@@ -6499,6 +6505,7 @@ fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool) -> b
 pub static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const EXTENSIONS_STAMP: &str = "extensions.alert.stamp";
+const EXTENSIONS_CHANGED: &str = "extensions.changed";
 
 /// Time and size of this PC's `extensions.json`, found the way h0x-core finds its state; None without one.
 fn extensions_stamp() -> Option<String> {

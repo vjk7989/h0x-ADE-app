@@ -378,11 +378,17 @@ pub(super) fn module(mut values: BTreeMap<String, Value>, calls: Rc<RefCell<Call
         Ok(async move {
             match scripted {
                 Some(reply) => Ok(reply),
+                None if method == "extensions.switch" => Ok(to_host(&switch_unknown())),
                 None => super::rpc_future(method, Value::Null, None).await,
             }
         })
     });
     module.declarations(DECLARATIONS)
+}
+
+// What an older core says to `extensions.switch`, unless a test scripts a newer one: the app writes the switch itself.
+fn switch_unknown() -> Value {
+    json!({"ok":false, "error":"extensions.switch: unknown method \"extensions.switch\""})
 }
 
 #[gpui::test]
@@ -22773,7 +22779,7 @@ impl Notice {
         let host = host.async_function("rpc", move |a| {
             let (method, params) = (a.string(0)?.to_owned(), a.get(1).map(from_host).unwrap_or(Value::Null));
             let mut c = asked.borrow_mut();
-            let reply = c.rpcs.get(&method).cloned().unwrap_or_else(|| json!({"ok":false, "error":"core not connected"}));
+            let reply = c.rpcs.get(&method).cloned().unwrap_or_else(|| if method == "extensions.switch" { switch_unknown() } else { json!({"ok":false, "error":"core not connected"}) });
             let wait = c.shared.get(&format!("test.slow {method}")).and_then(Value::as_u64).map(|ms| executor.timer(std::time::Duration::from_millis(ms)));
             c.effects.push(("rpc".into(), vec![json!(method), params]));
             Ok(async move {
@@ -24862,6 +24868,7 @@ fn extensions_the_switch_says_that_running_agents_are_checked_after_a_new_start(
     cx.update(gpui_shell::init);
     let staged = Staged::new();
     let running = "Agents already running when you switch it on are only checked after you start them again.";
+    let by_itself = "It can't see changes in code that a start command loads by itself, such as npm start, make or a file another script loads.";
     for file in ["", EXT_ON] {
         let on = file == EXT_ON;
         for list in [
@@ -24874,7 +24881,9 @@ fn extensions_the_switch_says_that_running_agents_are_checked_after_a_new_start(
         ] {
             let (trees, _) = ext_page(cx, &staged, Some(file), list.clone(), &[], &[]);
             let about = desk_texts(&trees[0]).into_iter().find(|l| l.contains("off until you allow them")).unwrap_or_else(|| panic!("{file:?} {list}: {}", trees[0]));
-            assert!(about.contains(running) && trees[0].matches(running).count() == 1, "{file:?} {list}: {}", trees[0]);
+            for said in [running, by_itself] {
+                assert!(about.contains(said) && trees[0].matches(said).count() == 1, "{file:?} {list}: {said}: {}", trees[0]);
+            }
         }
     }
 }
@@ -25323,4 +25332,250 @@ fn extensions_allow_refused_for_a_project_blocked_elsewhere_says_where_to_allow_
         assert!(tree.contains("\"st-alert-title\"") && notice_told(&calls).is_empty(), "nothing was allowed: {tree}");
         notice.close(cx);
     }
+}
+
+// The switch kept by the core, and what was changed outside the app -------------------------------------------------
+
+const SWITCHED: &str = "extensions.switch";
+
+// The blocker's page, or the notice card, with `change` as what the core put back.
+fn desk_asking(cx: &mut TestAppContext, staged: &Staged, card: bool, file: &str, list: Value, change: Value) -> Notice {
+    let calls = notice_calls(list);
+    {
+        let mut c = calls.borrow_mut();
+        c.files.insert(CORE_CONFIG.into(), file.into());
+        c.shared.insert("test.now".into(), json!(1798800000000u64));
+        c.shared.insert("extensions.changed".into(), change);
+        c.replies.insert("".into(), json!({"code":1, "stdout":"", "stderr":"fixture: no reply"}));
+    }
+    if card { Notice::open(cx, staged, &calls) } else { desk_reopen(cx, staged, &calls) }
+}
+
+fn desk_switched(on: bool) -> Value {
+    json!([SWITCHED, {"on":on}])
+}
+
+#[gpui::test]
+fn extensions_the_core_writes_the_switch_and_the_app_only_for_a_core_that_cant(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for known in [true, false] {
+        let answer = if known { json!({"ok":true, "result":{}}) } else { switch_unknown() };
+        for (state, pressed) in [("missing", "st-ext-ask-keep"), ("missing", "st-ext-ask-hold"), ("ok", "")] {
+            let mut page = desk_open(cx, &staged, "k = 1\n", desk_state(false, state));
+            let calls = page.calls.clone();
+            desk_answers(&calls, "switch", answer.clone());
+            calls.borrow_mut().replies.insert("extensions start".into(), desk_found(3, 1));
+            calls.borrow_mut().shared.insert("test.slow start".into(), json!(1000));
+            page.press(cx, "st-ext");
+            if !pressed.is_empty() {
+                page.press(cx, pressed);
+            }
+            assert!(desk_asked(&calls).is_empty() && calls.borrow().writes.is_empty(), "{known} {pressed}: the switch waits for the check");
+            if known {
+                calls.borrow_mut().files.insert(CORE_CONFIG.into(), EXT_ON.into());
+            }
+            notice_next(&calls, "s2", desk_state(known, "ok"));
+            advance(cx, 1000);
+            let tree = page.tree(cx);
+            assert_eq!(desk_asked(&calls), [desk_switched(true)], "{known} {pressed}");
+            assert_eq!(calls.borrow().writes.len(), usize::from(!known), "{known} {pressed}: {:?}", calls.borrow().writes);
+            assert!(tree.contains("st-ext-note") && !tree.contains("st-ext-warn") && !tree.contains("st-ext-action-error"), "{known} {pressed}: on: {tree}");
+            page.close(cx);
+        }
+        let mut page = desk_open(cx, &staged, EXT_ON, desk_state(true, "ok"));
+        let calls = page.calls.clone();
+        desk_answers(&calls, "switch", answer);
+        calls.borrow_mut().shared.insert("test.slow extensions.switch".into(), json!(1000));
+        page.press(cx, "st-ext st-ext");
+        assert!(calls.borrow().writes.is_empty(), "{known}: not before the core answered");
+        if known {
+            calls.borrow_mut().files.insert(CORE_CONFIG.into(), "".into());
+        }
+        notice_next(&calls, "s2", desk_state(false, "ok"));
+        advance(cx, 1000);
+        let tree = page.tree(cx);
+        assert_eq!(desk_asked(&calls), [desk_switched(false)], "{known}");
+        assert_eq!(calls.borrow().writes.len(), usize::from(!known), "{known}: {:?}", calls.borrow().writes);
+        assert!(tree.contains("st-ext-warn") && !tree.contains("st-ext-action-error"), "{known}: off: {tree}");
+        page.close(cx);
+    }
+    // A check that failed switches nothing on.
+    let mut page = desk_open(cx, &staged, "", desk_state(false, "ok"));
+    desk_answers(&page.calls, "switch", json!({"ok":true, "result":{}}));
+    page.calls.borrow_mut().replies.insert("extensions start".into(), ext_error("the list is locked"));
+    let tree = page.press(cx, "st-ext");
+    assert!(tree.contains("the list is locked") && desk_asked(&page.calls).is_empty(), "{tree}");
+    page.close(cx);
+}
+
+#[gpui::test]
+fn extensions_any_other_error_of_the_switch_is_shown_and_nothing_is_written(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (error, want) in [
+        ("core not connected", "core not connected"),
+        ("method not allowed", "method not allowed"),
+        ("extensions.switch: lost the core", "lost the core"),
+        ("extensions.switch: no reply from core", "no reply from core"),
+        ("extensions.switch: config.toml can't be written: access denied", "config.toml can't be written: access denied"),
+        ("", "That didn't work. Try again."),
+    ] {
+        for on in [false, true] {
+            let mut page = desk_open(cx, &staged, if on { EXT_ON } else { "" }, desk_state(on, "ok"));
+            desk_answers(&page.calls, "switch", json!({"ok":false, "error":error}));
+            page.calls.borrow_mut().replies.insert("extensions start".into(), desk_found(1, 0));
+            let tree = page.press(cx, "st-ext");
+            assert_eq!(notice_text(&tree, "st-ext-action-error"), skills_text(want), "{on}: {tree}");
+            assert_eq!(tree.contains("st-ext-warn"), !on, "{error} {on}: the switch stays: {tree}");
+            assert!(!tree.contains("st-ext-note"), "{error} {on}: {tree}");
+            let c = page.calls.borrow();
+            assert!(c.writes.is_empty() && c.attempts.is_empty(), "{error} {on}: {:?}", c.attempts);
+            drop(c);
+            page.close(cx);
+        }
+    }
+}
+
+#[gpui::test]
+fn extensions_a_change_outside_the_app_is_asked_about_in_plain_words_on_the_page_and_the_card(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let many: Vec<String> = (0..20).map(|i| format!("i{i}")).collect();
+    for card in [false, true] {
+        // Whether the blocker is on now, the change, the names it says, and whether only "OK" is left to press.
+        for (on, off, items, more, names, ok) in [
+            (true, true, json!([]), 0, None, false),
+            (true, false, json!(["a"]), 0, Some("a"), false),
+            (true, false, json!(["a", "b"]), 0, Some("a and b"), false),
+            (true, false, json!(["a", "b", "c"]), 0, Some("a, b and c"), false),
+            (true, false, json!(["a", "b", "c", "d"]), 0, Some("a, b, c and 1 more"), false),
+            (true, true, json!(many), 5, Some("i0, i1, i2 and 22 more"), false),
+            (false, false, json!(["a"]), 0, Some("a"), true),
+            (false, true, json!(["a"]), 0, Some("a"), false),
+        ] {
+            let change = json!({"off":off, "items":items, "more":more, "time":7});
+            let case = format!("card {card}, on {on}, {change}");
+            let mut shown = desk_asking(cx, &staged, card, if on { EXT_ON } else { "" }, desk_state(on, "ok"), change);
+            let tree = shown.tree(cx);
+            assert_eq!(notice_text(&tree, "st-ext-changed-title"), skills_text("The blocker was changed outside Hyper-0x ADE"), "{case}");
+            assert_eq!(tree.matches("\"st-ext-changed\"").count(), 1, "{case}: {tree}");
+            assert_eq!(tree.contains("st-ext-changed-off"), off, "{case}: {tree}");
+            if off {
+                assert_eq!(notice_text(&tree, "st-ext-changed-off"), skills_text("Something switched it off. It was switched on again."), "{case}");
+            }
+            match names {
+                Some(names) => assert_eq!(notice_text(&tree, "st-ext-changed-items"),
+                    skills_text(&format!("Something changed your decisions about {names}. They were put back, or are on hold again.")), "{case}"),
+                None => assert!(!tree.contains("st-ext-changed-items"), "{case}: {tree}"),
+            }
+            for (id, label, there) in [("st-ext-changed-keep", "Keep it on", !ok), ("st-ext-changed-switch-off", "Switch it off", !ok), ("st-ext-changed-ok", "OK", ok)] {
+                assert_eq!(tree.contains(&format!("\"{id}\"")), there, "{case}: {id}: {tree}");
+                assert!(!there || notice_text(&tree, id) == skills_text(label), "{case}: {id}: {tree}");
+            }
+            assert!(desk_asked(&shown.calls).is_empty(), "{case}: nothing before an answer");
+            shown.close(cx);
+        }
+    }
+}
+
+#[gpui::test]
+fn extensions_an_answer_about_a_change_is_sent_once_and_hides_only_that_change(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let change = |off: bool, time: u64| json!({"off":off, "items":["a"], "more":0, "time":time});
+    for card in [false, true] {
+        for (was, off, button, on) in [(true, true, "st-ext-changed-keep", true), (true, true, "st-ext-changed-switch-off", false), (false, false, "st-ext-changed-ok", false)] {
+            let case = format!("card {card}, {button}");
+            let list = || desk_state(was, "ok");
+            let mut shown = desk_asking(cx, &staged, card, if was { EXT_ON } else { "" }, list(), change(off, 7));
+            let calls = shown.calls.clone();
+            let error = if card { "st-alert-changed-error" } else { "st-ext-action-error" };
+            desk_answers(&calls, "switch", json!({"ok":false, "error":"extensions.switch: config.toml can't be written"}));
+            let tree = shown.press(cx, button);
+            assert_eq!(notice_text(&tree, error), skills_text("config.toml can't be written"), "{case}: {tree}");
+            assert!(shown.tick(cx).contains(&format!("\"{button}\"")), "{case}: it can be answered again");
+            desk_answers(&calls, "switch", json!({"ok":true, "result":{}}));
+            calls.borrow_mut().shared.insert("test.slow extensions.switch".into(), json!(1000));
+            let tree = shown.press(cx, &format!("{button} {button}"));
+            assert!(tree.contains("\"st-ext-changed\"") && !tree.contains(error), "{case}: open until the core said yes: {tree}");
+            advance(cx, 1000);
+            let tree = shown.tree(cx);
+            assert!(!tree.contains("st-ext-changed") && !tree.contains(error), "{case}: {tree}");
+            assert_eq!(desk_asked(&calls), [desk_switched(on), desk_switched(on)], "{case}: one call for each try");
+            assert!(calls.borrow().writes.is_empty(), "{case}: {:?}", calls.borrow().writes);
+            // The app still has the old change until its next look, also in a Settings opened then.
+            assert!(!shown.tick(cx).contains("st-ext-changed"), "{case}");
+            shown.close(cx);
+            let mut shown = if card { Notice::open(cx, &staged, &calls) } else { desk_reopen(cx, &staged, &calls) };
+            assert!(!shown.tree(cx).contains("st-ext-changed"), "{case}");
+            calls.borrow_mut().shared.insert("extensions.changed".into(), change(off, 8));
+            notice_next(&calls, "s2", list());
+            assert!(shown.tick(cx).contains("\"st-ext-changed-title\""), "{case}: a later change is asked about");
+            calls.borrow_mut().shared.insert("extensions.changed".into(), Value::Null);
+            notice_next(&calls, "s3", list());
+            assert!(!shown.tick(cx).contains("st-ext-changed"), "{case}: answered elsewhere");
+            shown.close(cx);
+        }
+    }
+}
+
+#[gpui::test]
+fn extensions_odd_values_of_a_change_never_break_the_page_or_the_card(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let long = format!("<b>\u{202e}\u{7}{}</b>", "n".repeat(10_000));
+    for (change, asks) in [
+        (Value::Null, Some(false)),
+        (json!("x"), Some(false)),
+        (json!(7), Some(false)),
+        (json!(true), Some(false)),
+        (json!([]), None),
+        (json!({}), None),
+        (json!({"off":"yes", "items":"x", "more":"y", "time":null}), None),
+        (json!({"off":null, "items":{"a":1}, "more":{}, "time":[1]}), None),
+        (json!({"off":false, "items":[null, 3, "", {}, ["b"], "a"], "more":-5, "time":1}), Some(true)),
+        (json!({"off":true, "items":[long, long, long, long], "more":1, "time":1}), Some(true)),
+    ] {
+        for card in [false, true] {
+            let mut shown = desk_asking(cx, &staged, card, EXT_ON, desk_list(&[ext_held("notes", json!({}))], &[], &[]), change.clone());
+            let tree = shown.tree(cx);
+            let case = format!("card {card}, {}", change.to_string().chars().take(80).collect::<String>());
+            assert!(tree.contains(if card { "\"st-alert-title\"" } else { "\"st-ext-held-0\"" }), "{case}: {tree}");
+            if let Some(asks) = asks {
+                assert_eq!(tree.contains("\"st-ext-changed-title\""), asks, "{case}: {tree}");
+            }
+            for bad in ["undefined", "NaN", "text \"null", "[object", "\u{202e}", "u{202e}", "u{7}"] {
+                assert!(!tree.contains(bad), "{case}: {bad}: {tree}");
+            }
+            assert!(!tree.contains(&"n".repeat(61)), "{case}: {tree}");
+            shown.close(cx);
+        }
+    }
+}
+
+#[gpui::test]
+fn extensions_the_card_keeps_a_change_and_held_items_apart(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let change = json!({"off":true, "items":[], "more":0, "time":7});
+    let list = || desk_list(&[ext_held("notes", json!({}))], &[], &[]);
+    let both = ["\"st-ext-changed-title\"", "\"st-alert-title\"", "\"st-alert-cover\"", "\"st-alert-keep\"", "\"st-alert-details\"", "\"st-alert-allow\""];
+    // The change is answered: the held item stays, and can be allowed.
+    let mut card = desk_asking(cx, &staged, true, EXT_ON, list(), change.clone());
+    desk_answers(&card.calls, "switch", json!({"ok":true, "result":{}}));
+    let tree = card.tree(cx);
+    assert!(both.iter().all(|id| tree.contains(id)), "{tree}");
+    let tree = card.press(cx, "st-ext-changed-keep");
+    assert!(!tree.contains("st-ext-changed") && both[1..].iter().all(|id| tree.contains(id)), "{tree}");
+    assert!(ext_actions(&card.calls).is_empty(), "{:?}", ext_actions(&card.calls));
+    assert!(!card.press(cx, "st-alert-allow").contains("st-ext-changed"));
+    assert_eq!(ext_actions(&card.calls).len(), 1);
+    card.close(cx);
+    // The held item is answered: the change stays, without the buttons of the other.
+    let mut card = desk_asking(cx, &staged, true, EXT_ON, list(), change);
+    let tree = card.press(cx, "st-alert-keep");
+    assert!(tree.contains("\"st-ext-changed-keep\"") && !both[1..].iter().any(|id| tree.contains(id)), "{tree}");
+    assert!(desk_asked(&card.calls).is_empty(), "{:?}", desk_asked(&card.calls));
+    card.close(cx);
 }

@@ -8,11 +8,12 @@ import { askCore, blockCount, blockLog, clip, date, failure, kindOf, logLines, p
 
 const PAGE = 50; // held items drawn at first and per "Show more"
 const WHEN_ON = "Agents already running when you switch it on are only checked after you start them again.";
-const ABOUT_ANY = `Keeps new or changed skills and MCP servers off until you allow them. Works for Claude Code started in a Hyper-0x ADE terminal. Claude started by its full path or outside Hyper-0x ADE terminals isn't covered. ${WHEN_ON}`;
+const BY_ITSELF = "It can't see changes in code that a start command loads by itself, such as npm start, make or a file another script loads.";
+const ABOUT_ANY = `Keeps new or changed skills and MCP servers off until you allow them. Works for Claude Code started in a Hyper-0x ADE terminal. Claude started by its full path or outside Hyper-0x ADE terminals isn't covered. ${WHEN_ON} ${BY_ITSELF}`;
 const ABOUT = `${ABOUT_ANY} Codex isn't covered.`;
 const COVER = "Claude Code only. Codex isn't covered.";
 const CODEX_WHEN = "Codex is checked when it starts: a change during a session counts from its next start.";
-const ABOUT_CODEX = `Keeps new or changed skills, agents and MCP servers, and project settings that start something, off until you allow them. Works for Claude Code and Codex started in a Hyper-0x ADE terminal. ${CODEX_WHEN} ${WHEN_ON} Codex plugins, your own Codex hooks, Gemini and other agents, and an agent started by its full path or outside the app aren't covered.`;
+const ABOUT_CODEX = `Keeps new or changed skills, agents and MCP servers, and project settings that start something, off until you allow them. Works for Claude Code and Codex started in a Hyper-0x ADE terminal. ${CODEX_WHEN} ${WHEN_ON} Codex plugins, your own Codex hooks, Gemini and other agents, and an agent started by its full path or outside the app aren't covered. ${BY_ITSELF}`;
 const COVER_CODEX = "Claude Code and Codex. Codex plugins, your own Codex hooks, Gemini and other agents aren't covered.";
 const TOOLS_NOTE = "Each tool is stopped the first time it is used and then shows up here.";
 const CLAUDE_ONLY = "The list counts in Claude Code only.";
@@ -120,6 +121,46 @@ function summary(stdout, holdAll) {
     + (holdAll ? " What only a project brings is checked when that project first starts." : "");
 }
 
+const CHANGED = "extensions.changed"; // what the core put back (blocker_watch.rs), null for nothing
+const ANSWERED = "extensions.changed.answered"; // its time: the shared value is up to one watch behind
+
+function openChange() {
+  const change = shared(CHANGED);
+  return change && typeof change === "object" && change.time !== shared(ANSWERED) ? change : null;
+}
+
+// The core writes the switch, which also answers an open change. An older core has no such call.
+async function flip(view, on) {
+  const change = openChange();
+  try {
+    await askCore("switch", { on });
+  } catch (err) {
+    if (!/unknown method/i.test(err?.message)) throw err;
+    return view.setCoreKey("extension_hold", on ? "true" : null);
+  }
+  if (change) setShared(ANSWERED, change.time);
+  return true;
+}
+
+// The question about a change made outside the app. `on`: the blocker as it is now.
+function question(view, t, change, on, answer) {
+  const box = v_flex().id("st-ext-changed").w_full().py(6).gap(4).text_size(12.5)
+    .child(div().id("st-ext-changed-title").font_semibold().text_color(t.foreground).child("The blocker was changed outside Hyper-0x ADE"));
+  const say = (id, s) => box.child(div().id(id).line_height("18px").text_color(t.muted).child(s));
+  if (change.off) say("st-ext-changed-off", "Something switched it off. It was switched on again.");
+  const all = strings(change.items), names = all.slice(0, 3).map((name) => clip(name, 60));
+  const rest = all.length - names.length + (Math.trunc(Number(change.more)) || 0);
+  if (names.length) {
+    const about = rest > 0 ? `${names.join(", ")} and ${rest} more` : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+    say("st-ext-changed-items", `Something changed your decisions about ${about}. They were put back, or are on hold again.`);
+  }
+  const button = (id, label, value, kind) => view.button(t, id, label, (_e, cx) => answer(value, cx), null, kind);
+  const buttons = h_flex().pt(4).gap(8);
+  if (!change.off && on === false) buttons.child(button("st-ext-changed-ok", "OK", false));
+  else buttons.child(button("st-ext-changed-keep", "Keep it on", true, "primary")).child(button("st-ext-changed-switch-off", "Switch it off", false));
+  return box.child(buttons);
+}
+
 // `start`, then (when turning on) the key: never the key without a finished check.
 function check(view, cx, turnOn, holdAll) {
   if (checking(view.ext)) return;
@@ -129,7 +170,7 @@ function check(view, cx, turnOn, holdAll) {
     setShared(CHECKING, Date.now());
     try {
       const out = await run(["start", "--json", ...(holdAll ? ["--hold-all"] : [])]);
-      if (turnOn && !(await view.setCoreKey("extension_hold", "true"))) return;
+      if (turnOn && !(await flip(view, true))) return;
       e.note = summary(out, holdAll || lost);
     } finally {
       setShared(CHECKING, null);
@@ -407,13 +448,15 @@ export function extensionModes(view, t) {
   const control = !e.read || (e.old && !e.on) // an old core: off only
     ? div().id("st-ext-disabled").w(36).h(20).rounded(10).p(2).bg(t.hover).child(div().w(16).h(16).rounded(8).bg(t.muted))
     : view.toggle(t, "st-ext", e.on, (_e, cx) => {
-      if (e.on) return act(view, cx, "off", () => view.setCoreKey("extension_hold", null));
+      if (e.on) return act(view, cx, "off", () => flip(view, false));
       if (!firstTime(e)) return check(view, cx, true);
       if (e.busy || checking(e)) return;
       e.ask = true;
       cx.notify();
     });
   const part = v_flex().w_full().child(view.row(t, "Skill and MCP blocker", withCodex(e.list) ? ABOUT_CODEX : e.error ? ABOUT_ANY : ABOUT, control));
+  const change = openChange();
+  if (change && e.read) part.child(question(view, t, change, e.on, (on, cx) => act(view, cx, "switch", () => flip(view, on))));
   if (e.busy === "check" || checking(e)) part.child(line(t, "st-ext-checking", `Checking your skills\u2026${e.on ? "" : " They stay on until the check is done."}`, t.working));
   if (e.ask && !e.on && !e.old && firstTime(e)) {
     const answer = (id, label, holdAll, kind) => view.button(t, id, label, (_e, cx) => { if (e.ask) check(view, cx, true, holdAll); }, null, kind);
@@ -455,7 +498,7 @@ function toolAsks(list) {
 }
 
 export function alertInit(view, cx) {
-  const a = (view.alert = { held: [], listed: [], note: null, busy: false, loading: false, read: null, at: 0 });
+  const a = (view.alert = { held: [], listed: [], note: null, busy: false, loading: false, read: null, at: 0, on: null, switching: false, failed: null });
   const tick = (cx) => {
     if (a.loading || a.busy || !windowVisible()) return;
     a.loading = true;
@@ -463,6 +506,10 @@ export function alertInit(view, cx) {
       try {
         const on = await readCoreFlag("extension_hold");
         if (on === null) return;
+        if (a.on !== on) {
+          a.on = on;
+          cx.notify();
+        }
         // The core is a program to start: only after a change, or every 30 s if there is no file to watch.
         const stamp = shared(STAMP) || "", now = on ? `on ${stamp}` : "off";
         if (now === a.read && (stamp || !on || Date.now() - a.at < 30000)) return;
@@ -528,14 +575,36 @@ function alertAllow(a, cx, x) {
   cx.notify();
 }
 
-export function alertView(view, t) {
+function alertSwitch(view, cx, change, on) {
   const a = view.alert;
-  if (!a.held.length && !a.note) return div();
+  if (a.switching) return;
+  a.switching = true;
+  a.failed = null;
+  cx.spawn(async (cx) => {
+    try {
+      await flip(view, on);
+    } catch (err) {
+      a.failed = { time: change.time, said: clip(err?.message ?? err, 300) };
+    } finally {
+      a.switching = false;
+    }
+    cx.notify();
+  });
+  cx.notify();
+}
+
+export function alertView(view, t) {
+  const a = view.alert, change = openChange();
+  if (!change && !a.held.length && !a.note) return div();
   const card = v_flex().id("st-alert").w_full().p(12).gap(4).rounded(8).border_1().border_color(t.border).bg(t.popover).text_size(12.5);
   const text = (id, s, color) => div().id(id).line_height("18px").text_color(color).child(s);
   const shown = a.held, n = shown.length;
   const off = shown.filter((y) => !y.tool), asks = shown.filter((y) => y.tool), x = off[0];
   const head = (id, s) => card.child(text(id, s, t.foreground).font_semibold());
+  if (change) {
+    card.child(question(view, t, change, a.on, (on, cx) => alertSwitch(view, cx, change, on)));
+    if (a.failed && a.failed.time === change.time) card.child(text("st-alert-changed-error", a.failed.said, t.blocked));
+  }
   if (off.length === 1) {
     head("st-alert-title", x.kind === "project" ? `The settings of ${clip(x.name, 60)} are off until you allow them` : `${kindOf(x)} ${clip(x.name, 60)} is off until you allow it`);
     const stopped = Math.trunc(Number(x.stops)) > 0 ? " \u00b7 A use of it was stopped" : "";
@@ -569,5 +638,5 @@ export function alertView(view, t) {
   }
   // Allow only where everything that would start is on the card.
   if (n === 1 && x && allowable(x) && allShown(x)) buttons.child(view.button(t, "st-alert-allow", a.busy ? "Allowing\u2026" : "Allow", (_e, cx) => alertAllow(a, cx, x), null, "primary"));
-  return card.child(buttons);
+  return n || a.note ? card.child(buttons) : card;
 }
