@@ -28,8 +28,8 @@ use std::collections::BTreeMap;
 /// The reserved shortcut that restores the default layout and keys.
 pub const ESCAPE_HATCH: &str = "ctrl-alt-shift-escape";
 
-/// The shipped keys: prefix-free; plain ctrl+letter always stays with the
-/// program. HyperOx uses ctrl+shift (defaults/keys.json), or cmd on macOS
+/// The shipped keys: prefix-free; plain ctrl+letter stays with the program, except
+/// ctrl+v (paste) and, on Windows and Linux, ctrl+c while something is selected. HyperOx uses ctrl+shift (defaults/keys.json), or cmd on macOS
 /// (defaults/keys.macos.json, with Mac terminal editing keys).
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULTS: &str = include_str!("../defaults/keys.json");

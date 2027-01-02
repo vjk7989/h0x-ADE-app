@@ -13,6 +13,7 @@
 - Several agents that need you, or finish, within two seconds make one notice after the first.
 - Pavii Memory: Claude Code remembers past decisions and fixes in new Claude tabs on this computer. One switch in Settings > 0x Modes, off by default. It needs Node.js 20 or newer and a model: your own API key or a local model. Setup downloads about 0.9 GB once and takes about 1.6 GB of disk. Notes are stored on this computer, and each project has its own. The text of your sessions, with known secret formats hidden, goes to the model you choose. Hindsight is the engine under it. Closing all terminals stops the engine too; keeping them running keeps it.
 - Report bug, at the bottom of the sidebar: send what went wrong with screenshots and the last log lines, and get a report number.
+- Shift+Left and Shift+Right select text in the line you are typing; on Windows and Linux, Ctrl+C copies a selection and otherwise stops the program as before. The first Ctrl+C after selecting with these keys never stops the program, even when there was nothing to copy.
 
 ### Fixed
 
