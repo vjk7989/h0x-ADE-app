@@ -2520,7 +2520,7 @@ fn settings_info_shows_the_product_makers_and_versions_with_no_source_links(cx: 
             "Agentic development environment",
             "The desktop workspace for AI coding agents.",
             "A secure space to build with AI coding agents.",
-            "Agent replies, terminal output and files are not collected. Usage data, including the text of prompts you type, is sent unless you turn sharing off. Failure reports are always sent.",
+            "Usage data, including the prompts you type, with secrets removed. Turn it off any time. Failure reports are always sent.",
             "Learn more",
             "Installation guide",
             "Documentation",
@@ -2531,7 +2531,7 @@ fn settings_info_shows_the_product_makers_and_versions_with_no_source_links(cx: 
             "Security & blockchain partner",
             "Buckleson",
             "buckleson.com",
-            "Currently closed source (open source soon)",
+            "Currently closed source",
             "v0.1.0 \u{b7} core",
             shown,
             "open-source notices",
@@ -2895,8 +2895,8 @@ fn settings_info_is_layout_c_a_banner_and_four_cards_and_no_account(cx: &mut Tes
     let tree = info_account_tree(cx, &staged, two, None);
     for text in [
         "Hyper-0x ADE", "st-info-version", "v0.1.0", "Agentic development environment",
-        "About", "Resources", "Partners", "Privacy", "st-analytics", "st-analytics-info",
-        "Currently closed source (open source soon)", "v0.1.0 \u{b7} core", "open-source notices",
+        "About", "Resources", "Partners", "Privacy", "st-analytics", "st-analytics-more",
+        "Currently closed source", "v0.1.0 \u{b7} core", "open-source notices",
     ] {
         assert!(tree.contains(text), "{text:?}: {tree}");
     }
@@ -3091,16 +3091,6 @@ fn settings_profile_remove_asks_first_and_says_what_is_deleted(cx: &mut TestAppC
     // A confirmation left for another account is not shown for this one.
     let tree = profile_tree(cx, &staged, accounts(), Some("this.acctConfirm = 'someone-else';"));
     assert!(!tree.contains("st-acct-confirm"), "{tree}");
-}
-
-#[gpui::test]
-fn settings_info_privacy_text_names_the_account_id_and_keeps_the_rest_word_for_word(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
-    let staged = Staged::new();
-    let tree = info_account_tree(cx, &staged, account_value(&[], None), Some("this.analyticsAbout = true;"));
-    for text in [ANALYTICS_ABOUT[0], ANALYTICS_ABOUT[1], ANALYTICS_ABOUT[2], "When you're signed in, your usage is linked to your Hyper-0x account ID (not your email)."] {
-        assert!(tree.contains(text), "{text}: {tree}");
-    }
 }
 
 #[gpui::test]
@@ -4389,39 +4379,25 @@ fn settings_smart_routing_reads_an_unreadable_settings_file_as_the_default_perso
     }
 }
 
-pub(super) const ANALYTICS_TITLE: &str = "How Hyper-0x handles your data (beta)";
-pub(super) const ANALYTICS_ABOUT: [&str; 3] = [
-    "During the beta, Hyper-0x sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email.",
-    "After the beta we plan to move data collection to zero-knowledge proofs.",
-    "You can turn this off any time with the switch above, or by email (see the Privacy Policy). Failure reports stay on so we can fix crashes and update problems.",
-];
-
 #[gpui::test]
-fn settings_analytics_about_is_closed_until_asked_and_privacy_policy_opens_only_the_privacy_page(cx: &mut TestAppContext) {
+fn settings_analytics_leaves_the_details_to_the_privacy_page_and_its_button_opens_it(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    // Closed at first, whatever the switch says.
-    for file in [None, Some(r#"{"share_analytics": false}"#)] {
-        let (trees, _) = describe_pressing(cx, &staged, "frame/settings", info_values(), file, "", 0);
-        assert!(trees[0].contains("st-analytics-info"), "{file:?}: the i button is there: {}", trees[0]);
-        assert!(!trees[0].contains(ANALYTICS_TITLE) && !trees[0].contains("st-analytics-more") && !trees[0].contains("Privacy Policy"), "{file:?}: {}", trees[0]);
-        assert!(ANALYTICS_ABOUT.iter().all(|p| !trees[0].contains(p)), "{file:?}: {}", trees[0]);
-    }
-    // Open: the title, the three paragraphs word for word, and the Privacy Policy button, which opens the privacy page.
-    let setup = "this.analyticsAbout = true; const button = this.button.bind(this); \
+    let setup = "const button = this.button.bind(this); \
         this.button = (t, id, label, onClick) => { if (id === 'st-analytics-more') this.press = onClick; return button(t, id, label, onClick); };";
-    let (trees, calls) = describe_pressing(cx, &staged, "frame/settings", info_values(), None, setup, 1);
-    for tree in &trees {
-        for text in [ANALYTICS_TITLE, ANALYTICS_ABOUT[0], ANALYTICS_ABOUT[1], ANALYTICS_ABOUT[2], "Privacy Policy", "st-analytics-more"] {
-            assert!(tree.contains(text), "the open panel shows {text:?}: {tree}");
+    for file in [None, Some(r#"{"share_analytics": false}"#)] {
+        let (trees, calls) = describe_pressing(cx, &staged, "frame/settings", info_values(), file, setup, 1);
+        for tree in &trees {
+            assert!(tree.contains("Share usage analytics") && tree.contains("Privacy Policy"), "{file:?}: {tree}");
+            assert!(!tree.contains("st-analytics-info") && !tree.contains("token counts") && !tree.contains("zero-knowledge"), "{file:?}: {tree}");
         }
+        let c = calls.borrow();
+        let links: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "openLink").map(|(_, a)| &a[0]).collect();
+        assert_eq!(links, [&json!("https://pavii.tech/hyperox/privacy")], "{:?}", c.effects);
+        assert!(!c.effects.iter().any(|(n, _)| n == "notify"), "no \"Can't open the link\": {:?}", c.effects);
+        assert!(c.writes.is_empty() && c.unexpected.is_empty(), "{:?} {:?}", c.writes, c.unexpected);
     }
-    let c = calls.borrow();
-    let links: Vec<&Value> = c.effects.iter().filter(|(n, _)| n == "openLink").map(|(_, a)| &a[0]).collect();
-    assert_eq!(links, [&json!("https://pavii.tech/hyperox/privacy")], "{:?}", c.effects);
     assert!(allowed_link("https://pavii.tech/hyperox/privacy"));
-    assert!(!c.effects.iter().any(|(n, _)| n == "notify"), "no \"Can't open the link\": {:?}", c.effects);
-    assert!(c.writes.is_empty() && c.unexpected.is_empty(), "{:?} {:?}", c.writes, c.unexpected);
 }
 
 #[gpui::test]
@@ -18174,7 +18150,7 @@ fn settings_profile_and_info_keep_every_id(cx: &mut TestAppContext) {
     let mut p = props();
     p["section"] = json!("info");
     let info = describe_activity(cx, &staged, fixture(true, p, updates("current", "current")), None, None, None);
-    for id in ["st-info-version", "st-info-learn", "st-info-install", "st-info-docs", "st-info-feedback", "st-info-pavii", "st-info-buckleson", "st-analytics", "st-analytics-info"] {
+    for id in ["st-info-version", "st-info-learn", "st-info-install", "st-info-docs", "st-info-feedback", "st-info-pavii", "st-info-buckleson", "st-analytics", "st-analytics-more"] {
         assert!(info.contains(id), "{id}: {info}");
     }
     assert!(info.contains("Usage, agent and prompt data with secrets removed. Failure reports are always sent. Tap i for details."), "{info}");

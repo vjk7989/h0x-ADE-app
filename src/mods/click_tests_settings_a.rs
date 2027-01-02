@@ -4,7 +4,7 @@
 //! arguments, the file written, or the page that changed. A control that is not drawn fails the press.
 use super::allowed_link;
 use super::render_tests::{
-    AGENTS_FILE, ANALYTICS_TITLE, CORE_CONFIG, Calls, Empty, Staged, account_value, advance, agent_cost_part, agents_fixture, fixture,
+    AGENTS_FILE, CORE_CONFIG, Calls, Empty, Staged, account_value, advance, agent_cost_part, agents_fixture, fixture,
     gate_stats_calls, gate_stats_reply, module, props, updates, written,
 };
 use gpui::TestAppContext;
@@ -1745,17 +1745,6 @@ fn settings_info_open_source_notices_is_plain_text_not_a_dead_link(cx: &mut Test
     let holder = holder(trees.last().unwrap(), &text("open-source notices"));
     assert!(!holder.contains("accent") && !holder.contains(":id[") && !holder.contains("cursor_pointer"), "it looks or acts like a link: {holder}");
     assert!(actions(&calls).is_empty(), "{:?}", actions(&calls));
-}
-
-#[gpui::test]
-fn settings_info_the_i_button_opens_the_data_note_and_a_second_click_closes_it(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
-    let staged = Staged::new();
-    let (trees, _) = Page::settings("info").press(cx, &staged, &["st-analytics-info"]);
-    assert!(trees.last().unwrap().contains(ANALYTICS_TITLE) && trees.last().unwrap().contains("st-analytics-more"), "{}", trees.last().unwrap());
-    let (trees, calls) = Page::settings("info").press(cx, &staged, &["st-analytics-info", "st-analytics-info"]);
-    assert!(!trees.last().unwrap().contains(ANALYTICS_TITLE), "{}", trees.last().unwrap());
-    assert!(calls.borrow().writes.is_empty() && actions(&calls).is_empty(), "reading about it changes nothing");
 }
 
 // Voice ----------------------------------------------------------------

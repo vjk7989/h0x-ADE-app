@@ -142,7 +142,6 @@ export default class Settings extends View {
       if (edit?.action === "rename") this.machineAction(edit.machine, "rename", cx, edit.name);
     });
     this.person = {};
-    this.analyticsAbout = false;
     this.acctMenu = null; // "switch" while its list is open
     this.acctConfirm = null; // uid whose removal awaits a yes
     this.acctBusy = false; // a switch or sign-out is running
@@ -2637,7 +2636,7 @@ export default class Settings extends View {
       .child(h_flex().w_full().items_stretch()
         .child(cell("About", false, false,
           div().text_size(13.5).line_height("20px").text_color(t.foreground).child("The desktop workspace for AI coding agents."),
-          div().mt(6).text_size(12.5).line_height("19px").text_color(t.muted).child("A secure space to build with AI coding agents. Agent replies, terminal output and files are not collected. Usage data, including the text of prompts you type, is sent unless you turn sharing off. Failure reports are always sent."),
+          div().mt(6).text_size(12.5).line_height("19px").text_color(t.muted).child("A secure space to build with AI coding agents."),
           div().mt(8).child(link("st-info-learn", "https://pavii.tech", "Learn more"))))
         .child(cell("Resources", true, false,
           v_flex().w_full()
@@ -2652,34 +2651,23 @@ export default class Settings extends View {
           partner("Security & blockchain partner", "Buckleson", "st-info-buckleson", "https://buckleson.com", "buckleson.com", true)))
         .child(cell("Privacy", true, true, this.analytics(t, open))))
       .child(h_flex().w_full().gap(12).pt(14).justify_between().text_size(11).text_color(t.muted)
-        .child(div().child("Currently closed source (open source soon)"))
+        .child(div().child("Currently closed source"))
         .child(h_flex().gap(6).font_family(DEFAULT_FONT)
           .child(div().child(`v${u.app.version} \u00b7 core ${u.core.version || "unknown"} \u00b7`))
           .child(div().child("open-source notices"))));
   }
 
-  // "Share usage analytics": the switch (settings.json share_analytics), and an "i" that opens what is sent.
+  // "Share usage analytics": the switch (settings.json share_analytics). What is sent is told on the privacy page.
   analytics(t, open) {
     const on = this.person.share_analytics !== false;
-    const para = (text) => div().w_full().text_size(12.5).line_height("18px").text_color(t.muted).child(text);
     return v_flex()
       .w_full()
       .gap(8)
       .child(h_flex().w_full().gap(10).items_center()
         .child(div().flex_1().text_size(13.5).font_medium().text_color(t.foreground).child("Share usage analytics"))
-        .child(div().id("st-analytics-info").w(18).h(18).rounded(9).flex().items_center().justify_center().border_1().border_color(t.border)
-          .cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { this.analyticsAbout = !this.analyticsAbout; cx.notify(); })
-          .child(svg(I("info")).size(12).text_color(this.analyticsAbout ? t.accent : t.dim)))
         .child(this.toggle(t, "st-analytics", on, (_e, cx) => this.change((p) => { if (on) p.share_analytics = false; else delete p.share_analytics; }, cx), true)))
-      .child(para("Usage, agent and prompt data with secrets removed. Failure reports are always sent. Tap i for details."))
-      .when(Boolean(this.analyticsAbout), (el) => el.child(v_flex().w_full().gap(8).p(12).rounded(6).border_1().border_color(t.border).bg(t.background)
-        .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("How Hyper-0x handles your data (beta)"))
-        .child(para("During the beta, Hyper-0x sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email."))
-        .child(para("When you're signed in, your usage is linked to your Hyper-0x account ID (not your email)."))
-        .child(para("After the beta we plan to move data collection to zero-knowledge proofs."))
-        .child(para("You can turn this off any time with the switch above, or by email (see the Privacy Policy). Failure reports stay on so we can fix crashes and update problems."))
-        .child(h_flex().child(this.button(t, "st-analytics-more", "Privacy Policy", open("https://pavii.tech/hyperox/privacy"))))));
+      .child(div().w_full().text_size(12.5).line_height("18px").text_color(t.muted).child("Usage data, including the prompts you type, with secrets removed. Turn it off any time. Failure reports are always sent."))
+      .child(h_flex().child(this.button(t, "st-analytics-more", "Privacy Policy", open("https://pavii.tech/hyperox/privacy"))));
   }
 
   // ----------------------------------------------------------------------
