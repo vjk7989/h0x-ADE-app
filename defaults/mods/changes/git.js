@@ -35,7 +35,8 @@ export async function write(cwd, on, args, failed) {
 // A new branch name as git accepts it, or a thrown refusal.
 export async function branchName(cwd, on, name) {
   const refused = `"${name}" is not a name Git accepts for a branch. Use letters, numbers, "-", "_" or "/", and no spaces.`;
-  if (name.startsWith("-")) throw new Error(refused);
+  // Some versions of Git make a branch "@", but no checkout can go to it: "@" is HEAD there.
+  if (name.startsWith("-") || name === "@") throw new Error(refused);
   // `@{-1}` passes the check but comes back as another name.
   const r = await exec("git", ["check-ref-format", "--branch", name], { cwd, on });
   if (r.code !== 0 || r.stdout.trim() !== name) throw new Error(refused);

@@ -332,8 +332,21 @@ for (const [where, top, on, platform, first] of [
     const d = dialog("remove", { folder: top, on, platform, answer: answers(json(listing(wt(top, "topic"))), () => json({ path: top })) });
     await d.ready();
     await d.press("enter");
-    expect(d.events).toEqual(first ? ["core list", "core list", "space.close target", "core remove"] : ["core list", "core remove", "space.close target"]);
+    expect(d.events).toEqual(first ? ["core list", "core remove", "space.close target", "core remove"] : ["core list", "core remove", "space.close target"]);
+    if (first) expect(d.calls[1]).toEqual(["worktree", "remove", "--json", ...(on ? ["--on", on] : []), "--check", "--", top]);
     expect(d.calls[first ? 2 : 1]).toEqual(["worktree", "remove", "--json", ...(on ? ["--on", on] : []), "--", top]);
+    expect(d.closedOverlays).toEqual(["dialog"]);
+  });
+}
+
+for (const [on, kind] of [[null, "usage"], ["winbox", "needs_update"]] as [string | null, string][]) {
+  test(`on Windows a core too old to check (${kind}) is asked for a fresh list before the space closes`, async () => {
+    const top = "C:/Users/me/wt/topic";
+    const d = dialog("remove", { folder: top, on, platform: "windows", answer: answers(json(listing(wt(top, "topic"))), args => args.includes("--check") ? refuse(kind, "unexpected argument") : json({ path: top })) });
+    await d.ready();
+    await d.press("enter");
+    expect(d.events).toEqual(["core list", "core remove", "core list", "space.close target", "core remove"]);
+    expect(d.calls.at(-1)).not.toContain("--check");
     expect(d.closedOverlays).toEqual(["dialog"]);
   });
 }
@@ -418,10 +431,18 @@ test("a refused removal reports the core's words and keeps the space where it ca
     await d.ready();
     await d.press("enter");
     expect(d.worktree.error).toContain("This worktree is locked: busy");
-    // On Windows the space had to close first (a shell in the folder keeps it busy); elsewhere it stays.
-    expect(d.events.filter(e => e.startsWith("space.close"))).toEqual(platform === "windows" ? ["space.close target"] : []);
+    expect(d.events.filter(e => e.startsWith("space.close")), "the core is asked before the space closes").toEqual([]);
     expect(d.closedOverlays).toEqual([]);
   }
+});
+
+test("on Windows a removal that fails after the check says so, with the space closed already", async () => {
+  const d = dialog("remove", { folder: "/wt/topic", platform: "windows", answer: answers(json(listing(wt("/wt/topic", "topic"))), args => args.includes("--check") ? json({}) : refuse("failed", "The folder is busy")) });
+  await d.ready();
+  await d.press("enter");
+  expect(d.worktree.error).toContain("The folder is busy");
+  expect(d.events).toEqual(["core list", "core remove", "space.close target", "core remove"]);
+  expect(d.closedOverlays).toEqual([]);
 });
 
 test("a refused removal with no message still says what failed", async () => {

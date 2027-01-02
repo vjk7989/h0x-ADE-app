@@ -1451,7 +1451,7 @@ export default class Settings extends View {
     this.remoteNotice = null;
     cx.notify();
     cx.spawn(async (cx) => {
-      try { await work(); } catch (e) { this.remoteProblem = e.message ?? String(e); } finally { delete this.remoteBusy[key]; }
+      try { await work(cx); } catch (e) { this.remoteProblem = e.message ?? String(e); } finally { delete this.remoteBusy[key]; }
       await this.loadRemote();
       cx.notify();
     });
@@ -1941,7 +1941,7 @@ export default class Settings extends View {
     return v_flex().w_full()
       .child(this.heading(t, "Status"))
       .child(this.row(t, `Remote control: ${r.locked ? "Locked" : r.identities.length === 0 ? "Unlocked" : "On"}`, r.locked ? "Paired devices can't run commands until you unlock." : r.identities.length === 0 ? "No devices paired yet." : "Paired devices can reach your terminals.",
-        this.button(t, "st-r-lock", this.remoteBusy["st-r-lock"] ? "…" : r.locked ? "Unlock" : "Lock", (_e, cx) => this.remoteAction("st-r-lock", async () => {
+        this.button(t, "st-r-lock", this.remoteBusy["st-r-lock"] ? "…" : r.locked ? "Unlock" : "Lock", (_e, cx) => this.remoteAction("st-r-lock", async (cx) => {
           await this.coreJson(["bridge", r.locked ? "unlock" : "lock"]);
           if (r.locked) await this.startRemembered(cx);
         }, cx))))

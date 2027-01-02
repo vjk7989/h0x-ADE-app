@@ -362,7 +362,7 @@ test("a name that is an option, a revision, a pattern or has spaces makes no bra
   const r = await repo();
   await r.git("checkout", "-q", "-b", "topic");
   const h = await livePanel(r.dir);
-  for (const name of ["-x", "--force", "@{-1}", "HEAD", "a b", "a..b", "a~1", "a^", "a:b", "a?", ":(glob)*", "[a]", "a\\b", "x.lock", "/a", "a/", "a//b", "tab\tname", "new\nline"]) {
+  for (const name of ["-x", "--force", "@{-1}", "@", "HEAD", "a b", "a..b", "a~1", "a^", "a:b", "a?", ":(glob)*", "[a]", "a\\b", "x.lock", "/a", "a/", "a//b", "tab\tname", "new\nline"]) {
     for (const from of [null, "topic"]) {
       h.view.menu = true;
       h.view.askName(from, h.cx);
