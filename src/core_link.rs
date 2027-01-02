@@ -222,6 +222,8 @@ struct Routes {
     closed: bool,
     /// The core's process, once `answers` has asked.
     pid: Option<u32>,
+    /// The processes that keep the terminals, asked with it.
+    holders: Vec<u32>,
     automatic_input: HashSet<u32>,
     replies: HashMap<u64, mpsc::Sender<Result<Value, Value>>>,
     streams: HashMap<u32, async_channel::Sender<Stream>>,
@@ -603,16 +605,20 @@ impl Core {
     pub fn answers(&self, timeout: Duration) -> bool {
         match self.call_timeout("server.status", json!({}), timeout) {
             Ok(status) => {
-                self.routes.lock().unwrap().pid = status["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+                let number = |v: &Value| v["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+                let mut routes = self.routes.lock().unwrap();
+                routes.pid = number(&status);
+                routes.holders = status["holders"].as_array().into_iter().flatten().filter_map(number).collect();
                 true
             }
             Err(e) => e.downcast_ref::<RpcError>().is_some() || self.routes.lock().unwrap().closed,
         }
     }
 
-    /// The core's process, once it has answered.
-    pub fn pid(&self) -> Option<u32> {
-        self.routes.lock().unwrap().pid
+    /// The core's process and its holders', once it has answered.
+    pub fn pids(&self) -> (Option<u32>, Vec<u32>) {
+        let routes = self.routes.lock().unwrap();
+        (routes.pid, routes.holders.clone())
     }
 
     /// Ends the core process, for one that hangs: its holder keeps the programs, and the reconnect starts a new core.

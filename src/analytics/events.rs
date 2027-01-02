@@ -180,18 +180,38 @@ pub fn update_rolled_back(part: &str, from: &str, to: &str) {
     }
 }
 
-/// True every ten minutes: time to look at the memory in use.
+/// True every ten minutes, first a minute after the start: by then the core has said its processes.
 pub fn memory_due() -> bool {
-    allow("memory", Duration::from_secs(600))
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let due = *next.get_or_insert(now + Duration::from_secs(60)) <= now;
+    if due {
+        *next = Some(now + Duration::from_secs(600));
+    }
+    due
 }
 
-/// The `memory_mb` event: the app, its core and what runs in this computer's terminals, as
+/// The first process of each of this computer's terminals, and its agent. A machine's terminal
+/// (`machine/name`) has a process number of that machine.
+pub fn memory_roots(live: &HashMap<String, Value>) -> Vec<(u32, Option<String>)> {
+    live.iter()
+        .filter(|(address, _)| !address.contains('/'))
+        .filter_map(|(_, r)| {
+            let pid = u32::try_from(r["pid"].as_u64()?).ok().filter(|pid| *pid != 0)?;
+            let app = r.pointer("/report/app").and_then(Value::as_str).filter(|s| !s.is_empty());
+            Some((pid, app.map(str::to_owned)))
+        })
+        .collect()
+}
+
+/// The `memory_mb` event: the app, its core, the core's holders and what runs in this computer's terminals, as
 /// `roots` lists them (process, agent). Numbers and agent kinds only. Runs off the UI thread.
-pub fn memory(core: Option<u32>, roots: Vec<(u32, Option<String>)>) {
+pub fn memory((core, holders): (Option<u32>, Vec<u32>), roots: Vec<(u32, Option<String>)>) {
     static SENT: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     let spawned = std::thread::Builder::new().name("analytics-memory".into()).spawn(move || {
         let roots: Vec<_> = roots.into_iter().map(|(pid, app)| (pid, app.as_deref().map(agent_kind))).collect();
-        let used = memory_use::used(std::process::id(), core, &roots, &memory_use::processes(), &memory_use::mb);
+        let used = memory_use::used(std::process::id(), core, &holders, &roots, &memory_use::processes(), &memory_use::mb);
         tracing::info!("memory in MB: {used}");
         let total = used["total_mb"].as_u64().unwrap_or(0);
         let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -897,6 +917,7 @@ mod tests {
         assert_eq!(shell_name("htop"), None);
         assert_eq!(agent_kind("claude-code"), "claude");
         assert_eq!(agent_kind("Kiro"), "other");
+        assert_eq!(["C:\\Users\\me\\Codex.exe", "Gemini", "opencode", "/home/me/plan.txt", ""].map(agent_kind), ["codex", "gemini", "opencode", "other", "other"]);
         assert_eq!(
             (
                 size_bucket(999.0),
@@ -906,6 +927,17 @@ mod tests {
             ),
             ("S", "M", "L", "XL")
         );
+    }
+
+    #[test]
+    fn only_running_terminals_of_this_computer_are_measured() {
+        let live = HashMap::from([
+            ("a".to_owned(), json!({"pid": 7, "report": {"app": "claude"}})),
+            ("mac/a".to_owned(), json!({"pid": 8, "report": {"app": "claude"}})),
+            ("asleep".to_owned(), json!({"pid": null})),
+            ("zero".to_owned(), json!({"pid": 0})),
+        ]);
+        assert_eq!(memory_roots(&live), [(7, Some("claude".to_owned()))]);
     }
 
     #[test]
