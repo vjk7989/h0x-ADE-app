@@ -1943,6 +1943,7 @@ export default class Settings extends View {
       .child(this.row(t, `Remote control: ${r.locked ? "Locked" : r.identities.length === 0 ? "Unlocked" : "On"}`, r.locked ? "Paired devices can't run commands until you unlock." : r.identities.length === 0 ? "No devices paired yet." : "Paired devices can reach your terminals.",
         this.button(t, "st-r-lock", this.remoteBusy["st-r-lock"] ? "…" : r.locked ? "Unlock" : "Lock", (_e, cx) => this.remoteAction("st-r-lock", async (cx) => {
           await this.coreJson(["bridge", r.locked ? "unlock" : "lock"]);
+          // cx-safe: the cx of remoteAction's cx.spawn
           if (r.locked) await this.startRemembered(cx);
         }, cx))))
       .children(r.identities.map((i) => this.row(t, i.label || i.user_id || i.id, `${i.transport} · paired ${when(i.paired_at_ms)}`,
