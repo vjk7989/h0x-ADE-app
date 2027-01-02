@@ -2013,13 +2013,7 @@ impl AppWindow {
     /// Returns whether it copied. False means the key should reach the program.
     fn copy_key(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let Some(t) = self.focused_terminal(window, cx) else { return true };
-        t.view.update(cx, |v, cx| {
-            if !v.copy(cx) {
-                return false;
-            }
-            v.clear_selection(cx);
-            true
-        })
+        t.view.update(cx, |v, cx| v.copy_key(cx))
     }
 
     /// Key path for `terminal.select_left` and `terminal.select_right`. False means the key should
@@ -10375,6 +10369,7 @@ export default class Files extends View {
         assert_eq!(press("ctrl-c", cx), "\x03");
         press("shift-left shift-right", cx);
         print("\x1b[D\x1b[C", cx);
+        cx.executor().advance_clock(std::time::Duration::from_millis(251));
         assert_eq!(press("ctrl-c", cx), "\x03");
 
         // Any other key ends the selection.
@@ -10407,6 +10402,153 @@ export default class Files extends View {
         unclip(cx);
         assert_eq!(press("ctrl-c", cx), "\x03");
         assert_eq!(clipboard(cx).as_deref(), Some("before"));
+    }
+
+    #[test]
+    fn a_copy_right_after_a_select_key_waits_for_the_programs_answer() {
+        in_own_process("copy_waits");
+    }
+
+    #[gpui::test]
+    fn copy_waits(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("copy_waits") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        cx.update(|_, cx| crate::keys::install(crate::keys::parse(include_str!("../defaults/keys.json")).unwrap(), cx));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.sync(window, cx);
+        }));
+        let term = view.update(cx, |this, _| this.terms["p1"].view.clone());
+        term.update(cx, |t, _| t.plug_in());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.activate_window();
+            let focus = term.read(cx).focus_handle().clone();
+            focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+        let print = |output: &str, cx: &mut gpui::VisualTestContext| {
+            term.update(cx, |t, cx| t.printed(output, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let sent = |cx: &mut gpui::VisualTestContext| String::from_utf8(term.update(cx, |t, _| std::mem::take(&mut *t.sent.borrow_mut())).concat()).unwrap();
+        let press = |keys: &str, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            sent(cx)
+        };
+        let after = |ms: u64, cx: &mut gpui::VisualTestContext| {
+            cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+            cx.run_until_parked();
+        };
+        let selected = |cx: &mut gpui::VisualTestContext| term.read_with(cx, |t, _| t.selected());
+        let clipboard = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())).unwrap();
+        let line = |cx: &mut gpui::VisualTestContext| {
+            after(300, cx);
+            print("\x1bc$ hello", cx);
+            cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
+            sent(cx);
+        };
+
+        // Ctrl+C before the echo: nothing goes to the program, the text is copied when it comes.
+        line(cx);
+        press("shift-left", cx);
+        assert_eq!(press("ctrl-c", cx), "");
+        after(55, cx);
+        assert_eq!(clipboard(cx), "before");
+        print("\x1b[D", cx);
+        assert_eq!((clipboard(cx).as_str(), selected(cx), sent(cx).as_str()), ("o", None, ""));
+        assert_eq!(press("ctrl-c", cx), "\x03");
+
+        // Four presses, the echo in two parts: all four.
+        line(cx);
+        press("shift-left shift-left shift-left shift-left", cx);
+        assert_eq!(press("ctrl-c", cx), "");
+        after(55, cx);
+        print("\x1b[2D", cx);
+        assert_eq!(clipboard(cx), "before", "half the answer");
+        print("\x1b[2D", cx);
+        assert_eq!((clipboard(cx).as_str(), sent(cx).as_str()), ("ello", ""));
+
+        // No answer at all: the key is not sent, the selection is over, the next one interrupts.
+        line(cx);
+        press("shift-left", cx);
+        assert_eq!(press("ctrl-c", cx), "");
+        after(249, cx);
+        assert!(term.read_with(cx, |t, _| t.copy_waits()), "still waiting");
+        after(2, cx);
+        assert_eq!((clipboard(cx).as_str(), selected(cx), sent(cx).as_str()), ("before", None, ""));
+        assert_eq!(press("ctrl-c", cx), "\x03");
+
+        // Fewer characters than presses (the line's start): what there is, at the end of the wait.
+        line(cx);
+        print("\x1bcab", cx);
+        press("shift-left shift-left shift-left", cx);
+        print("\x1b[2D", cx);
+        assert_eq!(press("ctrl-c", cx), "");
+        assert_eq!(clipboard(cx), "before");
+        after(251, cx);
+        assert_eq!((clipboard(cx).as_str(), sent(cx).as_str()), ("ab", ""));
+
+        // A wide character is one press.
+        line(cx);
+        print("\x1bca\u{4f60}", cx);
+        press("shift-left", cx);
+        print("\x1b[2D", cx);
+        assert_eq!(press("ctrl-c", cx), "");
+        assert_eq!(clipboard(cx), "\u{4f60}", "no wait");
+
+        // Keys typed during the wait follow the copy, in order; a paste gets the copied text.
+        line(cx);
+        press("shift-left", cx);
+        press("ctrl-c", cx);
+        assert_eq!(press("x ctrl-shift-v ctrl-c", cx), "");
+        print("\x1b[D", cx);
+        assert_eq!((clipboard(cx).as_str(), sent(cx).as_str()), ("o", "xo\x03"));
+
+        // A redraw read in two parts keeps the selection; nothing is drawn or copied in between.
+        line(cx);
+        press("shift-left shift-left", cx);
+        print("\x1b[2D", cx);
+        print("\x1b[3;1H", cx);
+        assert_eq!(selected(cx), None);
+        after(20, cx);
+        print("\x1b[1;6H", cx);
+        assert_eq!(selected(cx).as_deref(), Some("lo"));
+        after(300, cx);
+        print("\x1b[3;1H", cx);
+        assert_eq!(press("ctrl-c", cx), "", "mid-redraw is still ours");
+        print("\x1b[1;6H", cx);
+        assert_eq!((clipboard(cx).as_str(), sent(cx).as_str()), ("lo", ""));
+        // One that does not come back ends it.
+        line(cx);
+        press("shift-left", cx);
+        print("\x1b[D", cx);
+        print("\x1b[3;1H", cx);
+        after(41, cx);
+        print("\x1b[1;7H", cx);
+        assert_eq!(selected(cx), None);
+
+        // A mouse selection never waits.
+        line(cx);
+        press("shift-left", cx);
+        term.update(cx, |t, _| t.drag_over(2, 6));
+        assert_eq!(press("ctrl-c", cx), "");
+        assert_eq!(clipboard(cx), "hello");
+
+        // The Mac table: Cmd+C waits the same, Ctrl+C is the interrupt at once.
+        cx.update(|_, cx| crate::keys::install(crate::keys::parse(include_str!("../defaults/keys.macos.json")).unwrap(), cx));
+        line(cx);
+        press("shift-left", cx);
+        assert_eq!(press("ctrl-c", cx), "\x03");
+        line(cx);
+        press("shift-left", cx);
+        assert_eq!(press("cmd-c", cx), "");
+        print("\x1b[D", cx);
+        assert_eq!(clipboard(cx), "o");
     }
 
     include!("window/drag_tests.rs");

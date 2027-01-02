@@ -529,6 +529,9 @@ struct KeySelection {
     presses: i32,
     /// What is highlighted, its spaces kept.
     text: Option<String>,
+    /// Characters highlighted, left negative. None while the cursor or the row is not where the
+    /// selection began: a redraw read in two parts, or the end of it.
+    shown: Option<i32>,
 }
 
 pub struct Vt {
@@ -1398,14 +1401,14 @@ impl Vt {
             Some(keyed) if keyed.row == row && keyed.line == line.text => keyed.presses += step,
             _ => {
                 self.clear_selection();
-                self.keyed = Some(KeySelection { col, row, line: line.text, presses: step, text: None });
+                self.keyed = Some(KeySelection { col, row, line: line.text, presses: step, text: None, shown: Some(0) });
             }
         }
         true
     }
 
-    /// Highlights from where the key selection began to the program's cursor, or ends it once the
-    /// cursor left that row or the row's text changed.
+    /// Highlights from where the key selection began to the program's cursor; nothing while the
+    /// cursor is off that row or the row's text differs.
     pub fn follow_key_selection(&mut self) {
         // Held output is half a redraw.
         if self.keyed.is_none() || self.shared.held_since.is_some() {
@@ -1413,24 +1416,47 @@ impl Vt {
         }
         let now = self.cursor_line();
         let Some(keyed) = &self.keyed else { return };
-        let Some((col, row, line)) = now.filter(|(_, row, line)| *row == keyed.row && line.text == keyed.line) else {
-            return self.clear_selection();
-        };
-        let (from, to) = (keyed.col.min(col), keyed.col.max(col));
-        let byte = |x: u16| line.spots.iter().find(|spot| spot.x >= x).map_or(line.text.len(), |spot| spot.byte);
-        let mut text = None;
+        let (mut shown, mut text) = (None, None);
         let mut sel = GhosttySelection { size: std::mem::size_of::<GhosttySelection>(), ..Default::default() };
         let mut drawn = std::ptr::null();
-        if from < to
-            && let (Some(start), Some(end)) = (self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, from, row), self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, to - 1, row))
-        {
-            (sel.start, sel.end) = (start, end);
-            drawn = &sel as *const _ as *const c_void;
-            text = Some(line.text[byte(from)..byte(to)].to_owned());
+        if let Some((col, row, line)) = now.filter(|(_, row, line)| *row == keyed.row && line.text == keyed.line) {
+            let (from, to) = (keyed.col.min(col), keyed.col.max(col));
+            let byte = |x: u16| line.spots.iter().find(|spot| spot.x >= x).map_or(line.text.len(), |spot| spot.byte);
+            let count = line.spots.iter().filter(|spot| (from..to).contains(&spot.x)).count() as i32;
+            shown = Some(if col < keyed.col { -count } else { count });
+            if from < to
+                && let (Some(start), Some(end)) = (self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, from, row), self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, to - 1, row))
+            {
+                (sel.start, sel.end) = (start, end);
+                drawn = &sel as *const _ as *const c_void;
+                text = Some(line.text[byte(from)..byte(to)].to_owned());
+            }
         }
         unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SELECTION, drawn) };
         if let Some(keyed) = &mut self.keyed {
-            keyed.text = text;
+            (keyed.shown, keyed.text) = (shown, text);
+        }
+    }
+
+    pub fn key_selecting(&self) -> bool {
+        self.keyed.is_some()
+    }
+
+    /// Whether as many characters are highlighted as the arrows sent ask for. Never for none: that
+    /// looks the same before the program has answered.
+    pub fn key_answered(&self) -> bool {
+        self.keyed.as_ref().is_some_and(|keyed| keyed.presses != 0 && keyed.shown == Some(keyed.presses))
+    }
+
+    /// Whether the last output left the cursor or the row somewhere else.
+    pub fn key_strayed(&self) -> bool {
+        self.keyed.as_ref().is_some_and(|keyed| keyed.shown.is_none())
+    }
+
+    /// Ends a key selection that output moved away from and did not bring back.
+    pub fn drop_strayed_selection(&mut self) {
+        if self.key_strayed() {
+            self.clear_selection();
         }
     }
 
@@ -3611,7 +3637,9 @@ mod tests {
         assert_eq!(vt.selection_text().as_deref(), Some("  "));
         vt.write(b"x");
         vt.follow_key_selection();
-        assert!(vt.keyed.is_none() && vt.selection_text().is_none(), "the row changed");
+        assert!(vt.key_strayed() && vt.selection_text().is_none(), "the row changed");
+        vt.drop_strayed_selection();
+        assert!(vt.keyed.is_none());
 
         // Another row, a resize and the scrollback end it too.
         let ends: [fn(&mut Vt); 3] = [|vt| vt.write(b"\r\n"), |vt| vt.resize(30, 3, 9, 18), |vt| vt.scroll_viewport(-1)];
@@ -3624,7 +3652,9 @@ mod tests {
             assert_eq!(vt.selection_text().as_deref(), Some("c"));
             end(&mut vt);
             vt.follow_key_selection();
-            assert!(vt.keyed.is_none() && vt.selection_text().is_none());
+            assert!(vt.selection_text().is_none());
+            vt.drop_strayed_selection();
+            assert!(vt.keyed.is_none());
         }
     }
 
