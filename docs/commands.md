@@ -336,6 +336,18 @@ Copy the focused terminal's selection. With nothing selected, that key goes to t
 
 No arguments.
 
+## `terminal.select_left`
+
+Extend the focused terminal's selection one character left from its cursor. Where the terminal can't select, that key goes to the program.
+
+No arguments.
+
+## `terminal.select_right`
+
+Extend the focused terminal's selection one character right from its cursor. Where the terminal can't select, that key goes to the program.
+
+No arguments.
+
 ## `terminal.copy_screen`
 
 Copy the focused terminal's selection, or with nothing selected its visible screen, and show a Copied chip.

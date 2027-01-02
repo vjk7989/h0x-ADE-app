@@ -37,6 +37,8 @@ fn words(action: &str) -> String {
         ("layout.toggle", _) => return format!("Show or hide the {value}"),
         ("terminal.open", _) => "New terminal",
         ("terminal.copy", _) => "Copy",
+        ("terminal.select_left", _) => "Select text to the left",
+        ("terminal.select_right", _) => "Select text to the right",
         ("terminal.paste", _) => "Paste",
         ("terminal.hints", _) => "Copy a link or path on screen",
         ("app.palette", _) => "Command palette",

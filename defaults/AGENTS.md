@@ -647,6 +647,7 @@ The main ones:
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;
   find bar state stays with that terminal), `terminal.hints` (labels the links,
   paths and commit ids on screen; the person types a label to copy it), `terminal.copy`, `terminal.copy_screen` (the selection, else the visible screen),
+  `terminal.select_left`, `terminal.select_right` (select from the cursor),
   `terminal.paste` (copied
   files, such as Finder's or a clipboard manager's image, as if dropped; an image
   alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an

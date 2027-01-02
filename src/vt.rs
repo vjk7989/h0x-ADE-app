@@ -517,6 +517,20 @@ fn install_png_decoder() {
     });
 }
 
+/// A selection made with the keys: from where the program's cursor stood to where it stands
+/// now, on that one row.
+struct KeySelection {
+    col: u16,
+    /// Counted from the top of the scrollback.
+    row: u32,
+    /// The row's text then: once it differs, nothing says the cells are still what was typed.
+    line: String,
+    /// Arrows sent, left negative: what taking the text out will need.
+    presses: i32,
+    /// What is highlighted, its spaces kept.
+    text: Option<String>,
+}
+
 pub struct Vt {
     term: GhosttyTerminal,
     /// Created lazily when a find bar opens; each terminal owns its own search.
@@ -532,6 +546,7 @@ pub struct Vt {
     mouse: GhosttyMouseEncoder,
     mouse_event: GhosttyMouseEvent,
     last_mouse_report: Vec<u8>,
+    keyed: Option<KeySelection>,
     pub cols: u16,
     pub rows: u16,
     theme: Theme,
@@ -779,6 +794,7 @@ impl Vt {
                 key_event,
                 mouse,
                 last_mouse_report: Vec::new(),
+                keyed: None,
                 mouse_event,
                 cols,
                 rows,
@@ -1025,6 +1041,7 @@ impl Vt {
     /// Feeds one mouse step of a selection gesture (cell + pixel position in the grid).
     /// Applies the resulting selection; a plain click clears it.
     pub fn select(&mut self, step: Select, col: u16, row: u16, x: f32, y: f32, cell_w: f32, height: f32) {
+        self.keyed = None;
         unsafe {
             let mut r = GhosttyGridRef { size: std::mem::size_of::<GhosttyGridRef>(), ..Default::default() };
             let mut p = GhosttyPoint { tag: GHOSTTY_POINT_TAG_VIEWPORT, ..Default::default() };
@@ -1080,6 +1097,10 @@ impl Vt {
 
     /// The selected text, if anything is selected.
     pub fn selection_text(&self) -> Option<String> {
+        // Not the formatter: it drops trailing spaces, which the keys selected on purpose.
+        if let Some(keyed) = &self.keyed {
+            return keyed.text.clone();
+        }
         unsafe {
             let opts = GhosttyTerminalSelectionFormatOptions {
                 size: std::mem::size_of::<GhosttyTerminalSelectionFormatOptions>(),
@@ -1369,7 +1390,75 @@ impl Vt {
         Some(LinkHit { target, spans })
     }
 
+    /// One select key, before its arrow goes to the program: `step` is -1 (left) or 1. False when
+    /// the view is scrolled back from the cursor.
+    pub fn key_select(&mut self, step: i32) -> bool {
+        let Some((col, row, line)) = self.cursor_line() else { return false };
+        match &mut self.keyed {
+            Some(keyed) if keyed.row == row && keyed.line == line.text => keyed.presses += step,
+            _ => {
+                self.clear_selection();
+                self.keyed = Some(KeySelection { col, row, line: line.text, presses: step, text: None });
+            }
+        }
+        true
+    }
+
+    /// Highlights from where the key selection began to the program's cursor, or ends it once the
+    /// cursor left that row or the row's text changed.
+    pub fn follow_key_selection(&mut self) {
+        // Held output is half a redraw.
+        if self.keyed.is_none() || self.shared.held_since.is_some() {
+            return;
+        }
+        let now = self.cursor_line();
+        let Some(keyed) = &self.keyed else { return };
+        let Some((col, row, line)) = now.filter(|(_, row, line)| *row == keyed.row && line.text == keyed.line) else {
+            return self.clear_selection();
+        };
+        let (from, to) = (keyed.col.min(col), keyed.col.max(col));
+        let byte = |x: u16| line.spots.iter().find(|spot| spot.x >= x).map_or(line.text.len(), |spot| spot.byte);
+        let mut text = None;
+        let mut sel = GhosttySelection { size: std::mem::size_of::<GhosttySelection>(), ..Default::default() };
+        let mut drawn = std::ptr::null();
+        if from < to
+            && let (Some(start), Some(end)) = (self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, from, row), self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, to - 1, row))
+        {
+            (sel.start, sel.end) = (start, end);
+            drawn = &sel as *const _ as *const c_void;
+            text = Some(line.text[byte(from)..byte(to)].to_owned());
+        }
+        unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SELECTION, drawn) };
+        if let Some(keyed) = &mut self.keyed {
+            keyed.text = text;
+        }
+    }
+
+    /// Ends a key selection; one made with the mouse stays.
+    pub fn end_key_selection(&mut self) {
+        if self.keyed.is_some() {
+            self.clear_selection();
+        }
+    }
+
+    /// The program's cursor (column, row from the top of the scrollback) and that row; None while
+    /// the view is scrolled back.
+    fn cursor_line(&self) -> Option<(u16, u32, Row)> {
+        let bar = self.scrollbar();
+        if bar.offset + bar.len < bar.total {
+            return None;
+        }
+        let (mut x, mut y) = (0u16, 0u16);
+        unsafe {
+            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &mut x as *mut _ as *mut c_void);
+            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut y as *mut _ as *mut c_void);
+        }
+        let row = self.viewport_top()? + u32::from(y);
+        Some((x, row, self.link_row(row)?))
+    }
+
     pub fn clear_selection(&mut self) {
+        self.keyed = None;
         unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SELECTION, std::ptr::null()) };
     }
 
@@ -1396,6 +1485,7 @@ impl Vt {
         if cols == 0 || rows == 0 {
             return;
         }
+        self.end_key_selection();
         self.placements_cache.get_mut().take();
         self.cols = cols;
         self.rows = rows;
@@ -1446,6 +1536,7 @@ impl Vt {
     }
 
     pub fn scroll_viewport(&mut self, delta: isize) {
+        self.end_key_selection();
         self.placements_cache.get_mut().take();
         let mut s = GhosttyTerminalScrollViewport { tag: GHOSTTY_SCROLL_VIEWPORT_DELTA, ..Default::default() };
         s.value.delta = delta;
@@ -1455,6 +1546,7 @@ impl Vt {
 
     /// Scrolls so `row` (from the scrollback's top) is the first visible row.
     pub fn scroll_to_row(&mut self, row: usize) {
+        self.end_key_selection();
         self.placements_cache.get_mut().take();
         let mut s = GhosttyTerminalScrollViewport { tag: GHOSTTY_SCROLL_VIEWPORT_ROW, ..Default::default() };
         s.value.row = row;
@@ -1636,6 +1728,7 @@ impl Vt {
     }
 
     pub fn scroll_to_top(&mut self) {
+        self.end_key_selection();
         self.placements_cache.get_mut().take();
         let s = GhosttyTerminalScrollViewport { tag: GHOSTTY_SCROLL_VIEWPORT_TOP, ..Default::default() };
         unsafe { ghostty_terminal_scroll_viewport(self.term, s) };
@@ -3498,6 +3591,41 @@ mod tests {
         assert!(vt.row_wraps(0) && vt.row_wraps(1) && !vt.row_wraps(2) && !vt.row_wraps(3));
         assert_eq!(vt.logical_line(4), None);
         assert!(!vt.row_wraps(9));
+    }
+
+    #[test]
+    fn a_key_selection_follows_the_cursor_and_ends_when_its_row_changes() {
+        let mut vt = Vt::new(20, 3);
+        vt.write(b"> ab  ");
+        assert!(vt.key_select(-1) && vt.key_select(-1) && vt.key_select(-1));
+        assert_eq!(vt.selection_text(), None, "nothing is highlighted before the cursor moves");
+        vt.write(b"\x1b[3D");
+        vt.follow_key_selection();
+        assert_eq!(vt.selection_text().as_deref(), Some("b  "), "spaces stay");
+        assert_eq!(vt.keyed.as_ref().map(|k| k.presses), Some(-3));
+        vt.write(b"\x1b[3C");
+        vt.follow_key_selection();
+        assert_eq!(vt.selection_text(), None, "back where it began");
+        vt.write(b"\x1b[2D");
+        vt.follow_key_selection();
+        assert_eq!(vt.selection_text().as_deref(), Some("  "));
+        vt.write(b"x");
+        vt.follow_key_selection();
+        assert!(vt.keyed.is_none() && vt.selection_text().is_none(), "the row changed");
+
+        // Another row, a resize and the scrollback end it too.
+        let ends: [fn(&mut Vt); 3] = [|vt| vt.write(b"\r\n"), |vt| vt.resize(30, 3, 9, 18), |vt| vt.scroll_viewport(-1)];
+        for end in ends {
+            let mut vt = Vt::new(20, 3);
+            vt.write(b"1\r\n2\r\n3\r\n4\r\nabc");
+            assert!(vt.key_select(-1));
+            vt.write(b"\x1b[D");
+            vt.follow_key_selection();
+            assert_eq!(vt.selection_text().as_deref(), Some("c"));
+            end(&mut vt);
+            vt.follow_key_selection();
+            assert!(vt.keyed.is_none() && vt.selection_text().is_none());
+        }
     }
 
     #[test]

@@ -171,6 +171,8 @@ pub struct TerminalView {
     pub cwd: Option<PathBuf>,
     /// How the program in this pane reads a dropped path.
     pub quoting: Quoting,
+    /// The pane runs Claude Code, whose full-screen view keeps the cursor on its caret.
+    pub claude: bool,
     /// The link under the pointer while the link modifier is held.
     link: Option<LinkTarget>,
     /// The line the link `link_at` last found names in its file (`file.rs:12`).
@@ -355,6 +357,7 @@ impl TerminalView {
             selection_scroll: None,
             cwd: None,
             quoting: Quoting::default(),
+            claude: false,
             link: None,
             link_line: Cell::new(None),
             link_hint: None,
@@ -677,6 +680,7 @@ impl TerminalView {
                     }
                 }
             }
+            g.vt.follow_key_selection();
             g.vt.take_title()
         };
         if let Some(hinting) = &mut self.hinting {
@@ -784,7 +788,31 @@ impl TerminalView {
     /// `send` for what the person puts in; `text` is what it says.
     fn send_by_hand(&self, bytes: &[u8], text: &str) {
         self.by_hand.set(Some((Instant::now(), text.ends_with([' ', '\r', '\n']))));
+        self.grid.borrow_mut().vt.end_key_selection();
         self.send(bytes);
+    }
+
+    /// Shift+Left (`step` -1) or Shift+Right (1) selecting on the cursor's row: the program gets the
+    /// plain arrow. False when the key is the program's as it is.
+    pub fn select_step(&mut self, step: i32, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.asleep.is_some() || self.hinting.is_some() || !self.takes_input() || self.find_field_focused(window, cx) {
+            return false;
+        }
+        let bytes = {
+            let mut g = self.grid.borrow_mut();
+            if (g.vt.alt_screen() && !self.claude) || !g.vt.key_select(step) {
+                return false;
+            }
+            let Ok(keystroke) = Keystroke::parse(if step < 0 { "left" } else { "right" }) else { return false };
+            key_bytes(&mut g.vt, &KeyDownEvent { keystroke, is_held: false, prefer_character_input: false })
+        };
+        self.hide_hint(cx);
+        if let Some(bytes) = bytes {
+            self.by_hand.set(Some((Instant::now(), false)));
+            self.send(&bytes);
+        }
+        cx.notify();
+        true
     }
 
     /// Pastes dictated text; false when no running program is there to take it, or hints are open.
@@ -1087,7 +1115,10 @@ impl TerminalView {
 
     /// Closes hints before a command a key runs; true when the command must not run.
     fn hints_take_command(&mut self, name: &str, window: &Window, cx: &mut Context<Self>) -> bool {
-        let types = matches!(name, "terminal.paste" | "terminal.paste_image") || name.starts_with("send:");
+        // With nothing selected the copy key would go on to the program.
+        let types = matches!(name, "terminal.paste" | "terminal.paste_image" | "terminal.select_left" | "terminal.select_right")
+            || name.starts_with("send:")
+            || (name == "terminal.copy" && self.grid.borrow().vt.selection_text().is_none());
         // A held key repeats its command after the first press closed the hints.
         let now = cx.background_executor().now();
         if types && window.key_is_held() && self.done_action.is_some_and(|last| now.saturating_duration_since(last) < REPEAT_GAP) {
@@ -1099,8 +1130,7 @@ impl TerminalView {
             return false;
         }
         self.done_action = types.then_some(now);
-        // With nothing selected the copy key would go on to the program.
-        types || (name == "terminal.copy" && self.grid.borrow().vt.selection_text().is_none())
+        types
     }
 
     /// Drops the places output has taken away; closes when none is left.
@@ -7428,6 +7458,19 @@ mod hint_tests {
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     impl TerminalView {
+        pub(crate) fn selected(&self) -> Option<String> {
+            self.grid.borrow().vt.selection_text()
+        }
+
+        /// Selects cells `from..=to` of the first row as the mouse does, without copying.
+        pub(crate) fn drag_over(&mut self, from: u16, to: u16) {
+            let mut g = self.grid.borrow_mut();
+            let at = |col: u16| f32::from(col) * 10. + 9.;
+            g.vt.select(super::Select::Press, from, 0, f32::from(from) * 10., 5., 10., 60.);
+            g.vt.select(super::Select::Drag, to, 0, at(to), 5., 10., 60.);
+            g.vt.select(super::Select::Release, to, 0, at(to), 5., 10., 60.);
+        }
+
         /// Output, for this module and the window's tests.
         pub(crate) fn printed(&mut self, output: &str, cx: &mut Context<Self>) {
             assert!(self.ingest([Stream::Data(output.as_bytes().to_vec())], cx));

@@ -74,6 +74,8 @@
   "terminal": {
     "cmd-f": "terminal.search",
     "cmd-shift-h": "terminal.hints",
+    "shift-left": "terminal.select_left",
+    "shift-right": "terminal.select_right",
     "cmd-c": "terminal.copy",
     "cmd-v": "terminal.paste",
     "ctrl-v": "terminal.paste_image",

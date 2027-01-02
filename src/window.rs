@@ -2022,6 +2022,14 @@ impl AppWindow {
         })
     }
 
+    /// Key path for `terminal.select_left` and `terminal.select_right`. False means the key should
+    /// reach the program.
+    fn select_key(&mut self, name: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.focused_terminal(window, cx) else { return false };
+        let step = if name == "terminal.select_left" { -1 } else { 1 };
+        t.view.update(cx, |v, cx| v.select_step(step, window, cx))
+    }
+
     /// Peeks, floats and swapped-in views own keyboard focus without changing the model pane.
     fn focused_terminal(&self, window: &Window, cx: &App) -> Option<&Term> {
         self.terms.values().find(|t| t.view.read(cx).owns_keyboard_focus(window, cx))
@@ -2537,11 +2545,13 @@ impl AppWindow {
     fn tell_term(&self, view: &Entity<TerminalView>, addr: &str, cx: &mut Context<Self>) {
         let cwd = self.cwds.get(addr).map(std::path::PathBuf::from);
         let to_program = self.live.get(addr).and_then(|r| r.pointer("/labels/h0x.right-click")).and_then(Value::as_str) == Some("program");
-        let quoting = crate::terminal::Quoting::of(&self.program(addr));
+        let program = self.program(addr);
+        let quoting = crate::terminal::Quoting::of(&program);
         let asleep = self.asleep_card(addr);
         view.update(cx, |v, cx| {
             v.cwd = cwd;
             v.quoting = quoting;
+            v.claude = program["key"] == "claude";
             v.right_click_to_program = to_program;
             v.set_asleep(asleep, self.core.clone(), cx);
         });
@@ -4663,6 +4673,10 @@ impl AppWindow {
                         _ => { let _ = v.copy(cx); }
                     });
                 }
+                return;
+            }
+            "terminal.select_left" | "terminal.select_right" => {
+                self.select_key(name, window, cx);
                 return;
             }
             "terminal.scroll" => {
@@ -7285,6 +7299,12 @@ impl Render for AppWindow {
                 // Nothing selected: the copy chord goes to the program (#216).
                 if a.id() == "terminal.copy" {
                     if !this.copy_key(w, cx) {
+                        cx.propagate();
+                    }
+                    return;
+                }
+                if matches!(a.id(), "terminal.select_left" | "terminal.select_right") {
+                    if !this.select_key(a.id(), w, cx) {
                         cx.propagate();
                     }
                     return;
@@ -10295,6 +10315,98 @@ export default class Files extends View {
             assert_eq!(tab.focused.as_deref(), Some("c"));
             assert!(this.terms["c"].focus.is_focused(window));
         });
+    }
+
+    #[test]
+    fn shift_arrows_select_what_ctrl_c_then_copies() {
+        in_own_process("select_keys");
+    }
+
+    #[gpui::test]
+    fn select_keys(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("select_keys") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "root", "type": "block", "content": { "tab": "active" } }));
+        // The Windows and Linux table, on any system.
+        cx.update(|_, cx| crate::keys::install(crate::keys::parse(include_str!("../defaults/keys.json")).unwrap(), cx));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.sync(window, cx);
+        }));
+        let term = view.update(cx, |this, _| this.terms["p1"].view.clone());
+        term.update(cx, |t, _| t.plug_in());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.activate_window();
+            let focus = term.read(cx).focus_handle().clone();
+            focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+        let print = |output: &str, cx: &mut gpui::VisualTestContext| {
+            term.update(cx, |t, cx| t.printed(output, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let press = |keys: &str, cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            let sent = term.update(cx, |t, _| std::mem::take(&mut *t.sent.borrow_mut()));
+            String::from_utf8(sent.concat()).unwrap()
+        };
+        let selected = |cx: &mut gpui::VisualTestContext| term.read_with(cx, |t, _| t.selected());
+        let clipboard = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        let unclip = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
+
+        print("\x1bc$ hello", cx);
+        assert_eq!(press("shift-left shift-left shift-left", cx), "\x1b[D\x1b[D\x1b[D", "the program gets plain arrows");
+        print("\x1b[3D", cx);
+        assert_eq!(selected(cx).as_deref(), Some("llo"));
+        assert_eq!(press("shift-right", cx), "\x1b[C");
+        print("\x1b[C", cx);
+        assert_eq!(selected(cx).as_deref(), Some("lo"));
+        unclip(cx);
+        assert_eq!(press("ctrl-c", cx), "", "a copy is no interrupt");
+        assert_eq!((clipboard(cx).as_deref(), selected(cx)), (Some("lo"), None));
+        assert_eq!(press("ctrl-c", cx), "\x03");
+
+        // Nothing highlighted, by an arrow there and back too: the key is the program's.
+        print("\x1bc$ hello", cx);
+        assert_eq!(press("ctrl-c", cx), "\x03");
+        press("shift-left shift-right", cx);
+        print("\x1b[D\x1b[C", cx);
+        assert_eq!(press("ctrl-c", cx), "\x03");
+
+        // Any other key ends the selection.
+        press("shift-left", cx);
+        print("\x1b[D", cx);
+        assert_eq!(selected(cx).as_deref(), Some("o"));
+        press("x", cx);
+        assert_eq!(selected(cx), None);
+
+        print("\x1bchello world", cx);
+        term.update(cx, |t, _| t.drag_over(0, 4));
+        assert_eq!(selected(cx).as_deref(), Some("hello"));
+        unclip(cx);
+        assert_eq!(press("ctrl-c", cx), "");
+        assert_eq!((clipboard(cx).as_deref(), selected(cx)), (Some("hello"), None));
+
+        // A full-screen program keeps its shifted arrows, unless it is Claude Code.
+        print("\x1bc\x1b[?1049hab", cx);
+        assert_eq!(press("shift-left", cx), "\x1b[1;2D");
+        assert_eq!(press("shift-right", cx), "\x1b[1;2C");
+        term.update(cx, |t, _| t.claude = true);
+        assert_eq!(press("shift-left", cx), "\x1b[D");
+        print("\x1b[D", cx);
+        assert_eq!(selected(cx).as_deref(), Some("b"));
+
+        // The Mac table: Ctrl+C stays the interrupt, with a selection too.
+        cx.update(|_, cx| crate::keys::install(crate::keys::parse(include_str!("../defaults/keys.macos.json")).unwrap(), cx));
+        print("\x1bchello", cx);
+        term.update(cx, |t, _| t.drag_over(0, 4));
+        unclip(cx);
+        assert_eq!(press("ctrl-c", cx), "\x03");
+        assert_eq!(clipboard(cx).as_deref(), Some("before"));
     }
 
     include!("window/drag_tests.rs");
