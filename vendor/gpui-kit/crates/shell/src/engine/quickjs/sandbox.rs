@@ -435,8 +435,10 @@ struct Budgets {
 
 impl Default for Budgets {
     fn default() -> Self {
+        // GitHub's machines run the unoptimised tests several times slower than ours; the app never has this feature.
+        let slow_test_machine = cfg!(feature = "render-test-support") && std::env::var_os("GITHUB_ACTIONS").is_some();
         Self {
-            render: Duration::from_millis(50),
+            render: Duration::from_millis(if slow_test_machine { 500 } else { 50 }),
             event: Duration::from_millis(500),
             detached: Duration::from_secs(5),
         }

@@ -8,7 +8,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, notify, theme, sharedSaved, machines } from "h0x";
-import { MAX, read, counts, saveNew, saveOver, remove, preview, restore, importOld } from "./snapshot.js";
+import { MAX, MAX_SPACES, read, counts, saveNew, saveOver, remove, preview, restore, importOld } from "./snapshot.js";
 
 // "now", "5m", "3h", "2d", "4mo", "1y".
 function ago(ms, now) {
@@ -61,10 +61,17 @@ export default class Workspaces extends View {
   }
 
   // "Saved" is said once it is on the disk.
-  async saySaved(name, missed) {
+  async saySaved(name, { missed, kept = [], unseen, left }) {
+    const names = (list) => list.map((m) => (m === null ? "this computer" : visible(m))).join(", ");
+    const body = [
+      kept.length ? `Not available now: ${names(kept)}. The spaces saved there before are kept.` : "",
+      unseen.length ? `Not available now: ${names(unseen)}. Spaces there are not saved.` : "",
+      left ? `${plural(left, "space")} left out: a workspace holds ${MAX_SPACES}.` : "",
+      missed ? `The conversation of ${plural(missed, "agent")} could not be found, so ${missed === 1 ? "it starts" : "they start"} without it. Save again to retry.` : "",
+    ].filter(Boolean).join(" ");
     try {
       await sharedSaved();
-      this.say(`Saved “${name}”`, missed ? `The conversation of ${plural(missed, "agent")} could not be found, so ${missed === 1 ? "it starts" : "they start"} without it. Save again to retry.` : "", missed ? "warning" : "success");
+      this.say(`Saved “${name}”`, body, body ? "warning" : "success");
     } catch (e) {
       this.say(`“${name}” is not saved yet`, String(e?.message ?? e), "error");
     }
@@ -163,7 +170,7 @@ export default class Workspaces extends View {
       if (r === "empty") this.say("Nothing to save", "No space has a terminal.", "warning");
       else if (r === "missing") this.say("That workspace is gone", "", "warning");
       else if (r === "newer") this.say(NEWER, "", "warning");
-      else await this.saySaved(item.name, r.missed);
+      else await this.saySaved(item.name, r);
     }, false);
   }
 
@@ -175,7 +182,7 @@ export default class Workspaces extends View {
       if (r === "full") this.say(`${MAX} workspaces are saved`, "Delete one or save over one.", "warning");
       else if (r === "newer") this.say(NEWER, "", "warning");
       else if (r === "empty") this.say("Nothing to save", tabOnly ? "This tab has no terminal." : "No space has a terminal.", "warning");
-      else await this.saySaved(r.name, r.missed);
+      else await this.saySaved(r.name, r);
     }, false);
   }
 

@@ -2,6 +2,9 @@
 //! sizes only, never what a terminal shows, nor a path, folder name or title. Each kind is
 //! throttled here so a busy session stays at a few hundred events an hour.
 
+#[path = "memory_use.rs"]
+mod memory_use;
+
 use crate::analytics::{device_details, event};
 use crate::agent_usage::{AgentKind, Turn, TurnCursor};
 use serde::{Deserialize, Serialize};
@@ -177,26 +180,95 @@ pub fn update_rolled_back(part: &str, from: &str, to: &str) {
     }
 }
 
-/// Once an hour, from the window's tick: memory in use (Linux only; the others have no cheap
-/// standard-library way).
-pub fn hourly() {
-    if allow("hourly", Duration::from_secs(3600))
-        && let Some(mb) = memory_mb()
-    {
-        event("memory_mb", json!({ "mb": mb }));
+/// True every ten minutes, first a minute after the start: by then the core has said its processes.
+pub fn memory_due() -> bool {
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let due = *next.get_or_insert(now + Duration::from_secs(60)) <= now;
+    if due {
+        *next = Some(now + Duration::from_secs(600));
+    }
+    due
+}
+
+fn agent_in(record: &Value) -> Option<&'static str> {
+    record.pointer("/report/app").and_then(Value::as_str).filter(|s| !s.is_empty()).map(agent_kind)
+}
+
+/// What a terminal of the core's listing is doing, in one of six words.
+fn doing(record: &Value) -> &'static str {
+    match record["status"].as_str() {
+        _ if record["asleep"] == true => "asleep",
+        _ if record["state"] == "finished" => "finished",
+        Some("working") => "working",
+        Some("blocked" | "error") => "waiting",
+        _ if agent_in(record).is_some() => "idle",
+        _ => "shell",
     }
 }
 
-#[cfg(target_os = "linux")]
-fn memory_mb() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    Some(pages * 4096 / 1_048_576)
+/// The running terminals of this computer. A machine's terminal (`machine/name`) has a process
+/// number of that machine.
+pub fn memory_roots(live: &HashMap<String, Value>) -> Vec<memory_use::Root> {
+    live.iter()
+        .filter(|(address, _)| !address.contains('/'))
+        .filter_map(|(_, r)| {
+            let pid = u32::try_from(r["pid"].as_u64()?).ok().filter(|pid| *pid != 0)?;
+            Some((pid, agent_in(r), doing(r)))
+        })
+        .collect()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn memory_mb() -> Option<u64> {
-    None
+/// What went on when the memory was measured: how many sessions, and how many of them worked, waited,
+/// were idle and so on; the same number for other machines; how long the app runs.
+pub fn memory_scene(live: &HashMap<String, Value>) -> Value {
+    static WORKED: Mutex<Option<Instant>> = Mutex::new(None);
+    let (here, away): (Vec<_>, Vec<_>) = live.iter().partition(|(address, _)| !address.contains('/'));
+    let mut sessions = BTreeMap::<&str, u64>::new();
+    let mut agents = BTreeMap::<&str, u64>::new();
+    for (_, r) in &here {
+        *sessions.entry(doing(r)).or_default() += 1;
+        if let Some(agent) = agent_in(r) {
+            *agents.entry(agent).or_default() += 1;
+        }
+    }
+    let started = PROCESS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(Instant::now);
+    let mut worked = WORKED.lock().unwrap_or_else(|e| e.into_inner());
+    if sessions.contains_key("working") {
+        *worked = Some(Instant::now());
+    }
+    json!({
+        "sessions": here.len(),
+        "sessions_by_state": sessions,
+        "sessions_by_agent": agents,
+        "remote_sessions": away.len(),
+        "app_minutes": started.elapsed().as_secs() / 60,
+        // Seen at the measurements only, so it can be ten minutes too many.
+        "quiet_minutes": worked.unwrap_or(started).elapsed().as_secs() / 60,
+    })
+}
+
+/// The `memory_mb` event: the app, its core, the core's holders and what runs in this computer's terminals, as
+/// `roots` lists them, with the `scene` around them. Numbers, agent kinds and our own words only. Runs off the UI thread.
+pub fn memory((core, holders): (Option<u32>, Vec<u32>), roots: Vec<memory_use::Root>, scene: Value) {
+    static SENT: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let spawned = std::thread::Builder::new().name("analytics-memory".into()).spawn(move || {
+        let mut used = memory_use::used(std::process::id(), core, &holders, &roots, &memory_use::processes(), &memory_use::mb);
+        if let (Some(used), Value::Object(scene)) = (used.as_object_mut(), scene) {
+            used.extend(scene);
+        }
+        tracing::info!("memory in MB: {used}");
+        let total = used["total_mb"].as_u64().unwrap_or(0);
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        if memory_use::worth_sending(sent.map(|(at, mb)| (at.elapsed(), mb)), total) {
+            *sent = Some((Instant::now(), total));
+            event("memory_mb", used);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("memory not measured: {e}");
+    }
 }
 
 fn today() -> u64 {
@@ -891,6 +963,7 @@ mod tests {
         assert_eq!(shell_name("htop"), None);
         assert_eq!(agent_kind("claude-code"), "claude");
         assert_eq!(agent_kind("Kiro"), "other");
+        assert_eq!(["C:\\Users\\me\\Codex.exe", "Gemini", "opencode", "/home/me/plan.txt", ""].map(agent_kind), ["codex", "gemini", "opencode", "other", "other"]);
         assert_eq!(
             (
                 size_bucket(999.0),
@@ -900,6 +973,33 @@ mod tests {
             ),
             ("S", "M", "L", "XL")
         );
+    }
+
+    #[test]
+    fn only_running_terminals_of_this_computer_are_measured() {
+        let live = HashMap::from([
+            ("a".to_owned(), json!({"pid": 7, "report": {"app": "claude"}})),
+            ("mac/a".to_owned(), json!({"pid": 8, "report": {"app": "claude"}})),
+            ("asleep".to_owned(), json!({"pid": null, "asleep": true, "report": {"app": "codex"}})),
+            ("zero".to_owned(), json!({"pid": 0})),
+        ]);
+        assert_eq!(memory_roots(&live), [(7, Some("claude"), "idle")]);
+        let scene = memory_scene(&live);
+        assert_eq!((&scene["sessions"], &scene["remote_sessions"]), (&json!(3), &json!(1)));
+        assert_eq!(scene["sessions_by_state"], json!({"idle": 1, "asleep": 1, "shell": 1}));
+        assert_eq!(scene["sessions_by_agent"], json!({"claude": 1, "codex": 1}));
+    }
+
+    #[test]
+    fn a_session_is_told_in_our_own_words_only() {
+        let word = |r: Value| doing(&r);
+        let agent = |status: &str| json!({"status": status, "report": {"app": "claude"}});
+        for (status, want) in [("working", "working"), ("blocked", "waiting"), ("error", "waiting"), ("done", "idle"), ("idle", "idle"), ("my secret plan", "idle")] {
+            assert_eq!(word(agent(status)), want, "{status}");
+        }
+        assert_eq!(word(json!({"status": null})), "shell");
+        assert_eq!(word(json!({"status": "working", "state": "finished"})), "finished");
+        assert_eq!(word(json!({"status": "working", "asleep": true})), "asleep");
     }
 
     #[test]

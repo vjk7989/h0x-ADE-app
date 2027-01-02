@@ -118,6 +118,7 @@ Close a pane and end its terminal.
 | Argument | Required |
 |---|---|
 | `pane` | no |
+| `confirmed` | no |
 
 ## `terminal.open`
 
@@ -331,7 +332,19 @@ Show a terminal in a pane for now, in place of its own (no terminal: back).
 
 ## `terminal.copy`
 
-Copy the focused terminal's selection. With nothing selected, that key goes to the program.
+Copy the focused terminal's selection. With nothing selected, that key goes to the program, except the first press after a select key.
+
+No arguments.
+
+## `terminal.select_left`
+
+Extend the focused terminal's selection one character left from its cursor. Where the terminal can't select, that key goes to the program.
+
+No arguments.
+
+## `terminal.select_right`
+
+Extend the focused terminal's selection one character right from its cursor. Where the terminal can't select, that key goes to the program.
 
 No arguments.
 

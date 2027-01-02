@@ -529,6 +529,17 @@ On upgrade, an untouched keys file from an earlier release gets the current
 shortcuts. Any edit, even whitespace, keeps the entire file as yours; new default
 shortcuts must then be added by hand.
 
+Settings > Keyboard changes shortcuts without touching this file: it writes only
+the person's changes to `settings.json` as `keys`, laid over `keys.json` (same
+sections; `"off"` unbinds, and the program gets the key):
+
+```json
+{ "keys": { "global": { "ctrl-shift-t": "off", "alt-n": "tab.new" } } }
+```
+
+To change one key for a person, write there; an entry that can't be used is
+skipped and shown on that page. `app.reset` clears them.
+
 ```json
 {
   "global":   { "ctrl-shift-t": "tab.new", "ctrl-shift-o": "pane.split:right", "alt-1": "space.select:1" },
@@ -608,7 +619,7 @@ The main ones:
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
 - Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, folder?, props?}` (a new
-  terminal, or a mod pane), `pane.close {pane?}`,
+  terminal, or a mod pane), `pane.close {pane?, confirmed?}` (closing what has an agent at work asks; a script passes `confirmed`),
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`,
   `pane.swap {pane?, direction | target}`.
   `pane.zoom` also makes the pane its tab's focused one (the tab isn't
@@ -636,6 +647,7 @@ The main ones:
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;
   find bar state stays with that terminal), `terminal.hints` (labels the links,
   paths and commit ids on screen; the person types a label to copy it), `terminal.copy`, `terminal.copy_screen` (the selection, else the visible screen),
+  `terminal.select_left`, `terminal.select_right` (select from the cursor),
   `terminal.paste` (copied
   files, such as Finder's or a clipboard manager's image, as if dropped; an image
   alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
@@ -678,7 +690,7 @@ The main ones:
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
   (sections: `profile`, `look`, `machines`, `remote`, `alerts`, `updates`; Machines lists, updates, renames and removes ssh machines; Remote pairs a phone through Telegram or a web panel, starts and stops those bridges, and shows recent remote activity; settings edit the same files you do).
   `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer h0x-core of this generation, terminals kept;
-  never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; nothing happens until the person clicks Open issue, which opens a prefilled GitHub issue in the browser), `app.restart_core` (ends an h0x-core that no longer answers; a new one starts, programs keep running), `app.reset`,
+  never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens the Report a bug window, where the person can paste up to 3 screenshots; nothing happens until the person clicks Send report, or in a build without a PostHog key Open issue, which opens a prefilled GitHub issue in the browser), `app.restart_core` (ends an h0x-core that no longer answers; a new one starts, programs keep running), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
   `app.start_at_login {on}` (open the Hyper-0x window at login; off by default; a failure leaves the setting as it was),
   `app.update` (restart into a downloaded update).
@@ -1119,8 +1131,8 @@ All of it is in `h0x.d.ts`. In short:
   `openOverlay({ kind: "window", key: "t7", width: 600, height: 400, layout: { type: "column", children: [{ type: "block", size: { px: 28 }, content: { mod: "my-titlebar" } }, { type: "block", content: { terminal: "t7" } }] } })`.
 - Machine: `exec(cmd, args, { cwd, on, timeout, readOnly })` (the user's real environment; use this,
   not `process.run`; `on: space.machine` runs there, omitted means local).
-  `readOnly: true` is for git reads run without a press (`status`, `diff`, `rev-list`,
-  `rev-parse`, `symbolic-ref`): they start no helper programs named by the project's settings.
+  `readOnly: true` is for git reads run without a press (`status`, `diff`, `log`, `for-each-ref`,
+  `rev-list`, `rev-parse`, `symbolic-ref`, and a bare `remote`): they start no helper programs named by the project's settings.
   `timeout` is milliseconds, defaults to 30,000 and is capped at 600,000 (10 minutes),
   locally and remotely. It rejects on timeout, if the program cannot start or the machine cannot be reached.
   `core(args)` (`h0x-core read <t>` gives a terminal's text),

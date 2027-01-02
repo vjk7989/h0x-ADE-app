@@ -154,6 +154,14 @@ pub struct Asleep {
     pub waking: bool,
 }
 
+/// Typed while a copy waits for the program: it goes on after the copy, in this order.
+enum Held {
+    Bytes(Vec<u8>),
+    Paste,
+    PasteImage,
+    Hints(AnyWindowHandle),
+}
+
 pub struct TerminalView {
     asleep: Option<Asleep>,
     pub address: String,
@@ -171,6 +179,21 @@ pub struct TerminalView {
     pub cwd: Option<PathBuf>,
     /// How the program in this pane reads a dropped path.
     pub quoting: Quoting,
+    /// The pane runs Claude Code, whose full-screen view keeps the cursor on its caret.
+    pub claude: bool,
+    /// When the last select key went to the program.
+    selected_at: Option<Instant>,
+    /// A select key was the last thing typed: the next copy key is not the program's.
+    armed: bool,
+    /// The copy key was taken and may still be down: its repeats are not the program's either.
+    taken: bool,
+    /// A copy key pressed during the wait is on its way to the program, behind the copy.
+    after_copy: bool,
+    /// A copy key waiting for the program to answer the select keys.
+    copying: Option<Task<()>>,
+    held: RefCell<Vec<Held>>,
+    /// Ends a key selection once output has been quiet with the cursor elsewhere.
+    settling: Option<Task<()>>,
     /// The link under the pointer while the link modifier is held.
     link: Option<LinkTarget>,
     /// The line the link `link_at` last found names in its file (`file.rs:12`).
@@ -355,6 +378,14 @@ impl TerminalView {
             selection_scroll: None,
             cwd: None,
             quoting: Quoting::default(),
+            claude: false,
+            selected_at: None,
+            armed: false,
+            taken: false,
+            after_copy: false,
+            copying: None,
+            held: RefCell::default(),
+            settling: None,
             link: None,
             link_line: Cell::new(None),
             link_hint: None,
@@ -677,8 +708,10 @@ impl TerminalView {
                     }
                 }
             }
+            g.vt.follow_key_selection();
             g.vt.take_title()
         };
+        self.settle_key_selection(cx);
         if let Some(hinting) = &mut self.hinting {
             hinting.stale = true;
         }
@@ -768,6 +801,10 @@ impl TerminalView {
         if self.hinting.is_some() {
             return;
         }
+        if self.copying.is_some() {
+            self.held.borrow_mut().push(Held::Bytes(bytes.to_vec()));
+            return;
+        }
         self.typed_at.set(Some(Instant::now()));
         #[cfg(test)]
         self.sent.borrow_mut().push(bytes.to_vec());
@@ -782,17 +819,148 @@ impl TerminalView {
     }
 
     /// `send` for what the person puts in; `text` is what it says.
-    fn send_by_hand(&self, bytes: &[u8], text: &str) {
+    fn send_by_hand(&mut self, bytes: &[u8], text: &str) {
         self.by_hand.set(Some((Instant::now(), text.ends_with([' ', '\r', '\n']))));
+        if self.copying.is_none() {
+            self.grid.borrow_mut().vt.end_key_selection();
+        }
+        self.armed = false;
         self.send(bytes);
     }
 
+    /// Shift+Left (`step` -1) or Shift+Right (1) selecting on the cursor's row: the program gets the
+    /// plain arrow. False when the key is the program's as it is.
+    pub fn select_step(&mut self, step: i32, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.asleep.is_some() || self.hinting.is_some() || !self.takes_input() || self.find_field_focused(window, cx) {
+            return false;
+        }
+        let bytes = {
+            let mut g = self.grid.borrow_mut();
+            // A copy still waiting takes the selection as it is: this arrow only follows it.
+            if self.copying.is_none() && ((g.vt.alt_screen() && !self.claude) || !g.vt.key_select(step)) {
+                return false;
+            }
+            let Ok(keystroke) = Keystroke::parse(if step < 0 { "left" } else { "right" }) else { return false };
+            key_bytes(&mut g.vt, &KeyDownEvent { keystroke, is_held: false, prefer_character_input: false })
+        };
+        self.hide_hint(cx);
+        if let Some(bytes) = bytes {
+            self.by_hand.set(Some((Instant::now(), false)));
+            self.send(&bytes);
+        }
+        self.selected_at = Some(cx.background_executor().now());
+        self.armed = true;
+        cx.notify();
+        true
+    }
+
+    /// The copy key; `repeat`: still down from the last press. False: it goes on to the program.
+    /// After a select key one press is ours whatever became of the highlight, so that a copy that
+    /// came to nothing is never an interrupt.
+    pub fn copy_key(&mut self, repeat: bool, cx: &mut Context<Self>) -> bool {
+        if repeat && self.taken {
+            return true;
+        }
+        let armed = std::mem::take(&mut self.armed);
+        if self.copying.is_some() {
+            // Without a select key since, it goes after the copy, like any key.
+            self.taken = armed;
+            self.after_copy = !armed;
+            return armed;
+        }
+        self.taken = armed || self.grid.borrow().vt.selection_text().is_some();
+        if !self.taken {
+            return false;
+        }
+        let wait = if armed { self.answer_wait(cx) } else { Duration::ZERO };
+        if wait.is_zero() {
+            self.take_copy(cx);
+        } else {
+            self.copying = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| this.finish_copy(cx));
+            }));
+        }
+        true
+    }
+
+    /// How much longer the program has to answer the select keys.
+    fn answer_wait(&self, cx: &App) -> Duration {
+        let now = cx.background_executor().now();
+        let left = self.selected_at.map_or(Duration::ZERO, |at| ANSWER_WAIT.saturating_sub(now.saturating_duration_since(at)));
+        let g = self.grid.borrow();
+        if g.vt.key_strayed() {
+            left.max(REDRAW_QUIET)
+        } else if !g.vt.key_selecting() || g.vt.key_complete() {
+            Duration::ZERO
+        } else {
+            left
+        }
+    }
+
+    /// Copies what is highlighted by now, or says that nothing was. The highlight ends either way,
+    /// so that the next press is the program's also when the clipboard does not take the text.
+    fn take_copy(&mut self, cx: &mut Context<Self>) {
+        let text = self.grid.borrow().vt.selection_text();
+        self.clear_selection(cx);
+        match text {
+            Some(text) => {
+                self.put_on_clipboard(text, cx);
+            }
+            None => self.show_chip(Some(NOTHING_COPIED.into()), cx),
+        }
+    }
+
+    /// Ends the wait for the program, then lets the held input through.
+    fn finish_copy(&mut self, cx: &mut Context<Self>) {
+        if self.copying.take().is_none() {
+            return;
+        }
+        self.take_copy(cx);
+        for held in self.held.take() {
+            match held {
+                Held::Bytes(bytes) => self.send(&bytes),
+                Held::Paste => self.paste(cx),
+                Held::PasteImage => self.paste_image(cx),
+                // Once the input above has gone: open hints take every key.
+                Held::Hints(window) => {
+                    let view = cx.entity();
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, cx| view.update(cx, |this, cx| this.toggle_hints(window, cx)));
+                    });
+                }
+            }
+        }
+    }
+
+    /// After output: a waiting copy goes ahead once answered, and a selection the cursor left gets
+    /// until the output is quiet to have it back.
+    fn settle_key_selection(&mut self, cx: &mut Context<Self>) {
+        let (over, strayed) = {
+            let g = self.grid.borrow();
+            (!g.vt.key_selecting() || g.vt.key_complete(), g.vt.key_strayed())
+        };
+        if over {
+            self.finish_copy(cx);
+        }
+        self.settling = strayed.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(REDRAW_QUIET).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.grid.borrow_mut().vt.drop_strayed_selection();
+                    cx.notify();
+                });
+            })
+        });
+    }
+
     /// Pastes dictated text; false when no running program is there to take it, or hints are open.
-    pub(crate) fn type_text(&self, text: &str) -> bool {
+    pub(crate) fn type_text(&mut self, text: &str) -> bool {
         if !self.takes_input() || self.hinting.is_some() {
             return false;
         }
         let bytes = self.grid.borrow().vt.paste_bytes(text);
+        self.armed = false;
         self.send(&bytes);
         true
     }
@@ -802,12 +970,13 @@ impl TerminalView {
     }
 
     /// Enter as a typed one; false when no running program is there to take it, or hints are open.
-    pub(crate) fn press_enter(&self) -> bool {
+    pub(crate) fn press_enter(&mut self) -> bool {
         if !self.takes_input() || self.hinting.is_some() {
             return false;
         }
         let Ok(keystroke) = Keystroke::parse("enter") else { return false };
         let bytes = key_bytes(&mut self.grid.borrow_mut().vt, &KeyDownEvent { keystroke, is_held: false, prefer_character_input: false });
+        self.armed = false;
         if let Some(bytes) = bytes {
             self.send(&bytes);
         }
@@ -932,6 +1101,12 @@ impl TerminalView {
         if self.close_hints(cx) {
             return;
         }
+        self.armed = false;
+        // The clipboard does not have the waiting copy yet.
+        if self.copying.is_some() {
+            self.held.borrow_mut().push(Held::Paste);
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else { return };
         if let Some(paths) = copied_files(&item) {
             self.dropped(paths, cx);
@@ -947,6 +1122,11 @@ impl TerminalView {
     /// Windows, or the key itself.
     pub fn paste_image(&mut self, cx: &mut Context<Self>) {
         if self.close_hints(cx) {
+            return;
+        }
+        self.armed = false;
+        if self.copying.is_some() {
+            self.held.borrow_mut().push(Held::PasteImage);
             return;
         }
         if self.send_image(cx) {
@@ -1037,6 +1217,10 @@ impl TerminalView {
         if self.close_hints(cx) || self.asleep.is_some() || self.ended.is_some() || self.lost {
             return;
         }
+        if self.copying.is_some() {
+            self.held.borrow_mut().push(Held::Hints(window.window_handle()));
+            return;
+        }
         if self.search_open {
             self.close_search(window, cx);
         } else {
@@ -1087,7 +1271,10 @@ impl TerminalView {
 
     /// Closes hints before a command a key runs; true when the command must not run.
     fn hints_take_command(&mut self, name: &str, window: &Window, cx: &mut Context<Self>) -> bool {
-        let types = matches!(name, "terminal.paste" | "terminal.paste_image") || name.starts_with("send:");
+        // With nothing selected the copy key would go on to the program.
+        let types = matches!(name, "terminal.paste" | "terminal.paste_image" | "terminal.select_left" | "terminal.select_right")
+            || name.starts_with("send:")
+            || (name == "terminal.copy" && self.grid.borrow().vt.selection_text().is_none());
         // A held key repeats its command after the first press closed the hints.
         let now = cx.background_executor().now();
         if types && window.key_is_held() && self.done_action.is_some_and(|last| now.saturating_duration_since(last) < REPEAT_GAP) {
@@ -1099,8 +1286,7 @@ impl TerminalView {
             return false;
         }
         self.done_action = types.then_some(now);
-        // With nothing selected the copy key would go on to the program.
-        types || (name == "terminal.copy" && self.grid.borrow().vt.selection_text().is_none())
+        types
     }
 
     /// Drops the places output has taken away; closes when none is left.
@@ -1421,8 +1607,13 @@ impl TerminalView {
         }
         self.hide_hint(cx);
         let k = &ev.keystroke;
+        // Where Ctrl+C is no copy key (the Mac) it is the interrupt at once: a waiting copy takes what
+        // there is.
+        if !std::mem::take(&mut self.after_copy) && k.key == "c" && m.control && !m.alt && !m.shift && !m.platform {
+            self.finish_copy(cx);
+        }
         // Typing clears a selection, as in HyperOx.
-        if !k.key.starts_with("shift") && !k.key.starts_with("control") && !k.key.starts_with("alt") {
+        if self.copying.is_none() && !k.key.starts_with("shift") && !k.key.starts_with("control") && !k.key.starts_with("alt") {
             self.grid.borrow_mut().vt.clear_selection();
         }
         let bytes = key_bytes(&mut self.grid.borrow_mut().vt, ev);
@@ -1463,6 +1654,11 @@ impl TerminalView {
         let n = steps.y.unsigned_abs() as usize;
         if steps.x == 0 && n == 0 {
             return;
+        }
+        // Also where the wheel is the program's: what it scrolls is no longer what was selected.
+        self.armed = false;
+        if self.copying.is_none() {
+            g.vt.end_key_selection();
         }
         let up = steps.y > 0;
         if matches!(ev.delta, ScrollDelta::Lines(_)) && n > 0 && !g.vt.mouse_tracking() && !g.vt.alt_screen() {
@@ -2161,6 +2357,16 @@ const GONE: &str = "Nothing copied: the text is gone";
 
 /// A wheel gesture that closed hints is over after this long without an event.
 const WHEEL_HELD: Duration = Duration::from_millis(300);
+
+/// How long after a select key the copy key waits for the program's answer, at most. Claude Code
+/// takes 50 to 60 ms.
+const ANSWER_WAIT: Duration = Duration::from_millis(250);
+
+/// Said when the copy key taken after a select key found nothing highlighted.
+const NOTHING_COPIED: &str = if cfg!(target_os = "macos") { "Nothing copied" } else { "Nothing copied. Press Ctrl+C again to stop the program." };
+
+/// A redraw that has the cursor elsewhere for longer than this is not half of one.
+const REDRAW_QUIET: Duration = Duration::from_millis(40);
 
 /// How long the "Copied" chip shows.
 const COPIED_SHOWN: Duration = Duration::from_millis(1200);
@@ -3437,6 +3643,7 @@ impl Render for TerminalView {
             .on_key_up(cx.listener(Self::key_up))
             // A click that closes hints does nothing else.
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.armed = false;
                 if this.close_hints(cx) {
                     cx.stop_propagation();
                 }
@@ -7428,6 +7635,32 @@ mod hint_tests {
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     impl TerminalView {
+        pub(crate) fn chip(&self) -> Option<&str> {
+            self.chip_says.as_deref()
+        }
+
+        pub(crate) fn copy_waits(&self) -> bool {
+            self.copying.is_some()
+        }
+
+        pub(crate) fn selected(&self) -> Option<String> {
+            self.grid.borrow().vt.selection_text()
+        }
+
+        /// Selects cells `from..=to` of the first row as the mouse does, without copying.
+        pub(crate) fn drag_over(&mut self, from: u16, to: u16) {
+            let mut g = self.grid.borrow_mut();
+            let at = |col: u16| f32::from(col) * 10. + 9.;
+            g.vt.select(super::Select::Press, from, 0, f32::from(from) * 10., 5., 10., 60.);
+            g.vt.select(super::Select::Drag, to, 0, at(to), 5., 10., 60.);
+            g.vt.select(super::Select::Release, to, 0, at(to), 5., 10., 60.);
+        }
+
+        /// The program ends, for the window's tests.
+        pub(crate) fn stopped(&mut self, cx: &mut Context<Self>) {
+            assert!(!self.ingest([Stream::Closed(json!({ "reason": "exited" }))], cx));
+        }
+
         /// Output, for this module and the window's tests.
         pub(crate) fn printed(&mut self, output: &str, cx: &mut Context<Self>) {
             assert!(self.ingest([Stream::Data(output.as_bytes().to_vec())], cx));

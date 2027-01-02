@@ -34,6 +34,10 @@ fn read() -> Value {
 }
 
 fn edit(f: impl FnOnce(&mut Value)) {
+    // Writing now would drop all it holds.
+    if crate::persist::unreadable(&path()) {
+        return;
+    }
     let mut v = read();
     f(&mut v);
     if let Ok(s) = serde_json::to_string_pretty(&v) {

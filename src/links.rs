@@ -762,62 +762,98 @@ fn opener(target: &Target) -> Option<Opener> {
 }
 
 /// Hands a web or mail link to the system's default handler, or shows a file
-/// selected in its folder.
+/// selected in its folder. A failure is told in a toast.
 pub fn open(target: &Target) {
-    match opener(target) {
-        None => {}
-        Some(Opener::Command(command)) => spawn(command),
-        #[cfg(windows)]
-        Some(Opener::Shell(url)) => open_shell(std::ffi::OsStr::new(&url)),
+    if let Err(why) = start(target, false) {
+        not_opened(&shown(target), &why);
     }
+}
+
+fn shown(target: &Target) -> String {
+    match target {
+        Target::File(path) => path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned(),
+        // The link itself can be long or hold a sign-in value.
+        Target::Url(_) => "The link".to_owned(),
+    }
+}
+
+fn not_opened(name: &str, why: &str) {
+    tracing::warn!("cannot open {name}: {why}");
+    crate::mods::trouble("Couldn't open it", format!("{name}: {why}"));
+}
+
+/// [`open`] (`default_app`: the file's own app) that answers once the program for it has started,
+/// without waiting for it. A failure after that is told in a toast.
+pub fn start(target: &Target, default_app: bool) -> Result<(), String> {
+    let name = shown(target);
+    match way(target, default_app)? {
+        Way::Command(mut command) => {
+            let program = command.get_program().to_owned();
+            let mut child = quiet(&mut command).spawn().map_err(|e| format!("Couldn't run {program:?}: {e}"))?;
+            let started = std::time::Instant::now();
+            // Reaped off the UI thread so it never lingers as a zombie.
+            std::thread::spawn(move || {
+                // Explorer answers 1 even when it worked; a program that ran for long did open it.
+                if let Ok(status) = child.wait()
+                    && !cfg!(windows)
+                    && !status.success()
+                    && started.elapsed() < std::time::Duration::from_secs(30)
+                {
+                    not_opened(&name, &format!("{program:?} could not open it ({status})."));
+                }
+            });
+        }
+        // ShellExecuteW can pump messages; never reenter GPUI while it handles a click.
+        #[cfg(windows)]
+        Way::Shell(what) => drop(std::thread::spawn(move || {
+            if let Err(why) = shell_execute(&what) {
+                not_opened(&name, &why);
+            }
+        })),
+    }
+    Ok(())
 }
 
 /// [`open`] for a link that holds a sign-in value. macOS shows a program's arguments to other users,
 /// so there the link reaches the default browser through `osascript`'s input.
 pub fn open_private(url: &str) {
-    if !cfg!(target_os = "macos") || !web_or_mail(url) {
-        return open(&Target::Url(url.to_owned()));
-    }
-    let spawned = std::process::Command::new("osascript")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    match spawned {
-        Ok(mut child) => {
-            // `web_or_mail` lets no quote or backslash through.
-            if let Some(mut input) = child.stdin.take() {
-                let _ = std::io::Write::write_all(&mut input, format!("open location \"{url}\"\n").as_bytes());
-            }
-            drop(std::thread::spawn(move || child.wait()));
-        }
-        Err(e) => tracing::warn!("cannot run osascript: {e}"),
+    if let Err(why) = start_private(url) {
+        not_opened("The link", &why);
     }
 }
 
-/// Opens a file in the system's default app. Only for known documents and text.
-pub fn open_default(path: &Path) {
-    if network(path) || linked_away(path) {
-        tracing::warn!("refusing network path link {path:?}");
-        return;
+/// [`open_private`] that answers why nothing was started.
+pub fn start_private(url: &str) -> Result<(), String> {
+    if !cfg!(target_os = "macos") || !web_or_mail(url) {
+        return start(&Target::Url(url.to_owned()), false);
     }
-    #[cfg(windows)]
-    open_shell(path.components().collect::<PathBuf>().as_os_str());
-    #[cfg(not(windows))]
-    {
-        let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
-        command.arg(path);
-        spawn(command);
+    let mut child = std::process::Command::new("osascript")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Couldn't run osascript: {e}"))?;
+    // `web_or_mail` lets no quote or backslash through.
+    if let Some(mut input) = child.stdin.take() {
+        let _ = std::io::Write::write_all(&mut input, format!("open location \"{url}\"\n").as_bytes());
     }
+    std::thread::spawn(move || {
+        if let Ok(status) = child.wait()
+            && !status.success()
+        {
+            not_opened("The link", &format!("osascript could not open it ({status})."));
+        }
+    });
+    Ok(())
 }
 
 /// A text file the editor may not read: the default app opens it when both its name and the file it
 /// leads to pass `default_app_reads`, otherwise it is shown in its folder.
 pub fn open_text_elsewhere(path: &Path) {
-    if default_app_reads(path) && !linked_away(path) && std::fs::canonicalize(path).is_ok_and(|real| default_app_reads(&real)) {
-        open_default(path);
-    } else {
-        open(&Target::File(path.to_path_buf()));
+    let default_app = default_app_reads(path) && !linked_away(path) && std::fs::canonicalize(path).is_ok_and(|real| default_app_reads(&real));
+    let target = Target::File(path.to_path_buf());
+    if let Err(why) = start(&target, default_app) {
+        not_opened(&shown(&target), &why);
     }
 }
 
@@ -830,35 +866,50 @@ fn default_app_reads(path: &Path) -> bool {
     !stream(path) && TEXT.contains(&ext.as_str()) && !SCRIPTS.contains(&ext.as_str())
 }
 
-/// [`open`] (`default_app`: [`open_default`]) that says why nothing opened. It waits for the
-/// system's answer: not for the UI thread.
-pub fn try_open(target: &Target, default_app: bool) -> Result<(), String> {
+enum Way {
+    Command(std::process::Command),
+    /// A link or a file for `ShellExecuteW`.
+    #[cfg(windows)]
+    Shell(std::ffi::OsString),
+}
+
+/// What opens `target` (`default_app`: a known document or text file, in its own app).
+fn way(target: &Target, default_app: bool) -> Result<Way, String> {
     const REFUSED: &str = "Only web and mail links, and files on this computer, are opened.";
-    let opener = match target {
+    Ok(match target {
         Target::File(path) if default_app => {
             if network(path) || linked_away(path) {
                 return Err(REFUSED.to_owned());
             }
             #[cfg(windows)]
-            return shell_execute(path.components().collect::<PathBuf>().as_os_str());
+            {
+                Way::Shell(path.components().collect::<PathBuf>().into_os_string())
+            }
             #[cfg(not(windows))]
             {
                 let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
                 command.arg(path);
-                Opener::Command(command)
+                Way::Command(command)
             }
         }
-        _ => opener(target).ok_or(REFUSED)?,
-    };
-    match opener {
-        Opener::Command(mut command) => {
+        _ => match opener(target).ok_or(REFUSED)? {
+            Opener::Command(command) => Way::Command(command),
+            #[cfg(windows)]
+            Opener::Shell(url) => Way::Shell(url.into()),
+        },
+    })
+}
+
+fn quiet(command: &mut std::process::Command) -> &mut std::process::Command {
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+}
+
+/// [`start`] that waits for the system's answer and says why nothing opened: not for the UI thread.
+pub fn try_open(target: &Target, default_app: bool) -> Result<(), String> {
+    match way(target, default_app)? {
+        Way::Command(mut command) => {
             let program = command.get_program().to_owned();
-            let status = command
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map_err(|e| format!("Couldn't run {program:?}: {e}"))?;
+            let status = quiet(&mut command).status().map_err(|e| format!("Couldn't run {program:?}: {e}"))?;
             // Explorer answers 1 even when it worked: on Windows only its start counts.
             if !cfg!(windows) && !status.success() {
                 return Err(format!("{program:?} could not open it ({status})."));
@@ -866,37 +917,13 @@ pub fn try_open(target: &Target, default_app: bool) -> Result<(), String> {
             Ok(())
         }
         #[cfg(windows)]
-        Opener::Shell(url) => shell_execute(std::ffi::OsStr::new(&url)),
-    }
-}
-
-fn spawn(mut command: std::process::Command) {
-    let spawned = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    match spawned {
-        // Reaped off the UI thread so it never lingers as a zombie.
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => tracing::warn!("cannot run {:?}: {e}", command.get_program()),
+        Way::Shell(what) => shell_execute(&what),
     }
 }
 
 /// Opens a web or mail link (already checked by `web_or_mail`) or a file
 /// (a known document or text type) with its registered handler, without a
 /// command line in between. Neither has a NUL.
-#[cfg(windows)]
-fn open_shell(target: &std::ffi::OsStr) {
-    let target = target.to_owned();
-    // ShellExecuteW can pump messages; never reenter GPUI while it handles a click.
-    std::thread::spawn(move || {
-        if let Err(e) = shell_execute(&target) {
-            tracing::warn!("{e}");
-        }
-    });
-}
-
 #[cfg(windows)]
 fn shell_execute(target: &std::ffi::OsStr) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;

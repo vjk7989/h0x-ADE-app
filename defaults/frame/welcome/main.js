@@ -146,21 +146,21 @@ export default class Welcome extends View {
   edit(change, cx) {
     cx.spawn(async (cx) => {
       const file = `${appHome()}/settings.json`;
+      let why = null;
       for (let i = 0; i < 3; i++) {
-        const raw = await readTextFile(file);
-        let p = {};
         try {
-          p = raw ? JSON.parse(raw.replace(/^\uFEFF/, "")) : {};
-          if (p === null || typeof p !== "object" || Array.isArray(p)) return;
-        } catch {
-          return;
-        }
-        change(p);
-        try {
+          const raw = await readTextFile(file);
+          const p = raw ? JSON.parse(raw.replace(/^\uFEFF/, "")) : {};
+          if (p === null || typeof p !== "object" || Array.isArray(p)) throw new Error("it holds no settings");
+          change(p);
           await writeTextFile(file, JSON.stringify(p, null, 2) + "\n", raw);
+          why = null;
           break;
-        } catch {}
+        } catch (e) {
+          why = e.message ?? String(e);
+        }
       }
+      this.notSaved = why;
       cx.notify();
     });
   }
@@ -681,7 +681,8 @@ export default class Welcome extends View {
           .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("More examples in Settings"))
           .child(this.para(t, "Settings \u203a Look has more layouts to try or start from, Hyper-0x 98 among them. Your agent can copy any of them and change anything.")),
       )
-      .child(this.para(t, "Something off or missing? Settings \u203a Send feedback. We read every one."));
+      .child(div().id("wl-report").cursor_pointer().hover(s => s.text_color(t.foreground)).on_click(() => run("app.feedback"))
+        .child(this.para(t, "Something off or missing? Report a bug. We read every one.")));
   }
 
   render() {
@@ -784,6 +785,7 @@ export default class Welcome extends View {
         else return;
         cx.stop_propagation();
       })
-      .children([header, body, footer]);
+      .children([header, body, this.notSaved && div().flex_none().px(20).py(6).text_size(12).text_color(t.blocked)
+        .child(`Not saved: settings.json could not be changed (${this.notSaved}).`), footer].filter(Boolean));
   }
 }

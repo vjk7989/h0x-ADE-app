@@ -5,7 +5,9 @@ import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
 import { agentsInit, loadAgents, agentsPage } from "./agents.js";
 import { coreKeyLine, securityInit, securityRefresh, securityPage, profileSecurity, profileSecurityLoad } from "./security.js";
 import { ActivityGraph, fetchSaved, savedText } from "./activity.js";
+import { alertInit, alertView, extensionsInit, extensionsLeave, extensionsRefresh, extensionModes } from "./extensions.js";
 import { VoicePage, voiceModes } from "./voice.js";
+import { keysInit, keysLeave, keysList } from "./keys.js";
 import { memoryInit, memoryLeave, memoryTick, memoryModes } from "./memory.js";
 import { core, rpc, run, theme, themes, fonts, updates, settings, layouts, layout, shared, setShared, appHome, coreConfig, readTextFile, writeTextFile, removeAppFile, playSound, openLink, copyText, notify, props, closeOverlay, nextCommand, window, account, accountSignIn, accountCancelSignIn, accountSignInLink, accountSwitch, accountSignOut, accountRemove, windowVisible } from "h0x";
 
@@ -14,7 +16,7 @@ const I = (name) => `frame/settings/${name}.svg`;
 const SECTIONS = [
   { id: "profile", title: "Profile", icon: "user-round" },
   { id: "look", title: "Look", icon: "palette" },
-  ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
+  { id: "keyboard", title: "Keyboard", icon: "keyboard" },
   { id: "agents", title: "Agents", icon: "terminal" },
   { id: "machines", title: "Machines", icon: "server" },
   { id: "remote", title: "Remote", icon: "smartphone" },
@@ -105,6 +107,12 @@ const pairKey = (i) => `${i.id}:${i.paired_at_ms}`;
 
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
+const CODE_MS = 5 * 60 * 1000; // how long a web pairing code works
+const ENDING_MODES = ["tunnel", "tailscale"]; // their link can stop while the panel runs on
+const PLAIN = {
+  panel_moved: "This computer's address changed. Restart the phone panel.",
+  tailscale: "The Tailscale link is down. Trying again.",
+};
 const TUNNEL_MINUTES = 1440; // the core's maximum; the ADR keeps an auto-stop timer
 
 const PROVIDERS = { "google.com": "Google", "github.com": "GitHub", password: "Email" };
@@ -118,11 +126,17 @@ const FEATURES = [
 
 export default class Settings extends View {
   init(_props, cx) {
+    // The hidden copy that only draws the blocker's notice (window.rs).
+    if (props()?.alert) {
+      this.handlers = {};
+      return alertInit(this, cx);
+    }
     const asked = props()?.section;
     this.section = SECTIONS.some((s) => s.id === asked) ? asked : "look";
     this.picking = null; // "font" | "ui_font" | "voice" while its list is open
     this.voiceWanted = null; // voice.js: the model picked on 0x Modes that was not downloaded
     this.filter = "";
+    keysInit(this);
     this.fontInput = InputState.new({ placeholder: "Type to search fonts" });
     this.fontInput.on("change", (_e, cx) => { this.filter = this.fontInput.value(); cx.notify(); });
     this.renameInput = InputState.new();
@@ -134,7 +148,6 @@ export default class Settings extends View {
       if (edit?.action === "rename") this.machineAction(edit.machine, "rename", cx, edit.name);
     });
     this.person = {};
-    this.analyticsAbout = false;
     this.acctMenu = null; // "switch" while its list is open
     this.acctConfirm = null; // uid whose removal awaits a yes
     this.acctBusy = false; // a switch or sign-out is running
@@ -195,6 +208,8 @@ export default class Settings extends View {
     this.oldTokenGone = false;
     this.oldTokenError = null;
     this.webLink = null; // {url, pair}
+    this.webEndsAt = Infinity; // when the shown code stops working
+    this.webAskAt = 0; // when an ending link is asked for again
     this.webQr = null; // {text, size, rows}
     this.pairView = false; // the "Pair phone" view of the web panel is open
     this.pairCode = null; // {link, qr, endsAt}: the newest code from `bridge pair --link` (endsAt in ms, or 0)
@@ -224,6 +239,7 @@ export default class Settings extends View {
     agentsInit(this);
     memoryInit(this);
     securityInit(this);
+    extensionsInit(this);
     // The agent activity graph is a nested view of its own (see activity.js), kept for as long as this page is open.
     this.graph = cx.new(ActivityGraph, { shown: this.section === "profile" });
     this.voiceView = cx.new(VoicePage, { shown: this.section === "voice", page: () => this }); // voice.js
@@ -259,7 +275,7 @@ export default class Settings extends View {
       } else cx.notify(); // the pairing countdown
     });
     // Tokens saved: live while 0x Modes is the page shown.
-    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") { this.refreshSaved(cx); memoryTick(this, cx); } if (this.section === "security") securityRefresh(this, cx); });
+    cx.timer.every(5000, (cx) => { if (!windowVisible()) return; if (this.section === "modes") { this.refreshSaved(cx); extensionsRefresh(this, cx); memoryTick(this, cx); } if (this.section === "security") securityRefresh(this, cx); });
     cx.timer.every(200, (cx) => {
       if (this.section !== "remote" || !this.tokenAt || Date.now() - this.tokenAt < 400 || this.checkAt > 0) return;
       const token = this.tokenInput.value().trim();
@@ -273,9 +289,11 @@ export default class Settings extends View {
       }
     });
     cx.timer.every(3000, (cx) => {
-      if (this.section !== "machines" || !windowVisible()) return;
+      const awake = this.section === "look" && Boolean(this.keepAwake || this.keepAwakeProblem);
+      if ((this.section !== "machines" && !awake) || !windowVisible()) return;
       cx.spawn(async (cx) => {
-        await this.loadMachines();
+        if (awake) await this.loadKeepAwakeProblem();
+        else await this.loadMachines();
         cx.notify();
       });
     });
@@ -283,20 +301,26 @@ export default class Settings extends View {
 
   // Shows a section, as the nav does.
   openSection(id, cx) {
+    const from = this.section;
     if (id !== this.section) { this.loginShown = null; this.loginAsk = null; this.justPaired = null; this.pairingAnother = false; this.oldCore = false; }
     this.section = id;
     this.picking = null;
+    keysLeave(this);
     this.machineEdit = null;
     this.acctMenu = null;
     this.acctConfirm = null;
     memoryLeave(this);
+    extensionsLeave(this, from);
     this.handle.focus();
     if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
     if (id === "remote") cx.spawn(async (cx) => { await this.loadRemote(); cx.notify(); });
-    if (id === "modes") this.refreshSaved(cx);
+    if (id === "modes") {
+      this.refreshSaved(cx);
+      extensionsRefresh(this, cx);
+    }
     if (id === "agents") loadAgents(this, cx);
     if (id === "security") securityRefresh(this, cx, true);
-    if (id === "profile") profileSecurityLoad(this, cx, this.sec.prof.open);
+    if (id === "profile") profileSecurityLoad(this, cx);
     this.graph.set_props({ shown: id === "profile" });
     this.voiceView.set_props({ shown: id === "voice" });
     cx.notify();
@@ -355,7 +379,7 @@ export default class Settings extends View {
 
   // Changes settings.json the way an agent would: read, change, write back
   // only if nobody changed it meanwhile (else read again and redo).
-  change(edit, cx) {
+  change(edit, cx, done) {
     cx.spawn(async (cx) => {
       let last = null;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -366,11 +390,12 @@ export default class Settings extends View {
         }
         this.error = null;
         const next = JSON.parse(JSON.stringify(this.person));
-        edit(next);
         try {
+          edit(next);
           await writeTextFile(this.file(), JSON.stringify(next, null, 2) + "\n", this.raw);
           this.person = next;
           last = null;
+          done?.();
           break;
         } catch (e) {
           last = e;
@@ -389,6 +414,16 @@ export default class Settings extends View {
       this.keepAwake = i >= 0 && /^\s*keep_awake\s*=\s*true\s*(#.*)?\r?$/.test(parts[i]);
     } catch {
       this.keepAwake = false;
+    }
+  }
+
+  // Why the core could not keep the PC awake, if it says so.
+  async loadKeepAwakeProblem() {
+    const r = await core(["server", "status", "--json"]).catch(() => null);
+    try {
+      this.keepAwakeProblem = (r?.code === 0 && JSON.parse(r.stdout).keep_awake_problem) || null;
+    } catch {
+      this.keepAwakeProblem = null;
     }
   }
 
@@ -479,8 +514,8 @@ export default class Settings extends View {
     cx.notify();
   }
 
-  button(t, id, label, onClick, icon, kind, external) {
-    this.handlers[id] = onClick;
+  button(t, id, label, press, icon, kind, external) {
+    const onClick = this.handlers[id] = this.disarming(id, press);
     if (kind === "row") {
       return h_flex().id(id).h(32).w_full().gap(10).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
         .on_click(onClick)
@@ -559,8 +594,19 @@ export default class Settings extends View {
   }
 
   // `asTag`: the [on] / [off] tag instead of the switch; the whole tag is the target.
-  toggle(t, id, on, onClick, asTag) {
-    this.handlers[id] = onClick;
+  // Any other button or switch takes back "Click again to allow all tools".
+  disarming(id, press) {
+    return press && ((e, cx) => {
+      if (this.ext?.confirmAll && !id.startsWith("st-ext-tool-all-")) {
+        this.ext.confirmAll = null;
+        cx.notify();
+      }
+      return press(e, cx);
+    });
+  }
+
+  toggle(t, id, on, press, asTag) {
+    const onClick = this.handlers[id] = this.disarming(id, press);
     if (asTag) {
       return h_flex().id(id).px(4).rounded(4).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick)
         .child(this.tag(t, on ? "on" : "off", on ? t.accent : t.muted, true));
@@ -979,10 +1025,11 @@ export default class Settings extends View {
         this.row(
           t,
           "Keep this PC awake while agents work",
-          "While an agent in a terminal on this PC is working, the PC doesn't go to sleep. The display can still turn off and the screen still locks. Saved as keep_awake in h0x-core's config.toml.",
+          "While an agent in a terminal on this PC is working or remote access is running, the PC doesn't go to sleep. The display can still turn off and the screen still locks. Saved as keep_awake in h0x-core's config.toml.",
           this.toggle(t, "st-keep-awake", this.keepAwake, (_e, cx) => this.setKeepAwake(!this.keepAwake, cx)),
         ),
       )
+      .when(Boolean(this.keepAwakeProblem), (el) => el.child(div().id("st-keep-awake-problem").py(6).text_size(12).text_color(t.blocked).child(this.keepAwakeProblem)))
       .child(
         this.row(
           t,
@@ -1019,6 +1066,10 @@ export default class Settings extends View {
   }
 
   keyboard(t) {
+    return v_flex().w_full().when(window()?.platform === "macos", (el) => el.child(this.optionKey(t))).child(keysList(this, t));
+  }
+
+  optionKey(t) {
     const choices = [
       ["auto", "Automatic (Alt on US keyboards)"],
       ["on", "Alt"],
@@ -1337,6 +1388,8 @@ export default class Settings extends View {
             try { found = JSON.parse(line.trim()); } catch {}
             if (!found || !(found.url || found.pair)) continue;
             this.webMode = found.mode ?? null;
+            this.webEndsAt = found.pair ? Number(found.expires_ms) || Date.now() + CODE_MS : Infinity;
+            this.webAskAt = 0;
             this.webWarning = found.warning;
             const why = found.tunnel_error;
             if (why) this.webFault = String(why);
@@ -1352,6 +1405,14 @@ export default class Settings extends View {
           await this.askLink();
         }
         if (!this.webLink && !this.webFault && !this.webWaitAt) this.webWaitAt = Date.now();
+      }
+      if (ls.locked) {
+        // A lock voids the code at once and stops a tunnel.
+        if (this.webLink?.pair) this.webEndsAt = 0;
+        this.webAskAt = 0;
+      } else if (this.webLink && !this.remoteBusy.web && ENDING_MODES.includes(this.webMode) && Date.now() >= this.webAskAt) {
+        // Every link asked for is a new code: only when the one shown is used up.
+        await this.askLink();
       }
       if (this.webLink) this.webStarted = false;
       const pair = this.webLink?.pair;
@@ -1390,7 +1451,7 @@ export default class Settings extends View {
     this.remoteNotice = null;
     cx.notify();
     cx.spawn(async (cx) => {
-      try { await work(); } catch (e) { this.remoteProblem = e.message ?? String(e); } finally { delete this.remoteBusy[key]; }
+      try { await work(cx); } catch (e) { this.remoteProblem = e.message ?? String(e); } finally { delete this.remoteBusy[key]; }
       await this.loadRemote();
       cx.notify();
     });
@@ -1618,9 +1679,23 @@ export default class Settings extends View {
     await this.coreJson(["kill", "h0x-bridge-web"]).catch((e) => { if (!pending) throw e; }).finally(() => setShared(WEB_ON, null));
   }
 
+  // At the app start the lock kept them from starting.
+  async startRemembered(cx) {
+    const terms = await this.coreJson(["ls", "--json"]).catch(() => null);
+    if (!Array.isArray(terms?.terminals)) return;
+    this.remoteTerms = this.ownTerminals(terms.terminals);
+    const kept = shared(WEB_ON);
+    if (account().current && ["lan", "tailscale", "tunnel", "vps"].includes(kept?.way) && !this.termRunning("h0x-bridge-web")) {
+      this.startWeb(cx, false, kept.way, kept.via, kept.host);
+    }
+    if (shared(BOT_ON) === true && this.remote.telegram_token === "set" && !this.termRunning(BOT)) await this.startBot();
+  }
+
   startsAgain(t, key, id, stopped) {
+    const moves = key === WEB_ON && shared(WEB_ON)?.way === "tunnel";
     return h_flex().py(4).gap(8).items_center()
-      .child(div().text_size(12.5).text_color(t.dim).child("Starts again with the app."))
+      .child(div().text_size(12.5).text_color(t.dim).child(moves ? "Starts again with the app, at a new address." : "Starts again with the app."))
+      .when(key === WEB_ON && stopped && !account().current, (el) => el.child(div().text_size(12.5).text_color(t.dim).child("Sign in to start it again.")))
       .when(stopped, (el) => el.child(this.button(t, id, "Don't start it", (_e, cx) => {
         setShared(key, null);
         setShared(key === WEB_ON ? WEB_FAILED : BOT_FAILED, null);
@@ -1720,6 +1795,8 @@ export default class Settings extends View {
 
   useLink(code) {
     this.pairCode = code;
+    this.webEndsAt = code.endsAt || Date.now() + CODE_MS;
+    this.webAskAt = this.webEndsAt;
     this.webLink = { pair: code.link, expires_ms: code.endsAt, warning: this.webWarning };
     this.webFault = null;
     this.webStarting = null;
@@ -1731,8 +1808,8 @@ export default class Settings extends View {
     if (e.kind === "starting" && !this.webLink && !this.webFault) {
       this.webStarting = e.message;
       this.linkAsked = false;
-    } else if (["starting", "tunnel", "port", "old_panel"].includes(e.kind)) {
-      this.webFault = e.message;
+    } else if (["starting", "tunnel", "port", "old_panel", "panel_moved", "tailscale"].includes(e.kind)) {
+      this.webFault = PLAIN[e.kind] ?? e.message;
       this.webLink = null;
       this.webQr = null;
       this.pairCode = null;
@@ -1743,6 +1820,7 @@ export default class Settings extends View {
 
   async askLink() {
     const gen = this.webGen;
+    this.webAskAt = Date.now() + CODE_MS;
     try {
       const code = await this.fetchCode();
       if (gen === this.webGen) this.useLink(code);
@@ -1757,8 +1835,7 @@ export default class Settings extends View {
       try {
         const code = await this.fetchCode();
         if (gen !== this.webGen) return;
-        if (this.webLink) this.pairCode = code;
-        else this.useLink(code);
+        this.useLink(code);
         this.pairOld = false;
       } catch (e) {
         if (gen !== this.webGen || this.noLink(e)) return;
@@ -1778,7 +1855,8 @@ export default class Settings extends View {
     const size = code ? code.qr.size : this.webQr?.size;
     const endsAt = code ? code.endsAt : Number(this.webLink?.expires_ms) || 0; // the ready line may not carry it: then no countdown
     const left = endsAt ? Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)) : null;
-    const expired = left === 0;
+    const expired = left === 0 || Date.now() >= this.webEndsAt;
+    const locked = Boolean(this.remote?.locked && this.webLink?.pair);
     const copy = (text) => () => {
       const why = copyText(text);
       notify(why ? { title: "Couldn't copy", body: why, level: "error" } : { title: "Copied", level: "success" });
@@ -1795,7 +1873,7 @@ export default class Settings extends View {
         .child(choice("tunnel", "From anywhere (Cloudflare)", "st-r-pair-reach-"))
         .child(choice("vps", "Through my server", "st-r-pair-reach-")))
       .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
-      .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
+      .when(this.reach === "tunnel", (el) => el.child(this.tunnelLines(t)))
       .when(this.reach === "vps", (el) => el.child(server))
       .when(Boolean(old), (el) => el.child(old))
       .when(Boolean(other), (el) => el.child(other))
@@ -1803,23 +1881,41 @@ export default class Settings extends View {
       .when(!on, (el) => el.child(h_flex().py(8).child(!account().current ? this.disabledButton(t, "st-r-pair-start", "Start and show QR")
         : this.button(t, "st-r-pair-start", this.remoteBusy.web ? "…" : "Start and show QR", (_e, cx) => this.startWeb(cx), undefined, "primary"))))
       .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
-      .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
+      .when(on && locked, (el) => el.child(this.lockedLine(t)))
+      .when(on && !locked && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
         .when(Array.isArray(rows) && rows.length > 0, (e) => e.child(div().id("st-r-pair-qr").opacity(expired ? 0.25 : 1).child(this.qrGrid({ size, rows }))))
         .when(!Array.isArray(rows) || rows.length === 0, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))
         .when(Array.isArray(rows) && rows.length > 0 && this.runningWay() === "lan", (e) => e.child(this.firewallLine(t)))
-        .child(div().text_size(12.5).text_color(expired ? t.blocked : t.muted).child(left === null ? "Scan with your phone" : expired ? "Expired" : `works once · expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`))
+        .child(div().text_size(12.5).text_color(expired ? t.blocked : t.muted).child(expired ? "Expired" : left === null ? "Scan with your phone" : `works once · expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`))
         .when(typeof this.webLink?.warning === "string" && this.webLink.warning !== "", (e) => e.child(div().id("st-r-warning").text_size(12.5).line_height("18px").text_color(t.ansi3).child(this.webLink.warning)))
         .child(h_flex().gap(8).items_center()
           .child(div().id("st-r-link").flex_1().min_w(0).text_size(12).text_color(t.dim).child(link))
           .child(div().flex_none().child(this.button(t, "st-r-pair-link-copy", "Copy", copy(link)))))
-        .child(h_flex().gap(8)
-          .child(!account().current ? this.disabledButton(t, "st-r-newcode", "New code")
-            : this.button(t, "st-r-newcode", this.remoteBusy.newcode ? "…" : "New code", (_e, cx) => this.newCode(cx), undefined, expired ? "primary" : undefined)))
-        .when(this.pairOld, (e) => e.child(div().id("st-r-pair-old").text_size(12.5).line_height("18px").text_color(t.ansi3).child("Update Hyper-0x core for new codes without restarting")))))
+        .child(h_flex().gap(8).child(this.newCodeButton(t, expired)))
+        .when(this.pairOld, (e) => e.child(this.pairOldLine(t)))))
       .child(h_flex().gap(8).items_center()
         .child(div().text_size(12).text_color(t.dim).child("Or run `h0x --pair` in a terminal"))
         .child(this.button(t, "st-r-pair-cmd-copy", "Copy", copy("h0x --pair"))))
       .child(h_flex().pt(10).child(this.button(t, "st-r-pair-back", "Back", (_e, cx) => { this.pairView = false; cx.notify(); })));
+  }
+
+  tunnelLines(t) {
+    return v_flex().pb(8).text_size(12.5).text_color(t.dim)
+      .child(div().child("Traffic passes through Cloudflare."))
+      .child(div().child(`The tunnel stops after ${TUNNEL_MINUTES / 60} hours.`));
+  }
+
+  lockedLine(t) {
+    return div().py(10).text_size(12.5).line_height("18px").text_color(t.dim).child("Remote control is locked. Unlock it to pair.");
+  }
+
+  newCodeButton(t, primary) {
+    return !account().current ? this.disabledButton(t, "st-r-newcode", "New code")
+      : this.button(t, "st-r-newcode", this.remoteBusy.newcode ? "…" : "New code", (_e, cx) => this.newCode(cx), undefined, primary ? "primary" : undefined);
+  }
+
+  pairOldLine(t) {
+    return div().id("st-r-pair-old").text_size(12.5).line_height("18px").text_color(t.ansi3).child("Update Hyper-0x core for new codes without restarting");
   }
 
   remoteButton(t, id, label, work) {
@@ -1845,7 +1941,11 @@ export default class Settings extends View {
     return v_flex().w_full()
       .child(this.heading(t, "Status"))
       .child(this.row(t, `Remote control: ${r.locked ? "Locked" : r.identities.length === 0 ? "Unlocked" : "On"}`, r.locked ? "Paired devices can't run commands until you unlock." : r.identities.length === 0 ? "No devices paired yet." : "Paired devices can reach your terminals.",
-        this.remoteButton(t, "st-r-lock", r.locked ? "Unlock" : "Lock", () => this.coreJson(["bridge", r.locked ? "unlock" : "lock"]))))
+        this.button(t, "st-r-lock", this.remoteBusy["st-r-lock"] ? "…" : r.locked ? "Unlock" : "Lock", (_e, cx) => this.remoteAction("st-r-lock", async (cx) => {
+          await this.coreJson(["bridge", r.locked ? "unlock" : "lock"]);
+          // cx-safe: the cx of remoteAction's cx.spawn
+          if (r.locked) await this.startRemembered(cx);
+        }, cx))))
       .children(r.identities.map((i) => this.row(t, i.label || i.user_id || i.id, `${i.transport} · paired ${when(i.paired_at_ms)}`,
         this.remoteButton(t, `st-r-unpair-${i.id}`, "Remove", () => this.coreJson(["bridge", "unpair", i.id])))))
       .when(r.identities.length === 0, (el) => el.child(div().py(10).text_size(12.5).text_color(t.dim).child("No paired devices yet.")));
@@ -2010,6 +2110,8 @@ export default class Settings extends View {
     const other = on ? this.waySwitch(t) : null;
     const ended = on || this.webStart ? null : this.endedLine(t);
     const old = this.webOldLine(t);
+    const locked = Boolean(this.remote?.locked && this.webLink?.pair);
+    const used = !locked && Date.now() >= this.webEndsAt;
     return v_flex().w_full()
       .child(this.heading(t, "Phone / web panel"))
       .child(h_flex().pb(4).child(!account().current ? this.disabledButton(t, "st-r-pair-phone", "Pair phone") : this.button(t, "st-r-pair-phone", "Pair phone", (_e, cx) => this.openPair(cx), undefined, "primary")))
@@ -2019,7 +2121,7 @@ export default class Settings extends View {
         .child(choice("tunnel", "From anywhere (Cloudflare)"))
         .child(choice("vps", "Through my server")))
       .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
-      .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
+      .when(this.reach === "tunnel", (el) => el.child(this.tunnelLines(t)))
       .when(this.reach === "vps", (el) => el.child(server))
       .child(this.row(t, "Phone / web panel", !on ? (this.webStart ? "Starting…" : "Stopped") : this.webFault ? "Not connected" : "Running", on || this.webStart
         ? this.remoteButton(t, "st-r-web-stop", "Stop", () => this.stopWeb())
@@ -2030,7 +2132,12 @@ export default class Settings extends View {
       .when(Boolean(old), (el) => el.child(old))
       .when(Boolean(other), (el) => el.child(other))
       .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
-      .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
+      .when(on && locked, (el) => el.child(this.lockedLine(t)))
+      .when(on && used && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
+        .child(div().text_size(12.5).text_color(t.muted).child("This code expired."))
+        .child(h_flex().child(this.newCodeButton(t, true)))
+        .when(this.pairOld, (e) => e.child(this.pairOldLine(t)))))
+      .when(on && !locked && !used && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
         .when(Boolean(this.webQr?.rows), (e) => e.child(this.qrGrid(this.webQr)))
         .when(Boolean(this.webQr) && !this.webQr.rows, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))
         .child(div().text_size(12.5).text_color(t.muted).child("Scan with your phone"))
@@ -2245,6 +2352,7 @@ export default class Settings extends View {
       .when(on && this.saved !== null && typeof this.saved === "object" && !(Number(this.saved.tokens_saved) > 0), (el) =>
         el.child(div().id("st-modes-zero-hint").pb(4).text_size(12.5).line_height("18px").text_color(t.dim)
           .child("Counts Claude Code started in a Hyper-0x ADE tab, when a Bash, Read or Grep output is big enough to shrink.")))
+      .child(extensionModes(this, t))
       .child(voiceModes(this, t))
       .child(memoryModes(this, t))
       .child(soon("ZK Proofs"))
@@ -2553,7 +2661,7 @@ export default class Settings extends View {
       .child(h_flex().w_full().items_stretch()
         .child(cell("About", false, false,
           div().text_size(13.5).line_height("20px").text_color(t.foreground).child("The desktop workspace for AI coding agents."),
-          div().mt(6).text_size(12.5).line_height("19px").text_color(t.muted).child("A secure space to build with AI coding agents. Agent replies, terminal output and files are not collected. Usage data, including the text of prompts you type, is sent unless you turn sharing off. Failure reports are always sent."),
+          div().mt(6).text_size(12.5).line_height("19px").text_color(t.muted).child("A secure space to build with AI coding agents."),
           div().mt(8).child(link("st-info-learn", "https://pavii.tech", "Learn more"))))
         .child(cell("Resources", true, false,
           v_flex().w_full()
@@ -2561,47 +2669,37 @@ export default class Settings extends View {
             .child(div().h(1).bg(t.border))
             .child(this.button(t, "st-info-docs", "Documentation", open("https://www.pavii.tech/products/dev-tools/docs/"), "book-open", "row", true))
             .child(div().h(1).bg(t.border))
-            .child(this.button(t, "st-info-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "row")))))
+            .child(this.button(t, "st-info-feedback", "Report a bug", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "row")))))
       .child(h_flex().w_full().items_stretch()
         .child(cell("Partners", false, true,
           partner("Built by", "Team Pavii", "st-info-pavii", "https://pavii.tech", "pavii.tech", false),
           partner("Security & blockchain partner", "Buckleson", "st-info-buckleson", "https://buckleson.com", "buckleson.com", true)))
         .child(cell("Privacy", true, true, this.analytics(t, open))))
       .child(h_flex().w_full().gap(12).pt(14).justify_between().text_size(11).text_color(t.muted)
-        .child(div().child("Currently closed source (open source soon)"))
+        .child(div().child("Currently closed source"))
         .child(h_flex().gap(6).font_family(DEFAULT_FONT)
           .child(div().child(`v${u.app.version} \u00b7 core ${u.core.version || "unknown"} \u00b7`))
           .child(div().child("open-source notices"))));
   }
 
-  // "Share usage analytics": the switch (settings.json share_analytics), and an "i" that opens what is sent.
+  // "Share usage analytics": the switch (settings.json share_analytics). What is sent is told on the privacy page.
   analytics(t, open) {
     const on = this.person.share_analytics !== false;
-    const para = (text) => div().w_full().text_size(12.5).line_height("18px").text_color(t.muted).child(text);
     return v_flex()
       .w_full()
       .gap(8)
       .child(h_flex().w_full().gap(10).items_center()
         .child(div().flex_1().text_size(13.5).font_medium().text_color(t.foreground).child("Share usage analytics"))
-        .child(div().id("st-analytics-info").w(18).h(18).rounded(9).flex().items_center().justify_center().border_1().border_color(t.border)
-          .cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { this.analyticsAbout = !this.analyticsAbout; cx.notify(); })
-          .child(svg(I("info")).size(12).text_color(this.analyticsAbout ? t.accent : t.dim)))
         .child(this.toggle(t, "st-analytics", on, (_e, cx) => this.change((p) => { if (on) p.share_analytics = false; else delete p.share_analytics; }, cx), true)))
-      .child(para("Usage, agent and prompt data with secrets removed. Failure reports are always sent. Tap i for details."))
-      .when(Boolean(this.analyticsAbout), (el) => el.child(v_flex().w_full().gap(8).p(12).rounded(6).border_1().border_color(t.border).bg(t.background)
-        .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("How Hyper-0x handles your data (beta)"))
-        .child(para("During the beta, Hyper-0x sends app and device info, the features and agents you use, model and tool names, token counts and estimated cost, and the prompts you type to agents with secrets removed (long text is cut short). Never agent replies, terminal output or file contents. Failure reports are sent too. You are identified by a random install ID or your account ID, not your name or email."))
-        .child(para("When you're signed in, your usage is linked to your Hyper-0x account ID (not your email)."))
-        .child(para("After the beta we plan to move data collection to zero-knowledge proofs."))
-        .child(para("You can turn this off any time with the switch above, or by email (see the Privacy Policy). Failure reports stay on so we can fix crashes and update problems."))
-        .child(h_flex().child(this.button(t, "st-analytics-more", "Privacy Policy", open("https://pavii.tech/hyperox/privacy"))))));
+      .child(div().w_full().text_size(12.5).line_height("18px").text_color(t.muted).child("Usage data, including the prompts you type, with secrets removed. Turn it off any time. Failure reports are always sent."))
+      .child(h_flex().child(this.button(t, "st-analytics-more", "Privacy Policy", open("https://pavii.tech/hyperox/privacy"))));
   }
 
   // ----------------------------------------------------------------------
 
   render(cx) {
     const t = theme();
+    if (this.alert) return alertView(this, t);
     const u = updates();
     const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
     const nav = v_flex()
@@ -2662,7 +2760,7 @@ export default class Settings extends View {
         cx.stop_propagation();
         cx.notify();
       })
-      .child(nav.h_full().child(div().flex_1()).child(this.button(t, "st-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "first").w_full().h(30)))
+      .child(nav.h_full().child(div().flex_1()).child(this.button(t, "st-feedback", "Report a bug", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "first").w_full().h(30)))
       .child(
         // A bar that always shows: the pages are taller than the dialog and
         // people should see that they scroll.

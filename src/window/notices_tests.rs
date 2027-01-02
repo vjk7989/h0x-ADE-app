@@ -527,3 +527,37 @@ fn notices_places(cx: &mut gpui::TestAppContext) {
     want.sort_unstable();
     assert_eq!(who, want, "by place, the named one by its name");
 }
+
+#[test]
+fn agent_waiting_leaves_out_a_computer_that_is_out_of_reach() {
+    in_own_process("notices_waiting_away");
+}
+
+#[gpui::test]
+fn notices_waiting_away(cx: &mut gpui::TestAppContext) {
+    if !running_alone("notices_waiting_away") { return; }
+    let (view, cx, team) = notices_open(cx);
+    let machine = |state: &str, cx: &mut gpui::VisualTestContext| {
+        let list = serde_json::json!({"machines": [{"name": "m", "state": state, "since_ms": 1}]});
+        view.update_in(cx, |this, window, cx| { this.documents_updated(Some(list), vec![], window, cx); });
+    };
+    let go = |cx: &mut gpui::VisualTestContext| {
+        team_run(&view, "agent.waiting", serde_json::json!({}), cx);
+        keys_shown(&view, cx).unwrap()
+    };
+    let far = notices_waits("m/t1", "blocked", Some(100));
+    let both = [far.clone(), notices_waits("t2", "blocked", Some(200))];
+    for state in ["connecting", "unavailable", "needs_login"] {
+        machine(state, cx);
+        notices_say(&view, &team, &[], &both, cx);
+        assert_eq!((go(cx), go(cx)), ("p2".into(), "p2".into()), "{state}");
+        notices_say(&view, &team, &[], std::slice::from_ref(&far), cx);
+        assert_eq!(go(cx), "p2", "{state}: nobody else to go to");
+        assert!(view.update(cx, |this, _| this.copies[&this.overlays.last().unwrap().slot].inst.props["title"] == "No agent needs you"), "{state}");
+        notices_reset(&view, &team, cx);
+    }
+    machine("connected", cx);
+    team_open_machine(&view, "m", cx);
+    notices_say(&view, &team, &[], &both, cx);
+    assert_eq!(go(cx), "m/p1", "back: the longest wait again");
+}

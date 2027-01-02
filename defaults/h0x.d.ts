@@ -10,9 +10,10 @@ export interface ExecResult {
 /** Runs a program with the user's real environment (HOME, PATH, auth). 8 MiB output.
  *  `timeout`: milliseconds, defaults to 30,000, capped at 600,000 (10 minutes).
  *  `on`: on that machine (a space's `machine`) through h0x-core, its home by default.
- *  `readOnly`: git only (`status`, `diff`, `rev-list`, `rev-parse`, `symbolic-ref`); reads
- *  without starting helper programs named by the project's own settings. Any other command
- *  with it is refused with an error. A dirty submodule is not reported.
+ *  `readOnly`: git only (`status`, `diff`, `log`, `for-each-ref`, `rev-list`, `rev-parse`,
+ *  `symbolic-ref`, and `remote` with nothing after it); reads without starting helper programs named by the project's own settings.
+ *  Any other command with it is refused with an error, as are signature formats and named
+ *  `log` and `rev-list` formats. A dirty submodule is not reported.
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
 export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number; readOnly?: boolean }): Promise<ExecResult>;
 
@@ -79,9 +80,9 @@ export function busyVerb(id: string, workingSince: number | null, now: number): 
  *   space.move {id, index}, space.select {index | id}, space.next, space.prev.
  * Tabs: tab.new {name?, space?, folder?, argv?, task?} (argv: an agent, task: its first message)
  *   or {name?, space?, mod, props?} (a tab whose only pane is a mod),
- *   tab.close {id?}, tab.rename {id?, name}, tab.move {id, index}, tab.select {index | id},
+ *   tab.close {id?, confirmed?}, tab.rename {id?, name}, tab.move {id, index}, tab.select {index | id},
  *   tab.next, tab.prev.
- * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?}, pane.zoom {pane?},
+ * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?, confirmed?}, pane.zoom {pane?},
  *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {pane?, direction | target},
  *   team.only {pane?} (only the main session; again: the sessions it started too).
  *   Pane menus get target { pane, terminal }.
@@ -92,6 +93,7 @@ export function busyVerb(id: string, workingSince: number | null, now: number): 
  *   terminal.park {terminal} (its pane goes, it keeps running; the menu's "Send back"),
  *   terminal.peek {terminal} (peek over the tab, with keep-as-tab and close),
  *   terminal.show {terminal?, pane?} (shown in the pane for now, in place of its own), terminal.copy, terminal.paste,
+ *   terminal.select_left, terminal.select_right (from the terminal's cursor),
  *   terminal.right_click {to: "program" | "menu", terminal?} (right-clicks to a program that takes the mouse; Shift: the menu).
  *   terminal.scroll {lines | pages | to: "top" | "bottom", terminal?} (Hyper-0x's view of the history: negative goes up; pages may be fractional).
  * Agents: agent.next, agent.prev (the agents list's order), agent.focus {terminal} (sub-agents too).
@@ -370,8 +372,9 @@ export function updates(): {
 /** Record only spotlight versions actually shown expanded, never collapsed headlines. */
 export function presentUpdateNotes(versions: string[]): null;
 
-/** The explicit feedback draft. Sending is restricted to the app-owned feedback frame. */
-export function feedbackPreview(message: string, email: string, images?: number): { body: import("gpui-kit").HostValue };
+/** The bug report draft. Sending is restricted to the app-owned feedback frame. `direct`: this build sends the
+ *  report itself; only then are `log` (the last core log lines, `hasLog` when there are some) and `note` filled. */
+export function feedbackPreview(message: string, email: string, images?: number, log?: boolean): { body: import("gpui-kit").HostValue; direct?: boolean; hasLog?: boolean; note?: string | null };
 /** The clipboard's image, kept for the form (`path` for `image()`); null when it holds none. Frame-only. */
 export function feedbackPasteImage(): { path: string } | { error: string } | null;
 /** Picks image files (at most 3), each kept like a pasted one. Frame-only. */
@@ -380,9 +383,9 @@ export function feedbackPickImages(): Promise<({ path: string } | { error: strin
 export function feedbackAttachImages(paths: string[]): ({ path: string } | { error: string })[];
 /** Drops the form's kept screenshots. Frame-only. */
 export function feedbackClearImages(): null;
-/** Opens a new issue on the app's GitHub repository in the browser, prefilled with the draft
- *  (nothing is posted by the app). Resolves to an error message, or null. Frame-only. */
-export function sendFeedback(body: import("gpui-kit").HostValue, images?: string[]): Promise<string | null>;
+/** Sends the report (`{number, sent}`; `sent` false: it waits and goes out later), or, in a build
+ *  without our key, opens a prefilled GitHub issue in the browser (null). A string is why not. Frame-only. */
+export function sendFeedback(body: import("gpui-kit").HostValue, images?: string[]): Promise<{ number: string; sent: boolean } | string | null>;
 /** Opens one of the Info page's links (pavii.tech, its docs, buckleson.com) in the browser; any other URL is refused. Resolves to an error message, or null. Settings frame only. */
 export function openLink(url: string): string | null;
 /** Who is signed in: the current account and every account on this computer (never tokens). App frames only (Settings and the logo menu). */
@@ -400,15 +403,30 @@ export function accountSwitch(uid: string): string | null;
 export function accountSignOut(uid: string): string | null;
 /** Removes an account and its local profile data from this computer. Returns an error message, or null. App frames only (Settings and the logo menu). */
 export function accountRemove(uid: string): string | null;
-/** Copies plain text (at most 4096 bytes) to the system clipboard. Returns an error message, or null. Settings frame only. */
+/** Copies plain text (at most 4096 bytes) to the system clipboard. Returns an error message, or null. Settings and feedback frames only. */
 export function copyText(text: string): string | null;
 
 /** What the app runs with: the shown layout's look (theme name, fonts, sizes, terminal
  *  padding and opacity) with the person's zoom and sounds. */
 export function settings(): Record<string, unknown>;
 
-/** Every key binding: { section, keys, action }. */
+/** Every key binding as it counts (keys.json with settings.json's `keys` over it): { section, keys, action }. */
 export function keys(): { section: string; keys: string; action: string }[];
+
+/** Settings > Keyboard's rows, the person's entries that can't be used, and why nothing can be changed now
+ *  (`problem`, or null). Settings frame only, as `keysCheck` and `keysChange`. */
+export function keysPage(): {
+  rows: { section: string; action: string; words: string; group: string; where: string; keys: string[]; changed: boolean; fixed?: boolean }[];
+  skipped: { section: string; keys: string; why: string }[];
+  changed: boolean;
+  problem: string | null;
+};
+/** What pressing `keys` for a row means: refused (`problem`), a warning (`note`), or who has it (`taken`). */
+export function keysCheck(section: string, action: string, keys: string): { problem: string | null; note: string | null; taken: string[] };
+/** settings.json's `keys` after `op`: `{ op: "set", section, action, to, from? }`, `{ op: "off", section, from }`,
+ *  `{ op: "reset", section, action }` or `{ op: "reset_all" }`. Writes nothing; `lost` names who lost a key; `has`
+ *  (for "off") who has that key now. */
+export function keysChange(keys: unknown, op: Record<string, unknown>): { keys: Record<string, unknown>; lost: string[]; has?: string[] };
 
 /** Voice typing for Settings. `settings().voice` is what is set: `{ enabled, shortcut, mode, model? }`;
  *  `mode`: "toggle" (press to start and again to stop), "hold" (while held) or "auto" (hold, or tap twice).

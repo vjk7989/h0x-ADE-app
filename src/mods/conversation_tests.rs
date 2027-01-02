@@ -278,7 +278,9 @@ fn changes_reads_its_list_again_when_a_file_changed_while_it_was_reading(cx: &mu
         // The first file's diff is slow: the list is still being read until this opens.
         let (open, slow) = async_channel::bounded::<()>(1);
         let read = statuses.clone();
-        let host = sessions_module(sessions_values(Value::Null, FOLDER, "linux"), sessions_host(&[], &[]))
+        let mut values = sessions_values(Value::Null, FOLDER, "linux");
+        values.insert("layout".into(), super::render_tests::panel_layout(false, "changes"));
+        let host = sessions_module(values, sessions_host(&[], &[]))
             .async_function("exec", move |a| {
                 let args: Vec<String> = a.get(1).map(super::from_host).and_then(|v| serde_json::from_value(v).ok()).unwrap();
                 let (is, slow) = (|word: &str| args.iter().any(|w| w == word), slow.clone());
@@ -290,6 +292,10 @@ fn changes_reads_its_list_again_when_a_file_changed_while_it_was_reading(cx: &mu
                     if read.get() == 1 { " M a.txt\0".into() } else { " M a.txt\0 M late.txt\0".to_owned() }
                 } else if is("HEAD") && is("rev-parse") {
                     "abc\n".into()
+                } else if is("remote") || is("MERGE_HEAD") {
+                    String::new()
+                } else if is("symbolic-ref") {
+                    "main\n".into()
                 } else if is("--numstat") {
                     "1\t0\ta.txt\0".into()
                 } else {
@@ -430,5 +436,162 @@ fn workspaces_close_a_restarted_agents_old_pane_when_powershell_is_back_at_its_p
         let host = sessions_host(&[], &[("workspaces", ws_store(std::slice::from_ref(&item)))]);
         describe_ws(cx, &staged, values, &host, &format!("this.open({item}, cx);"));
         assert_eq!(run_names(&host).contains(&"pane.close".to_owned()), closes, "{argv:?}: {:?}", runs(&host));
+    }
+}
+
+/// The Remove dialog of a clean worktree on Windows (on computer `on`, else this one), confirmed twice; `agent` works
+/// in its space. `old`: a core without `remove --check`. Each step: what is shown, how many spaces were closed and how many removals were asked until then.
+fn remove_on_windows(cx: &mut TestAppContext, on: Option<&str>, agent: bool, old: bool, removed: &Value) -> Vec<(String, usize, usize)> {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    write_probe(&staged, "mods/worktree", "export default class Probe extends Real { init(props, cx) { super.init(props, cx); for (const at of [500, 1000]) cx.timer.after(at, (cx) => this.go(cx)); } }");
+    let (folder, top, main) = (r"C:\work\my topic", "C:/work/my topic", "C:/work/app");
+    let mut asked = props();
+    asked["action"] = json!("remove");
+    let mut values = fixture(true, asked, updates("current", "current"));
+    values.get_mut("window").unwrap()["platform"] = json!(if on.is_some() { "linux" } else { "windows" });
+    let space = &mut values.get_mut("spaces").unwrap()[0];
+    (space["folder"], space["machine"]) = (json!(folder), json!(on));
+    let program = if agent { json!({"key":"claude", "name":"Claude", "agent":true, "shell":false, "icon":null, "tint":false}) } else { json!({"key":"shell", "name":"pwsh", "agent":false, "shell":true, "icon":null, "tint":false}) };
+    for (list, key, id) in [("agents", "address", "t1"), ("panes", "pane", "p1"), ("terminals", "address", "t1")] {
+        for x in values.get_mut(list).unwrap().as_array_mut().unwrap().iter_mut().filter(|x| x[key] == id) {
+            (x["cwd"], x["program"], x["app"]) = (json!(folder), program.clone(), program["key"].clone());
+            x["argv"] = json!([program["key"]]);
+            if !agent { x["status"] = Value::Null; }
+        }
+    }
+    if !agent { values.get_mut("agents").unwrap().as_array_mut().unwrap().retain(|x| x["address"] != "t1"); }
+    let listing = core_ok(json!({"default_branch":"main", "worktrees":[
+        {"path":main, "branch":"main", "main":true, "dirty":false, "ahead":0, "behind":0, "integrated":null, "at":0},
+        {"path":top, "branch":"my topic", "main":false, "dirty":false, "ahead":0, "behind":0, "integrated":null, "at":0}
+    ]}));
+    let at = on.map(|m| format!(" --on {m}")).unwrap_or_default();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls.borrow_mut().replies.extend([
+        (format!("worktree list --json{at} --"), listing),
+        (format!("worktree remove --json{at} -- {top}"), removed.clone()),
+        (format!("worktree remove --json{at} --force -- {top}"), core_ok(json!({}))),
+    ]);
+    let usage = json!({"code":2, "stdout":"", "stderr":json!({"error":{"kind":"usage", "message":"unexpected argument '--check'"}}).to_string()});
+    for (flags, reply) in [("--check", removed.clone()), ("--check --force", core_ok(json!({})))] {
+        calls.borrow_mut().replies.insert(format!("worktree remove --json{at} {flags} -- {top}"), if old { usage.clone() } else { reply });
+    }
+    let (window, mut session) = load(cx, &staged, "probe", module(values, calls.clone()));
+    let mut steps = Vec::new();
+    for ms in [0, 700, 500] {
+        advance(cx, ms);
+        let tree = window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap();
+        let c = calls.borrow();
+        let closed = c.effects.iter().filter(|(name, a)| name == "run" && a[0] == "space.close").count();
+        let removals = c.cores.iter().filter(|a| a.get(1).is_some_and(|verb| verb == "remove") && !a.contains(&"--check".to_owned())).count();
+        steps.push((tree, closed, removals));
+    }
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    steps
+}
+
+#[gpui::test]
+fn worktree_removal_on_windows_keeps_the_space_while_the_core_refuses(cx: &mut TestAppContext) {
+    let unpushed = json!({"code":1, "stdout":"", "stderr":json!({"error":{"kind":"unpushed", "message":"submodules with unpushed commits: libs/a"}}).to_string()});
+    for on in [None, Some("box")] {
+        let steps = remove_on_windows(cx, on, false, false, &unpushed);
+        assert!(steps[1].0.contains("libs/a"), "{on:?}: {}", steps[1].0);
+        assert_eq!(steps[1].1, 0, "{on:?}: nothing was removed, yet its terminals are gone");
+        assert_eq!(steps[2].1, 1, "{on:?}: removed after the second Enter");
+    }
+}
+
+#[gpui::test]
+fn worktree_removal_on_windows_names_an_agent_that_works_there_before_its_space_closes(cx: &mut TestAppContext) {
+    for on in [None, Some("box")] {
+        let steps = remove_on_windows(cx, on, true, false, &core_ok(json!({})));
+        let closing = steps.iter().position(|s| s.1 > 0).unwrap_or_else(|| panic!("{on:?}: two Enters remove it: {}", steps[2].0));
+        assert!(closing > 0 && steps[..closing].iter().any(|s| s.0.contains("Claude")), "{on:?}: {}", steps[0].0);
+        assert_eq!((steps[2].1, steps[2].2), (1, 1), "{on:?}");
+    }
+}
+
+#[gpui::test]
+fn worktree_removal_on_windows_takes_one_enter_when_nobody_works_there(cx: &mut TestAppContext) {
+    for on in [None, Some("box")] {
+        let steps = remove_on_windows(cx, on, false, false, &core_ok(json!({})));
+        assert_eq!((steps[0].1, steps[1].1, steps[1].2), (0, 1, 1), "{on:?}: {}", steps[1].0);
+    }
+}
+
+#[gpui::test]
+fn worktree_removal_on_windows_with_a_core_that_cannot_check_closes_then_removes(cx: &mut TestAppContext) {
+    for on in [None, Some("box")] {
+        let steps = remove_on_windows(cx, on, false, true, &core_ok(json!({})));
+        assert_eq!((steps[0].1, steps[1].1, steps[1].2), (0, 1, 1), "{on:?}: {}", steps[1].0);
+    }
+}
+
+#[gpui::test]
+fn changes_keeps_its_list_and_says_that_it_may_be_old_when_git_fails_later(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let broken = Rc::new(Cell::new(false));
+    let (fails, waits) = (broken.clone(), Rc::new(Cell::new(0)));
+    let (changed, change) = async_channel::unbounded::<()>();
+    // Shown: a hidden panel waits with its reading.
+    let mut values = sessions_values(Value::Null, FOLDER, "linux");
+    values.insert("layout".into(), super::render_tests::panel_layout(false, "changes"));
+    let host = sessions_module(values, sessions_host(&[], &[]))
+        .async_function("exec", move |a| {
+            let args: Vec<String> = a.get(1).map(super::from_host).and_then(|v| serde_json::from_value(v).ok()).unwrap();
+            let is = |word: &str| args.iter().any(|w| w == word);
+            let reply = if is("status") && fails.get() {
+                json!({"code":128, "stdout":"", "stderr":"fatal: the index is damaged"})
+            } else if is("--show-toplevel") {
+                git_ok(&format!("{FOLDER}\n"))
+            } else if is("status") {
+                git_ok(" M a.txt\0")
+            } else if is("HEAD") && is("rev-parse") {
+                git_ok("abc\n")
+            } else if is("--numstat") {
+                git_ok("1\t0\ta.txt\0")
+            } else {
+                git_ok("@@ -0,0 +1 @@\n+one\n")
+            };
+            Ok(std::future::ready(Ok(super::to_host(&reply))))
+        })
+        .async_function("watchFolder", move |_| {
+            waits.set(waits.get() + 1);
+            let change = change.clone();
+            Ok(async move {
+                let _ = change.recv().await;
+                Ok(HostValue::Array(vec![]))
+            })
+        });
+    let (window, mut session) = load(cx, &staged, "mods/changes", host);
+    for (fail, shown) in [(false, false), (true, true), (false, false)] {
+        broken.set(fail);
+        changed.try_send(()).unwrap();
+        advance(cx, 200);
+        let tree = window.update(cx, |_, window, cx| session.describe(window, cx)).unwrap().unwrap();
+        assert!(tree.contains("change-a.txt"), "{tree}");
+        assert_eq!(tree.contains("This list may be old: ") && tree.contains("the index is damaged"), shown, "{tree}");
+        assert_eq!(tree.contains("may be old"), shown, "{tree}");
+    }
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+}
+
+#[gpui::test]
+fn workspaces_save_says_when_the_conversations_could_not_be_looked_up(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (list, level, body) in [
+        (core_error("unavailable"), "warning", "The conversation of 2 agents could not be found"),
+        (core_ok(json!({"sessions":null})), "warning", "The conversation of 2 agents could not be found"),
+        (session_list(), "success", ""),
+    ] {
+        let host = sessions_host(&[("list", list)], &[]);
+        describe_ws(cx, &staged, layout_values(Value::Null, FOLDER, "linux", FOLDER), &host, "this.save('Work', cx);");
+        let said = notes(&host);
+        assert_eq!((said.len(), &said[0]["title"], &said[0]["level"]), (1, &json!("Saved “Work”"), &json!(level)), "{said:?}");
+        assert!(said[0]["body"].as_str().unwrap().starts_with(body), "{said:?}");
+        assert_eq!(body.is_empty(), said[0]["body"] == "", "{said:?}");
+        assert_eq!(stored_items(&host).len(), 1, "it is saved all the same");
     }
 }

@@ -367,6 +367,7 @@ fn open_voice_settings<'a>(cx: &'a mut gpui::TestAppContext, section: &str, pers
         });
     });
     voice_page_settles(cx);
+    voice_page_draws(None, cx);
     let errors = view.update(cx, |this, _| this.copies.values().filter_map(|c| c.error.clone()).collect::<Vec<_>>());
     assert!(errors.is_empty(), "{errors:?}");
     (view, cx)
@@ -389,6 +390,17 @@ fn voice_page_settles(cx: &mut gpui::VisualTestContext) {
     }
 }
 
+/// Settles until the page is drawn with `id` on it: a slow machine needs more than one settling.
+fn voice_page_draws(id: Option<&str>, cx: &mut gpui::VisualTestContext) {
+    for _ in 0..50 {
+        let page = crate::mods::shared("test.page");
+        if page.is_some_and(|p| id.is_none_or(|id| p["ids"].as_array().is_some_and(|ids| ids.iter().any(|i| i == id)))) {
+            return;
+        }
+        voice_page_settles(cx);
+    }
+}
+
 /// What the Voice page last drew: `ids`, `texts` and `editing`.
 fn voice_page() -> serde_json::Value {
     crate::mods::shared("test.page").expect("the Voice page was drawn")
@@ -399,26 +411,30 @@ fn voice_page_has(field: &str, what: &str) -> bool {
 }
 
 /// Where `id` is drawn: the pointer goes over every filled or bordered box of the last frame.
+/// A frame older than the page the script last built has the boxes elsewhere: then it looks again.
 fn voice_control_at(id: &str, cx: &mut gpui::VisualTestContext) -> gpui::Point<gpui::Pixels> {
-    let boxes = cx.update(|window, _| {
-        let scale = window.scale_factor();
-        window.painted_quads().into_iter().map(|q| {
-            let at = |origin: f32, size: f32| gpui::px((origin + size / 2.0) / scale);
-            gpui::point(at(q.bounds.origin.x.0, q.bounds.size.width.0), at(q.bounds.origin.y.0, q.bounds.size.height.0))
-        }).collect::<Vec<_>>()
-    });
-    for at in boxes {
-        crate::mods::set_shared("test.at".into(), serde_json::Value::Null);
-        cx.simulate_mouse_move(gpui::point(gpui::px(1.0), gpui::px(1.0)), None, gpui::Modifiers::default());
-        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
-        if crate::mods::shared("test.at") == Some(id.into()) {
-            return at;
+    voice_page_draws(Some(id), cx);
+    for _ in 0..4 {
+        let boxes = cx.update(|window, _| {
+            let scale = window.scale_factor();
+            window.painted_quads().into_iter().map(|q| {
+                let at = |origin: f32, size: f32| gpui::px((origin + size / 2.0) / scale);
+                gpui::point(at(q.bounds.origin.x.0, q.bounds.size.width.0), at(q.bounds.origin.y.0, q.bounds.size.height.0))
+            }).collect::<Vec<_>>()
+        });
+        for at in boxes {
+            crate::mods::set_shared("test.at".into(), serde_json::Value::Null);
+            cx.simulate_mouse_move(gpui::point(gpui::px(1.0), gpui::px(1.0)), None, gpui::Modifiers::default());
+            cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+            if crate::mods::shared("test.at") == Some(id.into()) {
+                return at;
+            }
         }
+        voice_page_settles(cx);
     }
     panic!("{id} is not on screen: {}", voice_page());
 }
 
-/// A person's click on `id`.
 fn click_voice_control(id: &str, cx: &mut gpui::VisualTestContext) {
     let at = voice_control_at(id, cx);
     cx.simulate_click(at, gpui::Modifiers::default());
@@ -631,15 +647,15 @@ fn voice_page_keyboard(cx: &mut gpui::TestAppContext) {
     let (_view, cx) = open_voice_settings(cx, "voice", |p| {
         p.voice.enabled = true;
         p.voice.shortcut = "alt-f8".into();
-        p.voice.model = Some("used".into());
+        p.voice.model = Some("whisper-base".into());
     });
     let model = |id: &str, state: &str| json!({"id": id, "name": id, "size": 29_000_000, "languages": "English", "licence": "MIT", "attribution": null,
         "recommended": false, "state": state, "done": 1, "total": 2, "reason": "No space left."});
-    let models = [model("new", "none"), model("busy", "downloading"), model("there", "ready"), model("used", "ready"), model("broken", "failed")];
+    let models = [model("new", "none"), model("busy", "downloading"), model("there", "ready"), model("whisper-base", "ready"), model("broken", "failed")];
     crate::mods::set_shared("test.voice".into(), json!({"models": models, "shortcut": "Alt+F8", "problem": null}));
     crate::mods::set_shared("test.hold".into(), json!(true));
     voice_page_settles(cx);
-    let expected = ["st-voice-modes", "st-voice-reset", "st-voice-edit", "st-voice-mode-toggle", "st-voice-mode-hold", "st-voice-mode-auto", "st-voice-download-new", "st-voice-cancel-busy", "st-voice-use-there", "st-voice-delete-there", "st-voice-delete-used", "st-voice-retry-broken"];
+    let expected = ["st-voice-modes", "st-voice-reset", "st-voice-edit", "st-voice-mode-toggle", "st-voice-mode-hold", "st-voice-mode-auto", "st-voice-download-new", "st-voice-cancel-busy", "st-voice-use-there", "st-voice-delete-there", "st-voice-delete-whisper-base", "st-voice-retry-broken"];
     for id in expected {
         assert!(voice_page_has("ids", id), "{id}: {}", voice_page());
     }

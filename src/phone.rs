@@ -1,6 +1,7 @@
 //! At app start, brings back the phone panel and the Telegram bot switched on in Settings > Remote.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -14,6 +15,18 @@ const WEB_FAILED: &str = "remote.web_failed";
 const BOT_FAILED: &str = "remote.bot_failed";
 
 type Run = (i32, String, String);
+
+// shared.json is read per thread: the waiting thread only sees that the panel's key was written.
+static WEB_WRITES: AtomicU64 = AtomicU64::new(0);
+
+// Seconds between tries of a panel that found no network: about 45 minutes in all.
+const PAUSES: [u64; 8] = [10, 20, 40, 80, 160, 320, 640, 1280];
+
+pub(crate) fn written(key: &str) {
+    if key == WEB_ON {
+        WEB_WRITES.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 struct Bridge {
     on: &'static str,
@@ -119,8 +132,44 @@ fn wanted(web: Option<&Value>, bot: Option<&Value>) -> Vec<Bridge> {
     bridges
 }
 
-/// Starts what is allowed and not running; returns what failed and why. Blocks for as long as it watches.
+/// Starts what is allowed and not running, a panel without a network again later; returns what failed and why.
+/// Blocks until then.
 fn start(
+    bridges: Vec<Bridge>,
+    signed_in: bool,
+    terminals: impl Fn() -> Result<Value, String>,
+    core: impl Fn(&[String]) -> Result<Run, String>,
+    sleep: impl Fn(Duration),
+) -> Vec<(Bridge, String)> {
+    let writes = WEB_WRITES.load(Ordering::Relaxed);
+    let decided = || WEB_WRITES.load(Ordering::Relaxed) != writes;
+    let mut failed = start_once(bridges, signed_in, &terminals, &core, &sleep);
+    for pause in PAUSES {
+        let (again, other): (Vec<_>, Vec<_>) = failed.into_iter().partition(|(b, why)| b.sub == "web" && no_network(why));
+        failed = other;
+        if again.is_empty() {
+            break;
+        }
+        for _ in 0..pause {
+            if decided() {
+                break;
+            }
+            sleep(Duration::from_secs(1));
+        }
+        if decided() {
+            break;
+        }
+        failed.extend(start_once(again.into_iter().map(|(b, _)| b).collect(), signed_in, &terminals, &core, &sleep));
+    }
+    failed
+}
+
+// The core's words for a network that is not up yet.
+fn no_network(why: &str) -> bool {
+    why.contains("no network found") || why.contains("Tailscale isn't connected")
+}
+
+fn start_once(
     bridges: Vec<Bridge>,
     signed_in: bool,
     terminals: impl Fn() -> Result<Value, String>,
@@ -152,15 +201,26 @@ fn start(
         }
         args.extend(["--", "h0x-core", "bridge", bridge.sub].map(String::from));
         args.extend(bridge.options.iter().cloned());
-        if mods::pairing_gate(&args, signed_in).is_err() || all(&list).any(|t| runs(t, bridge.sub)) {
+        if mods::pairing_gate(&args, signed_in).is_err() {
             continue;
         }
-        // A panel started outside this core's terminals answers this.
-        if bridge.sub == "web"
-            && say(&["bridge", "pair", "--transport", "web", "--link", "--json"])
-                .is_ok_and(|(code, _, err)| code == 0 || matches!(error_kind(&err).as_deref(), Some("starting" | "tunnel" | "old_panel")))
-        {
-            continue;
+        let ask = || say(&["bridge", "pair", "--transport", "web", "--link", "--json"]);
+        // Such a panel runs on and never lets a phone in again.
+        let over = bridge.sub == "web"
+            && named(&list, bridge.name).is_some_and(|t| runs(t, "web") && tunnels(t))
+            && ask().is_ok_and(|(code, _, err)| code != 0 && tunnel_over(&err));
+        if !over {
+            if all(&list).any(|t| runs(t, bridge.sub)) {
+                continue;
+            }
+            // A panel started outside this core's terminals answers this.
+            if bridge.sub == "web"
+                && ask().is_ok_and(|(code, _, err)| {
+                    code == 0 || matches!(error_kind(&err).as_deref(), Some("starting" | "tunnel" | "old_panel" | "panel_moved" | "tailscale"))
+                })
+            {
+                continue;
+            }
         }
         if named(&list, bridge.name).is_some() {
             let _ = say(&["kill", bridge.name]);
@@ -200,6 +260,18 @@ fn all(list: &Value) -> impl Iterator<Item = &Value> {
 
 fn named<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
     all(list).find(|t| t["name"] == name && t["state"] != "finished")
+}
+
+fn tunnels(terminal: &Value) -> bool {
+    [&terminal["argv"], &terminal["foreground"]["argv"]].into_iter().any(|argv| argv.as_array().is_some_and(|a| a.iter().any(|w| w == "--tunnel")))
+}
+
+// The core tries a failed tunnel again by itself, but not after its time limit or a lock.
+fn tunnel_over(error: &str) -> bool {
+    error_value(error).is_some_and(|v| {
+        let why = v["error"]["message"].as_str().unwrap_or_default();
+        v["error"]["kind"] == "tunnel" && ["its time is up", "remote control is locked", "a lock stopped it"].iter().any(|end| why.contains(end))
+    })
 }
 
 /// Whether `h0x-core bridge <sub>` runs in this terminal, as its program or typed into its shell.
@@ -717,5 +789,91 @@ pub(crate) mod tests {
             }
             assert_eq!(runs.len(), 2);
         }
+    }
+
+    // Such a panel never lets a phone in again, and there would be no other until somebody presses Stop.
+    #[test]
+    fn a_panel_whose_tunnel_ended_for_good_is_replaced_at_the_app_start() {
+        let tunnel = || wanted(Some(&json!({"way": "tunnel"})), None);
+        let up = terminal(WEB, &["h0x-core", "bridge", "web", "--json", "--tunnel", "--for", "1440", "--yes"]);
+        let over = "The tunnel is not running: its time is up";
+        for (what, there, answer, replaced) in [
+            ("its time is up", &up, refuses("tunnel", over), true),
+            ("it was locked", &up, refuses("tunnel", "The tunnel is not running: remote control is locked"), true),
+            ("it tries again by itself", &up, refuses("tunnel", "The tunnel is not running: no internet"), false),
+            ("it starts", &up, refuses("starting", "The tunnel is still starting."), false),
+            ("it works", &up, prints(r#"{"link":"https://a.example.com/#pair=AB"}"#), false),
+            ("no answer", &up, Err("took longer than 30 s".into()), false),
+            ("an old core", &up, Ok((2, String::new(), "error: unexpected argument '--link' found".into())), false),
+            ("no tunnel", &panel(), prints(r#"{"link":"http://10.0.0.2/#pair=AB"}"#), false),
+        ] {
+            let fake = Fake::new(&[(ASK, answer)], &[list(std::slice::from_ref(there))]);
+            assert_eq!(fake.start(tunnel(), true), NONE, "{what}");
+            let want = if replaced { vec![format!("kill {WEB}"), format!("rm {WEB}"), format!("run {WEB}")] } else { vec![] };
+            assert_eq!(fake.acts(), want, "{what}");
+        }
+    }
+
+    // The app starts at login, often before the Wi-Fi or Tailscale is up.
+    #[gpui::test]
+    fn a_panel_that_found_no_network_is_started_again_until_it_works_or_is_switched_off(cx: &mut gpui::TestAppContext) {
+        const CHILD: &str = "H0X_ADE_TEST_PHONE_AGAIN";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("h0x-ade-phone-again-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "phone::tests::a_panel_that_found_no_network_is_started_again_until_it_works_or_is_switched_off", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("H0X_ADE_HOME", &home)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        cx.update(mods::init);
+        // Each panel before number `works` ends at once with `message` on its screen; the person presses Stop after `stop`.
+        let tries = |way: &str, message: &str, works: usize, stop: Option<Duration>| {
+            let way = json!({"way": way});
+            mods::set_shared(WEB_ON.into(), way.clone());
+            let (runs, slept) = (Cell::new(0), Cell::new(Duration::ZERO));
+            let terminals = || if runs.get() >= works { list(&[panel()]) } else { list(&[]) };
+            let core = |args: &[String]| match args[0].as_str() {
+                "run" => {
+                    runs.set(runs.get() + 1);
+                    assert!(runs.get() < 100, "without end");
+                    prints("")
+                }
+                "read" => prints(&json!({"error": {"kind": "bridge", "message": message, "hint": ""}}).to_string()),
+                "bridge" if args[1] == "ls" => prints(r#"{"locked":false,"telegram_token":"unset"}"#),
+                "bridge" => refuses("not_running", "No phone panel is running."),
+                _ => prints(""),
+            };
+            let failed = super::start(wanted(Some(&way), None), true, terminals, core, |d| {
+                slept.set(slept.get() + d);
+                if stop.is_some_and(|at| slept.get() >= at) {
+                    mods::set_shared(WEB_ON.into(), Value::Null);
+                }
+            });
+            (runs.get(), slept.get(), failed.into_iter().map(|(_, why)| why).collect::<Vec<_>>())
+        };
+        let never = usize::MAX;
+        for (way, message) in [
+            ("lan", "no network found; join a Wi-Fi or LAN first"),
+            ("tailscale", "Tailscale isn't connected on this computer; start Tailscale or choose Same Wi-Fi"),
+        ] {
+            let (runs, _, failed) = tries(way, message, 2, None);
+            assert_eq!((runs, failed), (2, vec![]), "{way}: the second start works, and nothing is told");
+            let (runs, slept, failed) = tries(way, message, never, None);
+            assert!((3..=10).contains(&runs), "{way}: {runs} starts");
+            assert!((Duration::from_secs(60)..=Duration::from_secs(3600)).contains(&slept), "{way}: over {slept:?}");
+            assert_eq!(failed, [message], "{way}: told once, at the end");
+            assert_eq!(tries(way, message, never, Some(Duration::from_secs(2))).0, 1, "{way}: switched off meanwhile");
+        }
+        // Waiting does not free a port.
+        let port = "Port 8377 is used by another program.";
+        assert_eq!((tries("lan", port, never, None).0, tries("lan", port, never, None).2), (1, vec![port.to_owned()]));
     }
 }

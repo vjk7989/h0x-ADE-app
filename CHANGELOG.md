@@ -4,12 +4,20 @@
 
 ### Added
 
+- Change your shortcuts in Settings > Keyboard: press a shortcut and then the new keys, turn one off so the program in the terminal gets it, or reset it. A key that is already used is said before it moves. Your changes are kept in settings.json; keys.json is left as it is.
 - Ctrl+Shift+G (Cmd+Shift+G on a Mac) goes to the agent that has waited for you longest; Ctrl+Shift+I / Cmd+Shift+I opens the inbox; Ctrl+Shift+H / Cmd+Shift+H labels what is on screen so you can copy it.
+- Skill and MCP blocker, in Settings > 0x Modes and off by default: new or changed skills, agent files and MCP servers, and a project's own settings that start something, stay off until you allow them. When you first switch it on, you choose whether what you already have stays on or is held until you have looked. It works for Claude Code and Codex started in a Hyper-0x ADE terminal. Codex is checked when it starts; Codex plugins and your own Codex hooks aren't covered. "Check skills when an agent starts" moved there as "Only warn me", and Profile shows how many were blocked. The block log of what was put on hold or stopped, and why, can be opened in both places.
+- A notice in the app when a skill or MCP server is put on hold, with "Keep blocked", "Show details" and "Allow". Profile shows separate totals for "Blocked" and "Warnings", each with its own list.
+- "Save report" writes what was blocked to one HTML file on this device. A held skill can be reviewed as a cleaned copy, and a held MCP server can be allowed with only the tools you choose.
+- If the blocker is switched off or its decisions are changed outside the app, they are put back and the app asks whether to keep the blocker on.
 - Several agents that need you, or finish, within two seconds make one notice after the first.
 - Pavii Memory: Claude Code remembers past decisions and fixes in new Claude tabs on this computer. One switch in Settings > 0x Modes, off by default. It needs Node.js 20 or newer and a model: your own API key or a local model. Setup downloads about 0.9 GB once and takes about 1.6 GB of disk. Notes are stored on this computer, and each project has its own. The text of your sessions, with known secret formats hidden, goes to the model you choose. Hindsight is the engine under it. Closing all terminals stops the engine too; keeping them running keeps it.
+- Report bug, at the bottom of the sidebar: send what went wrong with screenshots and the last log lines, and get a report number.
+- Shift+Left and Shift+Right select text in the line you are typing; on Windows and Linux, Ctrl+C copies a selection and otherwise stops the program as before. The first Ctrl+C after selecting with these keys never stops the program, even when there was nothing to copy.
 
 ### Fixed
 
+- A change to settings.json or keys.json made right after another one is no longer missed.
 - An agent is no longer shown as idle, or announced as finished, while its sub-agent still works or waits for an answer, and an app update counts it as working.
 - Linux: the connection to the desktop can no longer stop answering because of a deadlock in the zbus library (now 5.19.3).
 

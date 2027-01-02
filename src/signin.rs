@@ -361,13 +361,19 @@ impl SignIn {
         if !self.ask {
             return;
         }
+        let tell = |e: &dyn std::fmt::Display| {
+            crate::mods::trouble("Your agreement is not saved", format!("{}: {e}. The terms will be asked again. Correct the file or free some disk space.", crate::settings::path().display()));
+        };
         let mut person = match crate::settings::load_person() {
             Ok(person) => person,
-            Err(e) => return tracing::warn!("consent not remembered: {e}"),
+            Err(e) => {
+                tell(&e);
+                return tracing::warn!("consent not remembered: {e}");
+            }
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         if person.accept_terms(now) {
-            match crate::settings::write_person(&person) {
+            match crate::settings::write_person(&person).inspect_err(|e| tell(e)) {
                 Ok(()) => {
                     crate::analytics::set_consent(true);
                     crate::analytics::event("consent_set", consent_event(crate::settings::TERMS_VERSION));
@@ -3245,5 +3251,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_agreement_that_cannot_be_saved_is_told_once() {
+        in_own_process("agree_unsaved");
+    }
+
+    #[gpui::test]
+    fn agree_unsaved(cx: &mut gpui::TestAppContext) {
+        if !running_alone("agree_unsaved") {
+            return;
+        }
+        let file = crate::settings::path();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        let (view, cx) = screen(cx, State::Idle, true, None);
+        let held = crate::persist::Held::irreplaceable(&file);
+        view.update(cx, |this, _| this.record_consent());
+        drop(held);
+        let told = crate::mods::take_troubles();
+        assert_eq!(told.len(), 1, "the terms would be asked again without a word: {told:?}");
+        assert!(told[0].1.contains(&file.display().to_string()), "{told:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        // Saved: nothing to tell.
+        view.update(cx, |this, _| this.record_consent());
+        assert!(crate::settings::load_person().unwrap().consent_current());
+        assert!(crate::mods::take_troubles().is_empty());
     }
 }

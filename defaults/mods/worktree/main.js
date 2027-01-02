@@ -161,8 +161,9 @@ export default class Worktree extends View {
     cx.notify();
     try { this.error = this.merging ? await this.merge() : action === "remove" ? await this.remove() : await this.create(cx); }
     catch (error) { this.error = String(error); }
-    this.busy = false;
-    if (!this.error) this.close();
+    // Done: still busy, so a second Enter does not do it again.
+    if (this.error) this.busy = false;
+    else this.close();
     cx.notify();
   }
 
@@ -207,6 +208,15 @@ export default class Worktree extends View {
     else run("space.new", { folder: c.path, machine: this.on ?? "" });
   }
 
+  // The panes on this computer whose folder is `path` or below it.
+  panesIn(path) {
+    const tabs = new Set(spaces().filter((s) => (s.machine ?? null) === (this.on ?? null)).flatMap((s) => (s.tabs ?? []).map((t) => t.id)));
+    return panes().filter((p) => {
+      const at = tabs.has(p.tab) && p.cwd?.replace(/\\/g, "/");
+      return at && (at === path || at.startsWith(path + "/"));
+    });
+  }
+
   // Ask before merging a checkout (the main one has nothing to merge).
   askMerge(c) {
     if (!c || c.main || !c.branch) return;
@@ -228,11 +238,7 @@ export default class Worktree extends View {
       // The core merges, then removes the folder: the removal can fail with the merge already in.
       const listing = await ask(this.on, "list", [], [this.repo.main]);
       if (!listing.worktrees?.some((w) => w.path === c.path && w.integrated)) return why;
-      const tabs = new Set(spaces().filter((s) => (s.machine ?? null) === (this.on ?? null)).flatMap((s) => (s.tabs ?? []).map((t) => t.id)));
-      const inUse = panes().some((p) => {
-        const at = tabs.has(p.tab) && p.cwd?.replace(/\\/g, "/");
-        return at && (at === c.path || at.startsWith(c.path + "/"));
-      });
+      const inUse = this.panesIn(c.path).length > 0;
       return `Merged into ${this.defaultBranch ?? "the default branch"}, but the worktree folder is still there: ${inUse ? "a session is still running in it. End it, then press Enter again." : why}`;
     }
     const s = spaceOf(c.path, this.list, this.on, spaces(), panes());
@@ -259,14 +265,22 @@ export default class Worktree extends View {
     // --force skips every check of the core, so the popup must have shown all it would lose.
     let force = this.unpushed.length > 0;
     let changed = this.dirty;
+    // On Windows a program in the folder stops a removal half way, so the space closes first: only once the core says
+    // it would not refuse. An older core can't say ("usage"; on a connected computer "needs_update").
+    const check = windows ? await ask(this.on, "remove", force ? ["--check", "--force"] : ["--check"], [this.repo.top]) : null;
+    const checked = check !== null && !["usage", "needs_update"].includes(check.error?.kind);
     // A fresh look before the space goes (Windows) or before a force that would also take changes not shown yet.
-    if (windows || (force && !this.dirty)) {
+    if ((windows && !checked) || (force && !this.dirty)) {
       const listing = await ask(this.on, "list", [], [this.repo.main]);
       if (listing.error) return fail(listing.error, this.on);
       changed = Boolean(listing.worktrees?.find((w) => w.path === this.repo.top)?.dirty);
       if (changed && !this.dirty) return refused({ kind: "dirty" });
     }
-    if (changed && !force) {
+    if (checked) {
+      // The core looks for unpushed submodules first, then refuses the changes shown already.
+      if (check.error?.kind === "dirty" && changed && !force) force = true;
+      else if (check.error) return refused(check.error);
+    } else if (changed && !force) {
       // The core looks for unpushed submodules first, then refuses the changes shown already.
       const r = await ask(this.on, "remove", [], [this.repo.top]);
       if (!r.error) {
@@ -447,6 +461,7 @@ export default class Worktree extends View {
               ? "This is the repository's main checkout, not a worktree."
               : `A new space on a checkout of ${r.name}. A branch that exists is checked out; a new one starts from ${this.defaultBranch ?? "the default branch"}.`;
     const blocked = !r || ((remove || merge) && !r.linked);
+    const agents = remove && r?.linked ? [...new Set(this.panesIn(r.top).filter((p) => p.program?.agent).map((p) => p.program.name))] : [];
     return v_flex()
       .id("worktree")
       .track_focus(this.handle)
@@ -459,6 +474,7 @@ export default class Worktree extends View {
       .child(div().text_size(11).text_color(t.dim).child("Hyper-0x Worktrees"))
       .child(div().font_semibold().text_color(t.foreground).child(title))
       .child(div().text_color(t.muted).child(detail))
+      .when(agents.length > 0, (el) => el.child(div().text_color(t.blocked).child(`${agents.join(", ")} ${agents.length > 1 ? "are" : "is"} running there and will lose this folder.`)))
       .when(remove && this.dirty, (el) => el.child(div().text_color(t.blocked).child("It has uncommitted changes: they will be lost.")))
       .when(remove && this.unpushed.length > 0, (el) => el.child(div().text_color(t.blocked).child(`Submodule ${this.unpushed.join(", ")} has commits that aren't pushed anywhere: they will be lost.`)))
       .when(!remove && !merge && !blocked, (el) =>

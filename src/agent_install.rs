@@ -156,7 +156,11 @@ pub fn take_toasts() -> Vec<Value> {
 }
 
 fn toast(level: &str, body: &str, actions: Value) {
-    let n = json!({ "title": "OpenCode", "body": body, "level": level, "actions": actions });
+    queue_toast("OpenCode", level, body, actions);
+}
+
+pub fn queue_toast(title: &str, level: &str, body: &str, actions: Value) {
+    let n = json!({ "title": title, "body": body, "level": level, "actions": actions });
     TOASTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(n);
 }
 

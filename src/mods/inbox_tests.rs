@@ -611,3 +611,21 @@ fn inbox_opens_from_the_status_bar_only_while_someone_needs_you(cx: &mut TestApp
         }
     }
 }
+
+#[gpui::test]
+fn inbox_leaves_out_the_agents_of_a_computer_that_is_out_of_reach(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (layout, shown) in [(Some("ready"), true), (None, true), (Some("loading"), false), (Some("unavailable"), false)] {
+        let mut values = values(vec![waiting("t1", json!({})), waiting("cloud/t3", json!({}))]);
+        let mut machines = vec![json!({"name":null, "layout":"ready"})];
+        machines.extend(layout.map(|layout| json!({"name":"cloud", "layout":layout})));
+        values.insert("machines".into(), json!(machines));
+        let bar = describe_with_values(cx, &staged, "mods/workspace-status", values.clone(), None).unwrap();
+        let list = inbox(cx, &staged, values);
+        assert!(list.contains(":id[Str(\"inbox-t1\")]"), "{layout:?}: {list}");
+        assert_eq!(list.contains(":id[Str(\"inbox-cloud/t3\")]"), shown, "{layout:?}: {list}");
+        let count = if shown { "\"· 2 need you\"" } else { "\"· 1 needs you\"" };
+        assert!(bar.contains(count), "{layout:?}: {bar}");
+    }
+}

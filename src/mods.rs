@@ -6,7 +6,7 @@ use gpui::App;
 use gpui_shell::{Capabilities, ExecuteGrant, HostError, HostModule, HostObject, HostValue, NetworkGrant};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -150,8 +150,15 @@ fn edited_name(parent: &Path, name: &str, suffix: &str) -> String {
 }
 
 fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8])]) -> std::io::Result<()> {
-    let text = std::fs::read_to_string(installed_path).unwrap_or_default();
-    let mut installed: Installed = serde_json::from_str(&text).unwrap_or_default();
+    let read = match std::fs::read_to_string(installed_path) {
+        Ok(text) => serde_json::from_str::<Installed>(&text).ok(),
+        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(Installed::new),
+    };
+    // Without a readable record an older mod and an edited one look the same.
+    let damaged = read.is_none();
+    let mut installed = read.unwrap_or_default();
+    let aside = mods.with_file_name(format!("mods.before-{}", env!("CARGO_PKG_VERSION")));
+    let mut kept = false;
     let names: std::collections::BTreeSet<&str> = shipped_mods.iter().filter_map(|(p, _)| p.split('/').next()).collect();
     let dropped: Vec<String> = installed.keys().filter(|n| !n.starts_with("layout:") && !names.contains(n.as_str())).cloned().collect();
     for name in dropped {
@@ -170,7 +177,12 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
             continue;
         }
         if target.exists() {
-            if !as_shipped(&target, installed.get(name).unwrap_or(&shipped)) {
+            if damaged && !as_shipped(&target, &shipped) {
+                std::fs::create_dir_all(&aside)?;
+                let free = (1..).map(|i| aside.join(if i == 1 { name.to_owned() } else { format!("{name}-{i}") })).find(|p| !p.exists()).unwrap();
+                std::fs::rename(&target, free)?;
+                kept = true;
+            } else if !as_shipped(&target, installed.get(name).unwrap_or(&shipped)) {
                 let clone = edited_name(mods, name, "");
                 std::fs::rename(&target, mods.join(&clone))?;
                 edited_note(&clone);
@@ -184,6 +196,9 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
             std::fs::write(&file, bytes)?;
         }
         installed.insert(name.to_owned(), shipped);
+    }
+    if kept {
+        trouble("Mods installed again", format!("The record of installed mods was damaged. Your earlier copies are in {}.", aside.display()));
     }
     write_if_changed(installed_path, serde_json::to_string_pretty(&installed).unwrap() + "\n")
 }
@@ -348,7 +363,7 @@ fn untouched(dir: &Path, files: &Files) -> bool {
 fn write_if_changed(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     let content = content.as_ref();
     if std::fs::read(path).ok().as_deref() != Some(content) {
-        std::fs::write(path, content)?;
+        crate::persist::write_atomic(path, content)?;
     }
     Ok(())
 }
@@ -650,6 +665,7 @@ pub fn set_shared(key: String, value: Value) {
     if key == "frame.welcomed" {
         crate::update::welcomed();
     }
+    crate::phone::written(&key);
     if with_shared(|s| s.set(key, value)) {
         request(Request::Refresh);
     }
@@ -1244,15 +1260,13 @@ fn open_file(path: &str, reveal: bool) -> String {
     };
     match open_plan(crate::links::kind(&p), reveal) {
         OpenPlan::Text => "text".into(),
-        OpenPlan::Open => {
-            crate::links::open_default(&p);
-            "opened".into()
-        }
-        OpenPlan::Reveal => {
-            crate::links::open(&crate::links::Target::File(p));
-            "revealed".into()
-        }
+        OpenPlan::Open => started(p, true, "opened"),
+        OpenPlan::Reveal => started(p, false, "revealed"),
     }
+}
+
+fn started(path: PathBuf, default_app: bool, done: &str) -> String {
+    crate::links::start(&crate::links::Target::File(path), default_app).map_or_else(|why| why, |()| done.into())
 }
 
 /// The agents a machine can start (`knownAgents()`), asked at most once a minute.
@@ -1409,14 +1423,22 @@ pub fn set_core(core: std::sync::Arc<crate::core_link::Core>) {
 
 /// The read-only core methods a mod may call over the app's own link.
 const RPC_ALLOWED: [&str; 3] = ["machine.list", "gate.stats", "telemetry.stats"];
+/// The person's decisions about held items: for the settings frame only, no other mod may make them.
+const RPC_SETTINGS: [&str; 6] = ["extensions.switch", "extensions.report", "extensions.clean", "extensions.clean_keep", "extensions.allow", "extensions.tools"];
 
 fn rpc_result(ok: bool, key: &str, value: HostValue) -> HostValue {
     HostObject::new().field("ok", ok).field(key, value).into()
 }
 
+#[cfg(test)]
 fn rpc_future(method: String, params: Value, core: Option<std::sync::Arc<crate::core_link::Core>>) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+    rpc_from(method, params, core, false)
+}
+
+fn rpc_from(method: String, params: Value, core: Option<std::sync::Arc<crate::core_link::Core>>, settings_frame: bool) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
     let (tx, rx) = async_channel::bounded(1);
-    let early = if !RPC_ALLOWED.contains(&method.as_str()) {
+    let decides = settings_frame && RPC_SETTINGS.contains(&method.as_str());
+    let early = if !decides && !RPC_ALLOWED.contains(&method.as_str()) {
         Some("method not allowed")
     } else if core.is_none() {
         Some("core not connected")
@@ -1425,7 +1447,11 @@ fn rpc_future(method: String, params: Value, core: Option<std::sync::Arc<crate::
     };
     if let (None, Some(core)) = (early, core) {
         let run = move || {
-            let _ = tx.send_blocking(core.call_timeout(&method, params, Duration::from_secs(10)));
+            let result = core.call_timeout(&method, params, Duration::from_secs(if decides { 60 } else { 10 }));
+            if result.is_ok() && matches!(method.as_str(), "extensions.switch" | "extensions.allow" | "extensions.tools" | "extensions.clean_keep") {
+                crate::blocker_watch::look();
+            }
+            let _ = tx.send_blocking(result);
         };
         #[cfg(not(test))]
         std::thread::spawn(run);
@@ -1448,6 +1474,7 @@ const OPEN_FILE_REFUSED: &str = "opening files is for the files panel";
 const INSTALL_REFUSED: &str = "installing OpenCode is for the welcome frame";
 const ACCOUNT_REFUSED: &str = "accounts are for the settings and account frames";
 const MEMORY_REFUSED: &str = "memory is for the settings frame";
+const KEYS_REFUSED: &str = "changing shortcuts is for the settings frame";
 
 /// Pairing a phone or Telegram, and starting the web panel, need a signed-in account: the core's
 /// `bridge pair`, `bridge web` and `bridge login set|off`, run directly or after `--` of `run`. Listing, stopping, locking and unpairing stay open.
@@ -1505,6 +1532,11 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let files_panel = inst.name == "files";
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
     let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
+    let form = RefCell::new(crate::feedback::Form::default());
+    let open = Arc::new(());
+    // Not held by these calls: the shell keeps them after the window closes.
+    let window_open = Arc::downgrade(&open);
+    if feedback_frame { FORM_OPEN.set(Some(open)); }
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
     COMMANDS.with_borrow_mut(|commands| {
         commands.retain(|(_, _, tx)| !tx.is_closed());
@@ -1536,9 +1568,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             pairing_gate(&args, crate::auth::signed_in())?;
             Ok(fed_future("h0x-core".into(), args, None, None, opt_str(a.get(1), "stdin"), EXEC_LIMIT, false))
         })
-        .async_function("rpc", |a| {
+        .async_function("rpc", move |a| {
             let params = a.get(1).map_or(Value::Null, from_host);
-            Ok(rpc_future(a.string(0)?.to_owned(), params, CORE.get().cloned()))
+            Ok(rpc_from(a.string(0)?.to_owned(), params, CORE.get().cloned(), settings_frame))
         })
         .function("busyVerb", busy_verb_call)
         .function("home", |_| Ok(home().to_string_lossy().into_owned().into()))
@@ -1553,7 +1585,18 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("feedbackPreview", move |a| {
             let images = a.get(2).and_then(|v| match v { HostValue::Number(n) => Some(*n as usize), _ => None }).unwrap_or(0);
             let body = crate::feedback::draft(a.string(0)?, a.string(1)?, images, &feedback_from, &feedback_layout);
-            Ok(to_host(&json!({ "body": body })))
+            if !(feedback_frame && crate::analytics::reporting()) {
+                return Ok(to_host(&json!({ "body": body })));
+            }
+            let redact = |text: &str| {
+                let reply = CORE.get()?.call_timeout("text.redact", json!({ "text": text }), Duration::from_millis(500)).ok()?;
+                reply.get("text")?.as_str().map(str::to_owned)
+            };
+            let with_log = matches!(a.get(3), Some(HostValue::Bool(true)));
+            let home = home().to_string_lossy().into_owned();
+            let mut shown = form.borrow_mut().preview(body, with_log, crate::feedback::log_tail, &redact, &home, crate::analytics::take_unsent);
+            shown["id"] = crate::analytics::sent_id().into();
+            Ok(to_host(&shown))
         })
         .function("feedbackPasteImage", move |_| {
             if !feedback_frame { return Err(HostError::new("feedback screenshots are frame-only")); }
@@ -1620,11 +1663,33 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let body = from_host(a.value(0)?);
             let shots: Vec<String> = from_host(a.value(1).unwrap_or(&HostValue::Null)).as_array()
                 .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            // Pictures and the upload take a while: off the window's thread. The thread goes on
+            // when the window closes.
+            let (direct, github) = if crate::analytics::reporting() {
+                let (tx, rx) = async_channel::bounded(1);
+                let open = window_open.clone();
+                match crate::feedback::checked(&body, &shots) {
+                    Ok(pictures) => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send_blocking(crate::feedback::report(body, pictures, open));
+                        });
+                    }
+                    Err(why) => {
+                        let _ = tx.send_blocking(Err(why));
+                    }
+                }
+                (Some(rx), None)
+            } else {
+                (None, Some((body, shots)))
+            };
             Ok(async move {
-                Ok(match crate::feedback::send(body, shots).await {
-                    Ok(()) => HostValue::Null,
-                    Err(why) => HostValue::Str(why),
-                })
+                let done = match (direct, github) {
+                    (Some(rx), _) => rx.recv().await.unwrap_or_else(|_| Err("Sending stopped. Your text is still here.".into()))
+                        .map(|(number, sent)| to_host(&json!({ "number": number, "sent": sent }))),
+                    (None, Some((body, shots))) => crate::feedback::send(body, shots).await.map(|()| HostValue::Null),
+                    (None, None) => Ok(HostValue::Null),
+                };
+                Ok(done.unwrap_or_else(HostValue::Str))
             })
         })
         .function("account", move |_| {
@@ -1688,8 +1753,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             if !settings_frame { return Err(HostError::new("opening links is frame-only")); }
             let url = a.string(0)?;
             if !allowed_link(url) { return Ok(HostValue::Str("that link is not allowed".into())); }
-            crate::links::open_private(url);
-            Ok(HostValue::Null)
+            Ok(crate::links::start_private(url).map_or_else(HostValue::Str, |()| HostValue::Null))
         })
         .function("openFile", move |a| {
             if !files_panel { return Err(HostError::new(OPEN_FILE_REFUSED)); }
@@ -1698,7 +1762,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(HostValue::Str(open_file(path, reveal)))
         })
         .function("copyText", move |a| {
-            if !settings_frame { return Err(HostError::new("copying is frame-only")); }
+            if !(settings_frame || feedback_frame) { return Err(HostError::new("copying is frame-only")); }
             let text = a.string(0)?;
             if text.len() > 4096 { return Ok(HostValue::Str("that is too long to copy".into())); }
             let text = text.to_owned();
@@ -1761,6 +1825,19 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("keys", |_| {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))
+        })
+        .function("keysPage", move |_| {
+            if !settings_frame { return Err(HostError::new(KEYS_REFUSED)); }
+            Ok(to_host(&crate::keys::page()))
+        })
+        .function("keysCheck", move |a| {
+            if !settings_frame { return Err(HostError::new(KEYS_REFUSED)); }
+            Ok(to_host(&crate::keys::check(a.string(0)?, a.string(1)?, a.string(2)?)))
+        })
+        .function("keysChange", move |a| {
+            if !settings_frame { return Err(HostError::new(KEYS_REFUSED)); }
+            let keys = a.get(0).map_or(Value::Null, from_host);
+            Ok(to_host(&crate::keys::change(keys, &from_host(a.value(1)?)).map_err(HostError::new)?))
         })
         .function("voice", |_| {
             let keys = crate::settings::get().voice.shortcut.clone();
@@ -1897,6 +1974,13 @@ pub fn install_policy() -> async_channel::Receiver<Request> {
     let _ = REQUESTS.set(tx);
     rx
 }
+
+thread_local! {
+    static FORM_OPEN: Cell<Option<Arc<()>>> = const { Cell::new(None) };
+}
+
+/// For the bug report form just readied: its copy holds this until it closes.
+pub fn take_form_open() -> Option<Arc<()>> { FORM_OPEN.take() }
 
 /// Gives the next mod copy to load a policy of its own: its `h0x` module
 /// (its props, its identity) and its localStorage file. The shell hands every
@@ -2460,6 +2544,137 @@ mod tests {
                 assert!(r.get("result").is_none(), "{method} {params}");
             }
         }
+    }
+
+    // The person's decisions about held items are made on the settings page only.
+    #[gpui::test]
+    async fn rpc_takes_the_extension_decisions_from_the_settings_frame_only_and_before_the_core_is_asked(_cx: &mut gpui::TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let core = crate::core_link::answering(move |method, params| {
+            seen.lock().unwrap().push((method.to_owned(), params.clone()));
+            Some(Ok(json!({"path": "C:\\Work Files\\blocked.html"})))
+        });
+        let methods = ["extensions.switch", "extensions.report", "extensions.clean", "extensions.clean_keep", "extensions.allow", "extensions.tools"];
+        let params = json!({"folder": "C:\\Work Files", "tools": null});
+        for method in methods {
+            let r = rpc_from(method.into(), params.clone(), Some(core.clone()), false).await.unwrap();
+            assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "method not allowed"), "{method}");
+            assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))) && r.get("result").is_none(), "{method}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+        for method in methods {
+            let r = rpc_from(method.into(), params.clone(), Some(core.clone()), true).await.unwrap();
+            assert!(matches!(r.get("ok"), Some(HostValue::Bool(true))), "{method}");
+            assert_eq!(r.get("result").map(from_host), Some(json!({"path": "C:\\Work Files\\blocked.html"})), "{method}");
+            let r = rpc_from(method.into(), Value::Null, None, true).await.unwrap();
+            assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "core not connected"), "{method}");
+        }
+        assert_eq!(*asked.lock().unwrap(), methods.map(|m| (m.to_owned(), params.clone())));
+        // The three reading calls are open to both.
+        for method in RPC_ALLOWED {
+            for settings_frame in [false, true] {
+                let r = rpc_from(method.into(), json!({}), Some(core.clone()), settings_frame).await.unwrap();
+                assert!(matches!(r.get("ok"), Some(HostValue::Bool(true))), "{method} {settings_frame}");
+            }
+        }
+    }
+
+    // A decision is known to the watch at once, so a core that restarts right after it is not given the old one.
+    #[gpui::test]
+    async fn rpc_makes_the_watch_look_after_each_decision_that_was_taken(_cx: &mut gpui::TestAppContext) {
+        const NAME: &str = "mods::tests::rpc_makes_the_watch_look_after_each_decision_that_was_taken";
+        const CHILD: &str = "H0X_ADE_TEST_WATCH_LOOKS";
+        // Windows of other tests start a watch of their own.
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("h0x-mods-watch-{}", std::process::id()));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1").env("H0X_ADE_HOME", &home)
+                .output().unwrap();
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let looks = Arc::new(Mutex::new(0));
+        let seen = looks.clone();
+        let core = crate::core_link::answering(move |method, params| {
+            if method == "extensions.watch" {
+                *seen.lock().unwrap() += 1;
+                return Some(Ok(json!({"seen": "s1"})));
+            }
+            Some(if params["fails"] == true { Err(json!({"code": -32000, "message": "busy"})) } else { Ok(json!({})) })
+        });
+        let mut core = Arc::into_inner(core).unwrap();
+        core.hello = json!({"methods": ["extensions.watch"]});
+        let core = Arc::new(core);
+        // Well under the 5 s of its own rhythm.
+        let reached = |n: i32| (0..300).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            *looks.lock().unwrap() >= n
+        });
+        crate::blocker_watch::start(&core);
+        assert!(reached(1), "the first look");
+        for (i, method) in ["extensions.switch", "extensions.allow", "extensions.tools", "extensions.clean_keep"].into_iter().enumerate() {
+            std::thread::sleep(Duration::from_millis(50));
+            rpc_from(method.into(), json!({}), Some(core.clone()), true).await.unwrap();
+            assert!(reached(i as i32 + 2), "{method}");
+        }
+        for (method, params) in [("extensions.switch", json!({"fails": true})), ("extensions.report", json!({})), ("gate.stats", json!({}))] {
+            rpc_from(method.into(), params, Some(core.clone()), true).await.unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(*looks.lock().unwrap(), 5, "{method}: nothing was decided");
+        }
+    }
+
+    #[gpui::test]
+    async fn rpc_gives_the_settings_frame_no_other_method_or_spelling(_cx: &mut gpui::TestAppContext) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let core = crate::core_link::answering(move |method, _| {
+            seen.lock().unwrap().push(method.to_owned());
+            Some(Ok(Value::Null))
+        });
+        for method in [
+            "", "extensions", "extensions.", "extensions.watch", "extensions.switches", "Extensions.Switch", "extensions.switch ", "extensions.list", "extensions.start", "extensions.block", "extensions.undo", "extensions.stop",
+            "Extensions.Allow", "EXTENSIONS.ALLOW", "extensions.Clean", " extensions.allow", "extensions.allow ", "extensions.allow\n", "\textensions.report",
+            "extensions.allow\0", "extensions.clean.keep", "extensions.clean-keep", "extensions.cleankeep", "extensions.tool", "extensions.toolsx", "extensions.reports", "extensions_allow",
+            "skills.report", "skills.scan", "safe.status", "server.stop", "terminal.list", "machine.remove", "Machine.List", "gate.stats ",
+        ] {
+            let r = rpc_from(method.into(), json!({}), Some(core.clone()), true).await.unwrap();
+            assert!(matches!(r.get("error"), Some(HostValue::Str(s)) if s == "method not allowed"), "{method:?}");
+            assert!(matches!(r.get("ok"), Some(HostValue::Bool(false))) && r.get("result").is_none(), "{method:?}");
+        }
+        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+    }
+
+    // Through the module each mod really gets. No core is connected here, so a method that is let through says so.
+    #[test]
+    fn rpc_knows_the_settings_frame_by_its_own_name_only() {
+        std::thread::spawn(|| {
+            use gpui_shell::HostArguments;
+            let error = |name: &str, props: Value, method: &str| {
+                let host = module(Instance { name: name.into(), props }, 1);
+                let mut answer = host.begin("rpc", &HostArguments::new([method.into(), to_host(&json!({}))])).unwrap_or_else(|e| panic!("{}", e.message()));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let std::task::Poll::Ready(Ok(said)) = answer.as_mut().poll(&mut cx) else { panic!("{name:?} {method}: no answer") };
+                from_host(&said)["error"].as_str().unwrap().to_owned()
+            };
+            for method in RPC_SETTINGS {
+                assert_eq!(error("frame-settings", Value::Null, method), "core not connected", "{method}");
+                for name in ["", "test", "settings", "frame-account", "frame-welcome", "workspace-chrome", "frame-settings-x", "frame-settings ", "Frame-Settings", "my-mod/frame-settings", "my-mod\\frame-settings"] {
+                    assert_eq!(error(name, Value::Null, method), "method not allowed", "{name:?} {method}");
+                }
+                assert_eq!(error("my-mod", json!({"name": "frame-settings", "alert": true}), method), "method not allowed", "{method}");
+            }
+            for method in RPC_ALLOWED {
+                for name in ["my-mod", "frame-settings"] {
+                    assert_eq!(error(name, Value::Null, method), "core not connected", "{name} {method}");
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[cfg(unix)]
@@ -3065,6 +3280,18 @@ mod tests {
     }
 
     #[test]
+    fn the_shortcut_functions_are_refused_to_every_mod_but_the_settings_frame() {
+        use gpui_shell::HostArguments;
+        for name in ["", "test", "frame-welcome", "frame-settings-x", "Frame-Settings", "frame-settings ", "my-mod/frame-settings"] {
+            let host = module(Instance { name: name.into(), props: Value::Null }, 1);
+            for function in ["keysPage", "keysCheck", "keysChange"] {
+                let err = host.call(function, &HostArguments::default()).expect_err(name);
+                assert_eq!(err.message(), KEYS_REFUSED, "{name:?} {function}");
+            }
+        }
+    }
+
+    #[test]
     fn memory_is_refused_to_every_mod_but_the_settings_frame_and_is_no_command() {
         std::thread::spawn(|| {
             use gpui_shell::HostArguments;
@@ -3449,17 +3676,79 @@ mod tests {
         assert!(!info.contains("sendFeedback"), "Send feedback is not wired to sendFeedback yet");
     }
 
+    // A build without our key: the draft for the GitHub issue as before, no log, id or note, and nothing kept to send.
     #[test]
-    fn copy_text_is_settings_frame_only_and_refuses_more_than_4096_bytes() {
+    fn the_bug_report_form_shows_log_and_id_only_in_a_build_that_sends_and_only_to_its_own_frame() {
+        use gpui_shell::HostArguments;
+        const NAME: &str = "mods::tests::the_bug_report_form_shows_log_and_id_only_in_a_build_that_sends_and_only_to_its_own_frame";
+        const CHILD: &str = "H0X_ADE_TEST_REPORT_FORM";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("h0x-mods-report-form-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            // A core log that could be read, in the state folder of this test alone.
+            let log = home.join("h0x-core").join("default");
+            std::fs::create_dir_all(&log).unwrap();
+            std::fs::write(log.join("core.log"), "a log line\n").unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1").env("H0X_ADE_HOME", &home).env("XDG_STATE_HOME", &home).env_remove("H0X_CORE_SESSION")
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let preview = |frame: &str, message: &str| {
+            let host = module(Instance { name: frame.into(), props: Value::Null }, 1);
+            let args = [HostValue::Str(message.into()), HostValue::Str("a@b.c".into()), HostValue::Number(0.), HostValue::Bool(true)];
+            from_host(&host.call("feedbackPreview", &HostArguments::new(args)).unwrap())
+        };
+        let send = |frame: &str, body: &Value| {
+            let host = module(Instance { name: frame.into(), props: Value::Null }, 1);
+            let done = host.begin("sendFeedback", &HostArguments::new([to_host(body), HostValue::Array(Vec::new())]));
+            done.and_then(gpui::block_on)
+        };
+        assert_eq!(crate::feedback::log_tail().as_deref(), Some("a log line"));
+        let draft = crate::feedback::draft("words", "a@b.c", 0, "person", "other");
+        assert_eq!(preview("frame-feedback", "words"), json!({ "body": draft }));
+        // No message: refused before the browser would open.
+        assert_eq!(send("frame-feedback", &preview("frame-feedback", "  ")["body"]), Ok(HostValue::Str("Write a message first.".into())));
+        assert!(!app_dir().join("reports").exists());
+
+        crate::analytics::TestApp::start(&app_dir(), "http://example.test");
+        let direct = preview("frame-feedback", "words");
+        assert_eq!((&direct["direct"], &direct["id"]), (&json!(true), &json!(crate::analytics::sent_id().unwrap())));
+        // No core answers here to clean the log: it is left out, and the window says so.
+        assert!(direct["body"].get("log").is_none() && direct["hasLog"] == false, "{direct}");
+        assert!(direct["note"].as_str().unwrap().contains("The log lines are left out"), "{direct}");
+        for other in ["feedback", "frame-settings", "my-mod/frame-feedback"] {
+            assert_eq!(preview(other, "words"), json!({ "body": draft }), "{other}: no id, no log, no note");
+            assert!(send(other, &direct["body"]).is_err(), "{other}");
+        }
+        assert!(!app_dir().join("reports").exists(), "nothing was sent");
+        // Refused: the reason, and nothing kept.
+        assert_eq!(send("frame-feedback", &preview("frame-feedback", "")["body"]), Ok(HostValue::Str("Write a message first.".into())));
+        assert!(!app_dir().join("reports").exists());
+        // Taken by no server: the number, and that it waits.
+        let done = from_host(&send("frame-feedback", &direct["body"]).unwrap());
+        assert!(done["sent"] == false && done["number"].as_str().unwrap().starts_with("HX-"), "{done}");
+        assert_eq!(std::fs::read_dir(app_dir().join("reports")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copy_text_is_for_settings_and_feedback_frames_and_refuses_more_than_4096_bytes() {
         std::thread::spawn(|| {
             use gpui_shell::HostArguments;
             let text = |s: &str| HostArguments::new([HostValue::Str(s.into())]);
-            for name in ["", "test", "settings", "frame-feedback", "frame-settings-x", "Frame-Settings", "frame-settings ", "my-mod/frame-settings"] {
+            for name in ["", "test", "settings", "feedback", "frame-feedback-x", "frame-settings-x", "Frame-Settings", "frame-settings ", "my-mod/frame-settings"] {
                 let host = module(Instance { name: name.into(), props: Value::Null }, 1);
                 let err = host.call("copyText", &text("/pair 123456")).expect_err(name);
                 assert_eq!(err.message(), "copying is frame-only", "{name:?}");
                 assert!(host.call("copyText", &HostArguments::default()).is_err(), "{name:?}");
             }
+            // The report's number has a Copy button.
+            let feedback = module(Instance { name: "frame-feedback".into(), props: Value::Null }, 3);
+            assert_eq!(feedback.call("copyText", &text("HX-7K2M")), Ok(HostValue::Str("no window to copy from".into())));
             let host = module(Instance { name: "frame-settings".into(), props: Value::Null }, 2);
             let too_long = Ok(HostValue::Str("that is too long to copy".into()));
             // No app runs here: text that passes the checks reaches the clipboard step, which has no window.
@@ -4775,6 +5064,63 @@ mod tests {
         .join()
         .unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_record_of_installed_mods_is_replaced_whole_and_never_written_in_place() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-sync-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mods, record) = (root.join("mods"), root.join("installed.json"));
+        sync_defaults(&mods, &record, &[("a/main.js", b"a1")]).unwrap();
+        let before = std::fs::read_to_string(&record).unwrap();
+        // A second name for the same file shows a write that would stop half way.
+        let same = root.join("same file");
+        std::fs::hard_link(&record, &same).unwrap();
+        sync_defaults(&mods, &record, &[("a/main.js", b"a2")]).unwrap();
+        assert_ne!(std::fs::read_to_string(&record).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&same).unwrap(), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_cut_record_of_installed_mods_calls_no_untouched_mod_edited() {
+        fn holds(dir: &Path, text: &str) -> bool {
+            std::fs::read_dir(dir).unwrap().flatten().any(|e| if e.path().is_dir() { holds(&e.path(), text) } else { std::fs::read_to_string(e.path()).is_ok_and(|t| t == text) })
+        }
+        for (i, half) in [true, false].into_iter().enumerate() {
+            let root = std::env::temp_dir().join(format!("h0x-ade-sync-cut-{i}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (mods, record) = (root.join("mods"), root.join("installed.json"));
+            sync_defaults(&mods, &record, &[("a/main.js", b"a1"), ("b/main.js", b"b1")]).unwrap();
+            std::fs::write(mods.join("b/main.js"), "mine").unwrap();
+            let text = std::fs::read_to_string(&record).unwrap();
+            std::fs::write(&record, if half { &text[..text.len() / 2] } else { "" }).unwrap();
+            sync_defaults(&mods, &record, &[("a/main.js", b"a2"), ("b/main.js", b"b2")]).unwrap();
+            assert_eq!(std::fs::read_to_string(mods.join("a/main.js")).unwrap(), "a2");
+            assert!(holds(&root, "mine"), "an edit is never lost");
+            assert!(!mods.join("a-edited").exists(), "nobody edited it (half the record: {half})");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_not_called_opened_when_there_is_no_program_to_open_it() {
+        const CHILD: &str = "H0X_ADE_TEST_NO_OPENER";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mods::tests::a_file_is_not_called_opened_when_there_is_no_program_to_open_it", "--nocapture"])
+                .env(CHILD, "1").env("PATH", "/nonexistent/h0x programs").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("h0x no opener {}.pdf", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let said = [false, true].map(|reveal| open_file(file.to_str().unwrap(), reveal));
+        let _ = std::fs::remove_file(&file);
+        for why in said {
+            assert!(!["", "opened", "revealed", "text"].contains(&why.as_str()), "nothing was opened: {why:?}");
+        }
     }
 }
 

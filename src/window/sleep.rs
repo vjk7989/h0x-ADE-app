@@ -45,11 +45,12 @@ fn can_sleep(hello: &Value) -> bool {
 
 fn open_terminals(live: &HashMap<String, Value>) -> Open {
     let mut open = Open::default();
+    let now = model::now_ms();
     // The core leaves the `h0x-bridge` ones running, so they are not asked about.
     for (_, rec) in live.iter().filter(|(a, r)| !a.contains('/') && !is_asleep(r) && r.pointer("/labels/h0x-bridge").is_none()) {
         open.terminals += 1;
         let agent = rec["program"]["agent"] == true;
-        if agent && rec["status"] == "working" {
+        if agent && (rec["status"] == "working" || works_in_records(rec, now)) {
             open.agents += 1;
         }
         if !agent && rec["program"]["shell"] != true {
@@ -102,6 +103,12 @@ fn saved_order() -> Vec<String> {
     std::fs::read_to_string(file("used.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+async fn stop_memory(cx: &mut AsyncApp) {
+    if let Err(e) = cx.background_executor().spawn(async { crate::memory::stop_for_close() }).await {
+        tracing::warn!("Pavii Memory: {e}");
+    }
+}
+
 pub(super) fn closing_veil() -> Div {
     div()
         .absolute()
@@ -132,6 +139,16 @@ impl AppWindow {
         }
         let choice = choice.unwrap_or(self.person.on_close);
         let open = open_terminals(&self.live);
+        if self.listed_once && open.terminals == 0 && crate::memory::running() {
+            self.sleep.leaving = Leaving::Sleeping;
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                stop_memory(cx).await;
+                Self::quit_now(&this, cx);
+            })
+            .detach();
+            return false;
+        }
         if choice == OnClose::Keep || open.terminals == 0 || !can_sleep(&self.core.hello) || self.core.is_lost() {
             return true;
         }
@@ -169,19 +186,19 @@ impl AppWindow {
             let slept = cx.background_executor().spawn(async move { core.call_timeout("terminal.sleep", json!({}), SLEEP_WAIT) }).await;
             match slept {
                 // Only now: terminals that still run may still use it.
-                Ok(_) => {
-                    if let Err(e) = cx.background_executor().spawn(async { crate::memory::stop_for_close() }).await {
-                        tracing::warn!("Pavii Memory: {e}");
-                    }
-                }
+                Ok(_) => stop_memory(cx).await,
                 Err(e) => tracing::warn!("terminals not put to sleep: {e:#}"),
             }
-            let _ = this.update(cx, |this, cx| {
-                this.sleep.leaving = Leaving::Done;
-                cx.quit();
-            });
+            Self::quit_now(&this, cx);
         })
         .detach();
+    }
+
+    fn quit_now(this: &WeakEntity<Self>, cx: &mut AsyncApp) {
+        let _ = this.update(cx, |this, cx| {
+            this.sleep.leaving = Leaving::Done;
+            cx.quit();
+        });
     }
 
     /// Terminals by last use: this run's focused panes, then the last run's.
@@ -390,6 +407,9 @@ mod tests {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("window::sleep::tests::{name}"), "--nocapture", "--test-threads=1"])
             .env("H0X_ADE_HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env_remove("H0X_CORE_SESSION")
             .env("H0X_ADE_TEST_WINDOW", name)
             .output()
             .unwrap();
@@ -1057,5 +1077,66 @@ export default class Probe extends View {
         view.update(cx, |this, _| this.save_use_order());
         let saved: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&used).unwrap()).unwrap();
         assert_eq!(saved, ["t2", "t3", "t1", "t4"], "this run's, then the last run's, without the gone one");
+    }
+
+    #[test]
+    fn the_question_counts_an_idle_agent_whose_sub_agent_still_works() {
+        let now = crate::model::now_ms();
+        let record = |rest: Value| {
+            let mut rec = json!({ "program": { "agent": true }, "status": "idle", "status_ms": now, "records": { "a": { "state": "working" } } });
+            rec.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            rec
+        };
+        for (what, addr, rest, agents) in [
+            ("a sub-agent at work", "t1", json!({}), 1),
+            ("one of two", "t1", json!({ "records": { "a": { "state": "done" }, "b": { "state": "working" } } }), 1),
+            ("both at work", "t1", json!({ "status": "working" }), 1),
+            ("just below the limit", "t1", json!({ "status_ms": now - 29 * 60_000 }), 1),
+            ("left by a crash", "t1", json!({ "status_ms": now - 31 * 60_000 }), 0),
+            ("its time is not known", "t1", json!({ "status_ms": null }), 0),
+            ("done", "t1", json!({ "records": { "a": { "state": "done" } } }), 0),
+            ("no records", "t1", json!({ "records": null }), 0),
+            ("empty records", "t1", json!({ "records": {} }), 0),
+            ("odd records", "t1", json!({ "records": ["working"] }), 0),
+            ("asleep", "t1", json!({ "asleep": true }), 0),
+            ("another computer's", "mac/t1", json!({}), 0),
+            ("no agent", "t1", json!({ "program": { "shell": true } }), 0),
+        ] {
+            let live: HashMap<String, Value> = [(addr.to_owned(), record(rest))].into();
+            assert_eq!(open_terminals(&live).agents, agents, "{what}");
+        }
+    }
+
+    #[test]
+    fn closing_with_nothing_open_stops_the_memory_engine_too() {
+        in_own_process("close_memory_nothing_open");
+    }
+
+    #[gpui::test]
+    fn close_memory_nothing_open(cx: &mut gpui::TestAppContext) {
+        if !running_alone("close_memory_nothing_open") {
+            return;
+        }
+        // Before the window, which would make the real one.
+        let engine = crate::memory::tests::Stand::of_this_process("closing-empty", cx);
+        let calls = Calls::default();
+        let (view, cx) = open(cx, core(&calls, &BOTH, yes), &[("sp1", &[1])]);
+        run(&view, "app.quit", json!({}), true, cx);
+        assert!(engine.calls().is_empty(), "nothing is listed yet: terminals may run");
+        for records in [vec![], vec![sleeping("t1")], vec![awake("mac/t2", json!(["claude"]))]] {
+            view.update(cx, |this, _| this.sleep = State::default());
+            list(&view, &records, cx);
+            run(&view, "app.quit", json!({}), true, cx);
+            let (mut noted, started) = (Vec::new(), Instant::now());
+            while noted.is_empty() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(20));
+                cx.run_until_parked();
+                noted = engine.calls();
+            }
+            assert_eq!(noted, ["stop"], "{records:?}");
+            assert!(asked(&view, cx).is_none());
+            engine.takes_mark();
+        }
+        assert!(named(&calls, "terminal.sleep").is_empty());
     }
 }

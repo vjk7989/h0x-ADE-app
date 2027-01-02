@@ -112,6 +112,8 @@ pub use lsp::{
     ShowDocumentHandler,
 };
 pub use lsp_types::Position;
+// HyperOx: a `CompletionProvider` outside this crate needs the types its methods name.
+pub use lsp_types;
 pub use mask_pattern::MaskPattern;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]

@@ -2334,6 +2334,52 @@ fn workspace_chrome_header_opens_the_account_menu_and_picker_and_folds_the_sideb
     assert!(picked(&calls.borrow().effects, &["run", "openOverlay"]).is_empty());
 }
 
+// A person's own layout keeps the footer at 69 px: real presses find all three, none cut off.
+#[gpui::test]
+fn workspace_chrome_footer_shows_report_bug_whole_in_69_px_at_every_width(cx: &mut TestAppContext) {
+    use super::render_tests::{FilesMounted, files_wait, todo_press};
+    use gpui::{VisualTestContext, point, px, size};
+    cx.update(gpui_shell::init);
+    for width in [268.0_f32, 200., 160., 76., 44.] {
+        let staged = Staged::new();
+        std::fs::write(
+            staged.0.join("main.js"),
+            "import Real from './mods/workspace-chrome/main.js'; export default class Live extends Real {}",
+        )
+        .unwrap();
+        let mut values = fixture(true, json!({"footer":true}), updates("current", "current"));
+        sidebar(&mut values, f64::from(width));
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        gpui_shell::policy::set_default(policy(&staged, module(values, calls.clone())));
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let window = cx.add_window(|window, cx| FilesMounted(runtime.try_load(&staged.0, window, cx).unwrap()));
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        let visual = &mut visual;
+        visual.simulate_resize(size(px(width), px(69.)));
+        files_wait(visual, 50);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        // For each command: the top, bottom, left and right of the presses that ran it.
+        let mut hit: BTreeMap<String, [f32; 4]> = BTreeMap::new();
+        for row in 0..23 {
+            for column in 0..(width as usize / 4) {
+                let (x, y) = (column as f32 * 4. + 2., row as f32 * 3. + 1.);
+                calls.borrow_mut().effects.clear();
+                todo_press(visual, point(px(x), px(y)), 1);
+                visual.run_until_parked();
+                if let Some(run) = picked(&calls.borrow().effects, &["run"]).first() {
+                    let edge = hit.entry(run[1][0].as_str().unwrap().into()).or_insert([y, y, x, x]);
+                    *edge = [edge[0].min(y), edge[1].max(y), edge[2].min(x), edge[3].max(x)];
+                }
+            }
+        }
+        let tall = |name: &str| hit.get(name).map_or(0., |e| e[1] - e[0]);
+        assert!(tall("app.settings") >= 24. && tall("mod.open") >= 24. && tall("app.feedback") >= 18., "{width}: {hit:?}");
+        let (machine, bug) = (hit["mod.open"], hit["app.feedback"]);
+        assert!(bug[2] > machine[3], "{width}: right of Add machine: {hit:?}");
+        assert!(bug[3] - bug[2] >= if width >= 230. { 60. } else { 12. }, "{width}: {hit:?}");
+    }
+}
+
 #[gpui::test]
 fn workspace_chrome_footer_rows_open_settings_and_add_machine_wide_and_on_the_rail(
     cx: &mut TestAppContext,
@@ -2347,6 +2393,7 @@ fn workspace_chrome_footer_rows_open_settings_and_add_machine_wide_and_on_the_ra
                 "machine",
                 json!(["run", ["mod.open", {"name":"machine-add"}]]),
             ),
+            ("report-bug", json!(["run", ["app.feedback"]])),
         ] {
             let mut values = fixture(true, json!({"footer":true}), updates(app, "current"));
             sidebar(&mut values, px);
@@ -2681,6 +2728,9 @@ fn changes_rows_open_and_close_their_diff_and_the_message_box_keeps_its_press(
         ),
         ("git status", git_ok(&status)),
         ("git rev-parse --verify HEAD", git_ok("abc\n")),
+        ("git symbolic-ref", git_ok("main\n")),
+        ("git rev-parse -q --verify MERGE_HEAD", git_ok("")),
+        ("git remote", git_ok("")),
         ("git diff", git_ok("1\t2\ta.txt\0")),
         (
             "git diff HEAD --no-ext-diff --no-textconv --no-color -- src/b.txt",
@@ -2764,6 +2814,9 @@ fn changes_commit_runs_plain_git_and_only_the_reads_around_it_are_read_only(
         ("git rev-parse --show-toplevel", git_ok("/r\n")),
         ("git rev-parse --verify HEAD", git_ok("abc\n")),
         ("git status", git_ok(" M a.txt\0")),
+        ("git symbolic-ref", git_ok("main\n")),
+        ("git rev-parse -q --verify MERGE_HEAD", git_ok("")),
+        ("git remote", git_ok("")),
         ("git diff", git_ok("1\t2\ta.txt\0")),
         ("git add", git_ok("")),
         ("git commit", git_ok("")),
@@ -2874,6 +2927,201 @@ fn files_and_spaces_panels_ask_git_only_with_read_only(cx: &mut TestAppContext) 
         for call in git {
             assert_eq!(call.2["readOnly"], json!(true), "{call:?}");
         }
+    }
+}
+
+// A repository on `main` with nothing changed, then `more`.
+fn git_replies(more: &[(&'static str, Value)]) -> Vec<(&'static str, Value)> {
+    let mut replies = vec![
+        ("git rev-parse --show-toplevel", git_ok("/fixture/project\n")),
+        ("git rev-parse --verify HEAD", git_ok("abc\n")),
+        ("git status", git_ok("")),
+        ("git symbolic-ref", git_ok("main\n")),
+        ("git rev-parse -q --verify MERGE_HEAD", git_ok("")),
+        ("git remote", git_ok("")),
+        ("git diff", git_ok("")),
+        ("git for-each-ref", git_ok("refs/heads/main\0\0\0/fixture/project\02\0\nrefs/heads/topic\0\0\0\01\0\n")),
+    ];
+    replies.extend_from_slice(more);
+    replies
+}
+
+// The panel pressed through `steps`: the last tree, and every git call with whether it was a background read.
+fn press_changes(cx: &mut TestAppContext, replies: &[(&str, Value)], steps: &[(&str, &str)]) -> (String, Vec<(String, bool)>) {
+    let staged = Staged::new();
+    let (trees, calls) = press(cx, &staged, "mods/changes", fixture(true, props(), updates("current", "current")), replies, &[], steps);
+    let tree = trees.last().unwrap().clone();
+    pressed(&tree, steps);
+    let c = calls.borrow();
+    let execs = c.execs.iter().zip(&c.exec_options).map(|(a, o)| (a.join(" "), o["readOnly"] == json!(true))).collect();
+    (tree, execs)
+}
+
+#[gpui::test]
+fn changes_branch_list_switches_with_plain_git(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[("git checkout", git_ok(""))]);
+    let (_, execs) = press_changes(cx, &replies, &[("branch-button", "click"), ("branch-topic", "click")]);
+    let writes: Vec<&str> = execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect();
+    assert_eq!(writes, ["git checkout topic --"]);
+}
+
+#[gpui::test]
+fn changes_unmerged_delete_asks_twice_and_says_why_git_refused(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[("git branch -d", json!({"code":1, "stdout":"", "stderr":"error: the branch 'topic' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D topic'\n"}))]);
+    let steps = [("branch-button", "click"), ("branch-more-topic", "click"), ("branch-delete", "click"), ("branch-delete", "click")];
+    let (tree, execs) = press_changes(cx, &replies, &steps);
+    let writes: Vec<&str> = execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect();
+    assert_eq!(writes, ["git branch -d -- topic"]);
+    assert!(tree.contains("was not deleted") && !tree.contains("branch -D"), "{tree}");
+}
+
+#[gpui::test]
+fn changes_folder_without_git_offers_to_start_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let none = json!({"code":128, "stdout":"", "stderr":"fatal: not a git repository (or any of the parent directories): .git\n"});
+    let replies = [("git rev-parse --show-toplevel", none), ("git init", git_ok(""))];
+    let (tree, execs) = press_changes(cx, &replies, &[("start-version-control", "click")]);
+    assert!(tree.contains("This folder has no version history yet."), "{tree}");
+    let writes: Vec<&str> = execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect();
+    assert_eq!(writes, ["git init"]);
+}
+
+#[gpui::test]
+fn changes_history_row_shows_its_commit_and_loads_its_diff(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[
+        ("git log -n51", git_ok("abc123\0Ann\01700000000\0HEAD -> main, tag: v1\0p1\0Fix the thing\0\n")),
+        ("git for-each-ref --count=1 --contains", git_ok("")),
+        ("git log -1", git_ok("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+b\n")),
+    ]);
+    let (tree, execs) = press_changes(cx, &replies, &[("tab-history", "click"), ("commit-abc123", "click")]);
+    assert!(tree.contains("Fix the thing") && tree.contains("v1") && !tree.contains("Select a commit"), "{tree}");
+    assert!(execs.contains(&("git log -1 -p -m --first-parent --format= --no-color abc123 --".to_owned(), true)), "{execs:?}");
+    assert!(execs.iter().all(|(_, read)| *read), "{execs:?}");
+}
+
+fn writes(execs: &[(String, bool)]) -> Vec<&str> {
+    execs.iter().filter(|(_, read)| !read).map(|(a, _)| a.as_str()).collect()
+}
+
+#[gpui::test]
+fn changes_commit_of_ticked_files_names_only_those(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    write_probe(
+        &staged,
+        "mods/changes",
+        "export default class Probe extends Real { commit(cx) { this.message = 'fix it'; super.commit(cx); } }",
+    );
+    let replies = git_replies(&[("git status", git_ok(" M a.txt\0 M b.txt\0")), ("git --literal-pathspecs", git_ok(""))]);
+    let steps = [("tick-b.txt", "click"), ("commit", "click")];
+    let (trees, calls) = press(cx, &staged, "probe", fixture(true, props(), updates("current", "current")), &replies, &[], &steps);
+    pressed(trees.last().unwrap(), &steps);
+    let c = calls.borrow();
+    let sent: Vec<String> = c.execs.iter().zip(&c.exec_options).filter(|(_, o)| o["readOnly"] != json!(true)).map(|(a, _)| a.join(" ")).collect();
+    assert_eq!(sent, ["git --literal-pathspecs add -A -- a.txt", "git --literal-pathspecs commit -m fix it --only -- a.txt"]);
+    assert!(trees.iter().any(|t| t.contains("Commit 1")), "the count is on the button");
+}
+
+#[gpui::test]
+fn changes_discard_asks_first_and_names_the_file(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[("git status", git_ok(" M a.txt\0?? new.txt\0")), ("git --literal-pathspecs", git_ok(""))]);
+    let (tree, execs) = press_changes(cx, &replies, &[("discard-a.txt", "click")]);
+    assert!(tree.contains("Throw away your changes in a.txt?") && !tree.contains("discard-new.txt"), "{tree}");
+    assert!(writes(&execs).is_empty(), "{execs:?}");
+    let (_, execs) = press_changes(cx, &replies, &[("discard-a.txt", "click"), ("ask-yes", "click")]);
+    assert_eq!(writes(&execs), ["git --literal-pathspecs checkout HEAD -- a.txt"]);
+}
+
+#[gpui::test]
+fn changes_send_is_a_plain_push_that_cannot_wait_in_a_terminal(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[
+        ("git remote", git_ok("origin\n")),
+        ("git for-each-ref --format=%(upstream:short)", git_ok("origin/main\0origin\0[ahead 2]\n")),
+        ("git -c alias.h0x-quiet=", git_ok("")),
+    ]);
+    let (tree, execs) = press_changes(cx, &replies, &[("send", "click")]);
+    assert!(tree.contains("2 to send"), "{tree}");
+    let sent = writes(&execs);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("GIT_TERMINAL_PROMPT=0") && sent[0].ends_with(" h0x-quiet push origin refs/heads/main:refs/heads/main") && !sent[0].contains("--force"), "{sent:?}");
+}
+
+#[gpui::test]
+fn changes_unfinished_merge_is_cancelled_only_after_asking(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let replies = git_replies(&[("git rev-parse -q --verify MERGE_HEAD", git_ok("abc\n")), ("git merge", git_ok(""))]);
+    let (tree, execs) = press_changes(cx, &replies, &[("cancel-merge", "click")]);
+    assert!(tree.contains("A merge is not finished") && writes(&execs).is_empty(), "{tree} {execs:?}");
+    let (_, execs) = press_changes(cx, &replies, &[("cancel-merge", "click"), ("ask-yes", "click")]);
+    assert_eq!(writes(&execs), ["git merge --abort"]);
+}
+
+// Each case ends with no git write: answered with Keep, or refused with a reason.
+#[gpui::test]
+fn changes_refusals_and_keep_write_nothing(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let marked = git_ok("a.txt\0");
+    let cases: [(&str, Value, &[(&str, &str)], &str); 5] = [
+        (" M a.txt\0", Value::Null, &[("discard-a.txt", "click"), ("ask-no", "click")], "Commit 1"),
+        (" M a.txt\0 M b.txt\0", Value::Null, &[("tick-all", "click"), ("commit", "click")], "Tick at least one file to commit."),
+        ("UU a.txt\0", marked.clone(), &[("commit", "click")], "a.txt still has conflict marks"),
+        ("DU a.txt\0", marked, &[("commit", "click")], "a.txt still has conflict marks"),
+        ("UU a.txt\0", json!({"code":128, "stdout":"", "stderr":"fatal: no grep\n"}), &[("commit", "click")], "Could not look for conflict marks: fatal: no grep"),
+    ];
+    for (status, grep, steps, want) in cases {
+        let staged = Staged::new();
+        write_probe(&staged, "mods/changes", "export default class Probe extends Real { commit(cx) { this.message = 'x'; super.commit(cx); } }");
+        let replies = git_replies(&[("git status", git_ok(status)), ("git --literal-pathspecs grep", grep)]);
+        let (trees, calls) = press(cx, &staged, "probe", fixture(true, props(), updates("current", "current")), &replies, &[], steps);
+        let tree = trees.last().unwrap();
+        pressed(tree, steps);
+        assert!(tree.contains(want) && !tree.contains("ask-yes"), "{steps:?} {tree}");
+        for (args, options) in calls.borrow().execs.iter().zip(&calls.borrow().exec_options) {
+            assert!(options["readOnly"] == json!(true) || args.contains(&"grep".to_owned()), "{steps:?}: {args:?}");
+        }
+    }
+}
+
+// A link the panel does not use reaches no git call, and its secret is not shown.
+#[gpui::test]
+fn changes_connect_refuses_a_link_with_a_secret_or_another_program(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    for link in ["https://me:hunter2@host/p", "https://ghp_hunter2@github.com/p", "ext::sh -c hunter2", "file:///hunter2", "-hunter2", "https://host/a hunter2", r"C:\hunter2"] {
+        let staged = Staged::new();
+        write_probe(&staged, "mods/changes", &format!("export default class Probe extends Real {{ connect(cx) {{ this.link.set_value({}); super.connect(cx); this.link.set_value(''); }} }}", json!(link)));
+        let steps = [("connect", "click"), ("link-save", "click")];
+        let (trees, calls) = press(cx, &staged, "probe", fixture(true, props(), updates("current", "current")), &git_replies(&[]), &[], &steps);
+        let tree = trees.last().unwrap();
+        pressed(tree, &steps);
+        assert!(tree.contains("Paste") && !tree.contains("hunter2"), "{link}: {tree}");
+        assert!(calls.borrow().exec_options.iter().all(|o| o["readOnly"] == json!(true)), "{link}: {:?}", calls.borrow().execs);
+    }
+}
+
+// The space on "remote": its home folder is asked from it, and no call runs on this computer.
+#[gpui::test]
+fn changes_on_another_computer_asks_it_for_its_home_and_starts_git_there(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let none = json!({"code":128, "stdout":"", "stderr":"fatal: not a git repository (or any of the parent directories): .git\n"});
+    for (folder, start) in [(r"C:\Users\Me", false), (r"c:\users\me\", false), (r"D:\", false), (r"C:\Users\Me\project", true)] {
+        let staged = Staged::new();
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.get_mut("spaces").unwrap()[0]["machine"] = json!("remote");
+        values.get_mut("panes").unwrap()[0]["cwd"] = json!(folder);
+        let replies = [("git rev-parse --show-toplevel", none.clone()), ("git config --type=path", git_ok("C:/Users/Me/\n")), ("git init", git_ok(""))];
+        let steps: &[(&str, &str)] = if start { &[("start-version-control", "click")] } else { &[] };
+        let (trees, calls) = press(cx, &staged, "mods/changes", values, &replies, &[], steps);
+        let tree = trees.last().unwrap();
+        pressed(tree, steps);
+        assert_eq!(tree.contains("Start version control"), start, "{folder}: {tree}");
+        let c = calls.borrow();
+        assert_eq!(c.execs.iter().any(|a| a[1] == "init"), start, "{folder}: {:?}", c.execs);
+        assert!(c.exec_options.iter().all(|o| o["on"] == json!("remote") && o["cwd"] == json!(folder)), "{folder}: {:?}", c.exec_options);
     }
 }
 
