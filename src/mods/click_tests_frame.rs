@@ -879,6 +879,412 @@ fn a_fourth_picture_from_one_pick_is_left_out_and_said(cx: &mut TestAppContext) 
     assert!(p.last().contains("text \"Up to 3 screenshots.\""), "{}", p.last());
 }
 
+// The form, telling every 50 ms what has the keyboard and what it holds.
+const WATCHED_FORM: &str = r#"import Real from './frame/feedback/main.js';
+import { setShared } from "h0x";
+export default class Scenario extends Real {
+  init(props, cx) {
+    super.init(props, cx);
+    cx.timer.every(50, () => {
+      const at = [...this.handles].filter(([, h]) => h.is_focused()).map(([id]) => id);
+      if (!at.length && this.field) at.push(this.field);
+      setShared("form", { at: at.join("+"), message: this.message.value(), email: this.email.value(), shots: [...this.shots], log: this.log, sent: this.sent });
+    });
+  }
+}"#;
+
+// The form beside something else that can have the keyboard, as a terminal has.
+struct BesideForm(gpui::Entity<gpui_shell::ShellRoot>, gpui::FocusHandle);
+impl gpui::Render for BesideForm {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+        gpui::div().size_full().child(gpui::div().track_focus(&self.1).size(gpui::px(1.))).child(self.0.clone())
+    }
+}
+
+struct LiveForm {
+    visual: gpui::VisualTestContext,
+    calls: Rc<RefCell<Calls>>,
+    other: gpui::FocusHandle,
+}
+
+impl LiveForm {
+    // Pressed and released, as a button needs it to take the key for a click.
+    fn key(&mut self, key: &str) -> String {
+        files_keys(&mut self.visual, key);
+        self.visual.update(|window, cx| window.draw(cx).clear(cx));
+        self.visual.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(key).unwrap() });
+        self.at()
+    }
+
+    fn write(&mut self, text: &str) {
+        self.visual.update(|window, cx| window.draw(cx).clear(cx));
+        self.visual.simulate_input(text);
+    }
+
+    fn state(&mut self) -> Value {
+        files_wait(&mut self.visual, 50);
+        self.visual.update(|window, cx| window.draw(cx).clear(cx));
+        files_wait(&mut self.visual, 50);
+        self.calls.borrow().shared["form"].clone()
+    }
+
+    // What has the keyboard; empty when nothing in the form has it.
+    fn at(&mut self) -> String {
+        self.state()["at"].as_str().unwrap().to_owned()
+    }
+
+    fn walk_to(&mut self, stop: &str) {
+        for _ in 0..12 {
+            if self.key("tab") == stop {
+                return;
+            }
+        }
+        panic!("Tab does not reach {stop}");
+    }
+
+    fn count(&self, name: &str) -> usize {
+        done_with(&self.calls, name).len()
+    }
+
+    fn close(mut self) {
+        self.visual.update(|window, _| window.remove_window());
+        self.visual.run_until_parked();
+        assert!(self.calls.borrow().unexpected.is_empty(), "{:?}", self.calls.borrow().unexpected);
+    }
+}
+
+fn live_form(cx: &mut TestAppContext, staged: &Staged, host: impl FnOnce(HostModule, &Rc<RefCell<Calls>>) -> HostModule) -> LiveForm {
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    std::fs::write(staged.0.join("main.js"), WATCHED_FORM).unwrap();
+    gpui_shell::policy::set_default(
+        Policy::new()
+            .with_storage_path(staged.0.join("live-form.json"))
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(host(module(with_props(json!({"message": ""})), calls.clone()), &calls))
+            .unwrap(),
+    );
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| BesideForm(runtime.try_load(&staged.0, window, cx).unwrap(), cx.focus_handle()));
+    let other = window.update(cx, |this, _, _| this.1.clone()).unwrap();
+    cx.update(|cx| crate::keys::install(vec![], cx));
+    let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+    visual.update(|window, _| window.activate_window());
+    visual.simulate_resize(gpui::size(gpui::px(680.), gpui::px(650.)));
+    files_wait(&mut visual, 50);
+    LiveForm { visual, calls, other }
+}
+
+// A `sendFeedback` that ends when the test says so.
+fn slow_send(m: HostModule, calls: &Rc<RefCell<Calls>>) -> (HostModule, async_channel::Sender<Value>) {
+    let (end, ended) = async_channel::unbounded::<Value>();
+    let calls = calls.clone();
+    let m = m.async_function("sendFeedback", move |a| {
+        calls.borrow_mut().effects.push(("sendFeedback".into(), (0..2).filter_map(|i| a.get(i).map(from_host)).collect()));
+        let ended = ended.clone();
+        Ok(async move { Ok(to_host(&ended.recv().await.unwrap())) })
+    });
+    (m, end)
+}
+
+fn sent_report() -> Value {
+    json!({"number": "HX-7K2M", "sent": true})
+}
+
+#[gpui::test]
+fn tab_and_shift_tab_go_round_every_stop_of_the_report_and_change_no_text(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let (send, add) = ("feedback-send", "feedback-add");
+    for (log, text, picture, stops) in [
+        (true, "words", true, vec!["message", "shot-x-0", add, "email", "feedback-log", "feedback-cancel", send]),
+        (false, "words", false, vec!["message", add, "email", "feedback-cancel", send]),
+        (true, "", false, vec!["message", add, "email", "feedback-log", "feedback-cancel"]),
+        (true, "  ", false, vec!["message", add, "email", "feedback-log", "feedback-cancel"]),
+    ] {
+        let mut form = live_form(cx, &staged, |m, calls| {
+            direct_host(vec![], vec![json!([{"path": "/fixture/a.png"}])])(m, calls).function("feedbackPreview", move |a| {
+                Ok(to_host(&json!({"body": {"message": a.string(0)?}, "direct": true, "hasLog": log, "note": null})))
+            })
+        });
+        form.write(text);
+        if picture {
+            form.walk_to(add);
+            assert_eq!(form.key("space"), add, "the picture is added and the button keeps the keyboard");
+            form.walk_to("message");
+        }
+        assert_eq!(form.at(), "message");
+        let mut round = stops.clone();
+        round.rotate_left(1);
+        let forward: Vec<String> = stops.iter().map(|_| form.key("tab")).collect();
+        assert_eq!(forward, round, "log {log}, {text:?}");
+        let back: Vec<String> = stops.iter().map(|_| form.key("shift-tab")).collect();
+        assert_eq!(back, stops.iter().rev().copied().collect::<Vec<_>>(), "log {log}, {text:?}");
+        let state = form.state();
+        assert_eq!((&state["message"], &state["email"]), (&json!(text), &json!("")), "Tab is no indent here");
+        // The fields take what is typed once Tab is in them.
+        form.walk_to("email");
+        form.write("a@b.c");
+        assert_eq!(form.state()["email"], "a@b.c");
+        form.close();
+    }
+}
+
+#[gpui::test]
+fn enter_sends_once_skips_send_while_it_goes_and_then_copies_and_closes(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut end = None;
+    let mut form = live_form(cx, &staged, |m, calls| {
+        let (m, sender) = slow_send(direct_host(vec![], vec![])(m, calls), calls);
+        end = Some(sender);
+        m
+    });
+    form.write("words");
+    assert_eq!(form.key("shift-tab"), "feedback-send");
+    form.key("enter");
+    form.key("enter");
+    assert_eq!(form.count("sendFeedback"), 1);
+    assert_eq!(done_with(&form.calls, "sendFeedback")[0][0]["message"], "words");
+    let (first, back) = (form.key("tab"), form.key("shift-tab"));
+    assert_eq!((first.as_str(), back.as_str()), ("message", "feedback-cancel"), "no Send while it goes");
+    assert_eq!(form.key("tab"), "message");
+    form.walk_to("feedback-cancel");
+    form.key("enter");
+    assert_eq!(form.count("closeOverlay"), 1, "Cancel works while it is sent");
+
+    end.unwrap().try_send(sent_report()).unwrap();
+    assert!(form.at() == "feedback-cancel" && form.state()["sent"] == true, "Done has the keyboard");
+    assert_eq!(form.key("tab"), "feedback-copy");
+    form.key("enter");
+    assert_eq!(done_with(&form.calls, "copyText"), [[json!("HX-7K2M")]]);
+    let round: Vec<String> = ["tab", "tab", "shift-tab", "shift-tab"].iter().map(|k| form.key(k)).collect();
+    assert_eq!(round, ["feedback-cancel", "feedback-copy", "feedback-cancel", "feedback-copy"]);
+    form.key("tab");
+    form.key("enter");
+    assert_eq!((form.count("closeOverlay"), form.count("sendFeedback")), (2, 1), "Done closes");
+    form.close();
+}
+
+#[gpui::test]
+fn escape_closes_the_report_from_every_stop(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut form = live_form(cx, &staged, direct_host(vec![sent_report()], vec![json!([{"path": "/fixture/a.png"}])]));
+    form.write("words");
+    form.walk_to("feedback-add");
+    form.key("space");
+    let mut closed = 0;
+    let mut from_all = |form: &mut LiveForm, stops: usize| {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..stops {
+            let at = form.key("tab");
+            form.key("escape");
+            closed += 1;
+            assert_eq!(form.count("closeOverlay"), closed, "from {at}");
+            seen.insert(at);
+        }
+        assert_eq!(seen.len(), stops, "{seen:?}");
+    };
+    from_all(&mut form, 7);
+    assert_eq!(form.count("sendFeedback"), 0);
+    form.walk_to("feedback-send");
+    form.key("enter");
+    from_all(&mut form, 2);
+    form.close();
+}
+
+#[gpui::test]
+fn removing_a_picture_or_adding_the_third_leaves_the_keyboard_in_the_message(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let paths = ["/fixture/a.png", "C:\\My Shots\\b.png", "/fixture/c.png"];
+    for gone in 0..3 {
+        let picks = paths.iter().map(|p| json!([{"path": p}])).collect();
+        let mut form = live_form(cx, &staged, direct_host(vec![], picks));
+        form.walk_to("feedback-add");
+        assert_eq!([form.key("space"), form.key("space"), form.key("space")], ["feedback-add", "feedback-add", "message"], "the button leaves at the third");
+        assert_eq!(form.state()["shots"], json!(paths));
+        form.walk_to(&format!("shot-x-{gone}"));
+        assert_eq!(form.key("enter"), "message");
+        let mut left = paths.to_vec();
+        left.remove(gone);
+        assert_eq!(form.state()["shots"], json!(left));
+        form.write("typed on");
+        assert_eq!(form.state()["message"], "typed on");
+        form.close();
+    }
+}
+
+// The button with the keyboard goes here too, without a press on it.
+#[gpui::test]
+fn a_third_picture_dropped_while_add_has_the_keyboard_leaves_escape_working(cx: &mut TestAppContext) {
+    use gpui::{ExternalPaths, FileDropEvent, InputEvent, point, px};
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut form = live_form(cx, &staged, |m, calls| {
+        direct_host(vec![], vec![json!([{"path": "/fixture/a.png"}, {"path": "/fixture/b.png"}])])(m, calls)
+            .function("feedbackAttachImages", |_| Ok(to_host(&json!([{"path": "/fixture/c.png"}]))))
+    });
+    form.walk_to("feedback-add");
+    assert_eq!(form.key("space"), "feedback-add");
+    let position = point(px(340.), px(300.));
+    form.visual.update(|window, cx| {
+        window.dispatch_event(FileDropEvent::Entered { position, paths: ExternalPaths(["/fixture/c.png".into()].into_iter().collect()) }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    });
+    assert_eq!(form.state()["shots"].as_array().unwrap().len(), 3);
+    form.key("escape");
+    assert_eq!(form.count("closeOverlay"), 1, "the keyboard is lost with the button");
+    form.close();
+}
+
+#[gpui::test]
+fn a_report_that_ends_while_something_else_has_the_keyboard_does_not_take_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    for (from, answer) in [("feedback-send", sent_report()), ("message", sent_report()), ("message", json!("The server did not take the report."))] {
+        let mut end = None;
+        let mut form = live_form(cx, &staged, |m, calls| {
+            let (m, sender) = slow_send(direct_host(vec![], vec![])(m, calls), calls);
+            end = Some(sender);
+            m
+        });
+        form.write("words");
+        form.key("shift-tab");
+        form.key("enter");
+        if from == "message" {
+            form.walk_to("message");
+        }
+        let other = form.other.clone();
+        form.visual.update(|window, cx| other.focus(window, cx));
+        assert_eq!(form.at(), "", "{from}: the keyboard is elsewhere");
+        end.unwrap().try_send(answer.clone()).unwrap();
+        assert_eq!(form.state()["sent"], answer.is_object());
+        assert!(form.visual.update(|window, _| other.is_focused(window)), "{from}: taken from the terminal");
+        form.close();
+    }
+}
+
+// The form's Tab is its own: in any other text field of the app it still indents.
+#[gpui::test]
+fn tab_still_indents_in_a_text_field_outside_the_report(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    std::fs::write(
+        staged.0.join("main.js"),
+        r#"import { View, div } from "gpui-kit";
+import { TextareaState, Textarea } from "gpui-base";
+import { setShared } from "h0x";
+export default class Scenario extends View {
+  init(_p, cx) { this.text = TextareaState.new({ value: "", rows: 4 }); this.text.focus(); cx.timer.every(50, () => setShared("text", this.text.value())); }
+  render() { return div().size_full().child(Textarea.new(this.text)); }
+}"#,
+    )
+    .unwrap();
+    let policy = Policy::new().with_capabilities(Capabilities::new().read_roots([staged.0.clone()]));
+    gpui_shell::policy::set_default(policy.with_host_module(module(values_with(props()), calls.clone())).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Behind(runtime.try_load(&staged.0, window, cx).unwrap(), Rc::default()));
+    cx.update(|cx| crate::keys::install(vec![], cx));
+    let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+    visual.update(|window, _| window.activate_window());
+    files_wait(&mut visual, 50);
+    let mut after = |key: &str| {
+        files_keys(&mut visual, key);
+        visual.simulate_input("x");
+        files_wait(&mut visual, 50);
+        calls.borrow().shared["text"].as_str().unwrap().to_owned()
+    };
+    let indented = after("tab");
+    assert!(indented.len() > 1 && indented.trim_start() == "x", "{indented:?}");
+    assert_eq!(after("shift-tab"), "xx", "and Shift+Tab takes it back");
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+}
+
+// The form in a live window, with its sends answered by a report number.
+fn feedback_live(cx: &mut TestAppContext, staged: &Staged, calls: &Rc<RefCell<Calls>>) -> gpui::VisualTestContext {
+    std::fs::write(staged.0.join("main.js"), "import Real from './frame/feedback/main.js'; export default class Scenario extends Real {}").unwrap();
+    let host = direct_host(vec![json!({"number": "HX-7K2M", "sent": true})], vec![json!([]); 40]);
+    gpui_shell::policy::set_default(
+        Policy::new()
+            .with_storage_path(staged.0.join("live-feedback.json"))
+            .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+            .with_host_module(host(module(with_props(json!({"message": ""})), calls.clone()), calls))
+            .unwrap(),
+    );
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Behind(runtime.try_load(&staged.0, window, cx).unwrap(), Rc::default()));
+    // With the app's own Tab bindings, as `confirm_keys`.
+    cx.update(|cx| crate::keys::install(vec![], cx));
+    let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+    visual.update(|window, _| window.activate_window());
+    visual.simulate_resize(gpui::size(gpui::px(680.), gpui::px(650.)));
+    files_wait(&mut visual, 50);
+    visual
+}
+
+fn done_with(calls: &Rc<RefCell<Calls>>, name: &str) -> Vec<Vec<Value>> {
+    calls.borrow().effects.iter().filter(|(n, _)| n == name).map(|(_, a)| a.clone()).collect()
+}
+
+// The window opens with the cursor in the message, and Escape leaves it from there.
+#[gpui::test]
+fn a_report_can_be_written_at_once_and_closed_with_escape(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let (staged, calls) = (Staged::new(), Rc::new(RefCell::new(Calls::default())));
+    let mut visual = feedback_live(cx, &staged, &calls);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.simulate_input("words");
+    files_wait(&mut visual, 50);
+    files_keys(&mut visual, "escape");
+    assert_eq!(done_with(&calls, "closeOverlay").len(), 1);
+    assert!(done_with(&calls, "sendFeedback").is_empty(), "closing is not sending");
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+}
+
+// Written, unticked, sent and closed by Tab and Space alone: each stop is pressed once, whatever their order.
+#[gpui::test]
+fn a_report_can_be_unticked_sent_and_closed_by_keyboard_alone(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let (staged, calls) = (Staged::new(), Rc::new(RefCell::new(Calls::default())));
+    let mut visual = feedback_live(cx, &staged, &calls);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.simulate_input("words");
+    // A key goes down and up, as a button needs to take it for a click.
+    let key = |visual: &mut gpui::VisualTestContext, key: &str| {
+        files_keys(visual, key);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(key).unwrap() });
+        files_wait(visual, 50);
+    };
+    // The stand-in host closes nothing, so a Cancel on the way is only noted.
+    for _ in 0..12 {
+        key(&mut visual, "tab");
+        key(&mut visual, "space");
+        if !done_with(&calls, "sendFeedback").is_empty() {
+            break;
+        }
+    }
+    let sent = done_with(&calls, "sendFeedback");
+    let before = done_with(&calls, "closeOverlay").len();
+    for _ in 0..12 {
+        key(&mut visual, "tab");
+        key(&mut visual, "space");
+    }
+    let closed = done_with(&calls, "closeOverlay").len() > before;
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
+    assert_eq!(sent.len(), 1, "Tab and Space never reach Send report: {:?}", calls.borrow().effects);
+    assert_eq!(sent[0][0]["message"], "words");
+    assert!(sent[0][0].get("log").is_none(), "Space on the tick leaves the log out: {:?}", sent[0]);
+    assert!(closed, "Done closes it");
+}
+
 #[gpui::test]
 fn feedback_add_screenshot_takes_three_and_each_cross_removes_its_own(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
@@ -1144,6 +1550,22 @@ fn palette_every_row_runs_its_own_command_with_its_arguments(cx: &mut TestAppCon
     assert_eq!(p.closes(), count, "every row closes the palette");
     let agent = log.iter().map(|l| &l["note"]).find(|e| e["title"] == format!("New {long} session")).unwrap_or_else(|| panic!("no long agent row: {log:?}"));
     assert_eq!(agent["args"], json!({"index": 5}));
+}
+
+#[gpui::test]
+fn palette_finds_report_a_bug_by_the_words_people_use_and_opens_it(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let words = ["bug", "report", "feedback", "problem", "issue"];
+    let before = r#"this.query = ["bug", "report", "feedback", "problem", "issue"][n]; this.at = 0;"#;
+    let note = r#"this.rows().slice(0, SHOWN_ROWS).findIndex((r) => r.e.name === "app.feedback" && r.e.title === "Report a bug")"#.replace("SHOWN_ROWS", "10");
+    let p = Click { before, note: &note, ..Click::new("frame/palette", &["pl-0"; 5]) }.run(cx, &staged, values_with(props()));
+    let places: Vec<Value> = p.log().iter().map(|l| l["note"].clone()).collect();
+    for (word, place) in words.iter().zip(&places) {
+        assert!(place.as_i64().unwrap() >= 0, "{word}: not in the ten rows that show: {places:?}");
+    }
+    assert_eq!((&places[0], &places[1]), (&json!(0), &json!(0)), "its own words put it first");
+    assert_eq!(p.runs()[0].0, "app.feedback");
 }
 
 // ---------------------------------------------------------------- confirm, prompt, help

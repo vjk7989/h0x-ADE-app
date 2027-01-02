@@ -306,15 +306,30 @@ pub fn checked(body: &Value, shots: &[String]) -> Result<Vec<Vec<u8>>, String> {
 }
 
 /// Sends the reviewed report to PostHog (blocking): its number, and whether it arrived or waits.
-/// `open` lives as long as the window: once it is gone, a failure is named by the next one.
+/// `open` lives as long as the window: once it is gone, a notice tells how it went.
 pub fn report(body: Value, shots: Vec<Vec<u8>>, open: std::sync::Weak<()>) -> Result<(String, bool), String> {
     let number = number();
     let props = properties(&number, &body);
     let sent = crate::analytics::bug_report(&number, props.clone(), || shots.iter().map(|s| picture(s)).collect());
-    if sent.is_err() && open.strong_count() == 0 {
-        crate::analytics::keep_unsent(&number, &props);
+    if open.strong_count() == 0 {
+        let kept = sent.is_err() && crate::analytics::keep_unsent(&number, &props);
+        let (level, text) = closed_notice(&number, &sent, kept);
+        crate::agent_install::queue_toast("Report a bug", level, &text, json!([]));
     }
     Ok((number, sent?))
+}
+
+/// What the person who closed the window is told: the notice's level and words.
+fn closed_notice(number: &str, sent: &Result<bool, String>, kept: bool) -> (&'static str, String) {
+    match sent {
+        Ok(true) => ("info", format!("Your bug report {number} was sent. Thank you.")),
+        Ok(false) => ("info", format!("Your bug report {number} is saved. It goes out when you are online.")),
+        Err(why) => {
+            let why = why.trim_end_matches(" Your text is still here.");
+            let words = if kept { "Its words are kept on this computer" } else { "Its words could not be kept" };
+            ("error", format!("Your bug report could not be sent: {why} {words} (report {number})."))
+        }
+    }
 }
 
 fn validate(body: &Value) -> Result<(), String> {
@@ -805,6 +820,171 @@ mod tests {
         let added = attach_files(&files);
         assert_eq!(added.iter().filter(|a| a["path"].is_string()).count(), 3);
         assert!(added.iter().any(|a| a["error"].is_string()) || added.len() > 3, "the window is not told of the fourth: {added:?}");
+    }
+
+    /// The notices queued since the last call, as (level, words).
+    fn notices() -> Vec<(String, String)> {
+        crate::agent_install::take_toasts()
+            .iter()
+            .map(|n| {
+                assert_eq!(n["title"], "Report a bug");
+                (n["level"].as_str().unwrap().to_owned(), n["body"].as_str().unwrap().to_owned())
+            })
+            .collect()
+    }
+
+    /// The names of the files in the reports folder of `home` that end in `end`.
+    fn kept(home: &Path, end: &str) -> Vec<String> {
+        std::fs::read_dir(home.join("reports"))
+            .map(|d| d.flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(end)).collect())
+            .unwrap_or_default()
+    }
+
+    // An address that is not https is never called: every upload fails at once, without a network.
+    const NO_SERVER: &str = "http://example.test";
+
+    #[test]
+    fn a_report_that_ends_after_its_window_closed_gives_one_notice_and_an_open_window_none() {
+        let Some(home) = own_home("a_report_that_ends_after_its_window_closed_gives_one_notice_and_an_open_window_none") else { return };
+        crate::analytics::TestApp::start(&home, NO_SERVER);
+        let window = std::sync::Arc::new(());
+        let open = || std::sync::Arc::downgrade(&window);
+        let closed = std::sync::Weak::new;
+        let body = |images| draft("the words", "", images, "person", "main");
+        let broken = || vec![b"\x89PNG\r\n\x1a\nbroken".to_vec()];
+
+        // Saved for later.
+        assert!(!report(body(0), vec![], open()).unwrap().1);
+        assert!(notices().is_empty());
+        let (number, sent) = report(body(0), vec![], closed()).unwrap();
+        assert_eq!((sent, notices()), (false, vec![("info".into(), format!("Your bug report {number} is saved. It goes out when you are online."))]));
+        assert_eq!(kept(&home, ".json").len(), 2);
+
+        // Not sent: the window that is open still has the words, a closed one does not.
+        assert!(report(body(1), broken(), open()).unwrap_err().contains("can't be read"));
+        assert_eq!((notices(), kept(&home, ".told")), (vec![], vec![]));
+        assert!(report(body(1), broken(), closed()).is_err());
+        let told = kept(&home, ".told");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(std::fs::read_to_string(home.join("reports").join(&told[0])).unwrap().contains("the words"));
+        let said = notices();
+        assert_eq!((said.len(), said[0].0.as_str()), (1, "error"), "{said:?}");
+        let number = told[0].trim_end_matches(".told").rsplit_once("HX-").unwrap().1;
+        assert!(said[0].1.contains(&format!("Its words are kept on this computer (report HX-{number}).")), "{said:?}");
+        assert!(!said[0].1.contains("still here") && !said[0].1.contains("was sent"), "{said:?}");
+        assert_eq!(crate::analytics::take_unsent(), Vec::<String>::new(), "the next window does not say it again");
+        assert_eq!(kept(&home, ".json").len(), 2, "the two that wait are left alone");
+
+        // Nothing can be written.
+        std::fs::remove_dir_all(home.join("reports")).unwrap();
+        std::fs::write(home.join("reports"), "a file, not a folder").unwrap();
+        assert!(report(body(0), vec![], open()).unwrap_err().contains("Your text is still here."));
+        assert!(notices().is_empty());
+        assert!(report(body(0), vec![], closed()).is_err());
+        let said = notices();
+        assert_eq!((said.len(), said[0].0.as_str()), (1, "error"), "{said:?}");
+        assert!(said[0].1.contains("Couldn't save the report") && said[0].1.contains("Its words could not be kept"), "{said:?}");
+        assert!(!said[0].1.contains("still here"), "{said:?}");
+    }
+
+    #[test]
+    fn only_a_report_that_arrived_is_called_sent_in_the_notice() {
+        let (level, text) = closed_notice("HX-7K2M", &Ok(true), false);
+        assert_eq!((level, text.as_str()), ("info", "Your bug report HX-7K2M was sent. Thank you."));
+        let refused = Err("The server did not take the report. Your text is still here.".to_owned());
+        for (sent, kept, words) in [
+            (&Ok(false), false, "is saved"),
+            (&refused, true, "could not be sent: The server did not take the report. Its words are kept on this computer"),
+            (&refused, false, "could not be sent: The server did not take the report. Its words could not be kept"),
+        ] {
+            let (_, text) = closed_notice("HX-7K2M", sent, kept);
+            assert!(text.contains(words) && text.contains("HX-7K2M") && !text.contains("was sent"), "{text}");
+        }
+    }
+
+    // The preview against the file the upload is read from, and not one field that was not shown.
+    #[test]
+    fn every_field_that_leaves_is_one_the_preview_showed() {
+        use base64::Engine;
+        let Some(home) = own_home("every_field_that_leaves_is_one_the_preview_showed") else { return };
+        crate::analytics::TestApp::start(&home, NO_SERVER);
+        let log = || Some("opened C:\\Users\\Jane Doe\\x.rs\nkey sk-secret".to_owned());
+        let redact = |t: &str| Some(t.replace("sk-secret", "[redacted]"));
+        let said = "It broke\nkey sk-secret, mail jane@example.com";
+        let shown = Form::default().preview(draft(said, "a@b.c", 2, "person", "main"), true, log, &redact, r"C:\Users\Jane Doe", Vec::new);
+        let shown = shown["body"].clone();
+        let shots = [[200, 30, 30], [30, 30, 200]].map(|c| encoded(image::RgbImage::from_pixel(8, 8, image::Rgb(c)), image::ImageFormat::Png));
+        let window = std::sync::Arc::new(());
+        let (number, _) = report(shown.clone(), shots.to_vec(), std::sync::Arc::downgrade(&window)).unwrap();
+
+        let read = |end: &str| -> Value {
+            let name = kept(&home, end).into_iter().find(|n| n.contains(&number)).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(home.join("reports").join(name)).unwrap()).unwrap()
+        };
+        let event = read(&format!("{number}.json"));
+        assert_eq!(Some(event["distinct_id"].as_str().unwrap().to_owned()), crate::analytics::sent_id(), "the id above the preview");
+        let sent = event["properties"].as_object().unwrap();
+        for (key, value) in shown.as_object().unwrap().iter().filter(|(k, _)| *k != "v") {
+            assert_eq!(sent.get(if key == "message" { "text" } else { key }), Some(value), "{key}");
+        }
+        assert_eq!(sent["log"], "opened ~\\x.rs\nkey [redacted]");
+        let own = |k: &str| k == "text" || shown.get(k).is_some();
+        let mut added: Vec<&str> = sent.keys().map(String::as_str).filter(|k| !own(k)).collect();
+        added.sort_unstable();
+        assert_eq!(added, ["$exception_fingerprint", "$exception_level", "$exception_list", "app_version", "arch", "number", "os"]);
+        // These say again what the preview has under `app`.
+        for (key, part) in [("app_version", "version"), ("os", "os"), ("arch", "arch")] {
+            assert_eq!(sent[key], shown["app"][part], "{key}");
+        }
+        assert_eq!(sent["$exception_list"][0]["value"], "It broke");
+        assert_eq!(sent["number"], number);
+
+        for (i, colour) in [0, 2].into_iter().enumerate() {
+            let picture = read(&format!("{number}.p{}.json", i + 1));
+            let p = picture["properties"].as_object().unwrap();
+            assert_eq!((&p["number"], &p["n"], &p["of"]), (&json!(number), &json!(i + 1), &json!(2)));
+            let jpeg = base64::engine::general_purpose::STANDARD.decode(p["image"].as_str().unwrap()).unwrap();
+            assert!(image::load_from_memory(&jpeg).unwrap().into_rgb8().get_pixel(4, 4)[colour] > 150, "picture {}", i + 1);
+            let mut keys: Vec<&str> = p.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["app_version", "arch", "image", "n", "number", "of", "os"]);
+        }
+        assert_eq!(kept(&home, ".json").len(), 3);
+    }
+
+    #[test]
+    fn an_email_that_is_not_one_plain_address_is_refused() {
+        let long = |n: usize| format!("{}@b.example", "a".repeat(n - "@b.example".len()));
+        for email in ["bad", "@b.c", "a@", "a@b", "a@.c", "a@b.", "a@b@c.d", "a b@c.d", "a@b.c\td@e.f", "Jane <jane@b.c>", &long(255)] {
+            let refused = validate(&draft("ok", email, 0, "person", "main"));
+            assert_eq!(refused.unwrap_err(), "Enter a plain email address, or leave it blank.", "{email}");
+        }
+        for email in ["", "   ", " a@b.c ", "jane.doe+h0x@mail.example.co.uk", &long(254)] {
+            assert_eq!(validate(&draft("ok", email, 0, "person", "main")), Ok(()), "{email:?}");
+        }
+    }
+
+    #[test]
+    fn addresses_and_linux_or_encoded_home_paths_leave_neither_in_the_text_nor_in_the_log() {
+        let lines = [
+            ("/home/jane", "at /home/jane/.local/state/h0x-core/core.log:3", "jane"),
+            ("/home/jane", "cwd=/home/jane, file:///home/jane/a%20b.txt", "jane"),
+            ("/home/jane", "/mnt/c/Users/Jane/app failed", "jane"),
+            ("/home/jane", "ssh jane@192.0.2.10 refused", "jane"),
+            (r"C:\Users\Jane Doe", "open file:///C:/Users/Jane%20Doe/app/x.rs", "jane"),
+            (r"C:\Users\Jane Doe", r"temp C:\Users\JANEDO~1\AppData\Local\Temp\x", "janedo"),
+            (r"C:\Users\Jane Doe", r"\\server\share\Jane Doe\x", "jane"),
+            ("/home/u1", "mail (jane@example.com), <jane@example.com>; to=jane@example.com", "jane"),
+            ("/home/u1", "mailto:jane.doe+tag@mail.example.co.uk?subject=x", "jane"),
+            ("/home/u1", "https://jane:secret@example.com/path?token=jane", "jane"),
+        ];
+        for (home, line, name) in lines {
+            let p = Form::default().preview(draft(line, "", 0, "person", "main"), true, || Some(line.to_owned()), &|t| Some(t.into()), home, Vec::new);
+            for part in ["message", "log"] {
+                let text = p["body"][part].as_str().unwrap();
+                assert!(!text.is_empty() && !text.to_lowercase().contains(name) && !text.contains("secret"), "{part} of {line}: {text}");
+            }
+        }
     }
 
     #[test]

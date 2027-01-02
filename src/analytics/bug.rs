@@ -1,6 +1,6 @@
 //! Bug reports a person sends. Each waits in `reports/bug-<ms>-<number>.json`, its pictures
-//! beside it as `.p<n>.json`: pictures are written first and the report last, so half a report is
-//! never sent. One report is one request. Sent whatever the sharing setting says. A report given
+//! beside it as `.p<n>.json`, written before it. The words are written once ahead of the pictures,
+//! marked `pictures_missing`: if the app ends then, they go out saying so. One report is one request. Sent whatever the sharing setting says. A report given
 //! up on is renamed to `.unsent`, and to `.told` once the window has said so.
 
 use super::{Analytics, FILES, GLOBAL, REFUSED, iso8601, now_ms, post};
@@ -14,8 +14,29 @@ const DAMAGED: &str = "damaged report file";
 /// Reports kept while offline: the oldest go first.
 const WAITING_MAX: usize = 20;
 const PICTURES_MAX: usize = 3;
-/// One upload at a time, so the flusher never sends a report the window is sending.
+/// One upload at a time, and no report is pushed out while one goes.
 static SENDING: Mutex<()> = Mutex::new(());
+/// Reports a press of Send still works on: the flusher leaves them.
+static PRESSED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+struct Pressed(PathBuf);
+
+impl Pressed {
+    fn new(report: PathBuf) -> Self {
+        PRESSED.lock().unwrap_or_else(|e| e.into_inner()).push(report.clone());
+        Self(report)
+    }
+
+    fn holds(report: &PathBuf) -> bool {
+        PRESSED.lock().unwrap_or_else(|e| e.into_inner()).contains(report)
+    }
+}
+
+impl Drop for Pressed {
+    fn drop(&mut self) {
+        PRESSED.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| *r != self.0);
+    }
+}
 
 type Post<'a> = &'a dyn Fn(&str, &str) -> Result<(), String>;
 
@@ -31,15 +52,14 @@ pub fn bug_report(number: &str, props: Value, pictures: impl FnOnce() -> Result<
     a.bug_with(number, props, pictures, &post)
 }
 
-/// A report that failed after its window was closed: kept, and named by the next one.
-pub fn keep_unsent(number: &str, props: &Value) {
-    let Some(a) = GLOBAL.get() else { return };
+/// Keeps the words of a report that failed after its window was closed; the notice names it,
+/// so no later window does. False when they could not be written.
+pub fn keep_unsent(number: &str, props: &Value) -> bool {
+    let Some(a) = GLOBAL.get() else { return false };
     let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
-    let file = a.reports().join(format!("bug-{:013}-{number}.unsent", now_ms()));
+    let file = a.reports().join(format!("bug-{:013}-{number}.told", now_ms()));
     let written = std::fs::create_dir_all(a.reports()).and_then(|()| crate::persist::write_atomic(&file, props.to_string()));
-    if let Err(e) = written {
-        tracing::warn!("unsent report {number} not kept: {e}");
-    }
+    written.inspect_err(|e| tracing::warn!("unsent report {number} not kept: {e}")).is_ok()
 }
 
 /// The id a report goes under: the account's, else the install's.
@@ -112,16 +132,25 @@ impl Analytics {
     }
 
     fn bug_with(&self, number: &str, props: Value, pictures: impl FnOnce() -> Result<Vec<String>, String>, send: Post) -> Result<bool, String> {
-        let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
         let stem = format!("bug-{:013}-{number}", now_ms());
+        let _pressed = Pressed::new(self.reports().join(&stem));
         let unsaved = |e: std::io::Error| format!("Couldn't save the report: {e}. Your text is still here.");
         // The words first: the app may close while the pictures are made.
+        let mut words = props.clone();
+        if words["images"].as_u64().is_some_and(|n| n > 0) {
+            words["pictures_missing"] = true.into();
+        }
         {
             let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
-            self.write_bug(&stem, number, props.clone(), &[]).map_err(unsaved)?;
+            self.write_bug(&stem, number, words, &[]).map_err(unsaved)?;
         }
         let pictures = pictures().inspect_err(|_| self.remove_bug(&stem))?;
-        self.keep_bug(&stem, number, props, &pictures).map_err(unsaved)?;
+        {
+            let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
+            self.write_bug(&stem, number, props, &pictures).map_err(unsaved)?;
+        }
+        // All of it is on the disk before this waits for another upload.
+        let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
         match self.send_bug(&stem, send) {
             Ok(()) => Ok(true),
             Err(e) if e.starts_with(REFUSED) => {
@@ -135,20 +164,26 @@ impl Analytics {
             }
             Err(e) => {
                 tracing::warn!("bug report waits: {e}");
+                self.make_room(&stem);
                 Ok(false)
             }
         }
     }
 
-    /// Writes one report, then makes room: a report that cannot be saved pushes none out.
+    #[cfg(test)]
     fn keep_bug(&self, stem: &str, number: &str, props: Value, pictures: &[String]) -> std::io::Result<()> {
-        let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
         self.write_bug(stem, number, props, pictures)?;
+        self.make_room(stem);
+        Ok(())
+    }
+
+    /// Only for a `stem` that waits: one that is sent, refused or not saved pushes none out.
+    fn make_room(&self, stem: &str) {
+        let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
         let waiting = self.waiting_bugs();
         for old in waiting.iter().filter(|s| *s != stem).take(waiting.len().saturating_sub(WAITING_MAX)) {
             self.give_up(old);
         }
-        Ok(())
     }
 
     /// `FILES` is held.
@@ -237,6 +272,11 @@ impl Analytics {
         let stems = {
             let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
             let stems = self.waiting_bugs();
+            let mut told: Vec<String> = self.report_files().into_iter().filter(|n| n.ends_with(".told")).collect();
+            told.sort();
+            for old in told.iter().rev().skip(WAITING_MAX) {
+                let _ = std::fs::remove_file(self.reports().join(old));
+            }
             // Pictures without their report, and temporary files, are from a write that was cut short.
             for name in self.report_files() {
                 let orphan = name.split_once(".p").is_some_and(|(stem, _)| name.ends_with(".json") && !stems.iter().any(|s| s == stem));
@@ -249,6 +289,9 @@ impl Analytics {
         for stem in stems {
             // Held for one report only, so a press of Send waits for one upload at most.
             let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if Pressed::holds(&self.reports().join(&stem)) {
+                continue;
+            }
             match self.send_bug(&stem, send) {
                 Ok(()) => {}
                 Err(e) if e.starts_with(REFUSED) || e == DAMAGED => {
@@ -758,5 +801,185 @@ mod tests {
         assert_eq!(a.bug("HX-SHUT", json!({}), &pictures, &post), Ok(false));
         assert!(began.elapsed().as_secs() < 60, "{:?}", began.elapsed());
         assert_eq!(a.waiting_bugs().len(), 2);
+    }
+
+    #[test]
+    fn the_background_sender_leaves_a_report_whose_pictures_a_press_still_makes() {
+        let a = app("pressed");
+        let posts = RefCell::new(Vec::new());
+        let sent = a.bug_with(
+            "HX-TEST",
+            json!({ "text": "words" }),
+            || {
+                assert_eq!(a.waiting_bugs().len(), 1, "the words are kept first");
+                a.send_bugs(&|_, body| panic!("sent without its picture: {body}"));
+                Ok(vec!["a".into()])
+            },
+            &|_, body| {
+                posts.borrow_mut().push(batch(body).len());
+                Ok(())
+            },
+        );
+        a.send_bugs(&|_, body| panic!("sent again: {body}"));
+        assert_eq!((sent, posts.into_inner()), (Ok(true), vec![2]));
+    }
+
+    #[test]
+    fn a_background_round_during_an_upload_does_not_send_that_report_again() {
+        let a = app("round-during-upload");
+        let posts = std::sync::atomic::AtomicUsize::new(0);
+        let count = |_: &str, _: &str| {
+            posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let (app, count) = (&a, &count);
+        std::thread::scope(|s| {
+            let sent = a.bug("HX-TEST", json!({}), &["a".into()], &|url, body| {
+                // It waits for this upload, and has listed this report or finds it gone.
+                s.spawn(move || app.send_bugs(count));
+                count(url, body)
+            });
+            assert_eq!(sent, Ok(true));
+        });
+        assert_eq!(posts.into_inner(), 1);
+        assert!(a.report_files().is_empty(), "{:?}", a.report_files());
+        assert!(a.take_unsent().is_empty(), "sent, so not named as lost");
+    }
+
+    // The first upload hangs; the second press is whole on the disk, and a start after that sends both once.
+    #[test]
+    fn a_report_pressed_while_another_upload_hangs_is_whole_on_the_disk_and_goes_once_after_a_restart() {
+        let a = app("second-press");
+        let after = app("second-press-restarted");
+        std::fs::create_dir_all(after.reports()).unwrap();
+        let (started, first_started) = std::sync::mpsc::channel();
+        let (end_first, first_may_end) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let a = &a;
+            let first = s.spawn(move || {
+                a.bug("HX-ONE", json!({ "text": "first" }), &["a".into()], &|_, _| {
+                    started.send(()).unwrap();
+                    let _ = first_may_end.recv();
+                    Ok(())
+                })
+            });
+            first_started.recv().unwrap();
+            let second = s.spawn(move || a.bug("HX-TWO", json!({ "text": "second" }), &["b".into(), "c".into()], &|_, _| Ok(())));
+            let whole = || a.report_files().iter().filter(|n| n.contains("HX-TWO") && n.ends_with(".json")).count() == 3;
+            let began = std::time::Instant::now();
+            while !whole() && began.elapsed().as_secs() < 60 {
+                std::thread::yield_now();
+            }
+            let (whole, waits) = (whole(), !second.is_finished() && !first.is_finished());
+            // What a start finds if the app ends here.
+            for name in a.report_files().iter().filter(|n| n.ends_with(".json")) {
+                let _ = std::fs::copy(a.reports().join(name), after.reports().join(name));
+            }
+            end_first.send(()).unwrap();
+            assert!(whole && waits, "the second is on the disk while the first is on its way");
+            assert_eq!((first.join().unwrap(), second.join().unwrap()), (Ok(true), Ok(true)));
+        });
+        assert!(a.report_files().is_empty(), "{:?}", a.report_files());
+        let seen = RefCell::new(Vec::new());
+        for _ in 0..2 {
+            after.send_bugs(&|_, body| {
+                let events = batch(body);
+                seen.borrow_mut().push((events.last().unwrap()["properties"]["text"].clone(), events.len()));
+                Ok(())
+            });
+        }
+        assert_eq!(seen.into_inner(), [(json!("first"), 2), (json!("second"), 3)]);
+    }
+
+    fn twenty_waiting(name: &str) -> Analytics {
+        let a = app(name);
+        for i in 0..WAITING_MAX {
+            let number = format!("HX-OLD{i}");
+            a.keep_bug(&format!("bug-{i:013}-{number}"), &number, json!({ "text": i }), &["a".into()])
+                .unwrap();
+        }
+        a
+    }
+
+    #[test]
+    fn a_press_that_cannot_go_with_20_waiting_pushes_only_the_oldest_out_and_it_is_named_once() {
+        let a = twenty_waiting("press-21-offline");
+        let answer = a.bug("HX-NEW", json!({}), &["a".into()], &|_, _| Err("offline".into()));
+        assert_eq!(answer, Ok(false));
+        let waiting = a.waiting_bugs();
+        assert_eq!(waiting.len(), WAITING_MAX);
+        assert!(waiting[0].ends_with("HX-OLD1") && waiting[19].ends_with("HX-NEW"), "{waiting:?}");
+        assert_eq!(a.take_unsent(), ["HX-OLD0"]);
+        assert!(a.take_unsent().is_empty(), "named once");
+        let told: Vec<String> = a.report_files().into_iter().filter(|n| n.ends_with(".told")).collect();
+        assert_eq!(told, ["bug-0000000000000-HX-OLD0.told"], "its words are still there");
+        a.send_bugs(&|_, body| {
+            assert!(!body.contains("bug-0000000000000-"), "{body}");
+            Ok(())
+        });
+    }
+
+    // Nothing more waits than before, so there is nothing to make room for.
+    #[test]
+    fn a_press_that_gets_through_with_20_waiting_pushes_none_out() {
+        for (name, answer) in [("press-21-sent", Ok(())), ("press-21-refused", Err(format!("{REFUSED}HTTP 400")))] {
+            let a = twenty_waiting(name);
+            let _ = a.bug("HX-NEW", json!({}), &[], &|_, _| answer.clone());
+            assert_eq!(a.take_unsent(), Vec::<String>::new(), "{name}: a waiting report was given up for one that does not wait");
+            assert_eq!(a.waiting_bugs().len(), WAITING_MAX, "{name}");
+        }
+    }
+
+    // The app ends after the words are kept and before the pictures are.
+    #[test]
+    fn only_a_report_cut_short_before_its_pictures_says_that_they_are_missing() {
+        for (images, cut, missing) in [(2, true, true), (2, false, false), (0, true, false), (0, false, false)] {
+            let case = format!("pictures-{images}-{cut}");
+            let a = app(&case);
+            let pictures = || {
+                assert!(!cut, "the app ends here");
+                Ok(vec!["a".to_owned(); images])
+            };
+            let props = json!({ "text": "words", "images": images });
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.bug_with("HX-TEST", props, pictures, &|_, _| Err("offline".into()))));
+            assert_eq!(ended.is_err(), cut, "{case}");
+            let seen = RefCell::new(Vec::new());
+            for _ in 0..2 {
+                a.send_bugs(&|_, body| {
+                    seen.borrow_mut().push(batch(body));
+                    Ok(())
+                });
+            }
+            let seen = seen.into_inner();
+            assert_eq!(seen.len(), 1, "{case}: sent once");
+            assert_eq!(seen[0].len(), if cut { 1 } else { images + 1 }, "{case}");
+            for event in &seen[0] {
+                let said = event["properties"].get("pictures_missing");
+                assert_eq!(said, missing.then_some(&json!(true)), "{case}: {event}");
+            }
+            assert_eq!(seen[0].last().unwrap()["properties"]["images"], images, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_background_round_keeps_the_newest_20_told_reports_and_files_that_are_not_ours() {
+        for told in [0, 20, 21, 23] {
+            let a = app(&format!("told-{told}"));
+            std::fs::create_dir_all(a.reports()).unwrap();
+            let name = |i: usize| format!("bug-{i:013}-HX-TOLD.told");
+            for i in 0..told {
+                std::fs::write(a.reports().join(name(i)), "{}").unwrap();
+            }
+            let others = ["notes.told", "crash-1.json", "bug-0000000000000-HX-LOST.unsent"];
+            for other in others {
+                std::fs::write(a.reports().join(other), "{}").unwrap();
+            }
+            a.send_bugs(&|_, body| panic!("{body}"));
+            let mut left: Vec<String> = std::fs::read_dir(a.reports()).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+            left.sort();
+            let mut want: Vec<String> = (told - told.min(20)..told).map(name).chain(others.map(Into::into)).collect();
+            want.sort();
+            assert_eq!(left, want, "{told}");
+        }
     }
 }

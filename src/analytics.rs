@@ -842,6 +842,13 @@ impl TestApp {
         })
     }
 
+    /// Makes this process's app one that sends to `host`: only in a test process of its own.
+    pub(crate) fn start(dir: &Path, host: &str) {
+        let TestApp(mut app) = Self::open(dir, None);
+        app.host = host.into();
+        assert!(GLOBAL.set(app).is_ok(), "already started");
+    }
+
     pub(crate) fn account(&self) -> Option<String> {
         self.0.account.lock().unwrap().clone()
     }
@@ -1758,7 +1765,7 @@ mod tests {
 
     #[test]
     fn the_user_of_a_remote_machine_is_removed() {
-        for text in ["scp ann@mac-mini:/tmp/x refused", "scp ann@192.168.0.108:~/x refused", "ssh ann@[::1]:22 refused", "ssh: ann@build: refused"] {
+        for text in ["scp ann@mac-mini:/tmp/x refused", "scp ann@192.0.2.10:~/x refused", "ssh ann@[::1]:22 refused", "ssh: ann@build: refused"] {
             let out = scrub_failure(text, "/home/someone");
             assert!(!out.contains("ann") && out.ends_with("refused"), "{out}");
         }

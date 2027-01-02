@@ -24,6 +24,7 @@ fn in_own_process(name: &str) {
         .args(["--exact", &format!("window::click_tests::{name}"), "--nocapture", "--test-threads=1"])
         .env("H0X_ADE_HOME", &home)
         .env("H0X_ADE_TEST_WINDOW", name)
+        .env("XDG_STATE_HOME", &home)
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&home);
@@ -992,4 +993,202 @@ fn report_bug_twice(cx: &mut TestAppContext) {
     let first = press(cx);
     assert_eq!(first.len(), 1, "{first:?}");
     assert_eq!(press(cx), first, "the window with the text was replaced by an empty one");
+}
+
+/// Draws until `ready` answers: for work on a thread that the test executor does not run.
+fn until<T>(cx: &mut VisualTestContext, what: &str, mut ready: impl FnMut(&mut VisualTestContext) -> Option<T>) -> T {
+    let began = std::time::Instant::now();
+    loop {
+        frame(cx);
+        if let Some(found) = ready(cx) {
+            return found;
+        }
+        assert!(began.elapsed().as_secs() < 60, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A build that sends reports, to a server here that takes the call and never answers: an upload
+/// hangs until the connection is dropped.
+fn silent_server() -> std::net::TcpListener {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    crate::analytics::TestApp::start(&crate::mods::app_dir(), &format!("https://{}", server.local_addr().unwrap()));
+    server
+}
+
+fn upload(server: &std::net::TcpListener, cx: &mut VisualTestContext) -> std::net::TcpStream {
+    until(cx, "no upload began", |_| server.accept().ok().map(|(stream, _)| stream))
+}
+
+fn report_window(view: &Entity<super::AppWindow>, cx: &mut VisualTestContext) -> Option<String> {
+    view.update(cx, |this, _| this.overlays.iter().find(|o| o.key.as_deref() == Some("feedback")).map(|o| o.id.clone()))
+}
+
+/// Opens the bug report window with `message` in it; its id.
+fn report_bug(view: &Entity<super::AppWindow>, cx: &mut VisualTestContext, message: &str) -> String {
+    view.update_in(cx, |this, window, cx| this.run("app.feedback", json!({ "message": message }), window, cx));
+    until(cx, "the report window has no buttons", |cx| report_buttons(view, cx).1);
+    report_window(view, cx).unwrap()
+}
+
+/// The report window's last button (Send report; Done once it is sent) and Cancel, left of it.
+fn report_buttons(view: &Entity<super::AppWindow>, cx: &mut VisualTestContext) -> (Option<Point<Pixels>>, Option<Point<Pixels>>) {
+    let Some(id) = report_window(view, cx) else { return (None, None) };
+    let Some(b) = view.update(cx, |this, _| this.bounds.borrow().get(&format!("overlay:{id}")).copied()) else { return (None, None) };
+    let (z, shown) = (zoom(), quads(cx));
+    let near = |a: Pixels, b: f32| (f32::from(a) - b).abs() < 1.5;
+    let button = |right: f32| {
+        let bottom = f32::from(b.bottom()) - 1.0 - 16.0 * z;
+        shown.iter().map(|(q, _)| *q).find(|q| near(q.right(), right) && near(q.bottom(), bottom) && q.size.width < px(200.0 * z))
+    };
+    let last = button(f32::from(b.right()) - 1.0 - 24.0 * z);
+    (last.map(|q| q.center()), last.and_then(|q| button(f32::from(q.left()) - 10.0 * z)).map(|q| q.center()))
+}
+
+/// The notices about bug reports since the last call.
+fn report_notices() -> Vec<String> {
+    crate::agent_install::take_toasts().iter().filter(|n| n["title"] == "Report a bug").map(|n| n["body"].as_str().unwrap().to_owned()).collect()
+}
+
+/// The files of the reports on the disk, by name.
+fn reports() -> std::collections::BTreeMap<String, Value> {
+    let folder = std::fs::read_dir(crate::mods::app_dir().join("reports")).into_iter().flatten().flatten();
+    folder
+        .filter_map(|f| Some((f.file_name().to_string_lossy().into_owned(), serde_json::from_str(&std::fs::read_to_string(f.path()).ok()?).ok()?)))
+        .collect()
+}
+
+#[test]
+fn a_report_window_closed_while_sending_leaves_one_notice_with_its_number() {
+    in_own_process("report_closed");
+}
+
+/// Every way the window goes while the upload hangs (Cancel, Escape, another window in its place), and a press
+/// beside it, which leaves it open: then the answer is in the window and there is no notice.
+#[gpui::test]
+fn report_closed(cx: &mut TestAppContext) {
+    if !running_alone("report_closed") {
+        return;
+    }
+    cx.executor().allow_parking();
+    let server = silent_server();
+    let (view, cx) = open(cx, plain());
+    for way in ["cancel", "escape", "replaced", "beside"] {
+        let id = report_bug(&view, cx, way);
+        let send = report_buttons(&view, cx).0.unwrap();
+        click(cx, send);
+        // Pressed twice: one report.
+        click(cx, send);
+        let hangs = upload(&server, cx);
+        match way {
+            "cancel" => {
+                let cancel = report_buttons(&view, cx).1.expect("Cancel stays while it is sent");
+                click(cx, cancel);
+            }
+            "escape" => cx.simulate_keystrokes("escape"),
+            "replaced" => view.update_in(cx, |this, window, cx| {
+                let spec = json!({ "mod": "fixture", "kind": "window", "key": "feedback", "width": 300, "height": 200 });
+                this.open_overlay("another".into(), spec, window, cx);
+            }),
+            _ => click(cx, point(px(5.0), px(5.0))),
+        }
+        frame(cx);
+        let stays = way == "beside";
+        assert_eq!(report_window(&view, cx).as_ref() == Some(&id), stays, "{way}");
+        drop(hangs);
+        if stays {
+            until(cx, "the window does not say how it went", |cx| {
+                let (done, cancel) = report_buttons(&view, cx);
+                done.filter(|_| cancel.is_none())
+            });
+            assert_eq!(report_notices(), Vec::<String>::new(), "the window itself says it");
+        } else {
+            let mut said = until(cx, "no notice", |_| Some(report_notices()).filter(|n| !n.is_empty()));
+            frame(cx);
+            said.extend(report_notices());
+            let files: Vec<String> = reports().into_keys().collect();
+            assert_eq!((said.len(), files.len()), (1, 1), "{way}: {said:?} {files:?}");
+            let number = files[0].trim_end_matches(".json").splitn(3, '-').nth(2).unwrap();
+            assert_eq!(said[0], format!("Your bug report {number} is saved. It goes out when you are online."), "{way}");
+        }
+        assert_eq!(reports().into_values().map(|r| r["properties"]["text"].clone()).collect::<Vec<_>>(), [json!(way)]);
+        if let Some(id) = report_window(&view, cx) {
+            view.update_in(cx, |this, window, cx| this.close_overlay(&id, window, cx));
+            frame(cx);
+        }
+        assert_eq!(report_notices(), Vec::<String>::new(), "{way}: closed after the answer");
+        std::fs::remove_dir_all(crate::mods::app_dir().join("reports")).unwrap();
+    }
+    assert!(server.accept().is_err(), "one upload for each report");
+}
+
+#[test]
+fn a_report_window_opened_again_during_an_upload_is_empty_and_spoils_nothing() {
+    in_own_process("report_again");
+}
+
+/// The first report has a picture dropped on the window and hangs. The window that follows starts without text
+/// and picture and clears the form's folder; what it sends is on the disk while the first is still on its way.
+#[gpui::test]
+fn report_again(cx: &mut TestAppContext) {
+    use gpui::{ExternalPaths, FileDropEvent, InputEvent};
+    if !running_alone("report_again") {
+        return;
+    }
+    cx.executor().allow_parking();
+    let server = silent_server();
+    let (view, cx) = open(cx, plain());
+    let shot = crate::mods::app_dir().join("Screen Shot 1.png");
+    image::RgbImage::new(4, 4).save(&shot).unwrap();
+    let pictures = || std::fs::read_dir(crate::mods::app_dir().join("data").join("frame-feedback")).map_or(0, |d| d.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("shot-")).count());
+
+    report_bug(&view, cx, "first words");
+    let position = point(px(500.0), px(350.0));
+    cx.update(|window, cx| {
+        window.dispatch_event(FileDropEvent::Entered { position, paths: ExternalPaths([shot.clone()].into_iter().collect()) }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    });
+    frame(cx);
+    assert_eq!(pictures(), 1, "the dropped picture is in the form");
+    let send = report_buttons(&view, cx).0.unwrap();
+    click(cx, send);
+    let first = upload(&server, cx);
+    cx.simulate_keystrokes("escape");
+    frame(cx);
+    assert_eq!(report_window(&view, cx), None);
+
+    report_bug(&view, cx, "");
+    assert_eq!(pictures(), 0, "the new window starts without pictures");
+    let send = report_buttons(&view, cx).0.unwrap();
+    click(cx, send);
+    frame(cx);
+    assert_eq!(reports().keys().filter(|n| !n.contains(".p")).count(), 1, "nothing to send in the new window");
+    // Into the message again: a press on Send may take the cursor.
+    let window = report_window(&view, cx).unwrap();
+    let b = bounds_of(&view, cx, &format!("overlay:{window}"));
+    click(cx, point(b.center().x, b.top() + px(150.0 * zoom())));
+    cx.simulate_input("second words");
+    frame(cx);
+    click(cx, send);
+    let files = until(cx, "the second report is not on the disk", |_| Some(reports()).filter(|r| r.len() == 3));
+    let words = |said: &str| files.iter().find(|(_, r)| r["properties"]["text"] == said).unwrap_or_else(|| panic!("{said}: {:?}", files.keys()));
+    let (name, report) = words("first words");
+    assert_eq!(report["properties"]["images"], 1);
+    let picture = &files[&name.replace(".json", ".p1.json")]["properties"];
+    assert!(picture["of"] == 1 && picture["image"].as_str().unwrap().len() > 100, "{picture}");
+    assert_eq!(words("second words").1["properties"]["images"], 0);
+
+    drop(first);
+    let second = upload(&server, cx);
+    let said = until(cx, "no notice", |_| Some(report_notices()).filter(|n| !n.is_empty()));
+    let number = name.trim_end_matches(".json").splitn(3, '-').nth(2).unwrap();
+    assert!(said.len() == 1 && said[0].contains(number), "{number}: {said:?}");
+    drop(second);
+    until(cx, "the window does not say how it went", |cx| {
+        let (done, cancel) = report_buttons(&view, cx);
+        done.filter(|_| cancel.is_none())
+    });
+    assert_eq!(report_notices(), Vec::<String>::new());
 }

@@ -341,6 +341,8 @@ struct Copy {
     id: u64,
     root: Option<Entity<ShellRoot>>,
     error: Option<String>,
+    /// The bug report form's: gone with the copy.
+    form_open: Option<std::sync::Arc<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2032,7 +2034,7 @@ impl AppWindow {
     }
 
     fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
-        let mut copy = Copy { inst, id: 0, root: None, error: None };
+        let mut copy = Copy { inst, id: 0, root: None, error: None, form_open: None };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.folders.get(&copy.inst.name)) else {
             copy.error = Some(format!("no mod folder ~/.config/h0x-ade/mods/{}", copy.inst.name));
             return copy;
@@ -2051,6 +2053,7 @@ impl AppWindow {
             }
         }
         copy.id = mods::prepare_load(&copy.inst);
+        copy.form_open = mods::take_form_open();
         self.mod_stamps.borrow_mut().entry(copy.inst.name.clone()).or_insert_with(|| crate::files::mod_stamp(&folder.dir));
         let near_limit = runtime.memory_share() >= RESTART_MODS_AT;
         match runtime.try_load(&folder.dir, window, cx) {
