@@ -2013,7 +2013,8 @@ impl AppWindow {
     /// Returns whether it copied. False means the key should reach the program.
     fn copy_key(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let Some(t) = self.focused_terminal(window, cx) else { return true };
-        t.view.update(cx, |v, cx| v.copy_key(cx))
+        let repeat = window.key_is_held();
+        t.view.update(cx, |v, cx| v.copy_key(repeat, cx))
     }
 
     /// Key path for `terminal.select_left` and `terminal.select_right`. False means the key should
@@ -10370,6 +10371,7 @@ export default class Files extends View {
         press("shift-left shift-right", cx);
         print("\x1b[D\x1b[C", cx);
         cx.executor().advance_clock(std::time::Duration::from_millis(251));
+        assert_eq!(press("ctrl-c", cx), "", "the first press after a select key is never the program's");
         assert_eq!(press("ctrl-c", cx), "\x03");
 
         // Any other key ends the selection.
@@ -10549,9 +10551,36 @@ export default class Files extends View {
         assert_eq!(press("cmd-c", cx), "");
         print("\x1b[D", cx);
         assert_eq!(clipboard(cx), "o");
+        // Ctrl+C while Cmd+C waits: the copy ends with what there is, then what was typed, then it.
+        line(cx);
+        press("shift-left", cx);
+        press("cmd-c", cx);
+        assert_eq!(press("x ctrl-c", cx), "x\x03");
+        assert_eq!(clipboard(cx), "before");
+
+        cx.update(|_, cx| crate::keys::install(crate::keys::parse(include_str!("../defaults/keys.json")).unwrap(), cx));
+        // A second select and copy that the waiting copy takes: if nothing comes of it, that is said.
+        line(cx);
+        press("shift-left", cx);
+        press("ctrl-c", cx);
+        assert_eq!(press("shift-left ctrl-c", cx), "");
+        after(251, cx);
+        assert_eq!((clipboard(cx).as_str(), sent(cx).as_str()), ("before", "\x1b[D"));
+        assert!(term.read_with(cx, |t, _| t.chip().is_some_and(|says| says.starts_with("Nothing copied"))));
+
+        // Hints opened during the wait (last: they stay open): what was typed goes first, and the
+        // copy is not cut short.
+        line(cx);
+        print("\x1bchttps://a.example/x hello", cx);
+        press("shift-left", cx);
+        assert_eq!(press("ctrl-c a ctrl-shift-h", cx), "");
+        print("\x1b[D", cx);
+        assert_eq!((clipboard(cx).as_str(), sent(cx).as_str()), ("o", "a"));
+        assert_eq!(press("q", cx), "", "the hints are open and take it");
     }
 
     include!("window/drag_tests.rs");
+    include!("window/select_keys_tests.rs");
     include!("window/voice_tests.rs");
     include!("window/shortcut_page_tests.rs");
     include!("window/voice_talk_tests.rs");

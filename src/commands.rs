@@ -67,7 +67,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("pane.swap", &[opt("direction"), opt("pane"), opt("target")], "Swap a pane (default: the focused one) with its neighbor in a direction, or with another pane of its tab (target). Give exactly one of direction or target."),
     cmd("terminal.peek", &[req("terminal")], "Peek at a running terminal over the tab, with keep-as-tab and close controls."),
     cmd("terminal.show", &[opt("terminal"), opt("pane")], "Show a terminal in a pane for now, in place of its own (no terminal: back)."),
-    cmd("terminal.copy", &[], "Copy the focused terminal's selection. With nothing selected, that key goes to the program."),
+    cmd("terminal.copy", &[], "Copy the focused terminal's selection. With nothing selected, that key goes to the program, except the first press after a select key."),
     cmd("terminal.select_left", &[], "Extend the focused terminal's selection one character left from its cursor. Where the terminal can't select, that key goes to the program."),
     cmd("terminal.select_right", &[], "Extend the focused terminal's selection one character right from its cursor. Where the terminal can't select, that key goes to the program."),
     cmd("terminal.copy_screen", &[], "Copy the focused terminal's selection, or with nothing selected its visible screen, and show a Copied chip."),

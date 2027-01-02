@@ -318,7 +318,7 @@ mod tests {
         for (c, found) in [('/', 1), ('\n', 0), ('\x1b', 0), ('\u{85}', 0), ('\u{200b}', 0), ('\u{202e}', 0), ('\u{2066}', 0), ('\u{feff}', 0)] {
             let uri = Some(format!("https://a.b/{c}x"));
             let text = "src/a.rs".to_owned();
-            let spots = (0..text.len()).map(|i| Spot { y: 0, x: i as u16, width: 1, byte: i, uri: uri.clone() }).collect();
+            let spots = (0..text.len()).map(|i| Spot { y: 0, x: i as u16, width: 1, byte: i, uri: uri.clone(), blank: false }).collect();
             assert_eq!(scan(&[Line { text, spots }], (0, 0)).len(), found, "{c:?}");
         }
         assert_eq!(hints(40, 2, "\x1b]8;;https://a.b/\u{202e}x\x1b\\src/a.rs\x1b]8;;\x1b\\", (0, 0)), [] as [Hint; 0]);

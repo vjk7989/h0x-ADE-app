@@ -332,7 +332,7 @@ Show a terminal in a pane for now, in place of its own (no terminal: back).
 
 ## `terminal.copy`
 
-Copy the focused terminal's selection. With nothing selected, that key goes to the program.
+Copy the focused terminal's selection. With nothing selected, that key goes to the program, except the first press after a select key.
 
 No arguments.
 

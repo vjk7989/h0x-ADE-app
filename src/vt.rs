@@ -532,6 +532,8 @@ struct KeySelection {
     /// Characters highlighted, left negative. None while the cursor or the row is not where the
     /// selection began: a redraw read in two parts, or the end of it.
     shown: Option<i32>,
+    /// The highlight takes in blank cells, which say nothing of how many presses they are.
+    blank: bool,
 }
 
 pub struct Vt {
@@ -588,6 +590,8 @@ pub struct Spot {
     pub width: u16,
     pub byte: usize,
     pub uri: Option<String>,
+    /// Nothing was written to the cell: never printed on, or a tab went over it.
+    pub blank: bool,
 }
 
 /// A line on screen, its wrapped rows joined. A NUL at an end of `text` says the word
@@ -1357,12 +1361,13 @@ impl Vt {
             let mut len = 0usize;
             unsafe { ghostty_grid_ref_graphemes(&r, cps.as_mut_ptr(), cps.len(), &mut len) };
             text.extend(cps[..len.min(cps.len())].iter().filter_map(|c| char::from_u32(*c)));
-            if text.len() == byte {
+            let blank = text.len() == byte;
+            if blank {
                 text.push(' ');
             }
             let uri = linked.then(|| hyperlink_uri(&r)).flatten();
             let width = if wide == GHOSTTY_CELL_WIDE_WIDE { 2 } else { 1 };
-            spots.push(Spot { y, x, width, byte, uri });
+            spots.push(Spot { y, x, width, byte, uri, blank });
         }
         Some(Row { text, spots, wraps: self.wraps(y) })
     }
@@ -1396,12 +1401,20 @@ impl Vt {
     /// One select key, before its arrow goes to the program: `step` is -1 (left) or 1. False when
     /// the view is scrolled back from the cursor.
     pub fn key_select(&mut self, step: i32) -> bool {
+        // Half a redraw shows neither the cursor nor the row as they are: the anchor stays.
+        let held = self.shared.held_since.is_some();
+        if let Some(keyed) = &mut self.keyed
+            && (held || keyed.shown.is_none())
+        {
+            keyed.presses += step;
+            return true;
+        }
         let Some((col, row, line)) = self.cursor_line() else { return false };
         match &mut self.keyed {
             Some(keyed) if keyed.row == row && keyed.line == line.text => keyed.presses += step,
             _ => {
                 self.clear_selection();
-                self.keyed = Some(KeySelection { col, row, line: line.text, presses: step, text: None, shown: Some(0) });
+                self.keyed = Some(KeySelection { col, row, line: line.text, presses: step, text: None, shown: Some(0), blank: false });
             }
         }
         true
@@ -1416,13 +1429,16 @@ impl Vt {
         }
         let now = self.cursor_line();
         let Some(keyed) = &self.keyed else { return };
-        let (mut shown, mut text) = (None, None);
+        let (mut shown, mut text, mut blank) = (None, None, false);
         let mut sel = GhosttySelection { size: std::mem::size_of::<GhosttySelection>(), ..Default::default() };
         let mut drawn = std::ptr::null();
         if let Some((col, row, line)) = now.filter(|(_, row, line)| *row == keyed.row && line.text == keyed.line) {
             let (from, to) = (keyed.col.min(col), keyed.col.max(col));
             let byte = |x: u16| line.spots.iter().find(|spot| spot.x >= x).map_or(line.text.len(), |spot| spot.byte);
-            let count = line.spots.iter().filter(|spot| (from..to).contains(&spot.x)).count() as i32;
+            let inside = || line.spots.iter().filter(|spot| (from..to).contains(&spot.x));
+            blank = inside().any(|spot| spot.blank);
+            // A joined emoji drawn over several cells is still one press.
+            let count = inside().filter(|spot| !line.text[..spot.byte].ends_with('\u{200d}')).count() as i32;
             shown = Some(if col < keyed.col { -count } else { count });
             if from < to
                 && let (Some(start), Some(end)) = (self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, from, row), self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, to - 1, row))
@@ -1434,7 +1450,7 @@ impl Vt {
         }
         unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SELECTION, drawn) };
         if let Some(keyed) = &mut self.keyed {
-            (keyed.shown, keyed.text) = (shown, text);
+            (keyed.shown, keyed.text, keyed.blank) = (shown, text, blank);
         }
     }
 
@@ -1446,6 +1462,11 @@ impl Vt {
     /// looks the same before the program has answered.
     pub fn key_answered(&self) -> bool {
         self.keyed.as_ref().is_some_and(|keyed| keyed.presses != 0 && keyed.shown == Some(keyed.presses))
+    }
+
+    /// `key_answered`, and no cell that could stand for part of a press.
+    pub fn key_complete(&self) -> bool {
+        self.key_answered() && self.keyed.as_ref().is_some_and(|keyed| !keyed.blank)
     }
 
     /// Whether the last output left the cursor or the row somewhere else.
@@ -1479,8 +1500,11 @@ impl Vt {
             ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &mut x as *mut _ as *mut c_void);
             ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut y as *mut _ as *mut c_void);
         }
+        // On a full row the cursor stays on the last character: the caret is after it.
+        let mut pending = false;
+        unsafe { ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, &mut pending as *mut _ as *mut c_void) };
         let row = self.viewport_top()? + u32::from(y);
-        Some((x, row, self.link_row(row)?))
+        Some((x + u16::from(pending), row, self.link_row(row)?))
     }
 
     pub fn clear_selection(&mut self) {
@@ -3656,6 +3680,48 @@ mod tests {
             vt.drop_strayed_selection();
             assert!(vt.keyed.is_none());
         }
+    }
+
+    #[test]
+    fn a_key_selection_is_the_text_between_the_cursors_in_every_script_and_at_the_edges() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        // (columns, screen, presses, the program's answer, what is highlighted, whether that is one character a press)
+        let cases: &[(u16, &str, i32, &str, Option<&str>, bool)] = &[
+            (12, "", -1, "", None, false),
+            (12, "", 1, "", None, false),
+            (12, "hello\r", -1, "", None, false),
+            (12, "hello\r", 2, "\x1b[2C", Some("he"), true),
+            (12, "ab\x1b[1;6H", -3, "\x1b[3D", Some("   "), true),
+            (6, "hello", -1, "\x1b[D", Some("o"), true),
+            (6, "hello!\x1b[1;1H", 5, "\x1b[5C", Some("hello"), true),
+            (6, "hello world", -2, "\x1b[2D", Some("ld"), true),
+            (12, "a\u{4f60}\u{597d}b", -3, "\x1b[5D", Some("\u{4f60}\u{597d}b"), true),
+            (12, "ae\u{301}x", -2, "\x1b[2D", Some("e\u{301}x"), true),
+            (12, "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", -2, "\x1b[2D", Some("\u{5d5}\u{5dd}"), true),
+            (12, "a\tb", -2, "\x1b[8D", Some("       b"), false),
+            (12, &format!("\x1b[?2027ha{family}b"), -2, "\x1b[3D", Some(&format!("{family}b")), true),
+        ];
+        for (cols, screen, presses, answer, text, answered) in cases {
+            let mut vt = Vt::new(*cols, 3);
+            vt.write(screen.as_bytes());
+            for _ in 0..presses.abs() {
+                assert!(vt.key_select(presses.signum()), "{screen:?}");
+            }
+            vt.write(answer.as_bytes());
+            vt.follow_key_selection();
+            assert_eq!((vt.selection_text().as_deref(), vt.key_answered()), (*text, *answered), "{screen:?} {presses}");
+        }
+    }
+
+    /// The cursor stands on a full row's last character until another one is typed.
+    #[test]
+    fn a_key_selection_from_the_end_of_a_full_row_takes_its_last_character() {
+        let mut vt = Vt::new(5, 3);
+        vt.write(b"hello");
+        assert!(vt.key_select(-1));
+        vt.write(b"\x1b[1;5H");
+        vt.follow_key_selection();
+        assert_eq!(vt.selection_text().as_deref(), Some("o"));
     }
 
     #[test]
