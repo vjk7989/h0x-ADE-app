@@ -27,11 +27,20 @@ export function coreKeyLine(text, key) {
   return { parts, i: -1 };
 }
 
+// That line alone, "" when there is none. Splitting stops at the key's last mention: a big file is read for every switch.
+function coreLine(text, key) {
+  const at = text.lastIndexOf(key);
+  if (at < 0) return "";
+  const end = text.indexOf("\n", at);
+  const { parts, i } = coreKeyLine(end < 0 ? text : text.slice(0, end), key);
+  return i >= 0 ? parts[i] : "";
+}
+
 /** "off", "log" or "block", from what config.toml says; anything else is off. */
 async function readMode() {
   try {
-    const { parts, i } = coreKeyLine((await readTextFile(coreConfig())) ?? "", "safe_agents");
-    const m = /^\s*safe_agents\s*=\s*(?:"(log|block)"|'(log|block)')\s*(#.*)?\r?$/.exec(i >= 0 ? parts[i] : "");
+    const line = coreLine((await readTextFile(coreConfig())) ?? "", "safe_agents");
+    const m = /^\s*safe_agents\s*=\s*(?:"(log|block)"|'(log|block)')\s*(#.*)?\r?$/.exec(line);
     return m?.[1] ?? m?.[2] ?? "off";
   } catch {
     return "off";
@@ -41,8 +50,8 @@ async function readMode() {
 /** True when config.toml has `<key> = true` at the top level; null when it can't be read. */
 export async function readCoreFlag(key) {
   try {
-    const { parts, i } = coreKeyLine((await readTextFile(coreConfig())) ?? "", key);
-    return i >= 0 && new RegExp(`^\\s*${key}\\s*=\\s*true\\s*(#.*)?\\r?$`).test(parts[i]);
+    const line = coreLine((await readTextFile(coreConfig())) ?? "", key);
+    return new RegExp(`^\\s*${key}\\s*=\\s*true\\s*(#.*)?\\r?$`).test(line);
   } catch {
     return null;
   }
