@@ -113,6 +113,7 @@ pub fn page() -> Value {
         })
         .collect();
     rows.push(json!({ "section": "global", "action": "app.reset", "words": "Reset to the default screen", "group": "App", "where": "reserved", "keys": [ESCAPE_HATCH], "changed": false, "fixed": true }));
+    rows.push(json!({ "section": "global", "action": "editor.suggestion", "words": "Take the suggested word in the file editor", "group": "App", "where": "in the file editor", "keys": ["tab"], "changed": false, "fixed": true }));
     let skipped: Vec<Value> = changes
         .iter()
         .flat_map(|(section, keys)| {
