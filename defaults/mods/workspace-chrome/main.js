@@ -39,11 +39,21 @@ export default class WorkspaceChrome extends View {
         .on_click(action).child(svg(`mods/workspace-chrome/${icon}.svg`).size(14))
         .when(!collapsed, el => el.child(label));
       const ready = div().size(6).rounded_full().bg(t.accent);
+      // Report bug shares this row, so the footer keeps its height (a person's layout file fixes it).
+      const roomy = !collapsed && (find(layout(), "sidebar")?.size?.px ?? Infinity) >= 230;
+      const machine = row("machine", "plus", "Add machine", true, () => run("mod.open", { name: "machine-add" }));
+      const bug = h_flex().id("report-bug").flex_none().h(24).items_center().justify_center().gap(5).rounded(6)
+        .text_size(11.5).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+        .on_click(() => run("app.feedback")).child(svg("mods/workspace-chrome/bug.svg").size(12))
+        .when(roomy, el => el.px(6).child("Report bug"))
+        .when(!roomy, el => el.w(collapsed ? 22 : 24).tooltip("Report bug"));
       return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(8).pt(4).pb(8).text_size(13)
         .when(collapsed, el => el.px(0).items_center())
         .child(row("settings", "settings", "Settings", false, () => run("app.settings"))
           .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))
-        .child(row("machine", "plus", "Add machine", true, () => run("mod.open", { name: "machine-add" })));
+        .child(h_flex().items_center().when(!collapsed, el => el.gap(2))
+          .child(machine.when(collapsed, el => el.w(22)).when(!collapsed, el => el.flex_1().min_w(0)))
+          .child(bug));
     }
     return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
       .when(window()?.platform === "macos" && !window()?.fullscreen && !collapsed, el => el.pl(76))

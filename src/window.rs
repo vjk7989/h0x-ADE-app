@@ -341,6 +341,8 @@ struct Copy {
     id: u64,
     root: Option<Entity<ShellRoot>>,
     error: Option<String>,
+    /// The bug report form's: gone with the copy.
+    form_open: Option<std::sync::Arc<()>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2032,7 +2034,7 @@ impl AppWindow {
     }
 
     fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
-        let mut copy = Copy { inst, id: 0, root: None, error: None };
+        let mut copy = Copy { inst, id: 0, root: None, error: None, form_open: None };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.folders.get(&copy.inst.name)) else {
             copy.error = Some(format!("no mod folder ~/.config/h0x-ade/mods/{}", copy.inst.name));
             return copy;
@@ -2051,6 +2053,7 @@ impl AppWindow {
             }
         }
         copy.id = mods::prepare_load(&copy.inst);
+        copy.form_open = mods::take_form_open();
         self.mod_stamps.borrow_mut().entry(copy.inst.name.clone()).or_insert_with(|| crate::files::mod_stamp(&folder.dir));
         let near_limit = runtime.memory_share() >= RESTART_MODS_AT;
         match runtime.try_load(&folder.dir, window, cx) {
@@ -4701,6 +4704,17 @@ impl AppWindow {
                 let from = Self::owned(a, "from").unwrap_or_else(|| "person".into());
                 if !matches!(from.as_str(), "person" | "agent") {
                     return self.fail("from must be person or agent");
+                }
+                // Already open: it comes forward as it is. A new one would lose what is written in it.
+                if let Some(at) = self.overlays.iter().position(|o| o.frame && o.key.as_deref() == Some("feedback")) {
+                    let open = self.overlays.remove(at);
+                    open.focus.focus(window, cx);
+                    self.overlays.push(open);
+                    cx.notify();
+                    if from == "agent" {
+                        return self.fail("a report is already being written; nothing was changed");
+                    }
+                    return;
                 }
                 // A window, not a dialog: the app stays usable behind it (copy an error, paste it in).
                 let spec = json!({ "mod": "frame-feedback", "kind": "window", "key": "feedback", "width": 680, "height": 650,

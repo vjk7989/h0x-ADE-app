@@ -2334,6 +2334,52 @@ fn workspace_chrome_header_opens_the_account_menu_and_picker_and_folds_the_sideb
     assert!(picked(&calls.borrow().effects, &["run", "openOverlay"]).is_empty());
 }
 
+// A person's own layout keeps the footer at 69 px: real presses find all three, none cut off.
+#[gpui::test]
+fn workspace_chrome_footer_shows_report_bug_whole_in_69_px_at_every_width(cx: &mut TestAppContext) {
+    use super::render_tests::{FilesMounted, files_wait, todo_press};
+    use gpui::{VisualTestContext, point, px, size};
+    cx.update(gpui_shell::init);
+    for width in [268.0_f32, 200., 160., 76., 44.] {
+        let staged = Staged::new();
+        std::fs::write(
+            staged.0.join("main.js"),
+            "import Real from './mods/workspace-chrome/main.js'; export default class Live extends Real {}",
+        )
+        .unwrap();
+        let mut values = fixture(true, json!({"footer":true}), updates("current", "current"));
+        sidebar(&mut values, f64::from(width));
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        gpui_shell::policy::set_default(policy(&staged, module(values, calls.clone())));
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let window = cx.add_window(|window, cx| FilesMounted(runtime.try_load(&staged.0, window, cx).unwrap()));
+        let mut visual = VisualTestContext::from_window(*window, cx);
+        let visual = &mut visual;
+        visual.simulate_resize(size(px(width), px(69.)));
+        files_wait(visual, 50);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        // For each command: the top, bottom, left and right of the presses that ran it.
+        let mut hit: BTreeMap<String, [f32; 4]> = BTreeMap::new();
+        for row in 0..23 {
+            for column in 0..(width as usize / 4) {
+                let (x, y) = (column as f32 * 4. + 2., row as f32 * 3. + 1.);
+                calls.borrow_mut().effects.clear();
+                todo_press(visual, point(px(x), px(y)), 1);
+                visual.run_until_parked();
+                if let Some(run) = picked(&calls.borrow().effects, &["run"]).first() {
+                    let edge = hit.entry(run[1][0].as_str().unwrap().into()).or_insert([y, y, x, x]);
+                    *edge = [edge[0].min(y), edge[1].max(y), edge[2].min(x), edge[3].max(x)];
+                }
+            }
+        }
+        let tall = |name: &str| hit.get(name).map_or(0., |e| e[1] - e[0]);
+        assert!(tall("app.settings") >= 24. && tall("mod.open") >= 24. && tall("app.feedback") >= 18., "{width}: {hit:?}");
+        let (machine, bug) = (hit["mod.open"], hit["app.feedback"]);
+        assert!(bug[2] > machine[3], "{width}: right of Add machine: {hit:?}");
+        assert!(bug[3] - bug[2] >= if width >= 230. { 60. } else { 12. }, "{width}: {hit:?}");
+    }
+}
+
 #[gpui::test]
 fn workspace_chrome_footer_rows_open_settings_and_add_machine_wide_and_on_the_rail(
     cx: &mut TestAppContext,
@@ -2347,6 +2393,7 @@ fn workspace_chrome_footer_rows_open_settings_and_add_machine_wide_and_on_the_ra
                 "machine",
                 json!(["run", ["mod.open", {"name":"machine-add"}]]),
             ),
+            ("report-bug", json!(["run", ["app.feedback"]])),
         ] {
             let mut values = fixture(true, json!({"footer":true}), updates(app, "current"));
             sidebar(&mut values, px);
