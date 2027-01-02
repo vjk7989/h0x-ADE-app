@@ -10,9 +10,10 @@ export interface ExecResult {
 /** Runs a program with the user's real environment (HOME, PATH, auth). 8 MiB output.
  *  `timeout`: milliseconds, defaults to 30,000, capped at 600,000 (10 minutes).
  *  `on`: on that machine (a space's `machine`) through h0x-core, its home by default.
- *  `readOnly`: git only (`status`, `diff`, `rev-list`, `rev-parse`, `symbolic-ref`); reads
- *  without starting helper programs named by the project's own settings. Any other command
- *  with it is refused with an error. A dirty submodule is not reported.
+ *  `readOnly`: git only (`status`, `diff`, `log`, `for-each-ref`, `rev-list`, `rev-parse`,
+ *  `symbolic-ref`, and `remote` with nothing after it); reads without starting helper programs named by the project's own settings.
+ *  Any other command with it is refused with an error, as are signature formats and named
+ *  `log` and `rev-list` formats. A dirty submodule is not reported.
  *  Rejects when it can't start (not installed, no such folder, the machine is unreachable). */
 export function exec(command: string, args?: string[], options?: { cwd?: string; on?: string | null; timeout?: number; readOnly?: boolean }): Promise<ExecResult>;
 

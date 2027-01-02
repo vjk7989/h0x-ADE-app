@@ -5755,6 +5755,203 @@ export default class Code extends View {
     });
 }
 
+// HyperOx: Tab takes the grey suggestion as its own edit, and indents without one.
+#[gpui::test]
+fn tab_takes_a_suggested_word_and_otherwise_indents(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::init(cx));
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let source = r#"
+import { View, div } from "gpui-kit";
+import { Editor, EditorState } from "gpui-base";
+export default class Code extends View {
+  init() {
+    this.changes = 0;
+    this.code = EditorState.new({language: "rust"});
+    this.code.on("change", () => { this.changes += 1; });
+    this.code.set_value("alphabet = 1;");
+  }
+  render(cx) {
+    return div().child(Editor.new(this.code).h(240)).child("changes=" + this.changes);
+  }
+}
+"#;
+    let view_type = runtime.load_source("suggest-code", source).expect("load");
+    let runtime_for_view = runtime.clone();
+    let mut object = None;
+    let (_root, context) = cx.add_window_view(|window, cx| {
+        let instance = runtime_for_view
+            .instantiate(&view_type, window, cx)
+            .expect("instantiate");
+        object = Some(instance.clone());
+        let view = cx.new(|_| ScriptView::new(runtime_for_view.clone(), instance));
+        crate::root::ShellRoot::new(view.into(), window, cx)
+    });
+    let object = object.expect("object");
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    let editor = runtime.entities().first_editor().expect("editor");
+    context.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            let end = state.value().len();
+            state.set_selected_range(end..end, cx);
+        })
+    });
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    context.simulate_input(" al");
+    context
+        .executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    context.run_until_parked();
+
+    context.simulate_keystrokes("tab");
+    context.update(|_, cx| {
+        assert_eq!(editor.read(cx).value().as_ref(), "alphabet = 1; alphabet");
+    });
+    let tree = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("editor change event");
+    // Three typed characters and the suggestion.
+    assert!(tree.contains("changes=4"), "{tree}");
+
+    context.simulate_keystrokes("secondary-z");
+    context.update(|_, cx| {
+        assert_eq!(editor.read(cx).value().as_ref(), "alphabet = 1; al");
+    });
+
+    context.simulate_keystrokes("tab");
+    context.update(|_, cx| {
+        let value = editor.read(cx).value();
+        assert_eq!(value.trim_end(), "alphabet = 1; al");
+        assert!(value.len() > "alphabet = 1; al".len(), "{value:?}");
+    });
+}
+
+/// An editor holding `text`, drawn and focused, with the cursor at the end.
+fn suggesting_editor(
+    cx: &mut TestAppContext,
+    readonly: bool,
+    text: &str,
+) -> (Rc<ShellRuntime>, gpui::Entity<gpui_base::input::EditorState>, VisualTestContext) {
+    let source = format!(
+        r#"
+import {{ View, div }} from "gpui-kit";
+import {{ Editor, EditorState }} from "gpui-base";
+export default class Code extends View {{
+  init() {{
+    this.code = EditorState.new({{language: "rust", readonly: {readonly}}});
+    this.code.set_value({text:?});
+  }}
+  render() {{ return div().child(Editor.new(this.code).h(240)); }}
+}}
+"#
+    );
+    cx.update(crate::init);
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let view_type = runtime.load_source("suggesting", &source).expect("load");
+    let runtime_for_view = runtime.clone();
+    let window = cx.add_window(move |window, cx| {
+        let instance = runtime_for_view
+            .instantiate(&view_type, window, cx)
+            .expect("instantiate");
+        let view = cx.new(|_| ScriptView::new(runtime_for_view, instance));
+        crate::root::ShellRoot::new(view.into(), window, cx)
+    });
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    let editor = runtime.entities().first_editor().expect("editor");
+    context.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            let end = state.value().len();
+            state.set_selected_range(end..end, cx);
+        })
+    });
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    (runtime, editor, context)
+}
+
+// HyperOx: the suggestion is gone, or never comes, once there is more or less than one plain cursor behind the word.
+#[gpui::test]
+fn no_suggestion_is_taken_over_a_selection_several_cursors_a_composition_or_read_only(
+    cx: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+    for act in ["nothing", "select", "select all", "two cursors", "move away and back", "compose", "read-only"] {
+        // Done after the suggestion is shown, and while it is still awaited.
+        for shown in [true, false] {
+            let (_runtime, editor, mut context) = suggesting_editor(cx, false, "alphabet = 1;");
+            context.simulate_input(" al");
+            let wait = |context: &mut VisualTestContext| {
+                context.executor().advance_clock(std::time::Duration::from_secs(1));
+                context.run_until_parked();
+            };
+            if shown {
+                wait(&mut context);
+            }
+            context.update(|window, cx| {
+                editor.update(cx, |state, cx| {
+                    let end = state.value().len();
+                    match act {
+                        "select" => state.set_selected_range(end - 2..end, cx),
+                        "select all" => state.select_all(window, cx),
+                        "two cursors" => state.add_selection(0..0, cx),
+                        "move away and back" => {
+                            state.set_selected_range(0..0, cx);
+                            state.set_selected_range(end..end, cx);
+                        }
+                        "compose" => state.replace_and_mark_text_in_range(None, "p", None, window, cx),
+                        "read-only" => state.set_readonly(true, cx),
+                        _ => {}
+                    }
+                })
+            });
+            wait(&mut context);
+            context.simulate_keystrokes("tab");
+            let value = context.update(|_, cx| editor.read(cx).value().to_string());
+            let taken = value.matches("alphabet").count() == 2;
+            assert_eq!(taken, act == "nothing", "{act}, shown: {shown}: {value:?}");
+            if act == "read-only" {
+                assert_eq!(value, "alphabet = 1; al");
+            }
+        }
+    }
+}
+
+// HyperOx: a read-only editor offers nothing, and Tab before the suggestion comes indents.
+#[gpui::test]
+fn tab_changes_nothing_in_a_read_only_editor_and_indents_before_a_suggestion_comes(
+    cx: &mut TestAppContext,
+) {
+    let (_runtime, editor, mut context) = suggesting_editor(cx, true, "alphabet al");
+    context.simulate_input("p");
+    context.executor().advance_clock(std::time::Duration::from_secs(1));
+    context.run_until_parked();
+    context.simulate_keystrokes("tab");
+    context.update(|_, cx| assert_eq!(editor.read(cx).value().as_ref(), "alphabet al"));
+
+    let (_runtime, editor, mut context) = suggesting_editor(cx, false, "größe 🎉\r\n");
+    context.simulate_input("gr");
+    context.simulate_keystrokes("tab");
+    context.executor().advance_clock(std::time::Duration::from_secs(1));
+    context.run_until_parked();
+    context.update(|_, cx| {
+        let value = editor.read(cx).value();
+        assert_eq!(value.matches("größe").count(), 1, "{value:?}");
+        assert!(value.trim_end().ends_with("gr"), "{value:?}");
+    });
+    // The word goes on after the indent: the suggestion comes for it, and keeps the emoji and line end before it.
+    context.simulate_input("gr");
+    context.executor().advance_clock(std::time::Duration::from_secs(1));
+    context.run_until_parked();
+    context.simulate_keystrokes("tab");
+    context.update(|_, cx| {
+        let value = editor.read(cx).value();
+        assert!(value.starts_with("größe 🎉") && value.ends_with("größe"), "{value:?}");
+    });
+}
+
 #[gpui::test]
 fn an_unknown_input_event_names_the_valid_ones(cx: &mut TestAppContext) {
     cx.update(|cx| crate::init(cx));

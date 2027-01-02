@@ -469,11 +469,16 @@ impl EntityStore {
         self.ensure_capacity()?;
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
-                .language(options.language)
+                .language(options.language.clone())
                 .line_number(options.line_numbers)
                 .folding(options.folding)
                 .soft_wrap(options.soft_wrap);
             state.set_readonly(options.readonly, cx);
+            if !options.readonly {
+                state.lsp_mut().completion_provider = Some(Rc::new(
+                    crate::suggest::WordSuggestions(options.language.into()),
+                ));
+            }
             state.set_editor_style(style);
             state.set_highlighter_factory(
                 Rc::new(|language| {

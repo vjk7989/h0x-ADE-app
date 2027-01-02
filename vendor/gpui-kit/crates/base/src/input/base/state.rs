@@ -3143,6 +3143,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.break_transaction_coalescing();
         self.selections.remove_all_but_active();
         self.set_selection(0, self.text.len());
+        // HyperOx: a suggestion is not offered over a selection.
+        M::clear_inline_completion(self, cx);
         cx.notify();
     }
 
@@ -3821,6 +3823,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         ))
     }
 
+    /// HyperOx: the next edit is its own undo step.
+    pub(crate) fn break_undo(&mut self) {
+        self.undo_manager.break_transaction_coalescing();
+    }
+
     /// Replace text in range in silent.
     ///
     /// This will not trigger any UI interaction, such as auto-completion.
@@ -4402,6 +4409,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         self.selections.remove_all_but_active();
 
         M::reset_language_features(self);
+        // HyperOx: no suggestion is shown or taken during composition.
+        M::clear_inline_completion(self, cx);
 
         // See the same NOTE in `replace_text_in_range`.
         let new_text = if self.replaying_history {

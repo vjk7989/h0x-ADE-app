@@ -1,6 +1,8 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, windowVisible, layout } from "h0x";
+import { FILE, reader, write, network, branchName, deleteBranch, readHead, readBranches, readRemote, readLog, readCommit, linkProblem, literal, markedFile, commitSteps, tooLong, leftBehind, problem, whyNoStart } from "./git.js";
+import { header, remoteRow, mergeRow, askBar, identityForm, problemView, branchView, historyList, tickAll, fileList } from "./views.js";
 
 // Whether the layout shows this panel (as the sessions panel asks): no hidden
 // node on the way, and the selected child of each stack. Not in the layout: shown.
@@ -50,6 +52,7 @@ function diffRows(lines) {
     const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
     if (match) { old = +match[1]; next = +match[2]; return { kind: "@", text: line }; }
     const kind = line[0];
+    if (kind === FILE) return { kind: "f", text: line.slice(1) };
     if (kind === "-") return { kind, number: old++, text: untab(line.slice(1)) || " " };
     if (kind === "+") return { kind, number: next++, text: untab(line.slice(1)) || " " };
     if (kind === " ") { old++; return { kind, number: next++, text: untab(line.slice(1)) || " " }; }
@@ -69,6 +72,19 @@ export default class Changes extends View {
     this.input.on("submit", (_e, cx) => this.commit(cx));
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    this.filter = InputState.new({ placeholder: "Find a branch" });
+    this.filter.on("change", (_e, cx) => cx.notify());
+    this.name = InputState.new({ placeholder: "Branch name" });
+    this.name.on("submit", (_e, cx) => this.saveName(cx));
+    this.link = InputState.new({ placeholder: "https://github.com/you/project.git" });
+    this.link.on("submit", (_e, cx) => this.connect(cx));
+    this.who = InputState.new({ placeholder: "Your name" });
+    this.email = InputState.new({ placeholder: "Your email" });
+    this.email.on("submit", (_e, cx) => this.saveIdentity(cx));
+    this.unticked = new Set();
+    this.writing = {};
+    this.late = new Map(); // what failed in a folder left behind, by folder
+    this.tab = "changes";
     this.refresh(cx);
     cx.timer.every(1000, (cx) => this.tick(cx));
   }
@@ -95,8 +111,9 @@ export default class Changes extends View {
         while (this.watched === root) {
           await watchFolder(root, this.holder);
           if (this.watched !== root) return;
-          // Changed while a list is being read: that one may miss it.
-          if (this.loading) this.again = true;
+          // Hidden: read once when shown. Changed while a list is being read: that one may miss it.
+          if (!shown(layout()) || !windowVisible()) this.missed = true;
+          else if (this.loading) this.again = true;
           else this.refresh(cx);
         }
       } catch { if (this.loop === loop) this.watched = null; }
@@ -108,23 +125,47 @@ export default class Changes extends View {
     return this.context === context && key() === context.key;
   }
 
+  // The folder on screen is busy until the returned function is called; another folder is not.
+  hold(label) {
+    const at = this.context.key;
+    this.writing[at] = this.busy = label;
+    return () => {
+      delete this.writing[at];
+      if (this.context?.key === at) this.busy = false;
+    };
+  }
+
   refresh(cx) {
     const { cwd, on } = location(), next = key();
     if (next !== this.context?.key) {
       this.context = { key: next }; this.root = null; this.files = []; this.open = null;
-      this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.watched = null; this.closed = false; this.limited = false;
-      this.loading = false;
+      this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = this.late.get(next) ?? null; this.late.delete(next); this.watched = null; this.closed = false; this.limited = false;
+      this.loading = false; this.busy = this.writing[next] ?? false;
+      this.head = null; this.problem = null; this.menu = false; this.naming = null; this.picked = null; this.confirm = null;
+      this.branches = null; this.branchError = null; this.history = null; this.historyError = null; this.openCommit = null; this.count = 50;
+      this.remote = null; this.merging = false; this.asking = null; this.identity = false; this.linking = false; this.sendFailed = false; this.unticked = new Set();
     }
     // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
-    if (!cwd || this.busy || (this.loading && Date.now() - this.loading.at < STUCK_MS)) return;
+    if (!cwd || (this.busy && this.root) || (this.loading && Date.now() - this.loading.at < STUCK_MS)) return;
     const context = this.context, mark = this.loading = { at: Date.now() };
     // False once another folder or a later load took over.
     const latest = () => this.current(context) && this.loading === mark;
     cx.spawn(async (cx) => {
       try {
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, readOnly: true });
+        let top;
+        try { top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, readOnly: true }); }
+        catch (e) {
+          if (this.root) throw e;
+          top = { code: 127, stdout: "", stderr: String(e.message ?? e) };
+        }
         if (!latest()) return;
-        if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.error = "Not a git repository"; return; }
+        if (top.code !== 0) {
+          const found = problem(top, cwd);
+          if (found.kind === "none") found.why = await whyNoStart(cwd, on);
+          if (!latest()) return;
+          this.root = null; this.head = null; this.remote = null; this.merging = false; this.asking = null; this.linking = false; this.identity = false; this.files = []; this.setLines([]); this.open = null; this.menu = false; this.history = null; this.openCommit = null;
+          this.problem = found; this.error = found.error; return;
+        }
         // readOnly also writes nothing under .git: the folder watch would see it, and every refresh would start the next one.
         const root = top.stdout.trim(), git = (args) => exec("git", args, { cwd: root, on, readOnly: true });
         const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
@@ -148,11 +189,21 @@ export default class Changes extends View {
           const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
           const s = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
           const stat = stats[path] ?? { add: 0, del: 0 };
-          files.push({ path, status: s, fresh, ...stat });
+          files.push({ path, status: s, fresh, staged: !fresh && xy[1] === " ", gone: xy === "AD", ...stat });
         }
+        // No branch name is no reason to lose the file list.
+        const at = await readHead(git).catch(() => null);
+        const merge = await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"]).catch(() => null);
+        const remote = await readRemote(git, at?.branch).catch(() => null);
         if (!latest()) return;
-        this.root = root; this.on = on; this.hasHead = head.code === 0; this.files = files; this.limited = entries.length > 1000; this.error = null;
+        this.root = root; this.on = on; this.head = at; this.problem = null; this.hasHead = head.code === 0; this.files = files; this.limited = entries.length > 1000; this.error = null;
+        this.remote = remote; this.merging = merge?.code === 0 && Boolean(merge.stdout.trim());
+        // A file stays unticked only while it is listed.
+        this.unticked = new Set(files.filter((f) => this.unticked.has(f.path)).map((f) => f.path));
+        if (this.asking?.path && !files.some((f) => f.path === this.asking.path)) this.asking = null;
         this.watch(root, cx);
+        if (this.menu) await this.loadBranches(context);
+        if (this.tab === "history") { await this.loadHistory(context); return; }
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
         // The first file's diff shows until you pick another.
         if (!this.open && !this.closed && files.length) this.open = files[0].path;
@@ -184,12 +235,160 @@ export default class Changes extends View {
         lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
       }
     } else {
-      const r = await exec("git", ["diff", ...(this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on, readOnly: true });
+      const r = await exec("git", ["diff", ...(this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", literal(path)], { cwd: root, on, readOnly: true });
       if (r.code !== 0) throw new Error(r.stderr);
       const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
       lines = first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
     }
-    if (this.current(context) && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
+    if (this.current(context) && this.tab !== "history" && this.open === path) this.setDiff(lines);
+  }
+
+  setDiff(lines) {
+    const shown = lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line);
+    if (lines.length > 1500) shown.push("… (only the first 1,500 lines are shown)");
+    this.setLines(shown);
+  }
+
+  async loadBranches(context) {
+    try {
+      const found = await readBranches(reader(this.root, this.on));
+      if (this.current(context)) { this.branches = found; this.branchError = null; }
+    } catch (e) { if (this.current(context)) this.branchError = String(e.message ?? e); }
+  }
+
+  async loadHistory(context) {
+    const count = this.count;
+    try {
+      const found = this.hasHead ? await readLog(reader(this.root, this.on), count) : { commits: [], more: false };
+      if (!this.current(context) || this.tab !== "history" || count !== this.count) return;
+      this.history = found; this.historyError = null;
+      // Another branch: the open commit may be gone from the list.
+      if (this.openCommit && !found.commits.some((c) => c.id === this.openCommit)) { this.openCommit = null; this.setLines([]); }
+    } catch (e) { if (this.current(context)) this.historyError = String(e.message ?? e); }
+  }
+
+  // Loads again now, or right after the load that is running.
+  reload(cx) {
+    if (this.loading) this.again = true;
+    else this.refresh(cx);
+  }
+
+  showTab(tab, cx) {
+    this.menu = false; this.note = null; this.asking = null;
+    if (this.tab !== tab) {
+      this.tab = tab; this.openCommit = null; this.setLines([]);
+      this.reload(cx);
+    }
+    cx.notify();
+  }
+
+  showMore(cx) {
+    const context = this.context;
+    this.count += 50;
+    cx.spawn(async (cx) => { await this.loadHistory(context); cx.notify(); });
+  }
+
+  pickCommit(id, cx) {
+    this.openCommit = this.openCommit === id ? null : id; this.setLines([]); this.note = null;
+    const context = this.context, root = this.root, on = this.on;
+    const wanted = () => this.current(context) && this.tab === "history" && this.openCommit === id;
+    if (this.openCommit) cx.spawn(async (cx) => {
+      try {
+        const lines = await readCommit(reader(root, on), id);
+        if (wanted()) this.setDiff(lines);
+      } catch (e) { if (wanted()) this.note = `Cannot preview this commit (too large or unreadable): ${e.message ?? e}`; }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  toggleMenu(cx) {
+    this.menu = !this.menu; this.naming = null; this.picked = null; this.confirm = null; this.note = null;
+    const context = this.context;
+    if (this.menu) {
+      this.filter.set_value("");
+      cx.spawn(async (cx) => { await this.loadBranches(context); cx.notify(); });
+    }
+    cx.notify();
+  }
+
+  // One write at a time; `close` leaves the branch list when it worked. What `work` returns is shown.
+  run(work, close, cx, busy = "git") {
+    const context = this.context;
+    if (this.busy || context?.key !== key()) return;
+    const done = this.hold(busy);
+    this.note = null; this.confirm = null; this.asking = null;
+    cx.spawn(async (cx) => {
+      try {
+        const said = await work();
+        if (this.current(context)) { this.naming = null; this.picked = null; if (close) this.menu = false; if (typeof said === "string") this.note = said; }
+      } catch (e) {
+        if (this.current(context)) {
+          this.note = String(e.message ?? e);
+          // Commit and Cancel merge are on the Changes tab.
+          if (/CONFLICT|Automatic merge failed/.test(this.note)) {
+            this.menu = false;
+            if (this.tab !== "changes") { this.tab = "changes"; this.openCommit = null; this.setLines([]); }
+          }
+        } else this.late.set(context.key, String(e.message ?? e));
+        // Back in the same folder already: a folder change shows it otherwise.
+        if (!this.current(context) && this.context?.key === context.key) { this.note = this.late.get(context.key); this.late.delete(context.key); }
+      } finally { done(); this.reload(cx); cx.notify(); }
+    });
+    cx.notify();
+  }
+
+  // A leading "-" would be read as an option.
+  refused(name, cx) {
+    if (!name?.startsWith("-")) return false;
+    this.note = `"${name}" starts with "-", so it is not used here. Rename it in a terminal.`;
+    cx.notify();
+    return true;
+  }
+
+  switchTo(branch, cx) {
+    const root = this.root, on = this.on, name = branch.name;
+    if (!branch.remote && name === this.head?.branch) { this.menu = false; cx.notify(); return; }
+    // The closing `--` keeps the name from being read as a path.
+    if (this.refused(name, cx)) return;
+    // Off a branch, git is told to say how to keep what is left behind.
+    const advice = this.head?.branch === null ? ["-c", "advice.detachedHead=true"] : [];
+    this.run(async () => leftBehind((await write(root, on, [...advice, "checkout", ...(branch.remote ? ["--track", `refs/remotes/${name}`] : [name]), "--"], "Could not switch")).stderr), true, cx);
+  }
+
+  askName(from, cx) {
+    this.naming = { from }; this.confirm = null; this.note = null;
+    this.name.set_value(from ?? "");
+    this.name.focus();
+    cx.notify();
+  }
+
+  saveName(cx) {
+    const root = this.root, on = this.on, from = this.naming?.from, name = this.name.value().trim();
+    if (!this.naming || !name || this.refused(from, cx)) return;
+    this.run(async () => {
+      await branchName(root, on, name);
+      if (from) await write(root, on, ["branch", "-m", "--", from, name], "Could not rename");
+      else await write(root, on, ["checkout", "-b", name, "--"], "Could not make the branch");
+    }, !from, cx);
+  }
+
+  // By its full ref: a tag of the same name would win over the short one.
+  merge(name, cx, ref = `refs/heads/${name}`) {
+    const root = this.root, on = this.on, kind = ref.startsWith("refs/remotes/") ? "remote-tracking branch" : "branch";
+    this.run(() => write(root, on, ["merge", "--no-edit", "-m", `Merge ${kind} '${name}'`, ref], "Could not merge"), true, cx);
+  }
+
+  remove(name, cx) {
+    const root = this.root, on = this.on;
+    if (this.confirm !== name) { this.confirm = name; this.note = null; cx.notify(); return; }
+    this.run(() => deleteBranch(root, on, name), false, cx);
+  }
+
+  start(cx) {
+    if (this.problem?.kind !== "none" || this.problem.why) return;
+    const { cwd, on } = location();
+    this.run(() => write(cwd, on, ["init"], "Could not start version control"), false, cx);
   }
 
   setLines(lines) {
@@ -210,67 +409,194 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  commit(cx) {
+  say(text, cx) { this.note = text; cx.notify(); }
+
+  toggle(path, cx) {
+    if (!this.unticked.delete(path)) this.unticked.add(path);
+    cx.notify();
+  }
+
+  toggleAll(cx) {
+    this.unticked = new Set(this.unticked.size ? [] : this.files.map((f) => f.path));
+    cx.notify();
+  }
+
+  // `who`: the name and email to save for this project first.
+  commit(cx, who) {
     if (!this.message.trim() || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
     const root = this.root, on = this.on, context = this.context, message = this.message.trim();
-    this.busy = true; this.note = null;
+    const files = this.files, unticked = new Set(this.unticked), ticked = files.filter((f) => !unticked.has(f.path));
+    if (files.length && !ticked.length) return this.say("Tick at least one file to commit.", cx);
+    if (ticked.length < files.length) {
+      if (this.merging) return this.say("A merge can only be committed with all files. Tick every file.", cx);
+      if (tooLong(ticked.map((f) => f.path))) return this.say("Too many files are ticked for one commit. Tick all files, or commit them in smaller groups.", cx);
+    }
+    if (ticked.length < files.length && ticked.every((f) => f.gone)) return this.say("These files were added and then deleted, so there is nothing to commit in them. Tick another file.", cx);
+    const done = this.hold("commit");
+    this.note = null; this.asking = null;
     cx.spawn(async (cx) => {
       try {
-        for (const args of [["add", "-A"], ["commit", "-m", message]]) {
-          const r = await exec("git", args, { cwd: root, on });
-          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        const conflicted = files.filter((f) => f.status === "U").map((f) => f.path);
+        const marked = conflicted.length && await markedFile(root, on, conflicted);
+        if (marked) throw new Error(`${marked} still has conflict marks (lines starting with <<<<<<<). Edit it, then commit.`);
+        for (const [key, value] of who ? [["user.name", who.name], ["user.email", who.email]] : []) await write(root, on, ["config", key, value], "Could not save your name and email");
+        for (const args of commitSteps(message, files, unticked)) await write(root, on, args, "Commit failed");
+        if (this.current(context)) { this.message = ""; this.input.set_value(""); this.identity = false; this.unticked = new Set(); }
+      } catch (e) {
+        if (this.current(context)) {
+          this.note = String(e.message ?? e);
+          if (/tell me who you are|user\.(name|email)|empty ident/i.test(this.note)) { this.identity = true; this.note = "Git does not know your name and email yet. Enter them here; they are saved for this project only."; }
         }
-        if (this.current(context)) { this.message = ""; this.input.set_value(""); }
-      } catch (e) { if (this.current(context)) this.note = `Commit failed: ${e}`; }
-      finally { this.busy = false; this.refresh(cx); cx.notify(); }
+      } finally { done(); this.reload(cx); cx.notify(); }
     });
     cx.notify();
   }
+
+  saveIdentity(cx) {
+    const name = this.who.value().trim(), email = this.email.value().trim();
+    if (!name || !email || name.startsWith("-") || email.startsWith("-")) return this.say("Enter both your name and your email.", cx);
+    if (!this.message.trim()) return this.say("Write a commit message first.", cx);
+    this.commit(cx, { name, email });
+  }
+
+  ask(text, yes, work, cx, path) {
+    this.asking = { text, yes, work, path }; this.note = null;
+    cx.notify();
+  }
+
+  confirmed(cx) {
+    if (this.asking) this.run(this.asking.work, false, cx);
+  }
+
+  discard(path, cx) {
+    const root = this.root, on = this.on;
+    // `checkout` rather than `restore`: old git has it too.
+    this.ask(`Throw away your changes in ${path}? This can't be undone.`, "Throw away", async () => { await write(root, on, ["--literal-pathspecs", "checkout", "HEAD", "--", path], "Could not throw away the changes"); }, cx, path);
+  }
+
+  undo(commit, cx) {
+    const root = this.root, on = this.on;
+    this.ask(`Undo the commit "${commit.subject}"? Its changes stay in your files, ready to commit again.`, "Undo commit", async () => {
+      const now = await write(root, on, ["rev-parse", "HEAD"], "Could not undo");
+      if (now.stdout.trim() !== commit.id) throw new Error("The newest commit changed since you saw it. Nothing was undone.");
+      const sent = await write(root, on, ["for-each-ref", "--count=1", "--contains", commit.id, "refs/remotes"], "Could not undo");
+      if (sent.stdout.trim()) throw new Error("This commit has been sent since you saw it. Nothing was undone.");
+      await write(root, on, ["reset", "--soft", "HEAD~1"], "Could not undo");
+    }, cx);
+  }
+
+  cancelMerge(cx) {
+    const root = this.root, on = this.on;
+    this.ask("Cancel the merge? Your files go back to how they were before it, and what you changed to settle conflicts is lost.", "Cancel merge", async () => { await write(root, on, ["merge", "--abort"], "Could not cancel the merge"); }, cx);
+  }
+
+  askLink(cx) {
+    this.linking = !this.linking; this.note = null;
+    if (this.linking) this.link.focus();
+    cx.notify();
+  }
+
+  // Sends the branch under its own name, and has it follow that one. The full refspec keeps a
+  // name like "+x" from forcing.
+  async push(root, on, remote, branch, upstream) {
+    const context = this.context;
+    if (remote.startsWith("-")) throw new Error('A remote whose name starts with "-" is not sent to from here.');
+    const follow = upstream === `${remote}/${branch}` ? [] : ["-u"];
+    try {
+      await network(root, on, ["push", ...follow, remote, `refs/heads/${branch}:refs/heads/${branch}`], "Could not send");
+      if (this.current(context)) this.sendFailed = false;
+    } catch (e) {
+      if (this.current(context)) this.sendFailed = true;
+      throw e;
+    }
+  }
+
+  connect(cx) {
+    const root = this.root, on = this.on, link = this.link.value().trim(), known = this.remote, branch = this.head?.branch, sends = this.hasHead && Boolean(branch);
+    if (!link || !known) return;
+    const refused = linkProblem(link);
+    if (refused) return this.say(refused, cx);
+    this.run(async () => {
+      const name = known.name ?? "origin";
+      await write(root, on, ["remote", known.name ? "set-url" : "add", name, link], "Could not connect");
+      this.linking = false;
+      // Without `upstream`: the link may be new, so the branch is set to follow it again.
+      if (sends) await this.push(root, on, name, branch, null);
+    }, false, cx, "send");
+  }
+
+  send(cx) {
+    const root = this.root, on = this.on, { name, upstream, remote } = this.remote, branch = this.head.branch;
+    this.run(() => this.push(root, on, upstream && remote !== "." ? remote : name, branch, upstream), false, cx, "send");
+  }
+
+  get(cx) {
+    const root = this.root, on = this.on, { remote } = this.remote, context = this.context;
+    if (this.refused(remote, cx)) return;
+    this.run(async () => {
+      await network(root, on, ["fetch", remote], "Could not get");
+      // The link works: the way out of a failed send is not needed any more.
+      if (this.current(context)) this.sendFailed = false;
+      const counts = await write(root, on, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], "Could not get");
+      const [ahead, behind] = counts.stdout.trim().split(/\s+/).map(Number);
+      if (ahead && behind) return 'Both sides have new commits, so nothing was changed. Press "Merge them" to bring them together.';
+      if (behind) await write(root, on, ["merge", "--ff-only", "@{upstream}"], "Could not get");
+    }, false, cx, "get");
+  }
+
+  mergeThem(cx) { this.merge(this.remote.upstream, cx, this.remote.ref); }
 
   gutter(size) { return Math.ceil(this.gutterChars * charWidth(size)) + 2; }
 
   diffRow({ kind, number, text }, t, size) {
     const height = rowHeight(size);
+    if (kind === "f") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).font_semibold().child(text);
     if (kind === "@") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
     return h_flex().w_full().h(height).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
       .child(div().w(this.gutter(size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
 
+  diffView(t, size, hint) {
+    return div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+      .child(div().id("changes-diff-x").size_full().overflow_x_scrollbar()
+        .child(div().w_full().min_w(Math.max(300, this.longest * charWidth(size) + this.gutter(size) + 20)).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
+          (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
+      .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
+      .when(Boolean(hint), (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child(hint)));
+  }
+
   render(cx) {
     // The reset sets the message field, which drawing may not.
     if (key() !== this.context?.key) cx.timer.after(0, (cx) => { this.refresh(cx); cx.notify(); });
     const t = theme(), size = settings().font_size, add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
-    const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
-    return v_flex().id("changes").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
+    const ticked = this.files.filter((f) => !this.unticked.has(f.path)).length;
+    const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading && (ticked || !this.files.length));
+    const view = v_flex().id("changes").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+        if (e.key !== "escape") return;
+        if (this.asking || this.linking) { this.asking = null; this.linking = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+        else if (this.menu) { this.menu = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
+        else if (this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
-      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().child("Changes"))
-        .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.files.length} files`))
-        .child(div().flex_1()).child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
-      .when(Boolean(this.error) && this.files.length > 0, (el) => el.child(div().id("changes-stale").px(12).py(4).flex_none().truncate().text_size(11).text_color(t.ansi1).child(`This list may be old: ${this.error}`)))
-      // overflow_y_scrollbar() wraps the list, so its flex sizing never reached the panel's layout.
-      .child(div().flex_1().min_h(44).max_h(this.files.length * 28 + 12).relative().border_b(1).border_color(t.border)
-        .child(v_flex().id("changes-list").absolute().inset_0().overflow_y_scroll().p(6).children(this.files.map((f) => {
-        const parts = f.path.split("/"), name = parts.pop();
-        return h_flex().id(`change-${f.path}`).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer().when(this.open === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.pick(f.path, cx))
-          .child(div().w(14).text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
-          .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().max_w(260).min_w(0).truncate().child(name)))
-          .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
-      })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "No folder")))))
-        .child(Scrollbar.vertical("changes-list").absolute().inset_0()))
-      .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")))
-      .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-        .child(div().id("changes-diff-x").size_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(Math.max(300, this.longest * charWidth(size) + this.gutter(size) + 20)).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
-            (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
-        .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
-        .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child("Select a file to view its changes"))))
-      .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))
-      .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
+      .child(header(this, t, add, del))
+      .when(Boolean(this.error) && this.files.length > 0, (el) => el.child(div().id("changes-stale").px(12).py(4).flex_none().truncate().text_size(11).text_color(t.ansi1).child(`This list may be old: ${this.error}`)));
+    const history = this.tab === "history";
+    const remote = this.root && !this.menu ? remoteRow(this, t) : null;
+    if (remote) view.child(remote);
+    if (this.merging) view.child(mergeRow(this, t));
+    if (this.problem) view.child(problemView(this, t));
+    else if (this.menu) view.child(branchView(this, t));
+    else if (history) view.child(historyList(this, t)).child(this.diffView(t, size, !this.openCommit && this.history?.commits.length ? "Select a commit to view its changes" : null));
+    else view.when(this.files.length > 0, (el) => el.child(tickAll(this, t))).child(fileList(this, t))
+      .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files. With a file unticked, only ticked files shown here are committed.")))
+      .child(this.diffView(t, size, !this.open && this.files.length > 0 ? "Select a file to view its changes" : null));
+    if (this.asking) view.child(askBar(this, t));
+    if (this.identity && !this.problem && !this.menu && !history) view.child(identityForm(this, t));
+    view.when(Boolean(this.note), (e) => e.child(div().id("changes-note").max_h(120).flex_none().overflow_y_scroll().px(10).py(6).text_size(11).text_color(t.ansi1).child(this.note)));
+    if (this.problem || this.menu || history) return view;
+    return view.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? "Committing…" : "Commit")));
+        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy === "commit" ? "Committing…" : this.files.length ? `Commit ${ticked}` : "Commit")));
   }
 }

@@ -65,6 +65,7 @@ mod component;
 mod component_registry;
 mod input_tokens;
 // HyperOx: syntax highlighting shipped with script editors.
+mod suggest;
 mod syntax;
 pub use input_tokens::{
     InlineTokenCallbacks, inline_token_click_data, inline_token_context_data,

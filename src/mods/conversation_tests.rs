@@ -278,7 +278,9 @@ fn changes_reads_its_list_again_when_a_file_changed_while_it_was_reading(cx: &mu
         // The first file's diff is slow: the list is still being read until this opens.
         let (open, slow) = async_channel::bounded::<()>(1);
         let read = statuses.clone();
-        let host = sessions_module(sessions_values(Value::Null, FOLDER, "linux"), sessions_host(&[], &[]))
+        let mut values = sessions_values(Value::Null, FOLDER, "linux");
+        values.insert("layout".into(), super::render_tests::panel_layout(false, "changes"));
+        let host = sessions_module(values, sessions_host(&[], &[]))
             .async_function("exec", move |a| {
                 let args: Vec<String> = a.get(1).map(super::from_host).and_then(|v| serde_json::from_value(v).ok()).unwrap();
                 let (is, slow) = (|word: &str| args.iter().any(|w| w == word), slow.clone());
@@ -290,6 +292,10 @@ fn changes_reads_its_list_again_when_a_file_changed_while_it_was_reading(cx: &mu
                     if read.get() == 1 { " M a.txt\0".into() } else { " M a.txt\0 M late.txt\0".to_owned() }
                 } else if is("HEAD") && is("rev-parse") {
                     "abc\n".into()
+                } else if is("remote") || is("MERGE_HEAD") {
+                    String::new()
+                } else if is("symbolic-ref") {
+                    "main\n".into()
                 } else if is("--numstat") {
                     "1\t0\ta.txt\0".into()
                 } else {
