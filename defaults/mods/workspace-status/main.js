@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, terminals, theme, run, window, keys } from "h0x";
+import { spaces, agents, terminals, machines, theme, run, window, keys } from "h0x";
 
 export default class WorkspaceStatus extends View {
   // The palette key as actually bound, not a hardcoded one; without a
@@ -19,7 +19,8 @@ export default class WorkspaceStatus extends View {
     const space = spaces().find(s => s.active);
     const list = agents();
     // The inbox's rule: the two must agree.
-    const needs = terminals().filter(k => k.state === "live" && !k.asleep && (k.status === "blocked" || k.status === "error")).length;
+    const away = new Set(machines().filter(m => m.name && m.layout !== "ready").map(m => m.name));
+    const needs = terminals().filter(k => k.state === "live" && !k.asleep && (k.status === "blocked" || k.status === "error") && !(k.address.includes("/") && away.has(k.address.split("/")[0]))).length;
     const label = (icon, text) => h_flex().min_w(0).gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13).flex_none()).child(div().min_w(0).truncate().child(text));
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
       .child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer"))

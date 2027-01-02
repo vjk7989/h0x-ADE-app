@@ -98,22 +98,24 @@ fn idle_parent_lifted(cx: &mut gpui::TestAppContext) {
         ("it has an error", "t2", idle_family(parent("t2"), &[child("t8", "t2", "working")]), idle_family(parent("t2"), &[child("t8", "t2", "error")])),
     ];
     for (what, addr, busy, quiet) in &cases {
+        // Only the person can answer it.
+        let told = if *what == "a child that needs the person" { vec!["agent t8 needs you".to_owned()] } else { vec![] };
         for _ in 0..2 { idle_list(&view, &team, busy, cx); }
-        assert_eq!(idle_seen(&view, addr, cx), (Some("working"), vec![]), "{what}");
+        assert_eq!(idle_seen(&view, addr, cx), (Some("working"), told.clone()), "{what}");
         for _ in 0..3 {
             idle_list(&view, &team, quiet, cx);
             cx.executor().advance_clock(std::time::Duration::from_secs(1));
             cx.run_until_parked();
         }
         let (status, said) = idle_seen(&view, addr, cx);
-        assert_eq!(said, [format!("agent {addr} finished")], "{what}: once");
+        assert_eq!(said, [&told[..], &[format!("agent {addr} finished")]].concat(), "{what}: once");
         assert_ne!(status, Some("working"), "{what}");
         idle_again(&view, &team, cx);
         // The parent goes on by itself before the last one stops: nothing finished.
         idle_list(&view, &team, busy, cx);
         idle_list(&view, &team, &busy.iter().filter(|r| r["address"] != *addr).cloned().collect::<Vec<_>>(), cx);
         idle_list(&view, &team, &quiet.iter().filter(|r| r["address"] != *addr).cloned().collect::<Vec<_>>(), cx);
-        assert_eq!(idle_seen(&view, addr, cx), (Some("working"), vec![]), "{what}: it works again");
+        assert_eq!(idle_seen(&view, addr, cx), (Some("working"), told), "{what}: it works again");
         idle_again(&view, &team, cx);
     }
 }
@@ -212,4 +214,97 @@ fn idle_parent_half_hour(cx: &mut gpui::TestAppContext) {
     long["status_ms"] = (crate::model::now_ms() - 2 * IDLE_HALF_HOUR).into();
     idle_list(&view, &team, &idle_family(long, &[team_with_status("t8", Some("t2"), "working")]), cx);
     assert_eq!(idle_seen(&view, "t2", cx), (Some("working"), vec![]));
+}
+
+#[test]
+fn a_child_that_needs_the_person_under_an_idle_parent_is_told_once_each_time() {
+    in_own_process("idle_parent_child_waits");
+}
+
+#[gpui::test]
+fn idle_parent_child_waits(cx: &mut gpui::TestAppContext) {
+    if !running_alone("idle_parent_child_waits") { return; }
+    let (view, cx, team) = idle_open(cx);
+    let list = |parent: &str, child: &str, cx: &mut gpui::VisualTestContext| {
+        for _ in 0..3 {
+            idle_list(&view, &team, &[team_with_status("t2", None, parent), team_with_status("t8", Some("t2"), child)], cx);
+            cx.executor().advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        idle_seen(&view, "t2", cx).1
+    };
+    let needs = |n: usize| vec!["agent t8 needs you".to_owned(); n];
+
+    assert_eq!(list("idle", "working", cx), needs(0));
+    assert_eq!(list("idle", "blocked", cx), needs(1), "once, however often it is listed");
+    assert_eq!(list("idle", "working", cx), needs(1), "answered");
+    assert_eq!(list("idle", "blocked", cx), needs(2), "another question");
+    idle_again(&view, &team, cx);
+
+    // A parent at work answers its child; once its turn is over, only the person can.
+    assert_eq!(list("working", "working", cx), needs(0));
+    assert_eq!(list("working", "blocked", cx), needs(0), "the parent works");
+    assert_eq!(list("idle", "blocked", cx), needs(1), "the parent ended its turn");
+    idle_again(&view, &team, cx);
+
+    // In front of the person, as for any other agent.
+    view.update_in(cx, |this, window, cx| {
+        assert!(this.model.split("p1", super::Axis::Row, "p8", "t8"));
+        this.sync(window, cx);
+    });
+    for (front, n) in [(true, 0), (false, 1)] {
+        notices_in_front(&view, front, cx);
+        assert_eq!(list("idle", "working", cx), needs(0));
+        assert_eq!(list("idle", "blocked", cx), needs(n), "the window is in front: {front}");
+        idle_again(&view, &team, cx);
+    }
+}
+
+#[test]
+fn a_parent_does_not_finish_while_the_computer_of_its_child_is_out_of_reach() {
+    in_own_process("idle_parent_child_away");
+}
+
+#[gpui::test]
+fn idle_parent_child_away(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("idle_parent_child_away") { return; }
+    let (view, cx, team) = idle_open(cx);
+    let machines = |list: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+        view.update_in(cx, |this, window, cx| { this.documents_updated(Some(json!({"machines": list})), vec![], window, cx); });
+    };
+    let list = |child: Option<serde_json::Value>, cx: &mut gpui::VisualTestContext| {
+        let recs: Vec<_> = [team_with_status("t2", None, "idle")].into_iter().chain(child.map(|status| {
+            let mut rec = team_rec("m/t8", Some("t2"));
+            rec["status"] = status;
+            rec
+        })).collect();
+        for _ in 0..3 {
+            idle_list(&view, &team, &recs, cx);
+            cx.executor().advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        idle_seen(&view, "t2", cx)
+    };
+    let works = (Some("working"), vec![]);
+    for back in [true, false] {
+        assert_eq!(list(Some(json!("working")), cx), works);
+        for state in ["connecting", "unavailable"] {
+            machines(json!([{"name": "m", "state": state, "since_ms": 1}]), cx);
+            assert_eq!(list(Some(json!(null)), cx), works, "{state}: nobody knows that it ended");
+        }
+        let (status, said) = if back {
+            machines(json!([{"name": "m", "state": "connected", "since_ms": 1}]), cx);
+            team_open_machine(&view, "m", cx);
+            assert_eq!(list(Some(json!("working")), cx), works, "it worked on");
+            list(Some(json!("idle")), cx)
+        } else {
+            // The computer was removed: nothing below the parent is left to wait for.
+            machines(json!([]), cx);
+            list(None, cx)
+        };
+        assert_ne!(status, Some("working"), "back: {back}");
+        assert_eq!(said, ["agent t2 finished"], "back: {back}");
+        idle_again(&view, &team, cx);
+    }
 }

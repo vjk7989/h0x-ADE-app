@@ -32,8 +32,11 @@ function rows() {
       walked.add(k.address);
     }
   };
+  // What a computer out of reach last said is old.
+  const away = new Set(machines().filter((m) => m.name && m.layout !== "ready").map((m) => m.name));
   return all
     .filter((k) => k.state === "live" && !k.asleep && (k.status === "blocked" || k.status === "error"))
+    .filter((k) => !(k.address.includes("/") && away.has(k.address.split("/")[0])))
     .map((k) => {
       const slash = k.address.indexOf("/");
       const where = place(k);

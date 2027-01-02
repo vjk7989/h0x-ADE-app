@@ -43,7 +43,7 @@ async function readTelemetry() {
   }
 }
 
-// Sets `telemetry = true` or removes the line; every other byte of the file stays as it was. True when it is written.
+// Sets `telemetry = true` or removes the line; every other byte of the file stays as it was. null, or why it could not.
 async function writeTelemetry(on) {
   try {
     const raw = await readTextFile(coreConfig());
@@ -59,14 +59,14 @@ async function writeTelemetry(on) {
       }
       next = parts.join("\n");
     } else if (!on) {
-      return true;
+      return null;
     } else {
       next = `${bom}telemetry = true${text.includes("\r\n") ? "\r\n" : "\n"}${text.slice(bom.length)}`;
     }
     await writeTextFile(coreConfig(), next, raw);
-    return true;
-  } catch {
-    return false;
+    return null;
+  } catch (e) {
+    return `Not changed: h0x-core's config.toml could not be read or written (${e.message ?? e}).`;
   }
 }
 
@@ -137,7 +137,7 @@ export function parseActivity(text) {
   if (!text) return {};
   try {
     const file = JSON.parse(text);
-    if (!file || file.version !== 1 || typeof file.days !== "object" || file.days === null || Array.isArray(file.days)) return {};
+    if (!file || !(Number.isInteger(file.version) && file.version >= 1) || typeof file.days !== "object" || file.days === null || Array.isArray(file.days)) return {};
     const days = {};
     for (const [k, v] of Object.entries(file.days)) {
       if (!isDate(k) || !v || typeof v !== "object") continue;
@@ -284,6 +284,7 @@ export function activityInit(view) {
   view.tokenPeriod = "today"; // the Tokens card's period: today, week, month or all
   view.sequence = 0; // bumped by every press of the Agent cost switch: an older read of the file is dropped
   view.telemetry = false; // config.toml's `telemetry = true`
+  view.telemetryProblem = null; // why the switch's last press was not saved
   view.agentCost = null; // {rows} or {error} from telemetry.stats; null while tracking is off or before the first read
 }
 
@@ -334,7 +335,7 @@ export class ActivityGraph extends View {
   toggleTelemetry(cx) {
     this.sequence++;
     cx.spawn(async (cx) => {
-      await writeTelemetry(!(await readTelemetry()));
+      this.telemetryProblem = await writeTelemetry(!(await readTelemetry()));
       // Whatever the write did, the card shows what the file now says; a later press or refresh supersedes this.
       const seen = ++this.sequence;
       const telemetry = await readTelemetry();
@@ -446,6 +447,7 @@ function agentCostCard(view, t) {
     .child(h_flex().w_full().items_center().justify_between()
       .child(mono(div().text_size(11).text_color(t.dim)).child("Track agent cost and tokens")).child(toggle))
     .child(note("st-prof-agentcost-note", "Off by default. Counts only cost and tokens Claude Code reports in Hyper-0x terminals; stays on this computer; no prompts or account details. Takes effect the next time h0x-core starts."))
+    .when(Boolean(view.telemetryProblem), (el) => el.child(note("st-prof-agentcost-problem", view.telemetryProblem).text_color(t.blocked)))
     .when(Boolean(cost?.error), (el) => el.child(note("st-prof-agentcost-none", "h0x-core not reachable")))
     .when(Boolean(cost && !cost.error && rows.length === 0), (el) => el.child(note("st-prof-agentcost-none", "No agent usage yet.")))
     .children(rows.slice(0, AGENT_COST_ROWS).map(line));

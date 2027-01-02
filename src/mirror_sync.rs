@@ -19,6 +19,8 @@ pub struct Slot {
     pub blocked: bool,
     pub error: Option<String>,
     pub notified_error: Option<String>,
+    /// Panes left out of this machine's layout that the person was told about.
+    pub told_left_out: std::collections::BTreeSet<String>,
 }
 
 impl Slot {

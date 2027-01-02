@@ -98,7 +98,7 @@ export default class MachineAdd extends View {
       cx.notify();
     });
     cx.timer.every(3000, (cx) => {
-      if (!this.pending.size || this.refreshing) return;
+      if ((!this.pending.size && !this.listError) || this.refreshing) return;
       this.refreshing = true;
       cx.spawn(async (cx) => {
         try {
@@ -113,10 +113,17 @@ export default class MachineAdd extends View {
 
   async refresh() {
     const r = await core(["machine", "ls", "--json"]).catch(() => null);
+    // A list that cannot be read keeps the computers already known.
     try {
-      this.added = r?.code === 0 ? (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary) : [];
-    } catch {
-      this.added = [];
+      if (r && r.code !== 0) {
+        let why = (r.stderr || r.stdout || "").trim();
+        try { why = JSON.parse(why).error.message; } catch {}
+        throw why;
+      }
+      this.added = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+      this.listError = null;
+    } catch (e) {
+      this.listError = typeof e === "string" && e ? e : "h0x-core gave no readable answer.";
     }
     for (const target of this.pending) {
       if (!this.isAdded(target)) continue;
@@ -312,6 +319,7 @@ export default class MachineAdd extends View {
           .child("A VPS, a Mac mini, a box at home: Hyper-0x ADE reaches it over ssh, and agents there keep running while your laptop sleeps."),
       )
       .child(div().pt(16).pb(6).text_size(11.5).font_medium().text_color(t.dim).child(hosts.length ? "From your ssh config" : "Your ssh config lists no hosts"))
+      .when(Boolean(this.listError), (el) => el.child(div().pb(6).text_size(12).text_color(t.blocked).child(`Couldn't list your computers: ${this.listError}`)))
       .child(
         v_flex()
           .id("ma-hosts")

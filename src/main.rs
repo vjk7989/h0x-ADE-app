@@ -204,28 +204,10 @@ fn main() {
 
     // A first start sizes the app to the screen and the system's text size.
     let fresh = !settings::path().exists();
-    // The core people installed; without one, the setup screen installs it.
     let person = settings::load_person();
     let configured = person.as_ref().ok().and_then(|p| p.core.clone());
-    let core: Result<std::sync::Arc<core_link::Core>, setup::Need> = match core_bin::find(configured.as_deref()) {
-        None => Err(setup::Need::Install),
-        Some(bin) => {
-            core_bin::use_core(bin);
-            match core_link::Core::connect() {
-                // One that can't serve this app gets the screen that fixes it.
-                Ok(core) => core_link::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
-                Err(e) => {
-                    eprintln!("h0x-ade: {e:#}");
-                    Err(setup::Need::connection(e))
-                }
-            }
-        }
-    };
     #[cfg(target_os = "macos")]
     core_bin::install_cli_link();
-    if let Ok(core) = &core {
-        update::after_update(core.clone());
-    }
     // A first run: no update check, and no usage event, before the welcome has shown the setting.
     let welcomed = mods::shared("frame.welcomed").is_some();
     if !welcomed {
@@ -304,7 +286,9 @@ fn main() {
                 let width = cx.primary_display().map(|d| f32::from(d.bounds().size.width));
                 let zoom = settings::first_zoom(width);
                 if zoom != 1.0 {
-                    let _ = settings::write_person(&settings::Person { zoom, ..Default::default() });
+                    if let Err(e) = settings::write_person(&settings::Person { zoom, ..Default::default() }) {
+                        mods::trouble("The first window size is not saved", format!("{}: {e}. Correct the file or free some disk space, then set the size with the zoom keys.", settings::path().display()));
+                    }
                 }
             }
             let requests = mods::install_policy();
@@ -315,10 +299,30 @@ fn main() {
             auth::heal_marker();
             // Never blocks start-up; offline keeps the grace period.
             std::thread::spawn(auth::refresh_all);
-            match core {
-                Ok(core) => open_gated(core, requests, cx),
-                Err(need) => setup::open(need, requests, cx),
-            }
+            // Off the window's thread: a core may take many seconds to answer, or never do.
+            let (answered, answer) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                // The core people installed; without one, the setup screen installs it.
+                let core: Result<std::sync::Arc<core_link::Core>, setup::Need> = match core_bin::find(configured.as_deref()) {
+                    None => Err(setup::Need::Install),
+                    Some(bin) => {
+                        core_bin::use_core(bin);
+                        match core_link::Core::connect() {
+                            // One that can't serve this app gets the screen that fixes it.
+                            Ok(core) => core_link::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
+                            Err(e) => {
+                                eprintln!("h0x-ade: {e:#}");
+                                Err(setup::Need::connection(e))
+                            }
+                        }
+                    }
+                };
+                if let Ok(core) = &core {
+                    update::after_update(core.clone());
+                }
+                let _ = answered.send_blocking(core);
+            });
+            setup::first(answer, requests, cx);
         });
 }
 
@@ -409,5 +413,26 @@ mod tests {
         assert!(words.contains("if control::raise_running(folder.as_deref()) { return raised(); }"));
         assert!(words.contains("control::Start::Raised => return raised(),"));
         assert!(main.find("launch::detach(").unwrap() < main.find("control::one_window(").unwrap());
+    }
+
+    /// Read from the source too: a core may take many seconds to answer, or never do.
+    #[test]
+    fn no_core_is_asked_anything_before_the_app_can_show_a_window() {
+        let source = include_str!("main.rs");
+        let main = &source[source.find("fn main() {").unwrap()..source.find("mod tests {").unwrap()];
+        let app = main.find("gpui_platform::application()").unwrap();
+        for call in ["core_bin::find(", "core_link::Core::connect()"] {
+            assert!(main.find(call).is_none_or(|at| at > app), "{call} holds up the first window");
+        }
+    }
+
+    #[test]
+    fn a_first_size_that_cannot_be_saved_is_told() {
+        let source = include_str!("main.rs");
+        let main = &source[source.find("fn main() {").unwrap()..source.find("mod tests {").unwrap()];
+        assert!(!main.contains("let _ = settings::write_person("), "a failed write is dropped");
+        let first = &main[main.find("settings::first_zoom(").unwrap()..];
+        let first = &first[..first.find("let requests").unwrap()];
+        assert!(first.contains("trouble("), "{first}");
     }
 }

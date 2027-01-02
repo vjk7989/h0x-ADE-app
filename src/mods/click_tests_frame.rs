@@ -1639,3 +1639,69 @@ fn new_menu_agent_with_the_longest_name_stays_on_one_line_beside_its_key(cx: &mu
     assert_eq!(p.runs(), [("tab.new".to_owned(), json!({"name":long,"space":"s1","argv":["aider","--model","gpt 5"]}))]);
     assert!(holder(&p.trees[0], long).contains(".truncate"), "{}", p.trees[0]);
 }
+
+#[gpui::test]
+fn welcome_says_when_an_answer_or_the_appearance_is_not_saved(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    const FILE: &str = "/fixture/app/settings.json";
+    for (id, text, refusal, told) in [
+        ("w-seg-Dark", "{}", None, false),
+        ("w-found-github", "{}", None, false),
+        ("w-seg-Dark", "{}", Some("writeTextFile"), true),
+        ("w-found-github", "{}", Some("writeTextFile"), true),
+        ("w-seg-Dark", "{}", Some("readTextFile"), true),
+        // Damaged, cut short, empty of settings.
+        ("w-seg-Dark", "{not json", None, true),
+        ("w-seg-Dark", "{\"zoom\": 1.", None, true),
+        ("w-seg-Dark", "[]", None, true),
+    ] {
+        let mut calls = Calls::default();
+        calls.files.insert(FILE.into(), text.into());
+        if let Some(name) = refusal { calls.refusals.insert(format!("{name} {FILE}"), vec![Some("access denied".into())]); }
+        let ids = [id];
+        let setup = if id.starts_with("w-seg") { "this.page = 1;" } else { "this.page = 4;" };
+        let p = Click { setup, ..Click::new("frame/welcome", &ids) }.run_with(cx, &staged, values_with(props()), calls, |m, _| m);
+        assert!(!p.trees[0].contains("settings.json"), "{}", p.trees[0]);
+        assert_eq!(p.last().contains("settings.json"), told, "{id} {text:?} {refusal:?}: {}", p.last());
+        assert_eq!(p.calls.borrow().writes.len(), usize::from(!told), "{id} {text:?} {refusal:?}");
+    }
+}
+
+#[gpui::test]
+fn machine_add_says_when_the_computers_cannot_be_listed_and_keeps_the_ones_it_knew(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let list = |names: &[&str]| json!({"code":0, "stdout":json!({"machines":names.iter().map(|n| json!({"name":n, "target":n})).collect::<Vec<_>>()}).to_string(), "stderr":""});
+    let fails = json!({"code":1, "stdout":"", "stderr":json!({"error":{"kind":"unavailable", "message":"the list is locked"}}).to_string()});
+    // Each `machine ls` gets the next answer, the last one again and again.
+    let run = |cx: &mut TestAppContext, answers: Vec<Value>, ids: &[&str]| {
+        Click::new("mods/machine-add", ids).run_with(cx, &staged, ssh_values("linux"), ssh_config("Host box\n  HostName 10.0.0.5\nHost other\n  HostName 10.0.0.6\n"), move |m, calls| {
+            let (calls, answers) = (calls.clone(), RefCell::new(answers));
+            m.async_function("core", move |a| {
+                let args: Vec<String> = serde_json::from_value(a.get(0).map(from_host).unwrap_or(Value::Null)).unwrap();
+                calls.borrow_mut().cores.push(args.clone());
+                let mut answers = answers.borrow_mut();
+                let reply = if args[1] == "add" { json!({"code":0, "stdout":"{}", "stderr":""}) } else if answers.len() > 1 { answers.remove(0) } else { answers[0].clone() };
+                Ok(std::future::ready(Ok(to_host(&reply))))
+            })
+        })
+    };
+    let added = |tree: &str| tree.matches("text \"Added\"").count();
+    let empty = run(cx, vec![list(&[])], &[]);
+    let texts = |tree: &str| tree.lines().map(|l| l.trim_start().to_owned()).filter(|l| l.starts_with("text ")).collect::<Vec<_>>();
+    assert_eq!(texts(run(cx, vec![list(&[])], &[]).last()), texts(empty.last()));
+    assert_eq!(added(run(cx, vec![list(&["box"])], &[]).last()), 1);
+
+    let p = run(cx, vec![list(&["box"]), fails.clone()], &["ma-add-other"]);
+    assert_eq!(adds(&p.calls), ["other"]);
+    assert_eq!(added(&p.trees[0]), 1, "{}", p.trees[0]);
+    assert!(added(p.last()) >= 1, "box was not taken away: {}", p.last());
+
+    let p = run(cx, vec![fails], &[]);
+    assert!(p.last().contains("the list is locked"), "{}", p.last());
+    for unreadable in ["not json", "null", ""] {
+        let p = run(cx, vec![json!({"code":0, "stdout":unreadable, "stderr":""})], &[]);
+        assert_ne!(texts(p.last()), texts(empty.last()), "{unreadable:?} is not an empty list");
+    }
+}

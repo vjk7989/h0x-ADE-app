@@ -8,7 +8,7 @@
 import { spaces, panes, terminals, trees, machines, core, home, knownAgents, run, shared, setShared, window } from "h0x";
 
 export const MAX = 5;
-const MAX_SPACES = 30;
+export const MAX_SPACES = 30;
 const KEY = "workspaces";
 
 // Stored maps (shared values people's files can hold anything in): only a
@@ -55,19 +55,21 @@ function shape(node, leaf) {
   return { split: node.type === "column" ? "down" : "right", children };
 }
 
-// A saved node as restore can use it, else null: bad parts are left out.
+// A saved node as restore can use it, else null: bad parts are left out. Fields not known here stay, so that a write
+// does not drop what a newer app stored.
 function sound(node) {
   if (!plain(node)) return null;
   if (Array.isArray(node.children)) {
     const children = node.children.map(sound).filter(Boolean);
     if (children.length < 2) return children[0] ?? null;
-    return { split: node.split === "down" ? "down" : "right", children };
+    return { ...node, split: node.split === "down" ? "down" : "right", children };
   }
-  const leaf = { cwd: typeof node.cwd === "string" ? node.cwd : null };
+  const { split, children, cwd, shell, argv, terminal, agent, session, ...rest } = node;
+  const leaf = { ...rest, cwd: typeof cwd === "string" ? cwd : null };
   // Only a program that is not a plain shell is marked: an older save without it restarts as a shell.
-  if (node.shell === false) leaf.shell = false;
-  if (Array.isArray(node.argv) && node.argv.every((w) => typeof w === "string")) leaf.argv = node.argv.slice();
-  if (typeof node.terminal === "string" && node.terminal) leaf.terminal = node.terminal;
+  if (shell === false) leaf.shell = false;
+  if (Array.isArray(argv) && argv.every((w) => typeof w === "string")) leaf.argv = argv.slice();
+  if (typeof terminal === "string" && terminal) leaf.terminal = terminal;
   if (typeof node.agent === "string" && node.agent) {
     leaf.agent = node.agent;
     leaf.session = typeof node.session === "string" ? node.session : null;
@@ -79,7 +81,7 @@ function sound(node) {
 const soundTabs = (tabs) =>
   (Array.isArray(tabs) ? tabs : []).flatMap((t) => {
     const root = sound(plain(t)?.root);
-    return root ? [{ name: typeof t.name === "string" ? t.name : "", root }] : [];
+    return root ? [{ ...t, name: typeof t.name === "string" ? t.name : "", root }] : [];
   });
 
 const text = (v, fallback = "") => (typeof v === "string" ? v : fallback);
@@ -96,11 +98,13 @@ function itemOf(it) {
     const tabs = soundTabs(sp.tabs);
     if (!tabs.length) return [];
     const at = Number.isInteger(sp.activeTab) && sp.activeTab >= 0 && sp.activeTab < tabs.length ? sp.activeTab : 0;
-    return [{ index, name: text(sp.name), machine: typeof sp.machine === "string" && sp.machine ? sp.machine : null, folder: text(sp.folder), activeTab: at, tabs }];
+    return [{ index, space: { ...sp, name: text(sp.name), machine: typeof sp.machine === "string" && sp.machine ? sp.machine : null, folder: text(sp.folder), activeTab: at, tabs } }];
   }).slice(0, MAX_SPACES);
   if (!kept.length) return null;
   const active = Math.max(0, kept.findIndex((x) => x.index === it.active));
-  return { id: it.id, name: it.name.slice(0, 80), created: num(it.created), saved: num(it.saved), active, spaces: kept.map(({ index, ...sp }) => sp) };
+  // The four are version 1's one space, now in `spaces`.
+  const { space, machine, folder, tabs, ...rest } = it;
+  return { ...rest, id: it.id, name: it.name.slice(0, 80), created: num(it.created), saved: num(it.saved), active, spaces: kept.map((x) => x.space) };
 }
 
 /** The stored workspaces, newest first, each valid and fresh (not the stored objects): a value that is not
@@ -166,8 +170,6 @@ export function capture(tabOnly) {
     const saved = (all.find((t) => t.id === s.id)?.tabs ?? []).filter((x) => !tabOnly || x.id === (shown ?? s.tabs?.[0]?.id));
     const tabs = saved.map((x) => ({ id: x.id, name: x.name ?? "", root: shape(x.root, leaf) })).filter((x) => x.root);
     if (!tabs.length) continue;
-    // The first MAX_SPACES in the sidebar's order are kept; `active` then always names a kept one (0 if the shown one is later).
-    if (out.length >= MAX_SPACES) break;
     const at = tabs.findIndex((x) => x.id === shown);
     if (s.active) active = out.length;
     out.push({ name: s.name || (s.folder ? base(s.folder) : ""), machine: s.machine ?? null, folder: s.folder ?? "", activeTab: Math.max(0, at), tabs: tabs.map(({ name, root }) => ({ name, root })) });
@@ -331,13 +333,26 @@ function command(argv) {
   return argv;
 }
 
+// The first MAX_SPACES of a snapshot, in the sidebar's order; `earlier` ([{ at, space }], saved before and not to be
+// lost) count toward the limit and go back to their places. `active` stays on the shown space (0 if it is left out).
+function fit(snap, earlier = []) {
+  const spaces = snap.spaces.slice(0, MAX_SPACES - earlier.length);
+  const shown = spaces[snap.active];
+  const left = snap.spaces.length - spaces.length;
+  for (const { at, space } of earlier) spaces.splice(at, 0, space);
+  return { spaces, active: Math.max(0, spaces.indexOf(shown)), left };
+}
+
 // A snapshot with each agent pane's session found (asks the core: never call while drawing). `missed`: how many
-// agents' sessions could not be looked up.
+// agents' sessions could not be looked up. `unseen`: computers that are not ready and have no space in it.
 async function snapshot(tabOnly) {
   const snap = capture(tabOnly);
   if (!snap) return null;
+  // Read with the capture: a computer that gets ready later was still not seen.
+  const seen = new Set(snap.spaces.map((sp) => sp.machine));
+  snap.unseen = tabOnly ? [] : machines().filter((m) => m.layout !== "ready" && !seen.has(m.name)).map((m) => m.name);
   snap.missed = 0;
-  for (const sp of snap.spaces) {
+  for (const sp of snap.spaces.slice(0, MAX_SPACES)) {
     const on = sp.machine;
     snap.missed += await assign(on, sp.folder || (on ? "" : home()), sp.tabs.flatMap((x) => leaves(x.root)).filter((x) => x.agent));
   }
@@ -362,20 +377,21 @@ export async function saveNew(name, tabOnly) {
   const items = read();
   if (items.length >= MAX) return "full";
   const now = Date.now();
+  const { spaces, active, left } = fit(snap);
   const item = {
     id: newId(items),
-    name: (name ?? "").trim().slice(0, 80) || (tabOnly && snap.spaces[0].tabs[0].name) || snap.spaces[snap.active].name || "Workspace",
+    name: (name ?? "").trim().slice(0, 80) || (tabOnly && spaces[0].tabs[0].name) || spaces[active].name || "Workspace",
     created: now,
     saved: now,
-    active: snap.active,
-    spaces: snap.spaces,
+    active,
+    spaces,
   };
   if (!write([item, ...items])) return "newer";
-  return { ...item, missed: snap.missed };
+  return { ...item, missed: snap.missed, unseen: snap.unseen, left };
 }
 
-/** Replaces a workspace's spaces with the window's (name and creation time kept; it moves to the top). Answers the
- * item, "missing" (no such workspace), "empty" or "newer". */
+/** Replaces a workspace's spaces with the window's (name and creation time kept; it moves to the top), except those of
+ * computers that could not be seen. Answers the item, "missing" (no such workspace), "empty" or "newer". */
 export async function saveOver(id) {
   if (!read().some((x) => x.id === id)) return "missing";
   const snap = await snapshot();
@@ -383,9 +399,12 @@ export async function saveOver(id) {
   const items = read();
   const old = items.find((x) => x.id === id);
   if (!old) return "missing";
-  const item = { ...old, saved: Date.now(), active: snap.active, spaces: snap.spaces };
+  const earlier = old.spaces.map((space, at) => ({ at, space })).filter((x) => snap.unseen.includes(x.space.machine));
+  const { spaces, active, left } = fit(snap, earlier);
+  const item = { ...old, saved: Date.now(), active, spaces };
   if (!write([item, ...items.filter((x) => x.id !== id)])) return "newer";
-  return { ...item, missed: snap.missed };
+  const kept = [...new Set(earlier.map((x) => x.space.machine))];
+  return { ...item, missed: snap.missed, kept, unseen: snap.unseen.filter((m) => !kept.includes(m)), left };
 }
 
 /** Deletes a workspace. True when it was there, or "newer". */

@@ -292,6 +292,15 @@ esac''')
         script = (ROOT / "distribution/install.ps1").read_text(encoding="utf-8")
         self.assertRegex(script, r'foreach \(\$name in [^)]*"h0x-core-tools\\h0x-wt\.exe"\) \{ Remove-Ours')
 
+    def test_the_powershell_install_goes_where_setup_put_the_app(self):
+        script = (ROOT / "distribution/install.ps1").read_text(encoding="utf-8")
+        start = script.index("\nif ($Uninstall) {\n")
+        install = script[:start] + script[script.index("\n}\n", start) + 3:]
+        install = install[:install.index('Write-Host "Installing Hyper-0x ADE')]
+        self.assertTrue("InstallLocation" in install, "a second copy goes beside the one Setup installed")
+        at = install.rindex("\n", 0, install.index("InstallLocation"))
+        self.assertRegex(install[at:], r"(?m)^\s*(?:if \([^\n]*\) \{ )?\$dir = ")
+
     def test_windows_setup_refuses_a_folder_with_other_files_in_silent_mode_too(self):
         refused = self.pascal("FolderRefused")
         # Ours already, new, or empty: accepted. Any other entry: refused, naming the folder.

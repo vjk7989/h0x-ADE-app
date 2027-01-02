@@ -450,6 +450,11 @@ if ($Uninstall) {
     return
 }
 
+# Where Setup put the app, when it did: no second copy beside it.
+$setupKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\h0x-ade_is1"
+$setupDir = "$((Get-ItemProperty -LiteralPath $setupKey -ErrorAction SilentlyContinue).InstallLocation)".TrimEnd("\")
+if ($setupDir -and ((Test-Path -LiteralPath $setupDir) -or (Test-Path -LiteralPath "$setupDir.old"))) { $dir = $setupDir }
+
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 if ($arch -ne "AMD64") { Fail "no build for $arch Windows yet (x64 only)" }
 $target = "windows-x86_64"

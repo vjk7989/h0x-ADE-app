@@ -49,6 +49,8 @@ pub struct EventLines {
     seen: HashMap<String, u64>,
     /// A fresh snapshot replaced the terminals since the last `take_seen`.
     resynced: bool,
+    /// Another computer's word and since when, by this computer's clock: theirs may be hours off.
+    words: HashMap<String, (Value, u64)>,
 }
 
 /// What a push changed.
@@ -63,7 +65,20 @@ impl EventLines {
     /// From `events.subscribe`'s reply: its `seq` and `terminals`.
     pub fn new(snapshot: &Value) -> Self {
         let terminals = snapshot["terminals"].as_array().cloned().unwrap_or_default();
-        EventLines { seq: snapshot["seq"].as_u64().unwrap_or(0), terminals, resynced: true, ..Default::default() }
+        let mut lines = EventLines { seq: snapshot["seq"].as_u64().unwrap_or(0), terminals, resynced: true, ..Default::default() };
+        lines.note_words();
+        lines
+    }
+
+    fn note_words(&mut self) {
+        let now = crate::model::now_ms();
+        let before = std::mem::take(&mut self.words);
+        for t in &self.terminals {
+            let word = &t["status"]["state"];
+            let Some(address) = t["address"].as_str().filter(|a| a.contains('/') && !word.is_null()) else { continue };
+            let since = before.get(address).filter(|(w, _)| w == word).map_or(now, |(_, since)| *since);
+            self.words.insert(address.to_owned(), (word.clone(), since));
+        }
     }
 
     /// The `h0x.seen` values that went by, and whether a snapshot replaced everything.
@@ -88,6 +103,9 @@ impl EventLines {
     pub fn live_for(&self, hello: &Value, machines: &Value) -> Value {
         let mut live = self.live();
         for terminal in live["terminals"].as_array_mut().into_iter().flatten() {
+            if let Some((_, since)) = terminal["address"].as_str().and_then(|a| self.words.get(a)) {
+                terminal["status_ms"] = (*since).into();
+            }
             let Some(parent) = terminal["parent"].as_str() else { continue };
             let Some((prefix, id)) = parent.split_once('/') else { continue };
             let local = [hello["core"]["id"].as_str(), hello["core"]["name"].as_str()].contains(&Some(prefix));
@@ -151,6 +169,7 @@ impl EventLines {
                 _ => {}
             }
         }
+        self.note_words();
         pushed
     }
 
@@ -1754,5 +1773,35 @@ mod tests {
         assert!(gone, "still running half a second later (at once: {left})");
         core.routes.lock().unwrap().closed = true;
         assert!(core.end().is_err(), "after the link closed the number may be another program's");
+    }
+
+    // Its listing has the time of a clock that may be hours off; everything here compares with this one.
+    #[test]
+    fn a_wait_on_another_computer_counts_from_when_it_was_first_seen_here() {
+        const HOUR: u64 = 3_600_000;
+        let machines = json!({"machines": [{"name": "m"}]});
+        for (what, off) in [("behind", -2), ("ahead", 2), ("right", 0)] {
+            let start = crate::model::now_ms();
+            let listed = start.checked_add_signed(off * HOUR as i64).unwrap();
+            let rec = |a: &str, word: &str| json!({"address": a, "state": "live", "status": {"state": word}, "status_ms": listed});
+            let times = |lines: &EventLines| {
+                let live = lines.live_for(&json!({}), &machines);
+                [0usize, 1].map(|i| live["terminals"][i]["status_ms"].as_u64())
+            };
+            let mut lines = EventLines::new(&json!({"seq": 1, "terminals": [rec("m/t1", "blocked"), rec("t1", "blocked")]}));
+            let [far, here] = times(&lines);
+            assert_eq!(here, Some(listed), "{what}: this computer's own");
+            let far = far.unwrap();
+            assert!((start..=crate::model::now_ms()).contains(&far), "{what}: {} ms from the first look", far as i64 - start as i64);
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(times(&lines)[0], Some(far), "{what}: the next look");
+            // A new listing with the same word goes on counting.
+            let missed = json!({"method": "missed", "params": {"seq": 9, "terminals": [rec("m/t1", "blocked"), rec("t1", "blocked")]}});
+            lines.push(format!("{missed}\n").as_bytes());
+            assert_eq!(times(&lines), [Some(far), Some(listed)], "{what}: listed again");
+        }
+        // Nobody knows when it began: no time is made up for one without a word.
+        let lines = EventLines::new(&json!({"terminals": [{"address": "m/t1", "state": "live", "status": null, "status_ms": null}]}));
+        assert!(lines.live_for(&json!({}), &machines)["terminals"][0]["status_ms"].is_null());
     }
 }

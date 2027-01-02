@@ -105,6 +105,12 @@ const pairKey = (i) => `${i.id}:${i.paired_at_ms}`;
 
 const DEFAULT_FONT = "JetBrains Mono";
 const DEFAULT_UI_FONT = "Geist";
+const CODE_MS = 5 * 60 * 1000; // how long a web pairing code works
+const ENDING_MODES = ["tunnel", "tailscale"]; // their link can stop while the panel runs on
+const PLAIN = {
+  panel_moved: "This computer's address changed. Restart the phone panel.",
+  tailscale: "The Tailscale link is down. Trying again.",
+};
 const TUNNEL_MINUTES = 1440; // the core's maximum; the ADR keeps an auto-stop timer
 
 const PROVIDERS = { "google.com": "Google", "github.com": "GitHub", password: "Email" };
@@ -195,6 +201,8 @@ export default class Settings extends View {
     this.oldTokenGone = false;
     this.oldTokenError = null;
     this.webLink = null; // {url, pair}
+    this.webEndsAt = Infinity; // when the shown code stops working
+    this.webAskAt = 0; // when an ending link is asked for again
     this.webQr = null; // {text, size, rows}
     this.pairView = false; // the "Pair phone" view of the web panel is open
     this.pairCode = null; // {link, qr, endsAt}: the newest code from `bridge pair --link` (endsAt in ms, or 0)
@@ -273,9 +281,11 @@ export default class Settings extends View {
       }
     });
     cx.timer.every(3000, (cx) => {
-      if (this.section !== "machines" || !windowVisible()) return;
+      const awake = this.section === "look" && Boolean(this.keepAwake || this.keepAwakeProblem);
+      if ((this.section !== "machines" && !awake) || !windowVisible()) return;
       cx.spawn(async (cx) => {
-        await this.loadMachines();
+        if (awake) await this.loadKeepAwakeProblem();
+        else await this.loadMachines();
         cx.notify();
       });
     });
@@ -389,6 +399,16 @@ export default class Settings extends View {
       this.keepAwake = i >= 0 && /^\s*keep_awake\s*=\s*true\s*(#.*)?\r?$/.test(parts[i]);
     } catch {
       this.keepAwake = false;
+    }
+  }
+
+  // Why the core could not keep the PC awake, if it says so.
+  async loadKeepAwakeProblem() {
+    const r = await core(["server", "status", "--json"]).catch(() => null);
+    try {
+      this.keepAwakeProblem = (r?.code === 0 && JSON.parse(r.stdout).keep_awake_problem) || null;
+    } catch {
+      this.keepAwakeProblem = null;
     }
   }
 
@@ -983,6 +1003,7 @@ export default class Settings extends View {
           this.toggle(t, "st-keep-awake", this.keepAwake, (_e, cx) => this.setKeepAwake(!this.keepAwake, cx)),
         ),
       )
+      .when(Boolean(this.keepAwakeProblem), (el) => el.child(div().id("st-keep-awake-problem").py(6).text_size(12).text_color(t.blocked).child(this.keepAwakeProblem)))
       .child(
         this.row(
           t,
@@ -1337,6 +1358,8 @@ export default class Settings extends View {
             try { found = JSON.parse(line.trim()); } catch {}
             if (!found || !(found.url || found.pair)) continue;
             this.webMode = found.mode ?? null;
+            this.webEndsAt = found.pair ? Number(found.expires_ms) || Date.now() + CODE_MS : Infinity;
+            this.webAskAt = 0;
             this.webWarning = found.warning;
             const why = found.tunnel_error;
             if (why) this.webFault = String(why);
@@ -1352,6 +1375,14 @@ export default class Settings extends View {
           await this.askLink();
         }
         if (!this.webLink && !this.webFault && !this.webWaitAt) this.webWaitAt = Date.now();
+      }
+      if (ls.locked) {
+        // A lock voids the code at once and stops a tunnel.
+        if (this.webLink?.pair) this.webEndsAt = 0;
+        this.webAskAt = 0;
+      } else if (this.webLink && !this.remoteBusy.web && ENDING_MODES.includes(this.webMode) && Date.now() >= this.webAskAt) {
+        // Every link asked for is a new code: only when the one shown is used up.
+        await this.askLink();
       }
       if (this.webLink) this.webStarted = false;
       const pair = this.webLink?.pair;
@@ -1618,9 +1649,23 @@ export default class Settings extends View {
     await this.coreJson(["kill", "h0x-bridge-web"]).catch((e) => { if (!pending) throw e; }).finally(() => setShared(WEB_ON, null));
   }
 
+  // At the app start the lock kept them from starting.
+  async startRemembered(cx) {
+    const terms = await this.coreJson(["ls", "--json"]).catch(() => null);
+    if (!Array.isArray(terms?.terminals)) return;
+    this.remoteTerms = this.ownTerminals(terms.terminals);
+    const kept = shared(WEB_ON);
+    if (account().current && ["lan", "tailscale", "tunnel", "vps"].includes(kept?.way) && !this.termRunning("h0x-bridge-web")) {
+      this.startWeb(cx, false, kept.way, kept.via, kept.host);
+    }
+    if (shared(BOT_ON) === true && this.remote.telegram_token === "set" && !this.termRunning(BOT)) await this.startBot();
+  }
+
   startsAgain(t, key, id, stopped) {
+    const moves = key === WEB_ON && shared(WEB_ON)?.way === "tunnel";
     return h_flex().py(4).gap(8).items_center()
-      .child(div().text_size(12.5).text_color(t.dim).child("Starts again with the app."))
+      .child(div().text_size(12.5).text_color(t.dim).child(moves ? "Starts again with the app, at a new address." : "Starts again with the app."))
+      .when(key === WEB_ON && stopped && !account().current, (el) => el.child(div().text_size(12.5).text_color(t.dim).child("Sign in to start it again.")))
       .when(stopped, (el) => el.child(this.button(t, id, "Don't start it", (_e, cx) => {
         setShared(key, null);
         setShared(key === WEB_ON ? WEB_FAILED : BOT_FAILED, null);
@@ -1720,6 +1765,8 @@ export default class Settings extends View {
 
   useLink(code) {
     this.pairCode = code;
+    this.webEndsAt = code.endsAt || Date.now() + CODE_MS;
+    this.webAskAt = this.webEndsAt;
     this.webLink = { pair: code.link, expires_ms: code.endsAt, warning: this.webWarning };
     this.webFault = null;
     this.webStarting = null;
@@ -1731,8 +1778,8 @@ export default class Settings extends View {
     if (e.kind === "starting" && !this.webLink && !this.webFault) {
       this.webStarting = e.message;
       this.linkAsked = false;
-    } else if (["starting", "tunnel", "port", "old_panel"].includes(e.kind)) {
-      this.webFault = e.message;
+    } else if (["starting", "tunnel", "port", "old_panel", "panel_moved", "tailscale"].includes(e.kind)) {
+      this.webFault = PLAIN[e.kind] ?? e.message;
       this.webLink = null;
       this.webQr = null;
       this.pairCode = null;
@@ -1743,6 +1790,7 @@ export default class Settings extends View {
 
   async askLink() {
     const gen = this.webGen;
+    this.webAskAt = Date.now() + CODE_MS;
     try {
       const code = await this.fetchCode();
       if (gen === this.webGen) this.useLink(code);
@@ -1757,8 +1805,7 @@ export default class Settings extends View {
       try {
         const code = await this.fetchCode();
         if (gen !== this.webGen) return;
-        if (this.webLink) this.pairCode = code;
-        else this.useLink(code);
+        this.useLink(code);
         this.pairOld = false;
       } catch (e) {
         if (gen !== this.webGen || this.noLink(e)) return;
@@ -1778,7 +1825,8 @@ export default class Settings extends View {
     const size = code ? code.qr.size : this.webQr?.size;
     const endsAt = code ? code.endsAt : Number(this.webLink?.expires_ms) || 0; // the ready line may not carry it: then no countdown
     const left = endsAt ? Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)) : null;
-    const expired = left === 0;
+    const expired = left === 0 || Date.now() >= this.webEndsAt;
+    const locked = Boolean(this.remote?.locked && this.webLink?.pair);
     const copy = (text) => () => {
       const why = copyText(text);
       notify(why ? { title: "Couldn't copy", body: why, level: "error" } : { title: "Copied", level: "success" });
@@ -1795,7 +1843,7 @@ export default class Settings extends View {
         .child(choice("tunnel", "From anywhere (Cloudflare)", "st-r-pair-reach-"))
         .child(choice("vps", "Through my server", "st-r-pair-reach-")))
       .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
-      .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
+      .when(this.reach === "tunnel", (el) => el.child(this.tunnelLines(t)))
       .when(this.reach === "vps", (el) => el.child(server))
       .when(Boolean(old), (el) => el.child(old))
       .when(Boolean(other), (el) => el.child(other))
@@ -1803,23 +1851,41 @@ export default class Settings extends View {
       .when(!on, (el) => el.child(h_flex().py(8).child(!account().current ? this.disabledButton(t, "st-r-pair-start", "Start and show QR")
         : this.button(t, "st-r-pair-start", this.remoteBusy.web ? "…" : "Start and show QR", (_e, cx) => this.startWeb(cx), undefined, "primary"))))
       .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
-      .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
+      .when(on && locked, (el) => el.child(this.lockedLine(t)))
+      .when(on && !locked && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
         .when(Array.isArray(rows) && rows.length > 0, (e) => e.child(div().id("st-r-pair-qr").opacity(expired ? 0.25 : 1).child(this.qrGrid({ size, rows }))))
         .when(!Array.isArray(rows) || rows.length === 0, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))
         .when(Array.isArray(rows) && rows.length > 0 && this.runningWay() === "lan", (e) => e.child(this.firewallLine(t)))
-        .child(div().text_size(12.5).text_color(expired ? t.blocked : t.muted).child(left === null ? "Scan with your phone" : expired ? "Expired" : `works once · expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`))
+        .child(div().text_size(12.5).text_color(expired ? t.blocked : t.muted).child(expired ? "Expired" : left === null ? "Scan with your phone" : `works once · expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`))
         .when(typeof this.webLink?.warning === "string" && this.webLink.warning !== "", (e) => e.child(div().id("st-r-warning").text_size(12.5).line_height("18px").text_color(t.ansi3).child(this.webLink.warning)))
         .child(h_flex().gap(8).items_center()
           .child(div().id("st-r-link").flex_1().min_w(0).text_size(12).text_color(t.dim).child(link))
           .child(div().flex_none().child(this.button(t, "st-r-pair-link-copy", "Copy", copy(link)))))
-        .child(h_flex().gap(8)
-          .child(!account().current ? this.disabledButton(t, "st-r-newcode", "New code")
-            : this.button(t, "st-r-newcode", this.remoteBusy.newcode ? "…" : "New code", (_e, cx) => this.newCode(cx), undefined, expired ? "primary" : undefined)))
-        .when(this.pairOld, (e) => e.child(div().id("st-r-pair-old").text_size(12.5).line_height("18px").text_color(t.ansi3).child("Update Hyper-0x core for new codes without restarting")))))
+        .child(h_flex().gap(8).child(this.newCodeButton(t, expired)))
+        .when(this.pairOld, (e) => e.child(this.pairOldLine(t)))))
       .child(h_flex().gap(8).items_center()
         .child(div().text_size(12).text_color(t.dim).child("Or run `h0x --pair` in a terminal"))
         .child(this.button(t, "st-r-pair-cmd-copy", "Copy", copy("h0x --pair"))))
       .child(h_flex().pt(10).child(this.button(t, "st-r-pair-back", "Back", (_e, cx) => { this.pairView = false; cx.notify(); })));
+  }
+
+  tunnelLines(t) {
+    return v_flex().pb(8).text_size(12.5).text_color(t.dim)
+      .child(div().child("Traffic passes through Cloudflare."))
+      .child(div().child(`The tunnel stops after ${TUNNEL_MINUTES / 60} hours.`));
+  }
+
+  lockedLine(t) {
+    return div().py(10).text_size(12.5).line_height("18px").text_color(t.dim).child("Remote control is locked. Unlock it to pair.");
+  }
+
+  newCodeButton(t, primary) {
+    return !account().current ? this.disabledButton(t, "st-r-newcode", "New code")
+      : this.button(t, "st-r-newcode", this.remoteBusy.newcode ? "…" : "New code", (_e, cx) => this.newCode(cx), undefined, primary ? "primary" : undefined);
+  }
+
+  pairOldLine(t) {
+    return div().id("st-r-pair-old").text_size(12.5).line_height("18px").text_color(t.ansi3).child("Update Hyper-0x core for new codes without restarting");
   }
 
   remoteButton(t, id, label, work) {
@@ -1845,7 +1911,10 @@ export default class Settings extends View {
     return v_flex().w_full()
       .child(this.heading(t, "Status"))
       .child(this.row(t, `Remote control: ${r.locked ? "Locked" : r.identities.length === 0 ? "Unlocked" : "On"}`, r.locked ? "Paired devices can't run commands until you unlock." : r.identities.length === 0 ? "No devices paired yet." : "Paired devices can reach your terminals.",
-        this.remoteButton(t, "st-r-lock", r.locked ? "Unlock" : "Lock", () => this.coreJson(["bridge", r.locked ? "unlock" : "lock"]))))
+        this.button(t, "st-r-lock", this.remoteBusy["st-r-lock"] ? "…" : r.locked ? "Unlock" : "Lock", (_e, cx) => this.remoteAction("st-r-lock", async () => {
+          await this.coreJson(["bridge", r.locked ? "unlock" : "lock"]);
+          if (r.locked) await this.startRemembered(cx);
+        }, cx))))
       .children(r.identities.map((i) => this.row(t, i.label || i.user_id || i.id, `${i.transport} · paired ${when(i.paired_at_ms)}`,
         this.remoteButton(t, `st-r-unpair-${i.id}`, "Remove", () => this.coreJson(["bridge", "unpair", i.id])))))
       .when(r.identities.length === 0, (el) => el.child(div().py(10).text_size(12.5).text_color(t.dim).child("No paired devices yet.")));
@@ -2010,6 +2079,8 @@ export default class Settings extends View {
     const other = on ? this.waySwitch(t) : null;
     const ended = on || this.webStart ? null : this.endedLine(t);
     const old = this.webOldLine(t);
+    const locked = Boolean(this.remote?.locked && this.webLink?.pair);
+    const used = !locked && Date.now() >= this.webEndsAt;
     return v_flex().w_full()
       .child(this.heading(t, "Phone / web panel"))
       .child(h_flex().pb(4).child(!account().current ? this.disabledButton(t, "st-r-pair-phone", "Pair phone") : this.button(t, "st-r-pair-phone", "Pair phone", (_e, cx) => this.openPair(cx), undefined, "primary")))
@@ -2019,7 +2090,7 @@ export default class Settings extends View {
         .child(choice("tunnel", "From anywhere (Cloudflare)"))
         .child(choice("vps", "Through my server")))
       .when(this.reach === "tailscale", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Your phone needs Tailscale on the same account.")))
-      .when(this.reach === "tunnel", (el) => el.child(div().pb(8).text_size(12.5).text_color(t.dim).child("Traffic passes through Cloudflare.")))
+      .when(this.reach === "tunnel", (el) => el.child(this.tunnelLines(t)))
       .when(this.reach === "vps", (el) => el.child(server))
       .child(this.row(t, "Phone / web panel", !on ? (this.webStart ? "Starting…" : "Stopped") : this.webFault ? "Not connected" : "Running", on || this.webStart
         ? this.remoteButton(t, "st-r-web-stop", "Stop", () => this.stopWeb())
@@ -2030,7 +2101,12 @@ export default class Settings extends View {
       .when(Boolean(old), (el) => el.child(old))
       .when(Boolean(other), (el) => el.child(other))
       .when(on && !this.webLink, (el) => el.child(div().py(10).child(this.qrWait(t))))
-      .when(on && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
+      .when(on && locked, (el) => el.child(this.lockedLine(t)))
+      .when(on && used && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
+        .child(div().text_size(12.5).text_color(t.muted).child("This code expired."))
+        .child(h_flex().child(this.newCodeButton(t, true)))
+        .when(this.pairOld, (e) => e.child(this.pairOldLine(t)))))
+      .when(on && !locked && !used && Boolean(this.webLink), (el) => el.child(v_flex().py(10).gap(8)
         .when(Boolean(this.webQr?.rows), (e) => e.child(this.qrGrid(this.webQr)))
         .when(Boolean(this.webQr) && !this.webQr.rows, (e) => e.child(div().text_size(12.5).text_color(t.dim).child("Cannot draw the QR code; use the link below.")))
         .child(div().text_size(12.5).text_color(t.muted).child("Scan with your phone"))

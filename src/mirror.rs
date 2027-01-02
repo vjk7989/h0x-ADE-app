@@ -6,10 +6,20 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Document {
     #[serde(default)]
     pub spaces: Vec<SharedSpace>,
+    /// Ids of another machine's panes that are not shown here.
+    #[serde(skip)]
+    pub left_out: Vec<String>,
+}
+
+/// The layout itself: what was left out when reading is no difference to save.
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.spaces == other.spaces
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -48,6 +58,8 @@ pub struct View {
     tabs: BTreeMap<String, TabView>,
     recent: Vec<Recent>,
     attention: BTreeMap<String, Seen>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -58,12 +70,16 @@ struct TabView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     only: bool,
     settled: Option<u64>,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Seen {
     word: Option<String>,
     seen: bool,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 pub fn qualify(id: &str, machine: Option<&str>) -> String {
@@ -121,11 +137,17 @@ fn remote_header(header: &mut Option<Header>) {
     }
 }
 
-fn strip_node(node: &mut Node) {
+fn strip_node(node: &mut Node, left_out: &mut Vec<String>) {
     // Another machine's layout never selects which local mods show notifications or menus.
     node.toast = None;
     node.terminal_menu = None;
-    node.floating.retain(|f| remote_content(&f.content));
+    node.floating.retain(|f| {
+        let keep = remote_content(&f.content);
+        if !keep {
+            left_out.push(f.id.clone());
+        }
+        keep
+    });
     // An image is read from this machine's disk: another machine names none.
     if matches!(node.background, Some(Background::Image { .. })) {
         node.background = None;
@@ -134,9 +156,15 @@ fn strip_node(node: &mut Node) {
         remote_header(header);
     }
     if let Some(children) = node.children_mut() {
-        children.retain(|c| !matches!(&c.kind, Kind::Block { content } if !remote_content(content)));
+        children.retain(|c| {
+            let keep = !matches!(&c.kind, Kind::Block { content } if !remote_content(content));
+            if !keep {
+                left_out.push(c.id.clone());
+            }
+            keep
+        });
         for child in children {
-            strip_node(child);
+            strip_node(child, left_out);
         }
     }
 }
@@ -150,15 +178,17 @@ impl Document {
             if let Kind::Block { content } = &tab.root.kind
                 && !remote_content(content)
             {
+                self.left_out.push(tab.root.id.clone());
                 tab.root = Node::container(tab.root.id.clone(), crate::layout::Axis::Row, vec![]);
             }
-            strip_node(&mut tab.root);
+            strip_node(&mut tab.root, &mut self.left_out);
         }
     }
 
     pub fn capture(model: &Model, machine: Option<&str>) -> Self {
         let map = |s: &str| local(s, machine).to_owned();
         Self {
+            left_out: vec![],
             spaces: model
                 .spaces
                 .iter()
@@ -216,8 +246,9 @@ impl View {
             active: model.active.clone(),
             recent: model.recent.clone(),
             spaces: model.spaces.iter().map(|s| (s.id.clone(), s.active.clone())).collect(),
-            tabs: model.tabs().map(|t| (t.id.clone(), TabView { focused: t.focused.clone(), before: t.before.clone(), zoomed: t.zoomed.clone(), only: t.only, settled: t.settled })).collect(),
-            attention: model.agents.iter().map(|(a, s)| (a.clone(), Seen { word: s.word.clone(), seen: s.seen })).collect(),
+            tabs: model.tabs().map(|t| (t.id.clone(), TabView { focused: t.focused.clone(), before: t.before.clone(), zoomed: t.zoomed.clone(), only: t.only, settled: t.settled, rest: Default::default() })).collect(),
+            attention: model.agents.iter().map(|(a, s)| (a.clone(), Seen { word: s.word.clone(), seen: s.seen, rest: Default::default() })).collect(),
+            rest: Default::default(),
         }
     }
 
@@ -257,7 +288,20 @@ impl View {
         }
     }
 
+    /// Takes from the saved view what the model does not hold: a newer build's
+    /// fields, and the choices for machines not loaded yet.
     pub fn preserve_unloaded(&mut self, saved: &Self, loaded: impl Fn(Option<&str>) -> bool) {
+        self.rest = saved.rest.clone();
+        for (id, tab) in &mut self.tabs {
+            if let Some(old) = saved.tabs.get(id) {
+                tab.rest = old.rest.clone();
+            }
+        }
+        for (address, seen) in &mut self.attention {
+            if let Some(old) = saved.attention.get(address) {
+                seen.rest = old.rest.clone();
+            }
+        }
         let unloaded = |id: &str| !loaded(id.split_once('/').map(|(m, _)| m));
         self.spaces.extend(saved.spaces.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
         self.tabs.extend(saved.tabs.iter().filter(|(id, _)| unloaded(id)).map(|(id, v)| (id.clone(), v.clone())));
@@ -629,5 +673,36 @@ mod tests {
     #[test]
     fn fresh_ids_are_not_a_per_screen_counter() {
         assert_ne!(Model::default().fresh_id("p"), Model::default().fresh_id("p"));
+    }
+
+    #[test]
+    fn unknown_fields_of_panes_survive_a_change_to_their_tab() {
+        let document = serde_json::json!({"spaces":[{"id":"s", "name":"work", "folder":"/w", "tabs":[
+            {"id":"t", "name":"one", "root":{"id":"t", "type":"row", "future":{"a":[null]}, "children":[
+                {"id":"p", "type":"block", "content":{"terminal":"t1"}, "future":"pane"}
+            ]}}
+        ]}]});
+        let read: Document = serde_json::from_value(document).unwrap();
+        for machine in [None, Some("mac")] {
+            let mut m = Model::default();
+            read.replace(&mut m, machine);
+            m.tab_mut(&qualify("t", machine)).unwrap().name = "two".into();
+            let written = serde_json::to_value(Document::capture(&m, machine)).unwrap();
+            let tab = &written["spaces"][0]["tabs"][0];
+            assert_eq!(tab["name"], "two", "{machine:?}");
+            assert_eq!(tab["root"]["future"], serde_json::json!({"a":[null]}), "{machine:?}: {tab}");
+            assert_eq!(tab["root"]["children"][0]["future"], "pane", "{machine:?}: {tab}");
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_the_fields_of_a_newer_version() {
+        let view = serde_json::json!({
+            "active": "s", "spaces": {"s": "t"}, "recent": [], "future": {"a": [1, null]},
+            "tabs": {"t": {"focused": "p", "before": [], "zoomed": null, "settled": null, "future": "tab"}},
+            "attention": {"p": {"word": "done", "seen": false, "future": 7}}
+        });
+        let read: View = serde_json::from_value(view.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), view);
     }
 }

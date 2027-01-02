@@ -150,8 +150,15 @@ fn edited_name(parent: &Path, name: &str, suffix: &str) -> String {
 }
 
 fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8])]) -> std::io::Result<()> {
-    let text = std::fs::read_to_string(installed_path).unwrap_or_default();
-    let mut installed: Installed = serde_json::from_str(&text).unwrap_or_default();
+    let read = match std::fs::read_to_string(installed_path) {
+        Ok(text) => serde_json::from_str::<Installed>(&text).ok(),
+        Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then(Installed::new),
+    };
+    // Without a readable record an older mod and an edited one look the same.
+    let damaged = read.is_none();
+    let mut installed = read.unwrap_or_default();
+    let aside = mods.with_file_name(format!("mods.before-{}", env!("CARGO_PKG_VERSION")));
+    let mut kept = false;
     let names: std::collections::BTreeSet<&str> = shipped_mods.iter().filter_map(|(p, _)| p.split('/').next()).collect();
     let dropped: Vec<String> = installed.keys().filter(|n| !n.starts_with("layout:") && !names.contains(n.as_str())).cloned().collect();
     for name in dropped {
@@ -170,7 +177,12 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
             continue;
         }
         if target.exists() {
-            if !as_shipped(&target, installed.get(name).unwrap_or(&shipped)) {
+            if damaged && !as_shipped(&target, &shipped) {
+                std::fs::create_dir_all(&aside)?;
+                let free = (1..).map(|i| aside.join(if i == 1 { name.to_owned() } else { format!("{name}-{i}") })).find(|p| !p.exists()).unwrap();
+                std::fs::rename(&target, free)?;
+                kept = true;
+            } else if !as_shipped(&target, installed.get(name).unwrap_or(&shipped)) {
                 let clone = edited_name(mods, name, "");
                 std::fs::rename(&target, mods.join(&clone))?;
                 edited_note(&clone);
@@ -184,6 +196,9 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
             std::fs::write(&file, bytes)?;
         }
         installed.insert(name.to_owned(), shipped);
+    }
+    if kept {
+        trouble("Mods installed again", format!("The record of installed mods was damaged. Your earlier copies are in {}.", aside.display()));
     }
     write_if_changed(installed_path, serde_json::to_string_pretty(&installed).unwrap() + "\n")
 }
@@ -348,7 +363,7 @@ fn untouched(dir: &Path, files: &Files) -> bool {
 fn write_if_changed(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     let content = content.as_ref();
     if std::fs::read(path).ok().as_deref() != Some(content) {
-        std::fs::write(path, content)?;
+        crate::persist::write_atomic(path, content)?;
     }
     Ok(())
 }
@@ -650,6 +665,7 @@ pub fn set_shared(key: String, value: Value) {
     if key == "frame.welcomed" {
         crate::update::welcomed();
     }
+    crate::phone::written(&key);
     if with_shared(|s| s.set(key, value)) {
         request(Request::Refresh);
     }
@@ -1244,15 +1260,13 @@ fn open_file(path: &str, reveal: bool) -> String {
     };
     match open_plan(crate::links::kind(&p), reveal) {
         OpenPlan::Text => "text".into(),
-        OpenPlan::Open => {
-            crate::links::open_default(&p);
-            "opened".into()
-        }
-        OpenPlan::Reveal => {
-            crate::links::open(&crate::links::Target::File(p));
-            "revealed".into()
-        }
+        OpenPlan::Open => started(p, true, "opened"),
+        OpenPlan::Reveal => started(p, false, "revealed"),
     }
+}
+
+fn started(path: PathBuf, default_app: bool, done: &str) -> String {
+    crate::links::start(&crate::links::Target::File(path), default_app).map_or_else(|why| why, |()| done.into())
 }
 
 /// The agents a machine can start (`knownAgents()`), asked at most once a minute.
@@ -1688,8 +1702,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             if !settings_frame { return Err(HostError::new("opening links is frame-only")); }
             let url = a.string(0)?;
             if !allowed_link(url) { return Ok(HostValue::Str("that link is not allowed".into())); }
-            crate::links::open_private(url);
-            Ok(HostValue::Null)
+            Ok(crate::links::start_private(url).map_or_else(HostValue::Str, |()| HostValue::Null))
         })
         .function("openFile", move |a| {
             if !files_panel { return Err(HostError::new(OPEN_FILE_REFUSED)); }
@@ -4775,6 +4788,63 @@ mod tests {
         .join()
         .unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_record_of_installed_mods_is_replaced_whole_and_never_written_in_place() {
+        let root = std::env::temp_dir().join(format!("h0x-ade-sync-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mods, record) = (root.join("mods"), root.join("installed.json"));
+        sync_defaults(&mods, &record, &[("a/main.js", b"a1")]).unwrap();
+        let before = std::fs::read_to_string(&record).unwrap();
+        // A second name for the same file shows a write that would stop half way.
+        let same = root.join("same file");
+        std::fs::hard_link(&record, &same).unwrap();
+        sync_defaults(&mods, &record, &[("a/main.js", b"a2")]).unwrap();
+        assert_ne!(std::fs::read_to_string(&record).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&same).unwrap(), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_cut_record_of_installed_mods_calls_no_untouched_mod_edited() {
+        fn holds(dir: &Path, text: &str) -> bool {
+            std::fs::read_dir(dir).unwrap().flatten().any(|e| if e.path().is_dir() { holds(&e.path(), text) } else { std::fs::read_to_string(e.path()).is_ok_and(|t| t == text) })
+        }
+        for (i, half) in [true, false].into_iter().enumerate() {
+            let root = std::env::temp_dir().join(format!("h0x-ade-sync-cut-{i}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (mods, record) = (root.join("mods"), root.join("installed.json"));
+            sync_defaults(&mods, &record, &[("a/main.js", b"a1"), ("b/main.js", b"b1")]).unwrap();
+            std::fs::write(mods.join("b/main.js"), "mine").unwrap();
+            let text = std::fs::read_to_string(&record).unwrap();
+            std::fs::write(&record, if half { &text[..text.len() / 2] } else { "" }).unwrap();
+            sync_defaults(&mods, &record, &[("a/main.js", b"a2"), ("b/main.js", b"b2")]).unwrap();
+            assert_eq!(std::fs::read_to_string(mods.join("a/main.js")).unwrap(), "a2");
+            assert!(holds(&root, "mine"), "an edit is never lost");
+            assert!(!mods.join("a-edited").exists(), "nobody edited it (half the record: {half})");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_not_called_opened_when_there_is_no_program_to_open_it() {
+        const CHILD: &str = "H0X_ADE_TEST_NO_OPENER";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mods::tests::a_file_is_not_called_opened_when_there_is_no_program_to_open_it", "--nocapture"])
+                .env(CHILD, "1").env("PATH", "/nonexistent/h0x programs").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("h0x no opener {}.pdf", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let said = [false, true].map(|reveal| open_file(file.to_str().unwrap(), reveal));
+        let _ = std::fs::remove_file(&file);
+        for why in said {
+            assert!(!["", "opened", "revealed", "text"].contains(&why.as_str()), "nothing was opened: {why:?}");
+        }
     }
 }
 

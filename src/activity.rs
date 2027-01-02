@@ -5,6 +5,7 @@
 //! days are local dates; `by_agent` is tokens per agent, `cost_usd` the API-equivalent estimate, `saved` the tokens the
 //! Token Saver kept out of agents' reading. Files from before those three keys still load (they count as zero).
 //! The top-level `saved_total_at` is the Token Saver's lifetime total at the last booking (older files have none).
+//! Fields and a higher `version` from a newer build are written back as they were.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -29,6 +30,8 @@ struct Day {
     cost_usd: f64,
     #[serde(skip_serializing_if = "is_zero_u64", deserialize_with = "count_or_zero")]
     saved: u64,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -111,6 +114,15 @@ struct File {
     /// saved since is not in the days yet. Files from before it have none.
     #[serde(default, deserialize_with = "total_or_none", skip_serializing_if = "Option::is_none")]
     saved_total_at: Option<u64>,
+}
+
+/// The record with the fields a newer build added.
+#[derive(Serialize, Deserialize)]
+struct Whole {
+    #[serde(flatten)]
+    file: File,
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// What has happened since the last write; each flush adds it to the file.
@@ -219,15 +231,28 @@ pub fn book_saved(now: Saved) -> Option<Saved> {
 fn book_saved_in(dir: &Path, now: Saved) -> Option<Saved> {
     let path = dir.join("saved.json");
     let last = match std::fs::read(&path) {
-        Ok(text) => serde_json::from_slice::<Saved>(&text).unwrap_or_default(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        // None: damaged.
+        Ok(text) => serde_json::from_slice::<serde_json::Value>(&text).ok().filter(serde_json::Value::is_object).and_then(|v| serde_json::from_value::<Saved>(v).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Saved::default()),
         Err(e) => {
             tracing::warn!("cannot read the tokens-saved base: {e}");
             return None;
         }
     };
+    let damaged = last.is_none();
+    if damaged {
+        // A copy: if the new base can't be stored, the next call must not find no file at all.
+        let kept = aside_path(dir, "saved");
+        if let Err(e) = std::fs::copy(&path, &kept) {
+            tracing::warn!("cannot keep the damaged tokens-saved base: {e}");
+            return None;
+        }
+        tracing::warn!("the tokens-saved base was damaged, kept as {}", kept.display());
+    }
+    // With no usable base, only later changes count.
+    let last = last.unwrap_or(now);
     let delta = Saved { tokens: now.tokens.saturating_sub(last.tokens), outputs: now.outputs.saturating_sub(last.outputs) };
-    if now != last {
+    if damaged || now != last {
         let stored = std::fs::create_dir_all(dir).and_then(|()| crate::persist::write_atomic(&path, serde_json::to_string(&now).unwrap_or_default()));
         if let Err(e) = stored {
             tracing::warn!("cannot save the tokens-saved base: {e}");
@@ -235,6 +260,14 @@ fn book_saved_in(dir: &Path, now: Saved) -> Option<Saved> {
         }
     }
     Some(delta)
+}
+
+/// A name for a damaged file that no other one has.
+fn aside_path(dir: &Path, stem: &str) -> PathBuf {
+    static ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let n = ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!("{stem}.damaged-{nanos}-{n}.json"))
 }
 
 /// Writes what is pending (the app is quitting).
@@ -302,25 +335,35 @@ fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: O
     // another program holding it) writes nothing, and the numbers wait for the next flush.
     // (Two HyperOx processes flushing at the very same moment can still lose one update: read and
     // write are not locked together.)
+    let mut newer = None;
     let read = match std::fs::read_to_string(&path) {
-        Ok(text) => Some(serde_json::from_str::<File>(&tame(&text)).ok().filter(|f| f.version == 1)),
+        Ok(text) => {
+            let text = tame(&text);
+            let whole = serde_json::from_str::<Whole>(&text).ok().filter(|w| w.file.version >= 1);
+            // A newer build's record that can't be read here is left as it is.
+            if whole.is_none() && serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v| v["version"].as_u64() > Some(1)) {
+                return Err(std::io::Error::other("the record is from a newer version"));
+            }
+            if whole.as_ref().is_some_and(|w| w.file.version > 1) {
+                newer = serde_json::from_str::<serde_json::Value>(&text).ok();
+            }
+            Some(whole)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Some(None),
         Err(e) => return Err(e),
     };
     let (mut kept_total, mut aside) = (None, None);
+    let (mut version, mut rest) = (1, serde_json::Map::new());
     let mut days = match read {
         None => BTreeMap::new(),
-        Some(Some(file)) => {
-            kept_total = file.saved_total_at;
-            file.days
+        Some(Some(whole)) => {
+            (kept_total, version, rest) = (whole.file.saved_total_at, whole.file.version, whole.rest);
+            whole.file.days
         }
         Some(None) => {
             // Kept, under a name no other aside has; if it can't be kept it is not overwritten.
-            static ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-            let n = ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let kept = dir.join(format!("activity.damaged-{nanos}-{n}.json"));
+            let kept = aside_path(dir, "activity");
             std::fs::rename(&path, &kept)?;
             aside = Some(kept);
             BTreeMap::new()
@@ -328,7 +371,21 @@ fn write_merged(dir: &Path, delta: &BTreeMap<String, Day>, today: &str, total: O
     };
     merge(&mut days, delta);
     prune(&mut days, today);
-    let body = serde_json::to_string_pretty(&File { version: 1, days, saved_total_at: total.or(kept_total) }).map_err(std::io::Error::other)?;
+    let file = File { version, days, saved_total_at: total.or(kept_total) };
+    let whole = Whole { file, rest };
+    let body = match newer {
+        None => serde_json::to_string_pretty(&whole),
+        // A newer build's days that get nothing added stay exactly as it wrote them.
+        Some(old) => serde_json::to_value(&whole).and_then(|mut new| {
+            for (date, day) in new["days"].as_object_mut().into_iter().flatten() {
+                if let Some(was) = old["days"].get(date).filter(|_| !delta.contains_key(date)) {
+                    *day = was.clone();
+                }
+            }
+            serde_json::to_string_pretty(&new)
+        }),
+    }
+    .map_err(std::io::Error::other)?;
     crate::persist::write_atomic(&path, body)?;
     Ok(aside)
 }
@@ -506,7 +563,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for bad in ["", "not json", "[]", r#"{"tokens":-1}"#, r#"{"tokens":"7"}"#] {
             std::fs::write(dir.join("saved.json"), bad).unwrap();
-            assert_eq!(book_saved_in(&dir, Saved { tokens: 7, outputs: 1 }), Some(Saved { tokens: 7, outputs: 1 }), "{bad:?}");
+            assert_eq!(book_saved_in(&dir, Saved { tokens: 7, outputs: 1 }).map_or(0, |s| s.tokens), 0, "{bad:?}");
             let kept: Saved = serde_json::from_str(&std::fs::read_to_string(dir.join("saved.json")).unwrap()).unwrap();
             assert_eq!(kept, Saved { tokens: 7, outputs: 1 }, "{bad:?}");
         }
@@ -596,7 +653,7 @@ pub(crate) mod tests {
     fn a_damaged_file_is_renamed_aside_and_a_fresh_one_started() {
         let dir = scratch("damaged");
         std::fs::create_dir_all(&dir).unwrap();
-        for (i, junk) in ["{not json", "", "null", r#"{"version":2,"days":{}}"#].iter().enumerate() {
+        for (i, junk) in ["{not json", "", "null"].iter().enumerate() {
             std::fs::write(dir.join("activity.json"), junk).unwrap();
             let delta: BTreeMap<String, Day> = [("2026-11-14".to_string(), day(3, 1, 0))].into();
             write_merged(&dir, &delta, "2026-11-14", None).unwrap();
@@ -1085,9 +1142,9 @@ pub(crate) mod tests {
         // A lifetime counter that falls to zero and then climbs again counts only the climb.
         assert_eq!(book_saved_in(&dir, at(0, 0)), Some(at(0, 0)));
         assert_eq!(book_saved_in(&dir, at(u64::MAX, u64::MAX)), Some(at(u64::MAX, u64::MAX)));
-        // Beyond u64 is damage: nothing stored. A missing key is zero; an unknown key is ignored.
+        // Beyond u64 is damage: only later changes count. A missing key is zero; an unknown key is ignored.
         std::fs::write(dir.join("saved.json"), r#"{"tokens":18446744073709551616,"outputs":1}"#).unwrap();
-        assert_eq!(book_saved_in(&dir, at(8, 2)), Some(at(8, 2)));
+        assert_eq!(book_saved_in(&dir, at(8, 2)), Some(at(0, 0)));
         std::fs::write(dir.join("saved.json"), r#"{"tokens":10,"bytes":99}"#).unwrap();
         assert_eq!(book_saved_in(&dir, at(15, 2)), Some(at(5, 2)));
         let kept: Saved = serde_json::from_str(&std::fs::read_to_string(dir.join("saved.json")).unwrap()).unwrap();
@@ -1183,6 +1240,66 @@ pub(crate) mod tests {
         }
         assert_eq!(std::fs::read(dir.join("saved.json")).unwrap(), before);
         assert_eq!(book_saved_in(&dir, at(1500)), Some(Saved { tokens: 500, outputs: 0 }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_saved_base_is_kept_aside_and_only_later_changes_count() {
+        let at = |tokens, outputs| Saved { tokens, outputs };
+        // Cut short, empty, and values of the wrong kind.
+        for (i, bad) in [r#"{"tokens":900000,"outp"#, "", r#"{"tokens":"900000"}"#, r#"{"tokens":-900000}"#].iter().enumerate() {
+            let dir = scratch(&format!("saved-aside-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("saved.json"), bad).unwrap();
+            let booked = book_saved_in(&dir, at(900_007, 4));
+            assert_eq!(booked.map_or(0, |s| s.tokens), 0, "{bad:?}: the whole lifetime is not today's");
+            let kept = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).any(|p| p != dir.join("saved.json") && std::fs::read_to_string(&p).is_ok_and(|text| text == *bad));
+            assert!(kept, "{bad:?}: the damaged file is kept under another name");
+            assert_eq!(book_saved_in(&dir, at(900_010, 5)).map(|s| s.tokens), Some(3), "{bad:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn fields_of_a_newer_version_stay_in_the_record_and_in_its_days() {
+        let dir = scratch("future-fields");
+        std::fs::create_dir_all(&dir).unwrap();
+        let newer = serde_json::json!({
+            "version": 1,
+            "future": {"nested": [1, null, "x"]},
+            "days": {
+                "2026-11-13": {"seconds": 4, "future_day": {"a": null}},
+                "2026-11-14": {"seconds": 1, "future_day": "today"}
+            }
+        });
+        std::fs::write(dir.join("activity.json"), newer.to_string()).unwrap();
+        let delta: BTreeMap<String, Day> = [("2026-11-14".to_string(), day(5, 1, 0))].into();
+        // The second write reads what the first one wrote.
+        for seconds in [6, 11] {
+            write_merged(&dir, &delta, "2026-11-14", None).unwrap();
+            let now: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("activity.json")).unwrap()).unwrap();
+            assert_eq!(now["days"]["2026-11-14"]["seconds"], seconds);
+            assert_eq!(now["future"], newer["future"], "{now}");
+            for date in ["2026-11-13", "2026-11-14"] {
+                assert_eq!(now["days"][date]["future_day"], newer["days"][date]["future_day"], "{date}: {now}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_with_a_higher_version_number_is_not_called_damaged() {
+        let dir = scratch("higher-version");
+        std::fs::create_dir_all(&dir).unwrap();
+        let newer = r#"{"version":2,"future":["kept"],"days":{"2026-11-13":{"seconds":4,"future_day":7}}}"#;
+        std::fs::write(dir.join("activity.json"), newer).unwrap();
+        let delta: BTreeMap<String, Day> = [("2026-11-14".to_string(), day(5, 1, 0))].into();
+        // It may be merged or left alone; the numbers of the person stay where the newer app finds them.
+        let _ = write_merged(&dir, &delta, "2026-11-14", None);
+        let files: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!files.iter().any(|f| f.starts_with("activity.damaged-")), "{files:?}");
+        let now: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("activity.json")).unwrap()).unwrap();
+        assert_eq!((&now["version"], &now["future"], &now["days"]["2026-11-13"]), (&2.into(), &serde_json::json!(["kept"]), &serde_json::json!({"seconds": 4, "future_day": 7})), "{now}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
