@@ -1309,6 +1309,9 @@ mod tests {
             r["keys"].as_array().unwrap().iter().map(move |k| (of("section"), k.as_str().unwrap().to_owned(), of("action")))
         }).collect();
         let mut listed: Vec<_> = super::listing().into_iter().filter(|(.., a)| a != "terminal").collect();
+        // Tab belongs to the file editor, not to the keymap: the page only tells of it.
+        let told: Vec<_> = rows.extract_if(.., |(.., a)| a == "editor.suggestion").collect();
+        assert_eq!(told, [("global".into(), "tab".into(), "editor.suggestion".into())], "after {after}");
         rows.sort();
         listed.sort();
         assert_eq!(rows, listed, "after {after}");

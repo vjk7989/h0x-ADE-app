@@ -63,6 +63,7 @@ fn open_keys_settings(cx: &mut gpui::TestAppContext) -> (gpui::Entity<super::App
         });
     });
     voice_page_settles(cx);
+    voice_page_draws(None, cx);
     let errors = view.update(cx, |this, _| this.copies.values().filter_map(|c| c.error.clone()).collect::<Vec<_>>());
     assert!(errors.is_empty(), "{errors:?}");
     (view, cx)
