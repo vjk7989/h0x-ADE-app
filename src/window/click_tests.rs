@@ -27,7 +27,6 @@ fn in_own_process(name: &str) {
         .env("XDG_STATE_HOME", home.join("state"))
         .env_remove("H0X_CORE_SESSION")
         .env("H0X_ADE_TEST_WINDOW", name)
-        .env("XDG_STATE_HOME", &home)
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&home);
