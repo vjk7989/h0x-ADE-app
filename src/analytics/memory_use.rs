@@ -11,9 +11,12 @@ pub fn worth_sending(sent: Option<(Duration, u64)>, total_mb: u64) -> bool {
     sent.is_none_or(|(ago, mb)| ago >= Duration::from_secs(3600) || total_mb >= mb + GREW_MB)
 }
 
-/// `roots`: the first process of each terminal and its agent's kind. `all`: every (process, parent).
+/// A terminal by its first process, its agent's kind and what it is doing (`events::doing`).
+pub type Root = (u32, Option<&'static str>, &'static str);
+
+/// `roots`: this computer's running terminals. `all`: every (process, parent).
 /// Each process counts once; `unread` is how many had no readable size.
-pub fn used(app: u32, core: Option<u32>, holders: &[u32], roots: &[(u32, Option<&'static str>)], all: &[(u32, u32)], mb: &dyn Fn(u32) -> Option<u64>) -> Value {
+pub fn used(app: u32, core: Option<u32>, holders: &[u32], roots: &[Root], all: &[(u32, u32)], mb: &dyn Fn(u32) -> Option<u64>) -> Value {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for &(pid, parent) in all {
         children.entry(parent).or_default().push(pid);
@@ -39,16 +42,18 @@ pub fn used(app: u32, core: Option<u32>, holders: &[u32], roots: &[(u32, Option<
         (sum, biggest, count)
     };
     let (mut terminals_mb, mut largest_mb, mut programs, mut agents) = (0, 0, 0, BTreeMap::<&str, u64>::new());
+    let mut states = BTreeMap::<&str, u64>::new();
     let mut counted = HashSet::new();
     let roots: Vec<_> = roots.iter().filter(|r| counted.insert(r.0) && r.0 != app && Some(r.0) != core).collect();
     let trees: Vec<_> = roots.iter().map(|r| (r, below(r.0))).collect();
     let helpers_mb: u64 = [Some(app), core].into_iter().flatten().chain(holders).map(|p| below(p).0).sum();
-    for ((pid, agent), (sum, biggest, count)) in trees {
+    for ((pid, agent, doing), (sum, biggest, count)) in trees {
         let own = size(*pid);
         terminals_mb += own + sum;
         largest_mb = largest_mb.max(own).max(biggest);
         programs += 1 + count;
         *agents.entry(agent.unwrap_or("none")).or_default() += own + sum;
+        *states.entry(doing).or_default() += own + sum;
     }
     json!({
         "mb": app_mb,
@@ -57,6 +62,7 @@ pub fn used(app: u32, core: Option<u32>, holders: &[u32], roots: &[(u32, Option<
         "helpers_mb": helpers_mb,
         "terminals_mb": terminals_mb,
         "terminals_mb_by_agent": agents,
+        "terminals_mb_by_state": states,
         "largest_program_mb": largest_mb,
         "terminals": roots.len(),
         "programs": programs,
@@ -202,7 +208,7 @@ mod tests {
     fn each_process_counts_once_and_a_terminal_below_the_core_is_no_helper() {
         // App 1 has core 2 and helper 3; the core's holder 4 has terminals 5 and 9; 8 is someone else's.
         let all = [(1, 100), (2, 1), (3, 1), (4, 2), (5, 4), (6, 5), (7, 6), (9, 4), (10, 9), (8, 100)];
-        let used = used(1, Some(2), &[4], &[(5, Some("claude")), (9, None)], &all, &bit);
+        let used = used(1, Some(2), &[4], &[(5, Some("claude"), "idle"), (9, None, "shell")], &all, &bit);
         assert_eq!(used, json!({
             "mb": 2,
             "core_mb": 4,
@@ -210,6 +216,7 @@ mod tests {
             "helpers_mb": 8,
             "terminals_mb": 32 + 64 + 128 + 512 + 1024,
             "terminals_mb_by_agent": { "claude": 32 + 64 + 128, "none": 512 + 1024 },
+            "terminals_mb_by_state": { "idle": 32 + 64 + 128, "shell": 512 + 1024 },
             "largest_program_mb": 1024,
             "terminals": 2,
             "programs": 5,
@@ -221,7 +228,7 @@ mod tests {
     #[test]
     fn an_unreadable_size_is_zero_and_counted_and_a_missing_core_is_null() {
         let mb = |pid| if [1, 5].contains(&pid) { None } else { bit(pid) };
-        let some = used(1, None, &[], &[(5, None)], &[(3, 1), (5, 100), (6, 5)], &mb);
+        let some = used(1, None, &[], &[(5, None, "shell")], &[(3, 1), (5, 100), (6, 5)], &mb);
         assert_eq!((&some["mb"], &some["core_mb"], &some["unread"]), (&json!(0), &Value::Null, &json!(2)));
         assert_eq!((&some["helpers_mb"], &some["terminals_mb"], &some["total_mb"]), (&json!(8), &json!(64), &json!(72)));
 
@@ -233,7 +240,7 @@ mod tests {
     fn loops_repeated_and_nested_terminals_and_pid_zero_count_nothing_twice() {
         // 1 -> 3 -> 1, 5 -> 6 -> 5, 5 -> 5, and the app below terminal 7, which is below terminal 5.
         let all = [(0, 0), (0, 1), (0, 5), (2, 1), (3, 1), (3, 1), (1, 3), (5, 5), (6, 5), (5, 6), (7, 6), (1, 7)];
-        let roots = [(5, Some("claude")), (7, Some("codex")), (5, Some("codex")), (1, None), (2, None)];
+        let roots = [(5, Some("claude"), "idle"), (7, Some("codex"), "working"), (5, Some("codex"), "working"), (1, None, "shell"), (2, None, "shell")];
         let used = used(1, Some(2), &[2, 2], &roots, &all, &bit);
         assert_eq!((&used["mb"], &used["core_mb"], &used["helpers_mb"]), (&json!(2), &json!(4), &json!(8)));
         assert_eq!(used["terminals_mb_by_agent"], json!({ "claude": 32 + 64, "codex": 128 }));
@@ -244,7 +251,7 @@ mod tests {
     #[test]
     fn a_holder_outside_the_core_counts_and_its_terminal_stays_a_terminal() {
         // After a core restart the holder 4 is below nothing of ours; 7 is its own helper.
-        let used = used(1, Some(2), &[4], &[(5, None)], &[(2, 1), (4, 100), (5, 4), (7, 4)], &bit);
+        let used = used(1, Some(2), &[4], &[(5, None, "shell")], &[(2, 1), (4, 100), (5, 4), (7, 4)], &bit);
         assert_eq!((&used["holders_mb"], &used["helpers_mb"], &used["terminals_mb"]), (&json!(16), &json!(128), &json!(32)));
         assert_eq!(used["total_mb"], 2 + 4 + 16 + 128 + 32);
     }

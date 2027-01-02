@@ -2626,7 +2626,13 @@ impl AppWindow {
         crate::activity::tick(working);
         crate::memory::agents_working(working);
         if crate::events::memory_due() {
-            crate::events::memory(self.core.pids(), crate::events::memory_roots(&self.live));
+            let mut scene = crate::events::memory_scene(&self.live);
+            scene["spaces"] = self.model.spaces.len().into();
+            scene["tabs"] = self.model.spaces.iter().map(|s| s.tabs.len()).sum::<usize>().into();
+            scene["window_visible"] = self.window_visible.into();
+            scene["window_active"] = self.window_active.into();
+            scene["settings_open"] = self.overlays.iter().any(|o| o.id == "settings").into();
+            crate::events::memory(self.core.pids(), crate::events::memory_roots(&self.live), scene);
         }
         if crate::events::daily_due() {
             crate::events::daily_device(self.workspace_shape(window));

@@ -192,26 +192,72 @@ pub fn memory_due() -> bool {
     due
 }
 
-/// The first process of each of this computer's terminals, and its agent. A machine's terminal
-/// (`machine/name`) has a process number of that machine.
-pub fn memory_roots(live: &HashMap<String, Value>) -> Vec<(u32, Option<String>)> {
+fn agent_in(record: &Value) -> Option<&'static str> {
+    record.pointer("/report/app").and_then(Value::as_str).filter(|s| !s.is_empty()).map(agent_kind)
+}
+
+/// What a terminal of the core's listing is doing, in one of six words.
+fn doing(record: &Value) -> &'static str {
+    match record["status"].as_str() {
+        _ if record["asleep"] == true => "asleep",
+        _ if record["state"] == "finished" => "finished",
+        Some("working") => "working",
+        Some("blocked" | "error") => "waiting",
+        _ if agent_in(record).is_some() => "idle",
+        _ => "shell",
+    }
+}
+
+/// The running terminals of this computer. A machine's terminal (`machine/name`) has a process
+/// number of that machine.
+pub fn memory_roots(live: &HashMap<String, Value>) -> Vec<memory_use::Root> {
     live.iter()
         .filter(|(address, _)| !address.contains('/'))
         .filter_map(|(_, r)| {
             let pid = u32::try_from(r["pid"].as_u64()?).ok().filter(|pid| *pid != 0)?;
-            let app = r.pointer("/report/app").and_then(Value::as_str).filter(|s| !s.is_empty());
-            Some((pid, app.map(str::to_owned)))
+            Some((pid, agent_in(r), doing(r)))
         })
         .collect()
 }
 
+/// What went on when the memory was measured: how many sessions, and how many of them worked, waited,
+/// were idle and so on; the same number for other machines; how long the app runs.
+pub fn memory_scene(live: &HashMap<String, Value>) -> Value {
+    static WORKED: Mutex<Option<Instant>> = Mutex::new(None);
+    let (here, away): (Vec<_>, Vec<_>) = live.iter().partition(|(address, _)| !address.contains('/'));
+    let mut sessions = BTreeMap::<&str, u64>::new();
+    let mut agents = BTreeMap::<&str, u64>::new();
+    for (_, r) in &here {
+        *sessions.entry(doing(r)).or_default() += 1;
+        if let Some(agent) = agent_in(r) {
+            *agents.entry(agent).or_default() += 1;
+        }
+    }
+    let started = PROCESS.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(Instant::now);
+    let mut worked = WORKED.lock().unwrap_or_else(|e| e.into_inner());
+    if sessions.contains_key("working") {
+        *worked = Some(Instant::now());
+    }
+    json!({
+        "sessions": here.len(),
+        "sessions_by_state": sessions,
+        "sessions_by_agent": agents,
+        "remote_sessions": away.len(),
+        "app_minutes": started.elapsed().as_secs() / 60,
+        // Seen at the measurements only, so it can be ten minutes too many.
+        "quiet_minutes": worked.unwrap_or(started).elapsed().as_secs() / 60,
+    })
+}
+
 /// The `memory_mb` event: the app, its core, the core's holders and what runs in this computer's terminals, as
-/// `roots` lists them (process, agent). Numbers and agent kinds only. Runs off the UI thread.
-pub fn memory((core, holders): (Option<u32>, Vec<u32>), roots: Vec<(u32, Option<String>)>) {
+/// `roots` lists them, with the `scene` around them. Numbers, agent kinds and our own words only. Runs off the UI thread.
+pub fn memory((core, holders): (Option<u32>, Vec<u32>), roots: Vec<memory_use::Root>, scene: Value) {
     static SENT: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     let spawned = std::thread::Builder::new().name("analytics-memory".into()).spawn(move || {
-        let roots: Vec<_> = roots.into_iter().map(|(pid, app)| (pid, app.as_deref().map(agent_kind))).collect();
-        let used = memory_use::used(std::process::id(), core, &holders, &roots, &memory_use::processes(), &memory_use::mb);
+        let mut used = memory_use::used(std::process::id(), core, &holders, &roots, &memory_use::processes(), &memory_use::mb);
+        if let (Some(used), Value::Object(scene)) = (used.as_object_mut(), scene) {
+            used.extend(scene);
+        }
         tracing::info!("memory in MB: {used}");
         let total = used["total_mb"].as_u64().unwrap_or(0);
         let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -934,10 +980,26 @@ mod tests {
         let live = HashMap::from([
             ("a".to_owned(), json!({"pid": 7, "report": {"app": "claude"}})),
             ("mac/a".to_owned(), json!({"pid": 8, "report": {"app": "claude"}})),
-            ("asleep".to_owned(), json!({"pid": null})),
+            ("asleep".to_owned(), json!({"pid": null, "asleep": true, "report": {"app": "codex"}})),
             ("zero".to_owned(), json!({"pid": 0})),
         ]);
-        assert_eq!(memory_roots(&live), [(7, Some("claude".to_owned()))]);
+        assert_eq!(memory_roots(&live), [(7, Some("claude"), "idle")]);
+        let scene = memory_scene(&live);
+        assert_eq!((&scene["sessions"], &scene["remote_sessions"]), (&json!(3), &json!(1)));
+        assert_eq!(scene["sessions_by_state"], json!({"idle": 1, "asleep": 1, "shell": 1}));
+        assert_eq!(scene["sessions_by_agent"], json!({"claude": 1, "codex": 1}));
+    }
+
+    #[test]
+    fn a_session_is_told_in_our_own_words_only() {
+        let word = |r: Value| doing(&r);
+        let agent = |status: &str| json!({"status": status, "report": {"app": "claude"}});
+        for (status, want) in [("working", "working"), ("blocked", "waiting"), ("error", "waiting"), ("done", "idle"), ("idle", "idle"), ("my secret plan", "idle")] {
+            assert_eq!(word(agent(status)), want, "{status}");
+        }
+        assert_eq!(word(json!({"status": null})), "shell");
+        assert_eq!(word(json!({"status": "working", "state": "finished"})), "finished");
+        assert_eq!(word(json!({"status": "working", "asleep": true})), "asleep");
     }
 
     #[test]
