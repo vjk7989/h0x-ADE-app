@@ -2645,7 +2645,7 @@ export default class Settings extends View {
             .child(div().h(1).bg(t.border))
             .child(this.button(t, "st-info-docs", "Documentation", open("https://www.pavii.tech/products/dev-tools/docs/"), "book-open", "row", true))
             .child(div().h(1).bg(t.border))
-            .child(this.button(t, "st-info-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "row")))))
+            .child(this.button(t, "st-info-feedback", "Report a bug", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "row")))))
       .child(h_flex().w_full().items_stretch()
         .child(cell("Partners", false, true,
           partner("Built by", "Team Pavii", "st-info-pavii", "https://pavii.tech", "pavii.tech", false),
@@ -2746,7 +2746,7 @@ export default class Settings extends View {
         cx.stop_propagation();
         cx.notify();
       })
-      .child(nav.h_full().child(div().flex_1()).child(this.button(t, "st-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "first").w_full().h(30)))
+      .child(nav.h_full().child(div().flex_1()).child(this.button(t, "st-feedback", "Report a bug", () => { closeOverlay(props()?.overlay); run("app.feedback"); }, "message-square", "first").w_full().h(30)))
       .child(
         // A bar that always shows: the pages are taller than the dialog and
         // people should see that they scroll.

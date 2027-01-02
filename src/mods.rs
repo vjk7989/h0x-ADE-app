@@ -6,7 +6,7 @@ use gpui::App;
 use gpui_shell::{Capabilities, ExecuteGrant, HostError, HostModule, HostObject, HostValue, NetworkGrant};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -1520,6 +1520,11 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let files_panel = inst.name == "files";
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
     let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
+    let form = RefCell::new(crate::feedback::Form::default());
+    let open = Arc::new(());
+    // Not held by these calls: the shell keeps them after the window closes.
+    let window_open = Arc::downgrade(&open);
+    if feedback_frame { FORM_OPEN.set(Some(open)); }
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
     COMMANDS.with_borrow_mut(|commands| {
         commands.retain(|(_, _, tx)| !tx.is_closed());
@@ -1568,7 +1573,18 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("feedbackPreview", move |a| {
             let images = a.get(2).and_then(|v| match v { HostValue::Number(n) => Some(*n as usize), _ => None }).unwrap_or(0);
             let body = crate::feedback::draft(a.string(0)?, a.string(1)?, images, &feedback_from, &feedback_layout);
-            Ok(to_host(&json!({ "body": body })))
+            if !(feedback_frame && crate::analytics::reporting()) {
+                return Ok(to_host(&json!({ "body": body })));
+            }
+            let redact = |text: &str| {
+                let reply = CORE.get()?.call_timeout("text.redact", json!({ "text": text }), Duration::from_millis(500)).ok()?;
+                reply.get("text")?.as_str().map(str::to_owned)
+            };
+            let with_log = matches!(a.get(3), Some(HostValue::Bool(true)));
+            let home = home().to_string_lossy().into_owned();
+            let mut shown = form.borrow_mut().preview(body, with_log, crate::feedback::log_tail, &redact, &home, crate::analytics::take_unsent);
+            shown["id"] = crate::analytics::sent_id().into();
+            Ok(to_host(&shown))
         })
         .function("feedbackPasteImage", move |_| {
             if !feedback_frame { return Err(HostError::new("feedback screenshots are frame-only")); }
@@ -1635,11 +1651,33 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let body = from_host(a.value(0)?);
             let shots: Vec<String> = from_host(a.value(1).unwrap_or(&HostValue::Null)).as_array()
                 .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            // Pictures and the upload take a while: off the window's thread. The thread goes on
+            // when the window closes.
+            let (direct, github) = if crate::analytics::reporting() {
+                let (tx, rx) = async_channel::bounded(1);
+                let open = window_open.clone();
+                match crate::feedback::checked(&body, &shots) {
+                    Ok(pictures) => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send_blocking(crate::feedback::report(body, pictures, open));
+                        });
+                    }
+                    Err(why) => {
+                        let _ = tx.send_blocking(Err(why));
+                    }
+                }
+                (Some(rx), None)
+            } else {
+                (None, Some((body, shots)))
+            };
             Ok(async move {
-                Ok(match crate::feedback::send(body, shots).await {
-                    Ok(()) => HostValue::Null,
-                    Err(why) => HostValue::Str(why),
-                })
+                let done = match (direct, github) {
+                    (Some(rx), _) => rx.recv().await.unwrap_or_else(|_| Err("Sending stopped. Your text is still here.".into()))
+                        .map(|(number, sent)| to_host(&json!({ "number": number, "sent": sent }))),
+                    (None, Some((body, shots))) => crate::feedback::send(body, shots).await.map(|()| HostValue::Null),
+                    (None, None) => Ok(HostValue::Null),
+                };
+                Ok(done.unwrap_or_else(HostValue::Str))
             })
         })
         .function("account", move |_| {
@@ -1712,7 +1750,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(HostValue::Str(open_file(path, reveal)))
         })
         .function("copyText", move |a| {
-            if !settings_frame { return Err(HostError::new("copying is frame-only")); }
+            if !(settings_frame || feedback_frame) { return Err(HostError::new("copying is frame-only")); }
             let text = a.string(0)?;
             if text.len() > 4096 { return Ok(HostValue::Str("that is too long to copy".into())); }
             let text = text.to_owned();
@@ -1924,6 +1962,13 @@ pub fn install_policy() -> async_channel::Receiver<Request> {
     let _ = REQUESTS.set(tx);
     rx
 }
+
+thread_local! {
+    static FORM_OPEN: Cell<Option<Arc<()>>> = const { Cell::new(None) };
+}
+
+/// For the bug report form just readied: its copy holds this until it closes.
+pub fn take_form_open() -> Option<Arc<()>> { FORM_OPEN.take() }
 
 /// Gives the next mod copy to load a policy of its own: its `h0x` module
 /// (its props, its identity) and its localStorage file. The shell hands every
@@ -3488,17 +3533,79 @@ mod tests {
         assert!(!info.contains("sendFeedback"), "Send feedback is not wired to sendFeedback yet");
     }
 
+    // A build without our key: the draft for the GitHub issue as before, no log, id or note, and nothing kept to send.
     #[test]
-    fn copy_text_is_settings_frame_only_and_refuses_more_than_4096_bytes() {
+    fn the_bug_report_form_shows_log_and_id_only_in_a_build_that_sends_and_only_to_its_own_frame() {
+        use gpui_shell::HostArguments;
+        const NAME: &str = "mods::tests::the_bug_report_form_shows_log_and_id_only_in_a_build_that_sends_and_only_to_its_own_frame";
+        const CHILD: &str = "H0X_ADE_TEST_REPORT_FORM";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("h0x-mods-report-form-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            // A core log that could be read, in the state folder of this test alone.
+            let log = home.join("h0x-core").join("default");
+            std::fs::create_dir_all(&log).unwrap();
+            std::fs::write(log.join("core.log"), "a log line\n").unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1").env("H0X_ADE_HOME", &home).env("XDG_STATE_HOME", &home).env_remove("H0X_CORE_SESSION")
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let preview = |frame: &str, message: &str| {
+            let host = module(Instance { name: frame.into(), props: Value::Null }, 1);
+            let args = [HostValue::Str(message.into()), HostValue::Str("a@b.c".into()), HostValue::Number(0.), HostValue::Bool(true)];
+            from_host(&host.call("feedbackPreview", &HostArguments::new(args)).unwrap())
+        };
+        let send = |frame: &str, body: &Value| {
+            let host = module(Instance { name: frame.into(), props: Value::Null }, 1);
+            let done = host.begin("sendFeedback", &HostArguments::new([to_host(body), HostValue::Array(Vec::new())]));
+            done.and_then(gpui::block_on)
+        };
+        assert_eq!(crate::feedback::log_tail().as_deref(), Some("a log line"));
+        let draft = crate::feedback::draft("words", "a@b.c", 0, "person", "other");
+        assert_eq!(preview("frame-feedback", "words"), json!({ "body": draft }));
+        // No message: refused before the browser would open.
+        assert_eq!(send("frame-feedback", &preview("frame-feedback", "  ")["body"]), Ok(HostValue::Str("Write a message first.".into())));
+        assert!(!app_dir().join("reports").exists());
+
+        crate::analytics::TestApp::start(&app_dir(), "http://example.test");
+        let direct = preview("frame-feedback", "words");
+        assert_eq!((&direct["direct"], &direct["id"]), (&json!(true), &json!(crate::analytics::sent_id().unwrap())));
+        // No core answers here to clean the log: it is left out, and the window says so.
+        assert!(direct["body"].get("log").is_none() && direct["hasLog"] == false, "{direct}");
+        assert!(direct["note"].as_str().unwrap().contains("The log lines are left out"), "{direct}");
+        for other in ["feedback", "frame-settings", "my-mod/frame-feedback"] {
+            assert_eq!(preview(other, "words"), json!({ "body": draft }), "{other}: no id, no log, no note");
+            assert!(send(other, &direct["body"]).is_err(), "{other}");
+        }
+        assert!(!app_dir().join("reports").exists(), "nothing was sent");
+        // Refused: the reason, and nothing kept.
+        assert_eq!(send("frame-feedback", &preview("frame-feedback", "")["body"]), Ok(HostValue::Str("Write a message first.".into())));
+        assert!(!app_dir().join("reports").exists());
+        // Taken by no server: the number, and that it waits.
+        let done = from_host(&send("frame-feedback", &direct["body"]).unwrap());
+        assert!(done["sent"] == false && done["number"].as_str().unwrap().starts_with("HX-"), "{done}");
+        assert_eq!(std::fs::read_dir(app_dir().join("reports")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copy_text_is_for_settings_and_feedback_frames_and_refuses_more_than_4096_bytes() {
         std::thread::spawn(|| {
             use gpui_shell::HostArguments;
             let text = |s: &str| HostArguments::new([HostValue::Str(s.into())]);
-            for name in ["", "test", "settings", "frame-feedback", "frame-settings-x", "Frame-Settings", "frame-settings ", "my-mod/frame-settings"] {
+            for name in ["", "test", "settings", "feedback", "frame-feedback-x", "frame-settings-x", "Frame-Settings", "frame-settings ", "my-mod/frame-settings"] {
                 let host = module(Instance { name: name.into(), props: Value::Null }, 1);
                 let err = host.call("copyText", &text("/pair 123456")).expect_err(name);
                 assert_eq!(err.message(), "copying is frame-only", "{name:?}");
                 assert!(host.call("copyText", &HostArguments::default()).is_err(), "{name:?}");
             }
+            // The report's number has a Copy button.
+            let feedback = module(Instance { name: "frame-feedback".into(), props: Value::Null }, 3);
+            assert_eq!(feedback.call("copyText", &text("HX-7K2M")), Ok(HostValue::Str("no window to copy from".into())));
             let host = module(Instance { name: "frame-settings".into(), props: Value::Null }, 2);
             let too_long = Ok(HostValue::Str("that is too long to copy".into()));
             // No app runs here: text that passes the checks reaches the clipboard step, which has no window.

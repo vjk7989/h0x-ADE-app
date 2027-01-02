@@ -7,9 +7,12 @@
 //! (what is queued is still sent when the switch goes off), and nothing that happened while they
 //! were not is made into an event later (`analytics/sharing.json` keeps since when they have been);
 //! failure reports always go, as PostHog `$exception` events. Every event is scrubbed of paths and long text first.
+//! A bug report the person sends goes the same way (`bug`), cleaned before they see it.
 
 use serde_json::{Value, json};
+mod bug;
 mod crash;
+pub use bug::{bug_report, keep_unsent, reporting, send_bug_reports, sent_id, take_unsent};
 pub use crash::{device_details, install_crash_hook, report};
 
 use std::io::Write;
@@ -125,6 +128,7 @@ pub fn start(share: bool, consent: bool) {
                     }
                 }
                 flush();
+                send_bug_reports();
             }
         });
     if let Err(e) = spawned {
@@ -464,9 +468,18 @@ pub(crate) fn one_line(s: &str, max: usize) -> String {
     scrub_text_max(&s, &crate::mods::home().to_string_lossy(), max)
 }
 
+/// Text a person reads before sending it: each line scrubbed as a failure report is, not cut.
+pub(crate) fn clean_lines(s: &str, home: &str) -> String {
+    s.lines().map(|line| scrub_failure_max(line, home, usize::MAX)).collect::<Vec<_>>().join("\n")
+}
+
 /// The text of a failure report: `scrub_text` that also removes e-mail addresses, the private
 /// parts of links, and the user's name (the home folder's, 3 characters or more).
 fn scrub_failure(s: &str, home: &str) -> String {
+    scrub_failure_max(s, home, STRING_MAX)
+}
+
+fn scrub_failure_max(s: &str, home: &str, max: usize) -> String {
     let text = scrub_text_max(s, home, usize::MAX);
     let mut line = text.split(' ').map(without_address).collect::<Vec<_>>().join(" ");
     let name = home.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or_default();
@@ -494,7 +507,7 @@ fn scrub_failure(s: &str, home: &str) -> String {
         }
         line = out;
     }
-    line.chars().take(STRING_MAX).collect()
+    line.chars().take(max).collect()
 }
 
 /// `word` with its link cut at the `?`; with an `@` in it only the link's `scheme://host`, or `[email]`.
@@ -696,6 +709,8 @@ impl Analytics {
                 d.flatten()
                     .map(|e| e.path())
                     .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                    // Bug reports are sent on their own: they are large and never hold up a quit.
+                    .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("bug-")))
                     .collect()
             })
             .unwrap_or_default();
@@ -776,7 +791,8 @@ fn post(url: &str, body: &str) -> Result<(), String> {
         "-w",
         "%{http_code}",
         "--max-time",
-        "5",
+        // Pictures need longer: 50 KB a second at the least.
+        &(5 + body.len() / 50_000).to_string(),
         "-H",
         "Content-Type: application/json",
         "--data-binary",
@@ -824,6 +840,13 @@ impl TestApp {
             account: Mutex::new(account),
             share: Mutex::new(Share::load(dir)),
         })
+    }
+
+    /// Makes this process's app one that sends to `host`: only in a test process of its own.
+    pub(crate) fn start(dir: &Path, host: &str) {
+        let TestApp(mut app) = Self::open(dir, None);
+        app.host = host.into();
+        assert!(GLOBAL.set(app).is_ok(), "already started");
     }
 
     pub(crate) fn account(&self) -> Option<String> {
@@ -1742,7 +1765,7 @@ mod tests {
 
     #[test]
     fn the_user_of_a_remote_machine_is_removed() {
-        for text in ["scp ann@mac-mini:/tmp/x refused", "scp ann@192.168.0.108:~/x refused", "ssh ann@[::1]:22 refused", "ssh: ann@build: refused"] {
+        for text in ["scp ann@mac-mini:/tmp/x refused", "scp ann@192.0.2.10:~/x refused", "ssh ann@[::1]:22 refused", "ssh: ann@build: refused"] {
             let out = scrub_failure(text, "/home/someone");
             assert!(!out.contains("ann") && out.ends_with("refused"), "{out}");
         }

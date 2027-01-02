@@ -62,6 +62,7 @@ const NAMED = [
   ["app.zoom_in", {}, "App", "Zoom in", "bigger font size"],
   ["app.zoom_out", {}, "App", "Zoom out", "smaller font size"],
   ["app.zoom_reset", {}, "App", "Reset zoom", "font size"],
+  ["app.feedback", {}, "App", "Report a bug", "feedback problem issue"],
   ["app.quit", {}, "App", "Quit Hyper-0x", "exit"],
 ];
 

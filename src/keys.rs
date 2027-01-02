@@ -383,6 +383,9 @@ pub fn rebind(cx: &mut App) {
         // A row recording a key gets these too, not the shell's move to the next control.
         KeyBinding::new("tab", NoAction, Some("KeyCapture")),
         KeyBinding::new("shift-tab", NoAction, Some("KeyCapture")),
+        // Nor does a text field in one indent.
+        KeyBinding::new("tab", NoAction, Some("KeyCapture > Input")),
+        KeyBinding::new("shift-tab", NoAction, Some("KeyCapture > Input")),
     ]);
     let end = cx.key_bindings().borrow().bindings().len();
     cx.set_global(OurKeys(start..end));
