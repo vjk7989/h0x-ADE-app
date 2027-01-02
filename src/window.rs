@@ -104,6 +104,14 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).ok()?.modified().ok()
 }
 
+type Stamp = (SystemTime, Option<Vec<u8>>);
+
+/// What a change of a watched file is known by: two quick writes can carry the same time, so its bytes
+/// too. Taken before the file is read, so a write during the read is seen at the next look.
+fn stamp(p: &std::path::Path) -> Option<Stamp> {
+    Some((mtime(p)?, std::fs::read(p).ok()))
+}
+
 pub fn shell() -> String {
     if cfg!(windows) {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -415,8 +423,8 @@ struct Drag {
 
 #[derive(Default)]
 struct Watched {
-    settings: Option<SystemTime>,
-    keys: Option<SystemTime>,
+    settings: Option<Stamp>,
+    keys: Option<Stamp>,
     programs: Option<SystemTime>,
 }
 
@@ -1120,8 +1128,9 @@ impl AppWindow {
                 self.saved_person = self.person.clone();
                 self.problems.remove("settings-save");
                 // Otherwise someone else changed the file too: it is read next.
-                if known {
-                    self.watched.settings = mtime(&settings::path());
+                let written = stamp(&settings::path());
+                if known && settings::load_person().is_ok_and(|p| p == self.person) {
+                    self.watched.settings = written;
                 }
             }
             Err(e) => {
@@ -1144,7 +1153,7 @@ impl AppWindow {
         if !problems.is_empty() {
             self.report_layout(&problems.join("; "));
         }
-        let voice = settings::get().voice.clone();
+        let before = settings::get();
         if settings::set(s) {
             for term in self.terms.values() {
                 term.view.read(cx).refresh_theme();
@@ -1153,11 +1162,11 @@ impl AppWindow {
             self.refresh_mods(cx);
             window.refresh();
         }
-        let now = &settings::get().voice;
-        if !now.enabled {
+        let now = settings::get();
+        if !now.voice.enabled {
             crate::voice::cancel();
         }
-        if (voice.enabled, &voice.shortcut) != (now.enabled, &now.shortcut) {
+        if (before.voice.enabled, &before.voice.shortcut, &before.keys) != (now.voice.enabled, &now.voice.shortcut, &now.keys) {
             crate::keys::rebind(cx);
         }
     }
@@ -1166,7 +1175,7 @@ impl AppWindow {
         if self.person != self.saved_person {
             self.save_person();
         }
-        let s_time = mtime(&settings::path());
+        let s_time = stamp(&settings::path());
         if s_time.is_none() || s_time != self.watched.settings {
             let loaded = settings::load_person();
             match loaded {
@@ -1191,11 +1200,11 @@ impl AppWindow {
                 }
                 Err(e) => self.report("settings", &e),
             }
-            self.watched.settings = mtime(&settings::path());
+            self.watched.settings = s_time;
             self.apply_look(window, cx);
             self.recheck_mods(window, cx);
         }
-        let k_time = mtime(&crate::keys::path());
+        let k_time = stamp(&crate::keys::path());
         if k_time.is_none() || k_time != self.watched.keys {
             match crate::keys::load() {
                 Ok(bindings) => {
@@ -1210,7 +1219,9 @@ impl AppWindow {
                     }
                 }
             }
-            self.watched.keys = mtime(&crate::keys::path());
+            self.watched.keys = k_time;
+            // The keyboard page, the help and the palette list them.
+            self.refresh_mods(cx);
         }
         let p_time = mtime(&crate::programs::path());
         if p_time != self.watched.programs {
@@ -5362,6 +5373,8 @@ impl AppWindow {
 
     /// The escape hatch: set the files aside and go back to the default screen.
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Settings may have written shortcuts this window has not read yet.
+        self.reload_config(window, cx);
         let layout = format!("layouts/{}.json", self.layout_name);
         for name in [layout.as_str(), "keys.json"] {
             if file(name).exists() {
@@ -5370,6 +5383,9 @@ impl AppWindow {
         }
         let _ = std::fs::remove_file(state_path(&self.layout_name));
         tracing::warn!("escape hatch: {layout} and keys.json set aside as *.reset-<time>");
+        if !self.person.keys.is_empty() {
+            self.write_person(|p| p.keys.clear(), window, cx);
+        }
         self.watched.keys = None;
         install_layouts();
         self.drop_layout_copies(window, cx);
@@ -10145,6 +10161,7 @@ export default class Files extends View {
 
     include!("window/drag_tests.rs");
     include!("window/voice_tests.rs");
+    include!("window/shortcut_page_tests.rs");
     include!("window/voice_talk_tests.rs");
     include!("window/team_tests.rs");
     include!("window/keys_tests.rs");

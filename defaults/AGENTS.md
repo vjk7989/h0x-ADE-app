@@ -529,6 +529,17 @@ On upgrade, an untouched keys file from an earlier release gets the current
 shortcuts. Any edit, even whitespace, keeps the entire file as yours; new default
 shortcuts must then be added by hand.
 
+Settings > Keyboard changes shortcuts without touching this file: it writes only
+the person's changes to `settings.json` as `keys`, laid over `keys.json` (same
+sections; `"off"` unbinds, and the program gets the key):
+
+```json
+{ "keys": { "global": { "ctrl-shift-t": "off", "alt-n": "tab.new" } } }
+```
+
+To change one key for a person, write there; an entry that can't be used is
+skipped and shown on that page. `app.reset` clears them.
+
 ```json
 {
   "global":   { "ctrl-shift-t": "tab.new", "ctrl-shift-o": "pane.split:right", "alt-1": "space.select:1" },
