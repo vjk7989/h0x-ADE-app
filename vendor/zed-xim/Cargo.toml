@@ -101,7 +101,8 @@ harness = false
 
 [dependencies.ahash]
 version = "0.8"
-features = ["compile-time-rng"]
+# HyperOx: the random key comes from the system at run time; the build-time one took four more crates.
+features = ["runtime-rng"]
 default-features = false
 
 [dependencies.hashbrown]

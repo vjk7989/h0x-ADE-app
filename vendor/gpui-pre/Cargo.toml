@@ -75,6 +75,9 @@ test-support = [
     "wayland",
     "x11",
     "proptest",
+    # HyperOx: only the test contexts use these two.
+    "dep:futures-concurrency",
+    "dep:postage",
 ]
 wayland = []
 windows-manifest = ["dep:embed-resource"]
@@ -324,6 +327,7 @@ version = "0.3.34"
 
 [dependencies.futures-concurrency]
 version = "7.7.1"
+optional = true
 
 [dependencies.gpui_macros]
 version = "=0.3.8"
@@ -398,6 +402,7 @@ version = "0.4.0"
 [dependencies.postage]
 version = "0.5"
 features = ["futures-traits"]
+optional = true
 
 [dependencies.profiling]
 version = "1"
